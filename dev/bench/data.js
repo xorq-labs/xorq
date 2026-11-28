@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795808225256,
+  "lastUpdate": 1795899127341,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -100404,6 +100404,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.18033264794676773",
             "extra": "mean: 1.5176292771999897 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e1231d0b96b8a9a06dfba59f348af9f08b2604d0",
+          "message": "docs(theme): reach fonts and the wordmark relative to the stylesheet (#2744)\n\n## What\n\nThe docs theme named its two font files and the header wordmark with\nroot-absolute URLs (`/fonts/...`, `/images/...`). Those only resolve\nwhen the site is served from the root of its host.\n\nThis names them relative to the docs project instead (`fonts/...`,\n`images/...`). Quarto copies each file beside the compiled stylesheet\n(`site_libs/bootstrap/fonts/...`) and keeps the URL relative to it, so\none build works at the root and under a path prefix.\n\n- `docs/theme/xorq.scss`: the two `@font-face` URLs and the\n`.navbar-brand::after` wordmark, plus a comment on how Quarto resolves\nthem\n- `docs/index.qmd`: the home page's own `@font-face` rules point at the\nsame copies\n- `docs/theme/header.html`: the font preloads follow the files to\n`/site_libs/bootstrap/fonts/`\n- `docs/_quarto.yml`: drops the `fonts/**` and wordmark `resources`\nentries, which only existed to publish those files at the site root\n\n## Why\n\nFirst of two PRs that move the docs from `docs.xorq.dev` to\n`xorq.dev/opensource/`, where the marketing site proxies that path to\nthis Netlify site. Under the proxy a root-absolute URL resolves against\nthe marketing site, so the fonts and wordmark would 404.\n\nThis PR changes nothing visible on `docs.xorq.dev` and is safe to merge\non its own. The cutover is #2745, stacked on this branch.\n\n## Verification\n\n- Rendered the home page locally with Quarto 1.8.24: the fonts and\nwordmark are copied to `site_libs/bootstrap/fonts/` and\n`site_libs/bootstrap/images/`, and the stylesheet references them\nrelatively.\n- A first attempt used `../../fonts/` relative to the compiled\nstylesheet. That fails the render, because Quarto resolves theme URLs\nagainst the project and looked for the file outside it; the\n`docs-preview` build on #2745 caught it.\n- Full-site check: the `docs-preview` build on #2745 covers both PRs.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-11-28T15:46:03-05:00",
+          "tree_id": "ba8f9221703b267f9a2a5bd600c49a9a0dc8f904",
+          "url": "https://github.com/xorq-labs/xorq/commit/e1231d0b96b8a9a06dfba59f348af9f08b2604d0"
+        },
+        "date": 1795899121882,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 8.295434104515426,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0037173655117290474",
+            "extra": "mean: 120.5482422499955 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.5705098525526946,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05355173797186278",
+            "extra": "mean: 389.0278806000026 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8541164734658124,
+            "unit": "iter/sec",
+            "range": "stddev: 0.18363506137226143",
+            "extra": "mean: 1.1708005067999978 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.724560847027325,
+            "unit": "iter/sec",
+            "range": "stddev: 0.025820036412937283",
+            "extra": "mean: 367.0316267999908 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.807182072702446,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05322211926886523",
+            "extra": "mean: 356.2291201999983 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.3947476394679037,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07671500782161397",
+            "extra": "mean: 417.58053479998125 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 186.64234114996924,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0063009562875077545",
+            "extra": "mean: 5.357841065637345 msec\nrounds: 259"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 3.7135000847224333,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0745464973687482",
+            "extra": "mean: 269.2877277999969 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 10.745515687959514,
+            "unit": "iter/sec",
+            "range": "stddev: 0.027864493861952833",
+            "extra": "mean: 93.06207622222473 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 1.1034254919063597,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15425716027200762",
+            "extra": "mean: 906.2687126000014 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 1.3131900012903597,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1310618413444978",
+            "extra": "mean: 761.5044273999843 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 13.015860056977274,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0051962767108010175",
+            "extra": "mean: 76.82934478570554 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.51564434755286,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0075379191816844",
+            "extra": "mean: 95.09640750000396 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.166684127993433,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0061687332939064764",
+            "extra": "mean: 139.53454375000973 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.8151816745894,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013851140166040969",
+            "extra": "mean: 207.67648400000857 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.6783317913177145,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005758671069260628",
+            "extra": "mean: 213.75140640000154 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.207293320401154,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05692681532921959",
+            "extra": "mean: 453.0435492000038 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.22710312871614,
+            "unit": "iter/sec",
+            "range": "stddev: 0.016248033646869567",
+            "extra": "mean: 309.87543939999114 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.746952062950279,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08319032743782045",
+            "extra": "mean: 572.4255525999865 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.9048644670187531,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11260667226142185",
+            "extra": "mean: 524.9717328000088 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.512886441742768,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1062778444935054",
+            "extra": "mean: 660.9881431999952 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.50986888974079,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12060072708163247",
+            "extra": "mean: 662.3091625999905 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.2158483130366478,
+            "unit": "iter/sec",
+            "range": "stddev: 0.16869194297319667",
+            "extra": "mean: 822.4710181999967 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1441858771550688,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14468819822456383",
+            "extra": "mean: 873.9838692000149 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 0.9744207086280449,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13495873613936502",
+            "extra": "mean: 1.0262507674000176 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.5765492202780321,
+            "unit": "iter/sec",
+            "range": "stddev: 0.32070816862893126",
+            "extra": "mean: 1.734457293199989 sec\nrounds: 5"
           }
         ]
       }
