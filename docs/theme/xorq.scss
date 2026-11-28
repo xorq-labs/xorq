@@ -56,15 +56,21 @@ $callout-border-width: 1px;
 // The expansion is purely cosmetic: sass --style=compressed output is
 // byte-identical either way. Keep it expanded.
 /*-- scss:rules --*/
+// url() paths here are relative to the docs project root, not to this file.
+// Quarto copies each file it finds beside the compiled stylesheet
+// (docs/fonts/x -> site_libs/bootstrap/fonts/x) and leaves the URL relative to
+// that stylesheet, so it resolves wherever the site is served from, including
+// under a path prefix. A root-absolute URL (/fonts/x) does not, and a ../ path
+// fails the render because Quarto looks for the file outside the project.
 @font-face {
   font-family:"FK Grotesk Mono";
-  src:url("/fonts/FKGroteskMono-Regular.woff2") format("woff2");
+  src:url("fonts/FKGroteskMono-Regular.woff2") format("woff2");
   font-weight:400;
   font-display:swap;
 }
 @font-face {
   font-family:"ALT Riviera";
-  src:url("/fonts/ALTRiviera-Regular.ttf") format("truetype");
+  src:url("fonts/ALTRiviera-Regular.ttf") format("truetype");
   font-weight:400;
   font-display:swap;
 }
@@ -224,7 +230,7 @@ body.nav-fixed {
   height:20px;
   margin-left:14px;
   flex:0 0 auto;
-  background:url("/images/Xorq_WordMark_RGB_BlueSky.svg") left center / contain no-repeat;
+  background:url("images/Xorq_WordMark_RGB_BlueSky.svg") left center / contain no-repeat;
 }
 // Quarto's default `.navbar-brand { overflow:hidden; text-overflow:ellipsis }` is
 // meant to ellipsis a long text title. With our two-image lockup it CLIPS the

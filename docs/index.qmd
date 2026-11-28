@@ -18,8 +18,8 @@ anchor-sections: false
 
 ```{=html}
 <style>
-@font-face{font-family:'FK Grotesk Mono';src:url('/fonts/FKGroteskMono-Regular.woff2') format('woff2');font-weight:400;font-display:swap}
-@font-face{font-family:'ALT Riviera';src:url('/fonts/ALTRiviera-Regular.ttf') format('truetype');font-weight:400;font-display:swap}
+@font-face{font-family:'FK Grotesk Mono';src:url('site_libs/bootstrap/fonts/FKGroteskMono-Regular.woff2') format('woff2');font-weight:400;font-display:swap}
+@font-face{font-family:'ALT Riviera';src:url('site_libs/bootstrap/fonts/ALTRiviera-Regular.ttf') format('truetype');font-weight:400;font-display:swap}
 
 @keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 @keyframes fade{from{opacity:0}to{opacity:1}}
