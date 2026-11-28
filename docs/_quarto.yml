@@ -10,18 +10,10 @@ project:
   resources:
     - llms.txt
     - llms-full.txt
-    # Served at /fonts/**; theme/xorq.scss and theme/header.html reference them
-    # with root-absolute URLs.
-    - fonts/**
     # Social preview cards (see each section's _metadata.yml) and iOS icon.
     - images/og-card.png
     - images/og/**
     - apple-touch-icon.png
-    # Header wordmark: theme/xorq.scss paints it as a root-absolute background on
-    # .navbar-brand::after (the brandmark is the Quarto navbar logo). Quarto only
-    # auto-copies files it can see referenced in markup, not ones named in CSS, so
-    # list it here to guarantee it lands at /images/Xorq_WordMark_RGB_BlueSky.svg.
-    - images/Xorq_WordMark_RGB_BlueSky.svg
 
 execute:
   mermaid: true
