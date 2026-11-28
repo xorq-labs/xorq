@@ -8,7 +8,7 @@
 ![CI Status](https://img.shields.io/github/actions/workflow/status/xorq-labs/xorq/ci-test.yml)
 
 
-[Documentation](https://docs.xorq.dev) • [Website](https://www.xorq.dev)
+[Documentation](https://xorq.dev/opensource/) • [Website](https://www.xorq.dev)
 </div>
 
 ---
@@ -191,11 +191,11 @@ catalog to its remotes by default.
 A UDXF is how arbitrary compute joins the system: a Python function that takes
 an Arrow table and returns one, run in its own process behind Flight, named
 and cataloged like any other node. See
-[User-Defined Exchange Functions](https://docs.xorq.dev/api_reference/user_defined_exchange_functions).
+[User-Defined Exchange Functions](https://xorq.dev/opensource/api_reference/user_defined_exchange_functions).
 
 ## Learn more
 
-- [Quickstart](https://docs.xorq.dev/getting_started/quickstart)
+- [Quickstart](https://xorq.dev/opensource/getting_started/quickstart)
 - [Scikit-learn template](https://github.com/xorq-labs/xorq-template-sklearn)
 - [xorq-gallery](https://github.com/xorq-labs/xorq-gallery): end-to-end examples
 - [Orientation Over Reasoning](https://xorq.dev/blog/orientation-over-reasoning/): Haiku with a Xorq catalog hits 84% on DABStep, above the Sonnet baseline

@@ -1,0 +1,5 @@
+# docs.xorq.dev is retired: the docs live at https://xorq.dev/opensource/, which
+# xorq.dev proxies to this site. The rule is scoped to the old hostname so that
+# proxied requests and deploy previews (which arrive on a netlify.app hostname)
+# are not redirected.
+https://docs.xorq.dev/*  https://xorq.dev/opensource/:splat  301!

@@ -56,4 +56,4 @@ A session, one line per turn—what you say, and the skill Claude reaches for.
 
 <!-- vale Google.WordList = YES -->
 
-Full command-line and Python API index: <https://docs.xorq.dev/llms.txt>
+Full command-line and Python API index: <https://xorq.dev/opensource/llms.txt>
