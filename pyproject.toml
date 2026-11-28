@@ -106,7 +106,7 @@ Homepage = "https://www.xorq.dev/"
 Repository = "https://github.com/xorq-labs/xorq/"
 Issues = "https://github.com/xorq-labs/xorq/issues"
 Changelog = "https://github.com/xorq-labs/xorq/blob/main/CHANGELOG.md"
-Documentation = "https://docs.xorq.dev/"
+Documentation = "https://xorq.dev/opensource/"
 Blog = "https://xorq.dev/blog/"
 
 [project.optional-dependencies]

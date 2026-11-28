@@ -1,6 +1,8 @@
 <!-- include-in-header: fonts. Fonts live in the docs repo at fonts/; Quarto copies them
      beside the compiled theme (see theme/xorq.scss), which is where these preloads point.
-     The favicon stays in _quarto.yml (website.favicon: style/favicon.ico). -->
-<link rel="preload" href="/site_libs/bootstrap/fonts/FKGroteskMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/site_libs/bootstrap/fonts/ALTRiviera-Regular.ttf" as="font" type="font/ttf" crossorigin>
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+     The URLs are fully qualified because this include is shared by pages at every depth
+     and the site is served under /opensource/, so neither a relative nor a root-absolute
+     path would do. The favicon stays in _quarto.yml (website.favicon: style/favicon.ico). -->
+<link rel="preload" href="https://xorq.dev/opensource/site_libs/bootstrap/fonts/FKGroteskMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="https://xorq.dev/opensource/site_libs/bootstrap/fonts/ALTRiviera-Regular.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="apple-touch-icon" href="https://xorq.dev/opensource/apple-touch-icon.png">

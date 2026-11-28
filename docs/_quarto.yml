@@ -14,13 +14,21 @@ project:
     - images/og-card.png
     - images/og/**
     - apple-touch-icon.png
+    # Netlify redirects. The site is served at https://xorq.dev/opensource/ (the
+    # marketing site proxies that path to this Netlify site); _redirects sends the
+    # retired docs.xorq.dev hostname there. Quarto skips underscore-prefixed files
+    # unless they are listed.
+    - _redirects
 
 execute:
   mermaid: true
   freeze: auto
   
 website:
-  site-url: https://docs.xorq.dev
+  # Served under a path prefix: xorq.dev proxies /opensource/* to this Netlify
+  # site. Keep theme and include URLs relative or fully qualified. A
+  # root-absolute URL (/fonts/...) would resolve against the marketing site.
+  site-url: https://xorq.dev/opensource
   page-navigation: true
   title: "Xorq documentation"
   description: "Docs for Xorq, the Agentic Execution System for AI. Run every step as a real query, trace every result, and reuse verified work. Quickstart, guides, and API reference."
