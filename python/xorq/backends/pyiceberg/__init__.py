@@ -139,8 +139,7 @@ class Backend(SQLBackend):
         temp: bool = False,
         overwrite: bool = False,
     ) -> ir.Table:
-        database = database or self.namespace
-        full_table_name = f"{database}.{name}"
+        full_table_name = f"{database or self.namespace}.{name}"
 
         if self.catalog.table_exists(full_table_name):
             if not overwrite:
@@ -212,8 +211,7 @@ class Backend(SQLBackend):
         case_sensitive=True,
     ):
         """Wrapper around upsert"""
-        database = database or self.namespace
-        full_table_name = f"{database}.{table_name}"
+        full_table_name = f"{database or self.namespace}.{table_name}"
 
         if isinstance(data, pd.DataFrame):
             data = pa.Table.from_pandas(data)

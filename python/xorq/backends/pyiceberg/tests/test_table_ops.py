@@ -208,3 +208,9 @@ def test_upsert_returns_table_in_database(fresh_con):
     )
 
     assert sorted(expr.execute()["a"].tolist()) == [1, 2, 3]
+
+
+def test_create_table_default_database_matches_table(fresh_con):
+    expr = fresh_con.create_table("t", pa.table({"a": [1, 2]}))
+
+    assert expr.equals(fresh_con.table("t"))
