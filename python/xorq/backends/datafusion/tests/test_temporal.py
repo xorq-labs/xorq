@@ -73,3 +73,11 @@ def test_month_delta_keeps_null_operand():
     result = t.d2.delta(t.d, "month").execute()
     assert result.isna().tolist() == [False, True, True]
     assert result.iloc[0] == 3
+
+
+def test_date_delta_outside_timestamp_ns_range():
+    t = xo.datafusion.connect().create_table(
+        "t",
+        {"d": [datetime.date(1500, 1, 1)], "d2": [datetime.date(1500, 1, 11)]},
+    )
+    assert t.d2.delta(t.d, "day").execute().tolist() == [10]

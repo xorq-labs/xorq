@@ -793,10 +793,15 @@ class DataFusionCompiler(SQLGlotCompiler):
         unit = part.this.lower()
         return self.f.timestamp_delta(unit, right, left)
 
+    def visit_DateDelta(self, op, *, part, left, right):
+        unit = part.this.lower()
+        # date literals compile to timestamps; date_delta takes Date32
+        return self.f.date_delta(
+            unit, self.cast(right, dt.date), self.cast(left, dt.date)
+        )
+
     def visit_RegexReplace(self, op, *, arg, pattern, replacement):
         return self.f.regexp_replace(arg, pattern, replacement)
-
-    visit_DateDelta = visit_TimestampDelta
 
     def visit_TableUnnest(
         self,
