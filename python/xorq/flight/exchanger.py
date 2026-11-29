@@ -484,6 +484,11 @@ def make_udxf(
         exchange_f = process_df
 
     name = name or process_df.__name__
+    content_token = tokenize(
+        process_df,
+        *map(_token_or_none, (maybe_schema_in, maybe_schema_out)),
+        do_wraps,
+    )
     typ = type(
         name,
         (AbstractExchanger,),
@@ -493,12 +498,9 @@ def make_udxf(
             "schema_in_condition": schema_in_condition,
             "calc_schema_out": calc_schema_out,
             "description": description or name,
-            "command": command
-            or tokenize(
-                process_df,
-                *map(_token_or_none, (maybe_schema_in, maybe_schema_out)),
-                do_wraps,
-            ),
+            "command": command or content_token,
+            # read by FlightServer to tell equivalent copies from clashes
+            "content_token": content_token,
             # read by decompile, which cannot recover it from the pickled class
             "process_df_source": _source_of(process_df),
         },

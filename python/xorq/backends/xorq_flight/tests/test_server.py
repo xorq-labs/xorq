@@ -454,12 +454,18 @@ def test_duplicate_command_with_different_exchangers_is_refused() -> None:
         FlightServer(exchangers=(f, g))
 
 
-def test_duplicate_command_with_same_exchanger_is_served() -> None:
+@pytest.mark.parametrize("command", (None, "c"))
+def test_duplicate_command_with_equivalent_exchangers_is_served(command) -> None:
+    def process_df(df):
+        return df
+
     schema = xo.schema({"x": "int64"})
-    udxf = E.make_udxf(lambda df: df, schema, schema, command="c")
+    udxf, copy = (
+        E.make_udxf(process_df, schema, schema, command=command) for _ in range(2)
+    )
     data = pa.table({"x": [1, 2, 3]})
-    with FlightServer(exchangers=(udxf, udxf)) as server:
-        _, out = server.client.do_exchange_batches("c", data.to_reader())
+    with FlightServer(exchangers=iter((udxf, udxf, copy))) as server:
+        _, out = server.client.do_exchange_batches(udxf.command, data.to_reader())
         assert out.read_all().equals(data)
 
 

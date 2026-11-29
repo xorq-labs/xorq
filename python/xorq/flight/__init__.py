@@ -144,10 +144,15 @@ class FlightServer:
         make_connection=xo_connect,
         exchangers=(),
     ):
+        exchangers = tuple(exchangers)
         if clashes := sorted(
             command
             for command, count in Counter(
-                udxf.command for udxf in set(exchangers)
+                command
+                for command, _ in {
+                    (udxf.command, getattr(udxf, "content_token", udxf.command))
+                    for udxf in exchangers
+                }
             ).items()
             if count > 1
         ):
