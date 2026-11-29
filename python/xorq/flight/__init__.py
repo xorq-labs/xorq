@@ -2,6 +2,7 @@ import functools
 import random
 import socket
 import sys
+from collections import Counter
 from typing import Optional
 from urllib.parse import urlunparse
 
@@ -143,6 +144,17 @@ class FlightServer:
         make_connection=xo_connect,
         exchangers=(),
     ):
+        if clashes := sorted(
+            command
+            for command, count in Counter(
+                udxf.command for udxf in set(exchangers)
+            ).items()
+            if count > 1
+        ):
+            raise ValueError(
+                f"distinct exchangers share the command(s) {clashes}; "
+                "give each exchanger a unique command"
+            )
         required_scheme = (
             "grpc+tls"
             if tls_certificates or verify_client or root_certificates
