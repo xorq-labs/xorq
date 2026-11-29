@@ -494,6 +494,16 @@ def test_duplicate_command_with_different_exchangers_is_refused(
         FlightServer(exchangers=(first, second))
 
 
+def test_unhashable_exchanger_is_accepted() -> None:
+    class Unhashable(PandasUDFExchanger):
+        __hash__ = None
+
+    exchanger = Unhashable(_column_x, xo.schema({"x": "int64"}), "y", dt.int64)
+    with FlightServer(exchangers=(exchanger,)) as server:
+        available = server.client.do_action_one(A.ListExchangesAction.name)
+        assert exchanger.command in available
+
+
 def test_explicit_command_serves_untokenizable_process_df() -> None:
     class Passthrough:
         def __call__(self, df):

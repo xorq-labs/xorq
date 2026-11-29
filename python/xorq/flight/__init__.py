@@ -150,7 +150,7 @@ class FlightServer:
             for command, count in Counter(
                 command
                 for command, _ in {
-                    (udxf.command, getattr(udxf, "content_token", None) or udxf)
+                    (udxf.command, getattr(udxf, "content_token", None) or id(udxf))
                     for udxf in exchangers
                 }
             ).items()
