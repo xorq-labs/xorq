@@ -170,7 +170,7 @@ class Backend(SQLBackend):
         )
         iceberg_table.append(obj)
 
-        return self.table(name)
+        return self.table(name, database=database)
 
     def insert(
         self,
@@ -229,7 +229,7 @@ class Backend(SQLBackend):
             case_sensitive=case_sensitive,
         )
 
-        return self.table(table_name)
+        return self.table(table_name, database=database)
 
     def to_pyarrow(
         self,
