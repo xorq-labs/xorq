@@ -447,11 +447,64 @@ def test_udxfs_sharing_process_df_are_served_separately(
             assert out.read_all().equals(data)
 
 
-def test_duplicate_command_with_different_exchangers_is_refused() -> None:
-    s1, s2 = xo.schema({"x": "int64"}), xo.schema({"y": "int64"})
-    f, g = (E.make_udxf(lambda df: df, s, s, command="c") for s in (s1, s2))
-    with pytest.raises(ValueError, match="'c'"):
-        FlightServer(exchangers=(f, g))
+class _Out:
+    # a callable object with no dasher normalizer
+    def __init__(self, column):
+        self.column = column
+
+    def __call__(self, schema):
+        return xo.schema({self.column: "int64"})
+
+
+def _passthrough(df):
+    return df
+
+
+def _column_x(df):
+    return df["x"]
+
+
+@pytest.mark.parametrize(
+    "make_exchanger",
+    [
+        pytest.param(
+            lambda col: E.make_udxf(
+                _passthrough, *(xo.schema({col: "int64"}),) * 2, command="c"
+            ),
+            id="explicit-command",
+        ),
+        pytest.param(
+            lambda col: E.make_udxf(_passthrough, lambda s: True, _Out(col)),
+            id="callable-object-schema",
+        ),
+        pytest.param(
+            lambda col: PandasUDFExchanger(
+                _column_x, xo.schema({"x": "int64"}), col, dt.int64
+            ),
+            id="pandas-udf",
+        ),
+    ],
+)
+def test_duplicate_command_with_different_exchangers_is_refused(
+    make_exchanger: Callable,
+) -> None:
+    first, second = map(make_exchanger, ("x", "y"))
+    assert first.command == second.command
+    with pytest.raises(ValueError, match=f"'{first.command}'"):
+        FlightServer(exchangers=(first, second))
+
+
+def test_explicit_command_serves_untokenizable_process_df() -> None:
+    class Passthrough:
+        def __call__(self, df):
+            return df
+
+    schema = xo.schema({"x": "int64"})
+    udxf = E.make_udxf(Passthrough(), schema, schema, name="p", command="c")
+    data = pa.table({"x": [1, 2, 3]})
+    with FlightServer(exchangers=(udxf,)) as server:
+        _, out = server.client.do_exchange_batches("c", data.to_reader())
+        assert out.read_all().equals(data)
 
 
 @pytest.mark.parametrize("command", (None, "c"))
