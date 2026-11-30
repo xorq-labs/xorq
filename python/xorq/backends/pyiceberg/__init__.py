@@ -149,15 +149,14 @@ class Backend(SQLBackend):
 
         full_table_name = f"{database or self.namespace}.{name}"
 
-        if self.catalog.table_exists(full_table_name):
-            if not overwrite:
-                raise ValueError(f"Table {full_table_name} already exists")
-            self.drop_table(name, database=database)
-
         if isinstance(obj, pd.DataFrame):
             obj = pa.Table.from_pandas(obj)
         elif isinstance(obj, ir.Table):
             obj = self.to_pyarrow(obj)
+        elif not isinstance(obj, pa.Table):
+            raise TypeError(
+                f"create_table obj must be a DataFrame, pyarrow Table or ibis Table, got {type(obj).__name__}"
+            )
 
         # NEEDS this to reset the field_id
         obj = obj.cast(
@@ -168,6 +167,11 @@ class Backend(SQLBackend):
                 ]
             )
         )
+
+        if self.catalog.table_exists(full_table_name):
+            if not overwrite:
+                raise ValueError(f"Table {full_table_name} already exists")
+            self.drop_table(name, database=database)
 
         iceberg_table = self.catalog.create_table(
             identifier=full_table_name, schema=obj.schema

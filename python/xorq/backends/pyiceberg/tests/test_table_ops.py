@@ -120,6 +120,27 @@ def test_create_table_overwrite_without_obj_keeps_table(fresh_con):
     assert fresh_con.table("u").execute()["a"].tolist() == [1, 2]
 
 
+def test_create_table_overwrite_from_itself(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    t = fresh_con.create_table("u", pa.table({"a": [1, 2]}))
+
+    actual = fresh_con.create_table("u", t.filter(t.a > 1), overwrite=True)
+
+    assert actual.execute()["a"].tolist() == [2]
+
+
+def test_create_table_overwrite_bad_obj_keeps_table(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    fresh_con.create_table("w", pa.table({"a": [1]}))
+
+    with pytest.raises(TypeError):
+        fresh_con.create_table("w", [1, 2], overwrite=True)
+
+    assert fresh_con.table("w").execute()["a"].tolist() == [1]
+
+
 def test_read_record_batches(iceberg_con, quotes_table):
     table_name = "quotes_records"
     t = iceberg_con.read_record_batches(
