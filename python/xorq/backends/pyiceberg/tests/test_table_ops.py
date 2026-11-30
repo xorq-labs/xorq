@@ -18,6 +18,18 @@ def test_create_table_from_expr(iceberg_con, quotes_table):
     assert not actual_t.execute().empty
 
 
+def test_pandas_index_is_not_a_column(fresh_con: pyiceberg_backend.Backend) -> None:
+    df = pa.table({"k": [1, 2], "v": [3, 4]}).to_pandas()
+    filtered = df[df.v > 3]
+
+    t = fresh_con.create_table("t", filtered)
+    fresh_con.insert("t", filtered)
+    fresh_con.upsert("t", filtered.assign(v=5), join_cols=["k"])
+
+    assert t.schema().names == ("k", "v")
+    assert t.execute().to_dict("list") == {"k": [2, 2], "v": [5, 5]}
+
+
 def identity(val):
     return val
 

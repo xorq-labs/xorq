@@ -161,7 +161,7 @@ class Backend(SQLBackend):
         full_table_name = f"{database or self.namespace}.{name}"
 
         if isinstance(obj, pd.DataFrame):
-            obj = pa.Table.from_pandas(obj)
+            obj = pa.Table.from_pandas(obj, preserve_index=False)
         elif isinstance(obj, ir.Table):
             obj = self.to_pyarrow(obj)
         elif not isinstance(obj, pa.Table):
@@ -211,7 +211,7 @@ class Backend(SQLBackend):
             raise ValueError(f"Table {full_table_name} does not exist")
 
         if isinstance(data, pd.DataFrame):
-            data = pa.Table.from_pandas(data)
+            data = pa.Table.from_pandas(data, preserve_index=False)
         elif isinstance(data, ir.Table):
             data = self.to_pyarrow(data)
 
@@ -240,7 +240,7 @@ class Backend(SQLBackend):
         full_table_name = f"{database or self.namespace}.{table_name}"
 
         if isinstance(data, pd.DataFrame):
-            data = pa.Table.from_pandas(data)
+            data = pa.Table.from_pandas(data, preserve_index=False)
         elif isinstance(data, ir.Table):
             data = self.to_pyarrow(data)
 
