@@ -141,7 +141,7 @@ class Backend(SQLBackend):
     ) -> ir.Table:
         match (obj, schema):
             case (None, None):
-                raise ValueError("create_table requires obj or schema")
+                raise ValueError("create_table requires obj")
             case (None, _):
                 raise NotImplementedError(
                     "Creating empty tables is not implemented yet"

@@ -107,14 +107,14 @@ def test_create_empty_raises(iceberg_con):
 
 
 def test_create_table_without_obj_or_schema_raises(fresh_con):
-    with pytest.raises(ValueError, match="obj or schema"):
+    with pytest.raises(ValueError, match="requires obj"):
         fresh_con.create_table("u")
 
 
 def test_create_table_overwrite_without_obj_keeps_table(fresh_con):
     fresh_con.create_table("u", pa.table({"a": [1, 2]}))
 
-    with pytest.raises(ValueError, match="obj or schema"):
+    with pytest.raises(ValueError, match="requires obj"):
         fresh_con.create_table("u", overwrite=True)
 
     assert fresh_con.table("u").execute()["a"].tolist() == [1, 2]
