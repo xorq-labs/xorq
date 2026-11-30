@@ -795,7 +795,11 @@ class DataFusionCompiler(SQLGlotCompiler):
 
     def visit_DateDelta(self, op, *, part, left, right):
         unit = part.this.lower()
-        return self.f.date_delta(unit, right, left)
+        # date_delta takes Date32; Date compiles to a timestamp and date
+        # columns may be Date64
+        return self.f.date_delta(
+            unit, self.cast(right, dt.date), self.cast(left, dt.date)
+        )
 
     def visit_RegexReplace(self, op, *, arg, pattern, replacement):
         return self.f.regexp_replace(arg, pattern, replacement)

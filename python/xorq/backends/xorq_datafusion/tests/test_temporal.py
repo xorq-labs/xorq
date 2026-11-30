@@ -407,6 +407,23 @@ def test_date_literal_outside_timestamp_ns_range():
     assert con.execute(d2.delta(d, "day")) == 10
 
 
+def test_date_delta_non_date32_operands() -> None:
+    t = xo.memtable(
+        pa.table(
+            {
+                "ts": [datetime.datetime(2020, 1, 5, 3)],
+                "d64": pa.array([datetime.date(2020, 1, 3)], type=pa.date64()),
+            }
+        )
+    )
+    d = xo.date("2020-01-01")
+    expr = t.select(
+        a=t.ts.date().delta(d, "day"),
+        b=t.d64.delta(d, "day"),
+    )
+    assert xo.connect().execute(expr).to_dict("records") == [{"a": 4, "b": 2}]
+
+
 def test_date_scalar_from_iso(con):
     expr = xo.literal("2022-02-24")
     expr2 = xo.date(expr)
