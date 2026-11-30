@@ -167,6 +167,8 @@ class Backend(SQLBackend):
                     for name, typ in zip(obj.schema.names, obj.schema.types)
                 ]
             )
+            if schema is None
+            else schema.to_pyarrow()
         )
 
         iceberg_table = self.catalog.create_table(
