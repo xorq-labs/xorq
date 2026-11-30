@@ -1,7 +1,9 @@
 import pyarrow as pa
 import pytest
 from pyiceberg.catalog import load_catalog
+from pyiceberg.exceptions import ValidationError
 from pyiceberg.io.pyarrow import UnsupportedPyArrowTypeException
+from pyiceberg.transforms import IdentityTransform
 
 import xorq.api as xo
 import xorq.backends.pyiceberg as pyiceberg_backend
@@ -202,6 +204,116 @@ def test_create_table_overwrite_unsupported_type_keeps_table(
         )
 
     assert fresh_con.table("v").execute()["a"].tolist() == [1]
+
+
+def test_create_table_overwrite_changes_schema(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    old = pa.table(
+        {
+            "a": [1, 2],
+            "l": [[1], [2]],
+            "m": pa.array([[("k", 1)], []], type=pa.map_(pa.string(), pa.int64())),
+        }
+    )
+    fresh_con.create_table("r", old)
+    fresh_con.create_table("r", pa.table({"a": ["x"], "s": [{"f": 1}]}), overwrite=True)
+    new = {"c": [1.5]}
+
+    actual = fresh_con.create_table("r", pa.table(new), overwrite=True)
+
+    assert actual.execute().to_dict("list") == new
+
+
+def test_create_table_overwrite_keeps_old_snapshot(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    fresh_con.create_table("h", pa.table({"a": [1, 2]}))
+    before = fresh_con.load_iceberg_table("h")
+
+    fresh_con.create_table("h", pa.table({"b": ["x"]}), overwrite=True)
+
+    after = fresh_con.load_iceberg_table("h")
+    old = fresh_con.table("h", snapshot_id=before.current_snapshot().snapshot_id)
+    assert after.metadata.table_uuid == before.metadata.table_uuid
+    # one catalog commit: exactly one metadata file was superseded
+    assert len(after.metadata.metadata_log) == len(before.metadata.metadata_log) + 1
+    assert old.execute()["a"].tolist() == [1, 2]
+    assert fresh_con.table("h").execute()["b"].tolist() == ["x"]
+
+
+def test_create_table_overwrite_pinned_unmapped_snapshot_raises(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    # files added by read_record_batches carry no field ids; once the overwrite
+    # gives "a" a new id, their old snapshot must fail loudly, not read as nulls
+    reader = pa.RecordBatchReader.from_batches(
+        pa.schema({"a": pa.int64()}), [pa.record_batch({"a": [1, 2]})]
+    )
+    fresh_con.read_record_batches(reader, "rb")
+    before = fresh_con.load_iceberg_table("rb").current_snapshot().snapshot_id
+
+    fresh_con.create_table("rb", pa.table({"a": [9]}), overwrite=True)
+
+    with pytest.raises(ValueError, match="field-ids"):
+        fresh_con.table("rb", snapshot_id=before).execute()
+    assert fresh_con.table("rb").execute()["a"].tolist() == [9]
+
+
+def test_create_table_overwrite_non_nullable_schema(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    schema = xo.schema({"a": "!int64"})
+    fresh_con.create_table("nn", pa.table({"a": [1]}), schema=schema)
+
+    actual = fresh_con.create_table(
+        "nn", pa.table({"a": [2]}), schema=schema, overwrite=True
+    )
+
+    assert actual.schema() == schema
+    assert actual.execute()["a"].tolist() == [2]
+
+
+def test_create_table_overwrite_sorted_table(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    fresh_con.create_table("so", pa.table({"k": [1, 2]}))
+    with fresh_con.load_iceberg_table("so").update_sort_order() as order:
+        order.asc("k", IdentityTransform())
+
+    actual = fresh_con.create_table("so", pa.table({"x": ["z"]}), overwrite=True)
+
+    assert actual.execute().to_dict("list") == {"x": ["z"]}
+    assert fresh_con.load_iceberg_table("so").sort_order().is_unsorted
+
+
+def test_create_table_overwrite_identifier_fields(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    schema = xo.schema({"k": "!int64"})
+    fresh_con.create_table("id", pa.table({"k": [1]}), schema=schema)
+    with fresh_con.load_iceberg_table("id").update_schema() as update:
+        update.set_identifier_fields("k")
+
+    actual = fresh_con.create_table("id", pa.table({"k": [5]}), overwrite=True)
+
+    assert actual.execute()["k"].tolist() == [5]
+    assert not fresh_con.load_iceberg_table("id").schema().identifier_field_ids
+
+
+def test_create_table_overwrite_partitioned_raises_and_keeps_table(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    # xorq never partitions; a table partitioned elsewhere cannot drop its
+    # partition source column in place, so the overwrite fails before commit
+    fresh_con.create_table("p", pa.table({"k": [1, 2]}))
+    with fresh_con.load_iceberg_table("p").update_spec() as spec:
+        spec.add_identity("k")
+
+    with pytest.raises(ValidationError):
+        fresh_con.create_table("p", pa.table({"x": ["z"]}), overwrite=True)
+
+    assert fresh_con.table("p").execute()["k"].tolist() == [1, 2]
 
 
 def test_read_record_batches(iceberg_con, quotes_table):
