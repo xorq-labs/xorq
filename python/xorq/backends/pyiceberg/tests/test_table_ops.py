@@ -107,6 +107,36 @@ def test_create_empty_raises(iceberg_con):
         iceberg_con.create_table("empty", schema=schema)
 
 
+def test_create_table_casts_obj_to_schema(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    schema = xo.schema({"a": "int32"})
+
+    t = fresh_con.create_table("v", pa.table({"a": [1]}), schema=schema)
+
+    assert t.schema() == schema
+    assert t.execute()["a"].tolist() == [1]
+
+
+def test_create_table_accepts_schema_mapping(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    t = fresh_con.create_table("v", pa.table({"a": [1]}), schema={"a": "int32"})
+
+    assert t.schema() == xo.schema({"a": "int32"})
+
+
+def test_create_table_schema_mismatch_raises(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    with pytest.raises(ValueError, match="field names"):
+        fresh_con.create_table(
+            "v", pa.table({"a": [1]}), schema=xo.schema({"b": "string"})
+        )
+
+    assert "v" not in fresh_con.list_tables()
+
+
 def test_create_table_without_obj_or_schema_raises(fresh_con):
     with pytest.raises(ValueError, match="requires obj"):
         fresh_con.create_table("u")

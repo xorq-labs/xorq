@@ -177,6 +177,8 @@ class Backend(SQLBackend):
                     for name, typ in zip(obj.schema.names, obj.schema.types)
                 ]
             )
+            if schema is None
+            else sch.schema(schema).to_pyarrow()
         )
 
         exists = self.catalog.table_exists(full_table_name)
