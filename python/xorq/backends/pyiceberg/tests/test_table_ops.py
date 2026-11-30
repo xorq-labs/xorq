@@ -107,6 +107,13 @@ def test_create_empty_raises(iceberg_con):
         iceberg_con.create_table("empty", schema=schema)
 
 
+def test_create_temp_table_raises(fresh_con: pyiceberg_backend.Backend) -> None:
+    with pytest.raises(NotImplementedError, match="temporary"):
+        fresh_con.create_table("tmp", pa.table({"a": [1]}), temp=True)
+
+    assert "tmp" not in fresh_con.list_tables()
+
+
 def test_create_table_casts_obj_to_schema(
     fresh_con: pyiceberg_backend.Backend,
 ) -> None:
