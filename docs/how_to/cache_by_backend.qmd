@@ -120,7 +120,7 @@ Automatic invalidation relies on backend-specific change signals, and they're no
 | Redshift | None | Automatic invalidation is refused: `ParquetCache` raises `RedshiftFreshnessUnavailable`. Use `ParquetSnapshotCache`; see below. |
 | Snowflake | `LAST_ALTERED` timestamp | Reliable; updates on any DDL or DML. |
 | DuckDB | File metadata or data bytes | In-memory tables hash the actual data, which is precise but costly for large tables. |
-| SQLite (on disk) | `COUNT(*)` and `MAX(id)` | Needs an `id` column; misses updates that change neither count nor max id. |
+| SQLite (on disk) | `COUNT(*)` and `MAX(rowid)` (first key column for `WITHOUT ROWID`; definition for views) | Sees rows added or removed, not in-place `UPDATE`s. |
 | PyIceberg | Snapshot IDs | Tied to Iceberg's snapshot model. |
 
 If your backend's signal is too coarse for your use case, a Snapshot variant plus explicit cache deletion gives you manual control.
