@@ -392,6 +392,14 @@ def test_day_of_week_column_group_by(
     assert_frame_equal(result, expected, check_dtype=False)
 
 
+def test_date_delta_outside_timestamp_ns_range():
+    t = xo.connect().create_table(
+        "t",
+        {"d": [datetime.date(1500, 1, 1)], "d2": [datetime.date(1500, 1, 11)]},
+    )
+    assert t.d2.delta(t.d, "day").execute().tolist() == [10]
+
+
 def test_date_scalar_from_iso(con):
     expr = xo.literal("2022-02-24")
     expr2 = xo.date(expr)
