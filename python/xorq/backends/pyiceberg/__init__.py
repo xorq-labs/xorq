@@ -168,15 +168,19 @@ class Backend(SQLBackend):
             )
         )
 
-        if self.catalog.table_exists(full_table_name):
-            if not overwrite:
-                raise ValueError(f"Table {full_table_name} already exists")
-            self.drop_table(name, database=database)
+        exists = self.catalog.table_exists(full_table_name)
+        if exists and not overwrite:
+            raise ValueError(f"Table {full_table_name} already exists")
 
-        iceberg_table = self.catalog.create_table(
+        # Stage the new table (schema conversion and data write) before dropping
+        # the old one, so an unsupported type or a failed write leaves it intact.
+        create_tx = self.catalog.create_table_transaction(
             identifier=full_table_name, schema=obj.schema
         )
-        iceberg_table.append(obj)
+        create_tx.append(obj)
+        if exists:
+            self.drop_table(name, database=database)
+        create_tx.commit_transaction()
 
         return self.table(name, database=database)
 

@@ -1,6 +1,7 @@
 import pyarrow as pa
 import pytest
 from pyiceberg.catalog import load_catalog
+from pyiceberg.io.pyarrow import UnsupportedPyArrowTypeException
 
 import xorq.api as xo
 import xorq.backends.pyiceberg as pyiceberg_backend
@@ -139,6 +140,19 @@ def test_create_table_overwrite_bad_obj_keeps_table(
         fresh_con.create_table("w", [1, 2], overwrite=True)
 
     assert fresh_con.table("w").execute()["a"].tolist() == [1]
+
+
+def test_create_table_overwrite_unsupported_type_keeps_table(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    fresh_con.create_table("v", pa.table({"a": [1]}))
+
+    with pytest.raises(UnsupportedPyArrowTypeException):
+        fresh_con.create_table(
+            "v", pa.table({"t": pa.array([0], type=pa.timestamp("ns"))}), overwrite=True
+        )
+
+    assert fresh_con.table("v").execute()["a"].tolist() == [1]
 
 
 def test_read_record_batches(iceberg_con, quotes_table):
