@@ -122,7 +122,7 @@ class DataFusionCompiler(SQLGlotCompiler):
         elif dtype.is_timestamp():
             return self._to_timestamp(value, dtype, literal=True)
         elif dtype.is_date():
-            return self.f.date_trunc("day", value.isoformat())
+            return self.cast(value.isoformat(), dt.date)
         elif dtype.is_binary():
             return sg.exp.HexString(this=value.hex())
         elif dtype.is_uuid():

@@ -292,7 +292,7 @@ class DataFusionCompiler(SQLGlotCompiler):
         elif dtype.is_timestamp():
             return self._to_timestamp(value, dtype, literal=True)
         elif dtype.is_date():
-            return self.f.date_trunc("day", value.isoformat())
+            return self.cast(value.isoformat(), dt.date)
         elif dtype.is_binary():
             return sg.exp.HexString(this=value.hex())
         elif dtype.is_uuid():
@@ -795,10 +795,7 @@ class DataFusionCompiler(SQLGlotCompiler):
 
     def visit_DateDelta(self, op, *, part, left, right):
         unit = part.this.lower()
-        # date literals compile to timestamps; date_delta takes Date32
-        return self.f.date_delta(
-            unit, self.cast(right, dt.date), self.cast(left, dt.date)
-        )
+        return self.f.date_delta(unit, right, left)
 
     def visit_RegexReplace(self, op, *, arg, pattern, replacement):
         return self.f.regexp_replace(arg, pattern, replacement)
