@@ -1613,3 +1613,19 @@ def test_compact_of_unknown_scope_is_empty() -> None:
     )
     view = dag.compact(scope="@no_such_flight")
     assert view == {"nodes": (), "edges": (), "root": None, "scope": "@no_such_flight"}
+
+
+def test_deep_value_chain_extracts_and_builds(tmp_path: Path) -> None:
+    t = xo.memtable({"a": [1, 2]}, name="t")
+    x = t.a
+    for _ in range(300):
+        x = x + 1
+    e = t.select(b=x)
+
+    dag = extract_lineage_dag(e)
+    build_dir = build_expr(e, builds_dir=tmp_path)
+
+    assert e.execute().b.tolist() == [301, 302]
+    assert dag.by_id[dag.root]["type"] == "Project"
+    assert sum(n["type"] == "Add" for n in dag.nodes) == 300
+    assert load_expr(build_dir).execute().b.tolist() == [301, 302]
