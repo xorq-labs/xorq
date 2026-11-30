@@ -179,6 +179,12 @@ def test_table_tuple_catalog_conflicts_with_schema(con_with_t_in_four_places):
         con_with_t_in_four_places.table("t", schema="default", database=("other", None))
 
 
+def test_table_tuple_database_wrong_arity(fresh_con):
+    fresh_con.create_table("t", pa.table({"a": [1]}))
+    with pytest.raises(ValueError, match=r"\(catalog, database\)"):
+        fresh_con.table("t", database=("default",))
+
+
 def test_cache_key_tracks_table_database(con_with_t_in_four_places, tmp_path):
     con = con_with_t_in_four_places
     expr = con.table("t", database="other").cache(
