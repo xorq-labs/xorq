@@ -151,7 +151,8 @@ def _compute_interval(unit, start, end):
                 type=pa.int64(),
             )
         case "week":
-            return pc.weeks_between(start, end)
+            # whole weeks truncated toward zero, like duckdb date_diff
+            return pc.divide(pc.days_between(start, end), 7)
         case "day":
             return pc.days_between(start, end)
         case "hour":

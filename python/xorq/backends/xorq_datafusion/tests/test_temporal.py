@@ -866,6 +866,7 @@ delta_parameters = tuple(
                 "year",
                 "quarter",
                 "month",
+                "week",
                 "day",
                 "hour",
                 "minute",
@@ -886,6 +887,26 @@ def test_delta_using_ddb_standard(con, start, end, unit):
     ddb_con = xo.duckdb.connect()
     expr = end.delta(start, unit)
     assert ddb_con.execute(expr) == con.execute(expr)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("duckdb") is None, reason="requires duckdb"
+)
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2020-01-31", "2021-03-01"),
+        ("2024-01-06", "2024-01-08"),
+        ("2024-02-26", "2024-03-04"),
+        ("2024-01-01 23:00", "2024-01-08 01:00"),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_week_delta_matches_duckdb(con, start, end, reverse):
+    make = xo.timestamp if " " in start else xo.date
+    start, end = (make(end), make(start)) if reverse else (make(start), make(end))
+    expr = end.delta(start, "week")
+    assert con.execute(expr) == xo.duckdb.connect().execute(expr)
 
 
 @pytest.mark.parametrize(

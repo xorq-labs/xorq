@@ -88,3 +88,21 @@ def test_date_literal_outside_timestamp_ns_range():
     d, d2 = xo.date("1500-01-01"), xo.date("1500-01-11")
     assert con.execute(d2) == datetime.date(1500, 1, 11)
     assert con.execute(d2.delta(d, "day")) == 10
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2020-01-31", "2021-03-01"),
+        ("2024-01-06", "2024-01-08"),
+        ("2024-02-26", "2024-03-04"),
+        ("2024-01-01 23:00", "2024-01-08 01:00"),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_week_delta_matches_duckdb(start, end, reverse):
+    pytest.importorskip("duckdb")
+    make = xo.timestamp if " " in start else xo.date
+    start, end = (make(end), make(start)) if reverse else (make(start), make(end))
+    expr = end.delta(start, "week")
+    assert xo.datafusion.connect().execute(expr) == xo.duckdb.connect().execute(expr)
