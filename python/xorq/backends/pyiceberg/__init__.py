@@ -157,6 +157,8 @@ class Backend(SQLBackend):
                 raise NotImplementedError(
                     "Creating empty tables is not implemented yet"
                 )
+            case _ if temp:
+                raise NotImplementedError("pyiceberg has no temporary tables")
 
         full_table_name = f"{database or self.namespace}.{name}"
 
