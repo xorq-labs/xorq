@@ -117,6 +117,14 @@ def test_create_table_casts_obj_to_schema(
     assert t.execute()["a"].tolist() == [1]
 
 
+def test_create_table_accepts_schema_mapping(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    t = fresh_con.create_table("v", pa.table({"a": [1]}), schema={"a": "int32"})
+
+    assert t.schema() == xo.schema({"a": "int32"})
+
+
 def test_create_table_schema_mismatch_raises(
     fresh_con: pyiceberg_backend.Backend,
 ) -> None:
