@@ -23,6 +23,24 @@ def freeze(obj):
     return obj
 
 
+class ProfileName(str):
+    """A profile's ``hash_name``, the spelling expr.yaml stores.
+
+    The ``idx`` in it is local to the process, so the hashed view of a node
+    (``tuplify``) reads ``content_hash`` instead; a plain string that happens
+    to spell a profile name is user data and stays as written.
+    """
+
+    def __new__(cls, profile):
+        name = super().__new__(cls, profile.hash_name)
+        name.content_hash = profile.content_hash
+        return name
+
+
+def to_profile_name(backend) -> ProfileName:
+    return ProfileName(backend._profile)  # xorq-style: disable=protected-access
+
+
 class MissingValue:
     def __repr__(self):
         return "<MISSING>"
@@ -130,31 +148,31 @@ def translate_cache(cache, translation_context: Any) -> Dict:
     if isinstance(cache, SourceCache):
         return {
             "type": "SourceCache",
-            "source": cache.storage.source._profile.hash_name,
+            "source": to_profile_name(cache.storage.source),
         }
     elif isinstance(cache, ParquetCache):
         return {
             "type": "ParquetCache",
-            "source": cache.storage.source._profile.hash_name,
+            "source": to_profile_name(cache.storage.source),
             "relative_path": str(cache.storage.relative_path),
         }
     elif isinstance(cache, ParquetSnapshotCache):
         return {
             "type": "ParquetSnapshotCache",
-            "source": cache.storage.source._profile.hash_name,
+            "source": to_profile_name(cache.storage.source),
             "relative_path": str(cache.storage.relative_path),
         }
     elif isinstance(cache, ParquetTTLSnapshotCache):
         return {
             "type": "ParquetTTLSnapshotCache",
-            "source": cache.storage.source._profile.hash_name,
+            "source": to_profile_name(cache.storage.source),
             "relative_path": str(cache.storage.relative_path),
             "ttl_seconds": cache.storage.ttl.total_seconds(),
         }
     elif isinstance(cache, SourceSnapshotCache):
         return {
             "type": "SourceSnapshotCache",
-            "source": cache.storage.source._profile.hash_name,
+            "source": to_profile_name(cache.storage.source),
         }
     else:
         raise NotImplementedError(f"Unknown cache type: {type(cache)}")

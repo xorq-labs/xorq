@@ -21,10 +21,11 @@ import xorq.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.common.utils.dasher import tokenize
 from xorq.common.utils.graph_utils import postorder
+from xorq.common.utils.name_utils import get_uid_prefix
 from xorq.expr.relations import Read, RemoteTable
 from xorq.ibis_yaml.config import config
 from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RefEnum, RegistryEnum
-from xorq.ibis_yaml.utils import freeze
+from xorq.ibis_yaml.utils import ProfileName, freeze
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
 from xorq.vendor.ibis.common.graph import Node
 from xorq.vendor.ibis.expr.schema import Schema
@@ -52,6 +53,9 @@ def tuplify(obj):
             return tuple((key, tuplify(value)) for key, value in obj.items())
         case tuple():
             return tuple(map(tuplify, obj))
+        case ProfileName():
+            # the hashed view drops the process-local idx
+            return obj.content_hash
         case PurePath():
             # dasher has no rule for paths; expr.yaml spells them as strings
             return str(obj)
@@ -103,8 +107,15 @@ class Registry:
             )
             node_dict = freeze(node_dict | {NodeKey.read_kwargs: modified_read_kwargs})
         # the serialized form is the identity, as for dtypes and schemas:
-        # child relations are already refs named by their hashes.
-        node_hash = tokenize(tuplify(node_dict))
+        # child relations are already refs named by their hashes. Hashed
+        # without what is local to the process: a profile's idx, and the
+        # uid name ibis generates for an unnamed memtable.
+        hashed = (
+            toolz.dissoc(node_dict, NodeKey.name)
+            if isinstance(node, ops.InMemoryTable) and get_uid_prefix(node.name)
+            else node_dict
+        )
+        node_hash = tokenize(tuplify(hashed))
         op_name = node_dict.get(NodeKey.op, "unknown").lower()
         node_ref = f"@{op_name}_{node_hash[: config.hash_length]}"
         node_dict_with_hash = freeze(node_dict | {NodeKey.snapshot_hash: node_hash})

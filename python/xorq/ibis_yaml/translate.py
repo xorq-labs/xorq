@@ -63,6 +63,7 @@ from xorq.ibis_yaml.udf import _scalar_udf_from_yaml, _scalar_udf_to_yaml  # noq
 from xorq.ibis_yaml.utils import (
     freeze,
     load_cache_from_yaml,
+    to_profile_name,
     translate_cache,
 )
 from xorq.vendor.ibis.common.collections import FrozenDict, FrozenOrderedDict
@@ -577,7 +578,7 @@ def in_memory_table_from_yaml(yaml_dict: dict, context: TranslationContext):
 @translate_to_yaml.register(ops.DatabaseTable)
 @convert_to_node_ref
 def _database_table_to_yaml(op: ops.DatabaseTable, context: TranslationContext) -> dict:
-    profile_name = op.source._profile.hash_name
+    profile_name = to_profile_name(op.source)
     namespace_dict = freeze(
         {
             NamespaceKey.catalog: op.namespace.catalog,
@@ -654,7 +655,7 @@ def _cached_node_to_yaml(op: CachedNode, context: any) -> dict:
             "op": "CachedNode",
             "name": op.name,
             "parent": context.translate_to_yaml(op.parent),
-            "source": op.source._profile.hash_name,
+            "source": to_profile_name(op.source),
             "cache": translate_cache(op.cache, context),
         }
         | context.registry.register_schema(op.schema)
@@ -716,7 +717,7 @@ def translate_writer(writer: Any) -> dict:
             return freeze(
                 {
                     "kind": type(writer).__name__,
-                    "profile": writer.con._profile.hash_name,  # xorq-style: disable=protected-access
+                    "profile": to_profile_name(writer.con),
                     "table_name": writer.table_name,
                     "mode": writer.mode.value,
                 }
@@ -809,7 +810,7 @@ def _tee_node_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr
 @convert_to_node_ref
 def _remotetable_to_yaml(op: RemoteTable, context: TranslationContext) -> dict:
     deterministic_name = tokenize(op)
-    profile_name = op.source._profile.hash_name
+    profile_name = to_profile_name(op.source)
     with context.remote_table_scope(op.name):
         remote_expr_yaml = context.translate_to_yaml(op.remote_expr)
     return freeze(
@@ -882,7 +883,7 @@ def warn_on_local_path(items: Iterable[tuple[str, Any]]) -> None:
 @convert_to_node_ref
 def _read_to_yaml(op: Read, context: TranslationContext) -> dict:
     profile_hash_name = (
-        op.source._profile.hash_name if hasattr(op.source, "_profile") else None
+        to_profile_name(op.source) if hasattr(op.source, "_profile") else None
     )
 
     warn_on_local_path(op.read_kwargs)

@@ -19,7 +19,7 @@ from xorq.common.utils.node_utils import walk_nodes
 from xorq.expr import api, udf
 from xorq.expr.relations import CacheTag, HashingTag, Read, Tag
 from xorq.ibis_yaml.common import TranslationContext
-from xorq.ibis_yaml.compiler import YamlExpressionTranslator
+from xorq.ibis_yaml.compiler import YamlExpressionTranslator, normalize_profiles
 from xorq.vendor import ibis
 from xorq.vendor.ibis.expr.schema import Schema
 
@@ -276,3 +276,64 @@ def test_a_raw_memtable_yaml_refuses_to_load() -> None:
     yaml_dict = YamlExpressionTranslator.to_yaml(expr)
     with pytest.raises(NotImplementedError, match="build the expression"):
         YamlExpressionTranslator.from_yaml(yaml_dict)
+
+
+def test_a_table_hashes_the_same_on_two_connections() -> None:
+    # each connection's profile carries its own process-local idx
+    df = pd.DataFrame({"a": [1, 2]})
+    first, second = (xo.connect().create_table("t", df) for _ in range(2))
+    assert content_hash(first.op()) == content_hash(second.op())
+    assert content_hash(first.filter(first.a > 1).op()) == content_hash(
+        second.filter(second.a > 1).op()
+    )
+
+
+def test_joining_a_second_backend_leaves_a_tables_ref_unchanged() -> None:
+    # a build renumbers profiles over the whole expression, so a table's idx
+    # moves when another backend joins it
+    df = pd.DataFrame({"a": [1, 2]})
+    t = xo.connect().create_table("t", df)
+    u = xo.duckdb.connect().create_table("u", df)
+    joined = t.join(u.into_backend(t.op().source), "a")
+
+    def table_hashes(expr: ibis.Expr) -> set[str]:
+        return {
+            node["snapshot_hash"]
+            for node in YamlExpressionTranslator()
+            .to_yaml(normalize_profiles(expr))["definitions"]["nodes"]
+            .values()
+            if node["op"] == "DatabaseTable"
+        }
+
+    assert table_hashes(t) | table_hashes(u) == table_hashes(joined)
+
+
+def test_identical_unnamed_memtables_hash_the_same() -> None:
+    # each xo.memtable gets a generated uid name
+    df = pd.DataFrame({"a": [1, 2]})
+    first, second = xo.memtable(df), xo.memtable(df)
+    assert first.op().name != second.op().name
+    assert content_hash(first.filter(first.a > 1).op()) == content_hash(
+        second.filter(second.a > 1).op()
+    )
+    other = xo.memtable(pd.DataFrame({"a": [3]}))
+    assert content_hash(first.op()) != content_hash(other.op())
+
+
+def test_a_literal_spelling_a_profile_name_keeps_its_value() -> None:
+    # only profile fields lose the idx; user data is hashed as written
+    con = xo.connect()
+    t = con.create_table("s", pd.DataFrame({"s": ["x"]}))
+    profile = con._profile
+    assert content_hash(t.filter(t.s == profile.hash_name).op()) != content_hash(
+        t.filter(t.s == profile.content_hash).op()
+    )
+
+
+def test_a_map_literal_keyed_source_keeps_its_value() -> None:
+    con = xo.connect()
+    t = con.create_table("s", pd.DataFrame({"s": ["x"]}))
+    profile = con._profile
+    assert content_hash(
+        t.mutate(m=ibis.literal({"source": profile.hash_name})).op()
+    ) != content_hash(t.mutate(m=ibis.literal({"source": profile.content_hash})).op())
