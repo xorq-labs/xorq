@@ -117,6 +117,14 @@ class Backend(SQLBackend):
         database: tuple[str, str] | str | None = None,
         snapshot_id: int | None = None,
     ) -> ir.Table:
+        # a (catalog, database) tuple, as other backends take it
+        if isinstance(database, tuple):
+            catalog, database = database
+            if None not in (schema, catalog) and schema != catalog:
+                raise ValueError(
+                    f"catalog {catalog!r} in database= conflicts with schema={schema!r}"
+                )
+            schema = schema or catalog
         table_schema = self.get_schema(
             name, catalog=schema, database=database, snapshot_id=snapshot_id
         )
