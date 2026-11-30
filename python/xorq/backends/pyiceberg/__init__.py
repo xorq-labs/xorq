@@ -139,15 +139,20 @@ class Backend(SQLBackend):
         temp: bool = False,
         overwrite: bool = False,
     ) -> ir.Table:
+        match (obj, schema):
+            case (None, None):
+                raise ValueError("create_table requires obj")
+            case (None, _):
+                raise NotImplementedError(
+                    "Creating empty tables is not implemented yet"
+                )
+
         full_table_name = f"{database or self.namespace}.{name}"
 
         if self.catalog.table_exists(full_table_name):
             if not overwrite:
                 raise ValueError(f"Table {full_table_name} already exists")
             self.drop_table(name, database=database)
-
-        if obj is None and schema is not None:
-            raise NotImplementedError("Creating empty tables is not implemented yet")
 
         if isinstance(obj, pd.DataFrame):
             obj = pa.Table.from_pandas(obj)
