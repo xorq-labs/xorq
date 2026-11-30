@@ -155,6 +155,9 @@ def con_with_t_in_four_places(fresh_con):
         pytest.param(
             {"schema": "other", "database": ("other", "other")}, 4, id="tuple-agrees"
         ),
+        pytest.param(
+            {"schema": "other", "database": (None, "other")}, 4, id="tuple-no-catalog"
+        ),
     ],
 )
 def test_table_reads_database_and_catalog(con_with_t_in_four_places, kwargs, rows):
@@ -175,7 +178,7 @@ def test_table_tuple_database_matches_str(fresh_con):
 
 
 def test_table_tuple_catalog_conflicts_with_schema(con_with_t_in_four_places):
-    with pytest.raises(ValueError, match="catalog"):
+    with pytest.raises(ValueError, match="agreeing with schema='default'"):
         con_with_t_in_four_places.table("t", schema="default", database=("other", None))
 
 
