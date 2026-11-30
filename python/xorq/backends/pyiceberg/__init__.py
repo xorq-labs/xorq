@@ -5,8 +5,9 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 import pandas as pd
 import pyarrow as pa
 from pyiceberg.catalog import load_catalog
-from pyiceberg.table import ALWAYS_TRUE
+from pyiceberg.table import ALWAYS_TRUE, TableProperties
 from pyiceberg.table import Table as IcebergTable
+from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRefType
 
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.backends.postgres.compiler import compiler as postgres_compiler
@@ -50,6 +51,48 @@ def _overwrite_table_data(iceberg_table: IcebergTable, data: pa.Table):
     with iceberg_table.transaction() as tx:
         tx.delete(delete_filter=ALWAYS_TRUE)
         tx.append(data)
+
+
+def _replace_table(iceberg_table: IcebergTable, data: pa.Table) -> None:
+    # REPLACE TABLE in one commit: same table, new schema and rows, history kept;
+    # any failure commits nothing. Table state drop+create used to reset: name
+    # mapping, sort order and identifier fields are reset below; properties are
+    # kept, as REPLACE TABLE keeps them; partition specs and live branches are
+    # refused here, before anything is staged.
+    if any(not spec.is_unpartitioned() for spec in iceberg_table.specs().values()):
+        raise ValueError(
+            f"cannot overwrite {iceberg_table.name()} in place: it has a partition spec"
+        )
+    if branches := sorted(
+        name
+        for name, ref in iceberg_table.refs().items()
+        if ref.snapshot_ref_type == SnapshotRefType.BRANCH and name != MAIN_BRANCH
+    ):
+        raise ValueError(
+            f"cannot overwrite {iceberg_table.name()} in place: unpublished branches "
+            f"{branches}; publish or drop them first"
+        )
+    with iceberg_table.transaction() as tx:
+        # files without field ids read through the name mapping; reused names
+        # would remap them to the new ids and old snapshots would read as nulls,
+        # so drop it: such snapshots then raise, and new files carry field ids
+        tx.remove_properties(
+            *iceberg_table.properties.keys() & {TableProperties.DEFAULT_NAME_MAPPING}
+        )
+        # an empty sort order update resets the table to unsorted, freeing
+        # the old sort columns for deletion
+        with tx.update_sort_order():
+            pass
+        with tx.update_schema(allow_incompatible_changes=True) as update:
+            update.set_identifier_fields()
+            # top-level fields only: a nested list element or map key cannot be
+            # deleted on its own, and goes with its parent
+            for field in iceberg_table.schema().fields:
+                update.delete_column(field.name)
+        # required (non-nullable) columns are incompatible additions
+        with tx.update_schema(allow_incompatible_changes=True) as update:
+            update.union_by_name(data.schema)
+        tx.overwrite(data)
 
 
 class Backend(SQLBackend):
@@ -187,15 +230,13 @@ class Backend(SQLBackend):
         if exists and not overwrite:
             raise ValueError(f"Table {full_table_name} already exists")
 
-        # Stage the new table (schema conversion and data write) before dropping
-        # the old one, so an unsupported type or a failed write leaves it intact.
-        create_tx = self.catalog.create_table_transaction(
-            identifier=full_table_name, schema=obj.schema
-        )
-        create_tx.append(obj)
         if exists:
-            self.drop_table(name, database=database)
-        create_tx.commit_transaction()
+            _replace_table(self.catalog.load_table(full_table_name), obj)
+        else:
+            with self.catalog.create_table_transaction(
+                identifier=full_table_name, schema=obj.schema
+            ) as create_tx:
+                create_tx.append(obj)
 
         return self.table(name, database=database)
 
