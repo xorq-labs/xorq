@@ -191,3 +191,26 @@ def test_each_catalog_is_loaded_once(tmp_path, monkeypatch):
         con.table("t", schema=catalog).execute()
 
     assert loaded == ["default", "other"]
+
+
+def test_create_table_returns_table_in_database(fresh_con):
+    fresh_con.catalog.create_namespace("other")
+    expr = fresh_con.create_table("t", pa.table({"a": [1, 2]}), database="other")
+
+    assert expr.execute()["a"].tolist() == [1, 2]
+
+
+def test_upsert_returns_table_in_database(fresh_con):
+    fresh_con.catalog.create_namespace("other")
+    fresh_con.create_table("t", pa.table({"a": [1, 2]}), database="other")
+    expr = fresh_con.upsert(
+        "t", pa.table({"a": [2, 3]}), database="other", join_cols=["a"]
+    )
+
+    assert sorted(expr.execute()["a"].tolist()) == [1, 2, 3]
+
+
+def test_create_table_default_database_matches_table(fresh_con):
+    expr = fresh_con.create_table("t", pa.table({"a": [1, 2]}))
+
+    assert expr.equals(fresh_con.table("t"))
