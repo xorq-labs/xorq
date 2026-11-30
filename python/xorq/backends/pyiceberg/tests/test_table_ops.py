@@ -106,6 +106,20 @@ def test_create_empty_raises(iceberg_con):
         iceberg_con.create_table("empty", schema=schema)
 
 
+def test_create_table_without_obj_or_schema_raises(fresh_con):
+    with pytest.raises(ValueError, match="obj or schema"):
+        fresh_con.create_table("u")
+
+
+def test_create_table_overwrite_without_obj_keeps_table(fresh_con):
+    fresh_con.create_table("u", pa.table({"a": [1, 2]}))
+
+    with pytest.raises(ValueError, match="obj or schema"):
+        fresh_con.create_table("u", overwrite=True)
+
+    assert fresh_con.table("u").execute()["a"].tolist() == [1, 2]
+
+
 def test_read_record_batches(iceberg_con, quotes_table):
     table_name = "quotes_records"
     t = iceberg_con.read_record_batches(
