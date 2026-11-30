@@ -866,6 +866,7 @@ delta_parameters = tuple(
                 "year",
                 "quarter",
                 "month",
+                "week",
                 "day",
                 "hour",
                 "minute",
