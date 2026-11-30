@@ -150,6 +150,8 @@ class Backend(SQLBackend):
         temp: bool = False,
         overwrite: bool = False,
     ) -> ir.Table:
+        if temp:
+            raise NotImplementedError("pyiceberg has no temporary tables")
         match (obj, schema):
             case (None, None):
                 raise ValueError("create_table requires obj")
@@ -157,8 +159,6 @@ class Backend(SQLBackend):
                 raise NotImplementedError(
                     "Creating empty tables is not implemented yet"
                 )
-            case _ if temp:
-                raise NotImplementedError("pyiceberg has no temporary tables")
 
         full_table_name = f"{database or self.namespace}.{name}"
 
