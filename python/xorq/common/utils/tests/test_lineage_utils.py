@@ -1667,3 +1667,13 @@ def test_lineage_falls_back_on_a_chain_past_the_recursion_limit() -> None:
     for i in range(250):
         expr = expr.filter(expr.a > -i)
     assert extract_lineage_dag(expr).nodes
+
+
+def test_lineage_of_a_node_yaml_cannot_serialize_is_the_same_on_two_connections() -> (
+    None
+):
+    # the structural fallback keys a backend on its profile, not its address
+    first, second = (
+        extract_lineage_dag(xo.connect().sql("select 1 as a")) for _ in range(2)
+    )
+    assert first.nodes == second.nodes
