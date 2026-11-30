@@ -16,7 +16,7 @@ def _extract_epoch_seconds(array) -> dt.int32:
 
 
 def extract_epoch_seconds_date(array: dt.date) -> dt.int32:
-    return _extract_epoch_seconds(array)
+    return pc.cast(pc.multiply(pc.cast(array, pa.int32()), 86_400), pa.int32())
 
 
 def extract_epoch_seconds_timestamp(array: dt.Timestamp(scale=6)) -> dt.int32:
