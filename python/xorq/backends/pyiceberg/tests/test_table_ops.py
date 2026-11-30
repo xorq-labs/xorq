@@ -217,6 +217,16 @@ def test_get_schema(iceberg_con):
     iceberg_con.get_schema(QUOTES_TABLE_NAME)
 
 
+def test_write_expr_from_another_backend(fresh_con: pyiceberg_backend.Backend) -> None:
+    other = xo.connect().create_table("src", pa.table({"k": [1], "v": [2]}))
+
+    t = fresh_con.create_table("x", other)
+    fresh_con.insert("x", other)
+    fresh_con.upsert("x", other.mutate(v=other.v + 1), join_cols=["k"])
+
+    assert t.execute().to_dict("list") == {"k": [1, 1], "v": [3, 3]}
+
+
 @pytest.fixture
 def con_with_t_in_four_places(fresh_con):
     """``t`` in four places, with a distinct row count in each.

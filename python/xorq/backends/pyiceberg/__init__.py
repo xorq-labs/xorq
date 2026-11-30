@@ -165,7 +165,7 @@ class Backend(SQLBackend):
         if isinstance(obj, pd.DataFrame):
             obj = pa.Table.from_pandas(obj, preserve_index=False)
         elif isinstance(obj, ir.Table):
-            obj = self.to_pyarrow(obj)
+            obj = obj.to_pyarrow()
         elif not isinstance(obj, pa.Table):
             raise TypeError(
                 f"create_table obj must be a DataFrame, pyarrow Table or ibis Table, got {type(obj).__name__}"
@@ -215,7 +215,7 @@ class Backend(SQLBackend):
         if isinstance(data, pd.DataFrame):
             data = pa.Table.from_pandas(data, preserve_index=False)
         elif isinstance(data, ir.Table):
-            data = self.to_pyarrow(data)
+            data = data.to_pyarrow()
 
         iceberg_table = self.catalog.load_table(full_table_name)
         iceberg_table.refresh()
@@ -244,7 +244,7 @@ class Backend(SQLBackend):
         if isinstance(data, pd.DataFrame):
             data = pa.Table.from_pandas(data, preserve_index=False)
         elif isinstance(data, ir.Table):
-            data = self.to_pyarrow(data)
+            data = data.to_pyarrow()
 
         iceberg_table = self.catalog.load_table(full_table_name)
         iceberg_table.upsert(
