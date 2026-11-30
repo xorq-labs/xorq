@@ -1,7 +1,6 @@
 import pyarrow as pa
 import pytest
 from pyiceberg.catalog import load_catalog
-from pyiceberg.exceptions import ValidationError
 from pyiceberg.io.pyarrow import UnsupportedPyArrowTypeException
 from pyiceberg.transforms import IdentityTransform
 
@@ -301,19 +300,39 @@ def test_create_table_overwrite_identifier_fields(
     assert not fresh_con.load_iceberg_table("id").schema().identifier_field_ids
 
 
+@pytest.mark.parametrize("spec_removed", [False, True], ids=["current", "past"])
 def test_create_table_overwrite_partitioned_raises_and_keeps_table(
-    fresh_con: pyiceberg_backend.Backend,
+    fresh_con: pyiceberg_backend.Backend, spec_removed: bool
 ) -> None:
-    # xorq never partitions; a table partitioned elsewhere cannot drop its
-    # partition source column in place, so the overwrite fails before commit
+    # xorq never partitions; a table partitioned elsewhere, now or before,
+    # is refused before anything is staged
     fresh_con.create_table("p", pa.table({"k": [1, 2]}))
     with fresh_con.load_iceberg_table("p").update_spec() as spec:
         spec.add_identity("k")
+    if spec_removed:
+        with fresh_con.load_iceberg_table("p").update_spec() as spec:
+            spec.remove_field("k")
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValueError, match="partition spec"):
         fresh_con.create_table("p", pa.table({"x": ["z"]}), overwrite=True)
 
     assert fresh_con.table("p").execute()["k"].tolist() == [1, 2]
+
+
+def test_create_table_overwrite_unpublished_branch_raises_and_keeps_table(
+    fresh_con: pyiceberg_backend.Backend,
+) -> None:
+    fresh_con.create_table("w", pa.table({"a": [1]}))
+    staged = pa.RecordBatchReader.from_batches(
+        pa.schema({"a": pa.int64()}), [pa.record_batch({"a": [7]})]
+    )
+    fresh_con.read_record_batches(staged, "w", mode="append", branch="stg")
+
+    with pytest.raises(ValueError, match=r"unpublished branches \['stg'\]"):
+        fresh_con.create_table("w", pa.table({"b": ["x"]}), overwrite=True)
+
+    assert fresh_con.table("w").execute()["a"].tolist() == [1]
+    assert "stg" in fresh_con.load_iceberg_table("w").refs()
 
 
 def test_read_record_batches(iceberg_con, quotes_table):

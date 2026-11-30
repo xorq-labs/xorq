@@ -7,6 +7,7 @@ import pyarrow as pa
 from pyiceberg.catalog import load_catalog
 from pyiceberg.table import ALWAYS_TRUE, TableProperties
 from pyiceberg.table import Table as IcebergTable
+from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRefType
 
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.backends.postgres.compiler import compiler as postgres_compiler
@@ -52,9 +53,25 @@ def _overwrite_table_data(iceberg_table: IcebergTable, data: pa.Table):
         tx.append(data)
 
 
-def _replace_table(iceberg_table: IcebergTable, data: pa.Table):
+def _replace_table(iceberg_table: IcebergTable, data: pa.Table) -> None:
     # REPLACE TABLE in one commit: same table, new schema and rows, history kept;
-    # any failure (unsupported type, partition source column) commits nothing
+    # any failure commits nothing. Table state drop+create used to reset: name
+    # mapping, sort order and identifier fields are reset below; properties are
+    # kept, as REPLACE TABLE keeps them; partition specs and live branches are
+    # refused here, before anything is staged.
+    if any(not spec.is_unpartitioned() for spec in iceberg_table.specs().values()):
+        raise ValueError(
+            f"cannot overwrite {iceberg_table.name()} in place: it has a partition spec"
+        )
+    if branches := sorted(
+        name
+        for name, ref in iceberg_table.refs().items()
+        if ref.snapshot_ref_type == SnapshotRefType.BRANCH and name != MAIN_BRANCH
+    ):
+        raise ValueError(
+            f"cannot overwrite {iceberg_table.name()} in place: unpublished branches "
+            f"{branches}; publish or drop them first"
+        )
     with iceberg_table.transaction() as tx:
         # files without field ids read through the name mapping; reused names
         # would remap them to the new ids and old snapshots would read as nulls,
