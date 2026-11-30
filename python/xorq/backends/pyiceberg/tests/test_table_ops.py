@@ -163,12 +163,43 @@ def con_with_t_in_four_places(fresh_con):
         pytest.param({"database": "other"}, 2, id="database"),
         pytest.param({"schema": "other"}, 3, id="catalog"),
         pytest.param({"schema": "other", "database": "other"}, 4, id="both"),
+        pytest.param({"database": (None, "other")}, 2, id="tuple-database"),
+        pytest.param({"database": ("other", None)}, 3, id="tuple-catalog"),
+        pytest.param({"database": ("other", "other")}, 4, id="tuple-both"),
+        pytest.param(
+            {"schema": "other", "database": ("other", "other")}, 4, id="tuple-agrees"
+        ),
+        pytest.param(
+            {"schema": "other", "database": (None, "other")}, 4, id="tuple-no-catalog"
+        ),
     ],
 )
 def test_table_reads_database_and_catalog(con_with_t_in_four_places, kwargs, rows):
     con = con_with_t_in_four_places
 
     assert len(con.table("t", **kwargs).execute()) == rows
+
+
+def test_table_tuple_database_matches_str(fresh_con):
+    fresh_con.create_table("t", pa.table({"a": [1, 2]}))
+    con = fresh_con
+
+    df = con.table("t", database=(None, "default")).execute()
+    assert df["a"].tolist() == [1, 2]
+    assert con.table("t", database=(None, "default")).equals(
+        con.table("t", database="default")
+    )
+
+
+def test_table_tuple_catalog_conflicts_with_schema(con_with_t_in_four_places):
+    with pytest.raises(ValueError, match="agreeing with schema='default'"):
+        con_with_t_in_four_places.table("t", schema="default", database=("other", None))
+
+
+def test_table_tuple_database_wrong_arity(fresh_con):
+    fresh_con.create_table("t", pa.table({"a": [1]}))
+    with pytest.raises(ValueError, match=r"\(catalog, database\)"):
+        fresh_con.table("t", database=("default",))
 
 
 def test_cache_key_tracks_table_database(con_with_t_in_four_places, tmp_path):
