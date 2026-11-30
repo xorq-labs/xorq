@@ -1007,3 +1007,11 @@ def test_month_delta_keeps_null_operand(con):
     result = con.execute(t.d2.delta(t.d, "month"))
     assert result.isna().tolist() == [False, True, True]
     assert result.iloc[0] == 3
+
+
+def test_date_epoch_seconds_matches_duckdb(con):
+    data = {"d": [datetime.date(2020, 1, 2), datetime.date(1969, 12, 31), None]}
+    t = con.create_table("epoch_dates", data)
+    expected = xo.duckdb.connect().create_table("t", data).d.epoch_seconds().execute()
+    assert_series_equal(t.d.epoch_seconds().execute(), expected)
+    assert con.execute(xo.date("2020-01-01").epoch_seconds()) == 1577836800

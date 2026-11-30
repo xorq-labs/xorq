@@ -1,5 +1,6 @@
 import datetime
 
+import pandas.testing as tm
 import pytest
 
 import xorq.api as xo
@@ -106,3 +107,13 @@ def test_week_delta_matches_duckdb(start, end, reverse):
     start, end = (make(end), make(start)) if reverse else (make(start), make(end))
     expr = end.delta(start, "week")
     assert xo.datafusion.connect().execute(expr) == xo.duckdb.connect().execute(expr)
+
+
+def test_date_epoch_seconds_matches_duckdb():
+    data = {"d": [datetime.date(2020, 1, 2), datetime.date(1969, 12, 31), None]}
+    con = xo.datafusion.connect()
+    expected = xo.duckdb.connect().create_table("t", data).d.epoch_seconds().execute()
+    tm.assert_series_equal(
+        con.create_table("t", data).d.epoch_seconds().execute(), expected
+    )
+    assert con.execute(xo.date("2020-01-01").epoch_seconds()) == 1577836800
