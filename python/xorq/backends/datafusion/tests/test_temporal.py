@@ -81,3 +81,10 @@ def test_date_delta_outside_timestamp_ns_range():
         {"d": [datetime.date(1500, 1, 1)], "d2": [datetime.date(1500, 1, 11)]},
     )
     assert t.d2.delta(t.d, "day").execute().tolist() == [10]
+
+
+def test_date_literal_outside_timestamp_ns_range():
+    con = xo.datafusion.connect()
+    d, d2 = xo.date("1500-01-01"), xo.date("1500-01-11")
+    assert con.execute(d2) == datetime.date(1500, 1, 11)
+    assert con.execute(d2.delta(d, "day")) == 10
