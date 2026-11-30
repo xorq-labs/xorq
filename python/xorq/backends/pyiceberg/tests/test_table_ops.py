@@ -199,7 +199,7 @@ def test_get_schema(iceberg_con):
 
 
 def test_write_expr_from_another_backend(fresh_con: pyiceberg_backend.Backend) -> None:
-    other = xo.connect().create_table("x", pa.table({"k": [1], "v": [2]}))
+    other = xo.connect().create_table("src", pa.table({"k": [1], "v": [2]}))
 
     t = fresh_con.create_table("x", other)
     fresh_con.insert("x", other)
