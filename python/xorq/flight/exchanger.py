@@ -425,10 +425,10 @@ def process_batch(process_df, calc_schema_out, batch, metadata=None, **kwargs):
             )
 
 
-def _token_or_none(schema: object) -> str | None:
+def _token_or_none(*objs: object) -> str | None:
     # a callable object may have no dasher normalizer: it keys as None
     try:
-        return tokenize(schema)
+        return tokenize(*objs)
     except ValueError:
         return None
 
@@ -484,6 +484,13 @@ def make_udxf(
         exchange_f = process_df
 
     name = name or process_df.__name__
+    key = (
+        process_df,
+        *map(_token_or_none, (maybe_schema_in, maybe_schema_out)),
+        do_wraps,
+    )
+    # None when a part has no normalizer: FlightServer then compares identity
+    content_token = None if None in key[1:3] else _token_or_none(*key)
     typ = type(
         name,
         (AbstractExchanger,),
@@ -493,12 +500,10 @@ def make_udxf(
             "schema_in_condition": schema_in_condition,
             "calc_schema_out": calc_schema_out,
             "description": description or name,
-            "command": command
-            or tokenize(
-                process_df,
-                *map(_token_or_none, (maybe_schema_in, maybe_schema_out)),
-                do_wraps,
-            ),
+            # tokenize raises for an untokenizable process_df with no command
+            "command": command or content_token or tokenize(*key),
+            # read by FlightServer to tell equivalent copies from clashes
+            "content_token": content_token,
             # read by decompile, which cannot recover it from the pickled class
             "process_df_source": _source_of(process_df),
         },
