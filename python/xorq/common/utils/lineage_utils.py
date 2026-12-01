@@ -19,6 +19,7 @@ from xorq.common.utils.graph_utils import (
     find_all_sources,
     gen_children_flight_leaf,
     gen_children_of,
+    postorder,
     to_node,
 )
 from xorq.vendor.ibis.expr.operations.core import Node
@@ -985,6 +986,19 @@ def _arg_token(value: Any, node_hash: Callable[[Node], str]) -> Any:
     return str(value)
 
 
+def _arg_nodes(value: Any) -> tuple[Node, ...]:
+    """The nodes :func:`_arg_token` hashes inside one op argument, in order."""
+    match value:
+        case Node():
+            return (value,)
+        case Mapping():
+            return tuple(n for v in value.values() for n in _arg_nodes(v))
+        case tuple() | list():
+            return tuple(n for v in value for n in _arg_nodes(v))
+        case _:
+            return ()
+
+
 def _structural_token(node: Node, node_hash: Callable[[Node], str]) -> str:
     """Deterministic identity from an op's type and arguments.
 
@@ -1015,19 +1029,30 @@ def make_node_hasher() -> Callable[[Node], str]:
     """
     memo: dict[Node, str] = {}
 
-    def node_hash(node: Node) -> str:
-        if (hashed := memo.get(node)) is not None:
-            return hashed
-        hashed = None
+    def children(node: Node) -> tuple[Node, ...]:
+        # A relation content_hash covers stops the walk; any other node needs
+        # its argument nodes hashed first.
+        if node in memo:
+            return ()
         if isinstance(node, ops.Relation):
             try:
-                hashed = content_hash(node)
+                memo[node] = content_hash(node)
+                return ()
             except Exception:  # noqa: BLE001 - lineage must never break a build
-                hashed = None
-        if hashed is None:
-            hashed = _structural_token(node, node_hash)
-        memo[node] = hashed
-        return hashed
+                pass
+        return tuple(
+            n
+            for name in getattr(node, "__argnames__", ())
+            for n in _arg_nodes(getattr(node, name, None))
+        )
+
+    def node_hash(node: Node) -> str:
+        # Children first, so each structural token finds its argument hashes
+        # in the memo and the graph's depth never reaches the Python stack.
+        for n in postorder(node, children=children):
+            if n not in memo:
+                memo[n] = _structural_token(n, memo.__getitem__)
+        return memo[node]
 
     return node_hash
 

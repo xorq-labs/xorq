@@ -1613,3 +1613,18 @@ def test_compact_of_unknown_scope_is_empty() -> None:
     )
     view = dag.compact(scope="@no_such_flight")
     assert view == {"nodes": (), "edges": (), "root": None, "scope": "@no_such_flight"}
+
+
+def test_deep_value_chain_extracts_lineage() -> None:
+    # lineage only: compiling this chain to SQL recurses inside sqlglot 23.x,
+    # which renders nested binary ops recursively, whatever lineage does
+    t = xo.memtable({"a": [1, 2]}, name="t")
+    x = t.a
+    for _ in range(300):
+        x = x + 1
+    e = t.select(b=x)
+
+    dag = extract_lineage_dag(e)
+
+    assert dag.by_id[dag.root]["type"] == "Project"
+    assert sum(n["type"] == "Add" for n in dag.nodes) == 300
