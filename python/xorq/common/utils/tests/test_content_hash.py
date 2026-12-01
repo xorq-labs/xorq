@@ -172,6 +172,14 @@ def test_a_union_of_tagged_and_untagged_twins_keeps_its_tag(t: ibis.Expr) -> Non
     assert len(list(walk_nodes(Tag, loaded))) == 1
 
 
+def test_an_inline_relation_over_a_deep_value_expression_hashes(t: ibis.Expr) -> None:
+    # Sort is serialized inline, not registered
+    x = t.a
+    for _ in range(400):
+        x = x + 1
+    assert content_hash(t.order_by(x).op()) != content_hash(t.order_by(x + 1).op())
+
+
 def test_content_hash_compiles_no_sql(monkeypatch) -> None:
     def refuse(*args, **kwargs):
         raise AssertionError("content_hash must not compile SQL")

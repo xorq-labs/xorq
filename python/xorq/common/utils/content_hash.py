@@ -67,7 +67,7 @@ def content_hash(
     import xorq.ibis_yaml.translate  # noqa: PLC0415, F401
     from xorq.ibis_yaml.common import (  # noqa: PLC0415
         TranslationContext,
-        tuplify,
+        node_token,
         warm_translate_to_yaml,
     )
 
@@ -82,5 +82,5 @@ def content_hash(
         case {RefEnum.node_ref: ref}:
             return context.registry.nodes[ref][NodeKey.snapshot_hash]
         case _:
-            # inline (Union, Sort, Limit, ...): the view register_node hashes
-            return tokenize(tuplify(translated))
+            # inline (Union, Sort, Limit, ...): hashed as register_node hashes
+            return node_token(translated)
