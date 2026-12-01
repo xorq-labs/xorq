@@ -10,6 +10,7 @@ from xorq.caching import (
     SourceCache,
     SourceSnapshotCache,
 )
+from xorq.common.constants import NAME_ONLY_BACKEND_NAMES
 from xorq.common.utils.name_utils import get_uid_prefix
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
 
@@ -54,9 +55,17 @@ def to_yaml_name(name: str) -> str:
     return GeneratedName(name) if get_uid_prefix(name) else name
 
 
-def to_profile_name(backend) -> ProfileName:
+def to_profile_name(backend) -> str:
+    # Only a name-only backend is fully identified by its config; two sqlite
+    # or postgres connections with one config may hold different tables, so
+    # their idx stays in the hash. Read from the profile, so a lazy backend
+    # stays unconnected.
     profile = backend._profile  # xorq-style: disable=protected-access
-    return ProfileName(profile.hash_name, profile.content_hash)
+    return (
+        ProfileName(profile.hash_name, profile.content_hash)
+        if profile.con_name in NAME_ONLY_BACKEND_NAMES
+        else profile.hash_name
+    )
 
 
 class MissingValue:

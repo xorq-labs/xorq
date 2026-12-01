@@ -25,6 +25,8 @@ from xorq.common.utils.graph_utils import (
     postorder,
     to_node,
 )
+from xorq.ibis_yaml.common import tuplify
+from xorq.ibis_yaml.utils import to_profile_name
 from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.expr.operations.core import Node
 
@@ -988,7 +990,8 @@ def _arg_token(value: Any, node_hash: Callable[[Node], str]) -> Any:
     if isinstance(value, (tuple, list)):
         return tuple(_arg_token(v, node_hash) for v in value)
     if isinstance(value, BaseBackend):
-        return value._profile.content_hash  # xorq-style: disable=protected-access
+        # the profile as expr.yaml hashes it
+        return tuplify(to_profile_name(value))
     return str(value)
 
 

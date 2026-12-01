@@ -1677,3 +1677,14 @@ def test_lineage_of_a_node_yaml_cannot_serialize_is_the_same_on_two_connections(
         extract_lineage_dag(xo.connect().sql("select 1 as a")) for _ in range(2)
     )
     assert first.nodes == second.nodes
+
+
+def test_lineage_keeps_apart_queries_on_two_sqlite_connections() -> None:
+    # two sqlite sessions share a config but not their tables
+    con = xo.connect()
+    first, second = (
+        xo.sqlite.connect().sql("select 1 as a").into_backend(con, name)
+        for name in ("x", "y")
+    )
+    dag = extract_lineage_dag(first.union(second))
+    assert sum(n["type"] == "SQLQueryResult" for n in dag.nodes) == 2

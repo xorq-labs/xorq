@@ -30,6 +30,7 @@ from xorq.expr.relations import (
 from xorq.ibis_yaml.common import TranslationContext
 from xorq.ibis_yaml.compiler import YamlExpressionTranslator, normalize_profiles
 from xorq.vendor import ibis
+from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.expr.schema import Schema
 
 
@@ -329,6 +330,23 @@ def test_a_backend_tables_yaml_survives_deepcopy_and_pickle() -> None:
     assert pickle.loads(pickle.dumps(yaml_dict)) == yaml_dict
 
 
+def test_same_named_tables_on_two_sqlite_connections_keep_their_data() -> None:
+    # two in-memory sqlite sessions share a config but not their tables
+    con = xo.connect()
+    first, second = (
+        xo.sqlite.connect().create_table("t", pd.DataFrame({"a": values}))
+        for values in ([1, 2], [5, 6])
+    )
+    expr = first.into_backend(con, "x").union(second.into_backend(con, "y"))
+    yaml_dict = YamlExpressionTranslator.to_yaml(expr)
+    tables = [
+        definition
+        for definition in yaml_dict["definitions"]["nodes"].values()
+        if definition["op"] == "DatabaseTable"
+    ]
+    assert len(tables) == 2
+
+
 def test_joining_a_second_backend_leaves_a_tables_ref_unchanged() -> None:
     # a build renumbers profiles over the whole expression, so a table's idx
     # moves when another backend joins it
@@ -399,3 +417,18 @@ def test_a_generated_name_and_an_explicit_name_hash_apart() -> None:
         return content_hash(node)
 
     assert flight_hash() != flight_hash(inner_name="GeneratedName")
+
+
+def test_a_table_on_a_lazy_connection_serializes_without_connecting() -> None:
+    pytest.importorskip("psycopg")
+    # nothing listens on port 1, so connecting would fail
+    profile = Profile(
+        con_name="postgres",
+        kwargs_tuple=(("host", "127.0.0.1"), ("port", 1), ("database", "d")),
+    )
+    table = ops.DatabaseTable(
+        name="t",
+        schema=ibis.schema({"a": "int64"}),
+        source=profile.get_con(lazy=True),
+    ).to_expr()
+    assert content_hash(table.filter(table.a > 1).op())
