@@ -6,6 +6,8 @@ import toolz
 
 import xorq.expr.relations as rel
 import xorq.vendor.ibis.expr.operations as ops
+from xorq.caching.strategy import SnapshotStrategy
+from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.graph_utils import (
     bfs,
     find_all_sources,
@@ -40,9 +42,23 @@ def compute_expr_hash(expr, strategy=None):
     if hasattr(expr, "to_expr"):
         expr = expr.to_expr()
 
-    if strategy is None:
-        return expr.ls.tokenized
+    match strategy:
+        case None:
+            return expr.ls.tokenized
+        case SnapshotStrategy():
+            # the snapshot_hash expr.yaml stores, so a hash copied from a
+            # build finds its node; a plain Tag at the root is stripped too.
+            # An expression yaml cannot serialize has no stored hash to
+            # match, and hashes by its tokens instead
+            try:
+                return content_hash(expr.ls.untagged.op())
+            except NotImplementedError:
+                return _tokenize_untagged(expr, strategy)
+        case _:
+            return _tokenize_untagged(expr, strategy)
 
+
+def _tokenize_untagged(expr, strategy):
     with strategy.normalization_context(expr) as hasher:
         return hasher.tokenize(expr.ls.untagged)
 

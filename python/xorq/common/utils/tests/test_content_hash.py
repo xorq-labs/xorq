@@ -17,7 +17,7 @@ from xorq.caching import ParquetCache
 from xorq.caching.strategy import SnapshotStrategy
 from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.lineage_utils import extract_lineage_dag
-from xorq.common.utils.node_utils import walk_nodes
+from xorq.common.utils.node_utils import compute_expr_hash, walk_nodes
 from xorq.expr import api, udf
 from xorq.expr.relations import (
     CacheTag,
@@ -67,19 +67,19 @@ def t() -> ibis.Expr:
         pytest.param(
             lambda t: t.tag("v1", extra="x"),
             Tag,
-            {"d7fb32593b05fa86cd6ce0e6632763af"},
+            {"e251f77d424132c9f1caf08c41946849"},
             id="tag",
         ),
         pytest.param(
             lambda t: t.hashing_tag("v1"),
             HashingTag,
-            {"74e1c4773b2f9b22caa5205cb4670944"},
+            {"bd87d71412fcd7193e479faeeb5e130d"},
             id="hashing_tag",
         ),
         pytest.param(
             lambda t: t.filter(t.a > 1),
             ops.Filter,
-            {"cbbf0d341b59df41e829dcdca6db151f"},
+            {"323310e0fcb3b3415b7823c4ff4168a8"},
             id="filter-default",
         ),
         pytest.param(
@@ -107,8 +107,8 @@ def test_golden_join_reference_hash_and_is_serialized() -> None:
     t2 = ibis.table({"b": "int64", "k": "int64"}, name="t2")
     expr = t1.join(t2, [("k", "k")])
     expected = {
-        "29658c8bc56fafddcdf822e24c61900b",
-        "7cc994ec41f9b1420ca8548565aae808",
+        "1ac91df0c83f6b834d0e9410c035a457",
+        "e320273bc27e27fbe6d14a449c4ad25e",
     }
     nodes = list(walk_nodes(ops.JoinReference, expr))
     assert {content_hash(node) for node in nodes} == expected
@@ -170,6 +170,17 @@ def _filter_chain(n: int) -> ibis.Expr:
     for i in range(n):
         t = t.filter(t.a > i)
     return t
+
+
+def test_a_plain_tag_does_not_change_its_parents_hash(t: ibis.Expr) -> None:
+    tagged = t.tag("v1")
+    assert content_hash(tagged.filter(tagged.a > 1).op()) == content_hash(
+        t.filter(t.a > 1).op()
+    )
+    hashing = t.hashing_tag("v1")
+    assert content_hash(hashing.filter(hashing.a > 1).op()) != content_hash(
+        t.filter(t.a > 1).op()
+    )
 
 
 def test_a_union_of_tagged_and_untagged_twins_keeps_its_tag(t: ibis.Expr) -> None:
@@ -432,3 +443,18 @@ def test_a_table_on_a_lazy_connection_serializes_without_connecting() -> None:
         source=profile.get_con(lazy=True),
     ).to_expr()
     assert content_hash(table.filter(table.a > 1).op())
+
+
+def test_a_mapping_spelling_a_reference_is_data(t: ibis.Expr) -> None:
+    literal = t.mutate(m=ibis.literal({"node_ref": "value"}))
+    column = t.select(node_ref=t.a)
+    assert content_hash(literal.op()) != content_hash(column.op())
+
+
+def test_a_literal_spelling_a_tags_ref_keeps_the_serve_hash(t: ibis.Expr) -> None:
+    tagged = t.tag("v1")
+    tag_ref = YamlExpressionTranslator.to_yaml(tagged)["expression"]["node_ref"]
+    expr = tagged.mutate(m=ibis.literal({"node_ref": tag_ref}))
+    yaml_dict = YamlExpressionTranslator.to_yaml(expr)
+    root = yaml_dict["definitions"]["nodes"][yaml_dict["expression"]["node_ref"]]
+    assert root["snapshot_hash"] == compute_expr_hash(expr, strategy=SnapshotStrategy())

@@ -21,7 +21,7 @@ import xorq.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.common.utils.dasher import tokenize
 from xorq.common.utils.graph_utils import postorder
-from xorq.expr.relations import Read, RemoteTable
+from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable, Tag, TeeNode
 from xorq.ibis_yaml.config import config
 from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RefEnum, RegistryEnum
 from xorq.ibis_yaml.utils import GeneratedName, ProfileName, freeze
@@ -71,26 +71,54 @@ def _nested(obj):
     return [v for v in values if isinstance(v, dict | tuple)]
 
 
-def node_token(obj):
+def node_token(obj, ref_token=None):
     """Tokenize a serialized node, its nested dicts and tuples children-first.
 
     Each nested container is replaced by its own token, so an inline value
-    expression of any depth hashes without recursion.
+    expression of any depth hashes without recursion. With *ref_token*, a
+    child reference (``{"node_ref": ref}``) hashes as ``ref_token(ref)``
+    instead of by its name.
     """
     tokens = {}
+    # ids of containers under a DATA_KEYS value: data, never a reference
+    data = set()
     stack = [obj]
     while stack:
-        if pending := [c for c in _nested(stack[-1]) if id(c) not in tokens]:
+        top = stack[-1]
+        if id(top) in data:
+            data.update(map(id, _nested(top)))
+        elif isinstance(top, dict) and isinstance(op := top.get(NodeKey.op), str):
+            data.update(id(top[key]) for key in (DATA_KEYS.get(op),) if key in top)
+        if pending := [c for c in _nested(top) if id(c) not in tokens]:
             stack.extend(pending)
             continue
         current = stack.pop()
-        flat = tuplify(
-            toolz.valmap(lambda v: tokens.get(id(v), v), current)
-            if isinstance(current, dict)
-            else tuple(tokens.get(id(v), v) for v in current)
-        )
-        tokens[id(current)] = tokenize(flat)
+        match current:
+            # a column named node_ref is no reference either: only a ref the
+            # registry holds resolves
+            case {RefEnum.node_ref: str(ref)} if (
+                ref_token is not None
+                and len(current) == 1
+                and id(current) not in data
+                and (token := ref_token(ref)) is not None
+            ):
+                tokens[id(current)] = token
+            case _:
+                flat = tuplify(
+                    toolz.valmap(lambda v: tokens.get(id(v), v), current)
+                    if isinstance(current, dict)
+                    else tuple(tokens.get(id(v), v) for v in current)
+                )
+                tokens[id(current)] = tokenize(flat)
     return tokens[id(obj)]
+
+
+def is_transparent_tag(node) -> bool:
+    # what expr.ls.untagged strips: a plain Tag or a TeeNode leaves the
+    # snapshot hash unchanged; a HashingTag or CacheTag carries identity
+    return isinstance(node, TeeNode) or (
+        isinstance(node, Tag) and not isinstance(node, HashingTag | CacheTag)
+    )
 
 
 class Registry:
@@ -98,6 +126,8 @@ class Registry:
         self.dtypes = dict(dtypes)
         self.nodes = dict(nodes)
         self.schemas = dict(schemas)
+        # not serialized: only registration reads it
+        self.see_through = {}
 
     def getstate(self):
         return freeze(
@@ -113,6 +143,11 @@ class Registry:
         self.dtypes.setdefault(dtype_ref, dtype_dict)
         frozen = freeze({RefEnum.dtype_ref: dtype_ref})
         return frozen
+
+    def see_through_hash(self, node_ref):
+        # the snapshot_hash a parent folds in for this child: a plain Tag
+        # stands for its own parent; None for a name that is no ref
+        return self.see_through.get(node_ref)
 
     def register_node(self, node, node_dict):
         """Register a node and return its name.
@@ -140,11 +175,21 @@ class Registry:
         # child relations are already refs named by their hashes. Hashed
         # without what is local to the process: a profile's idx, and a
         # generated name (both marked by their handlers, see tuplify).
+        # The ref sees every node, so a tagged relation and its untagged
+        # twin are two definitions. snapshot_hash follows SnapshotStrategy:
+        # a node's own args count, a plain Tag below it does not.
         node_hash = node_token(node_dict)
+        snapshot_hash = node_token(node_dict, self.see_through_hash)
         op_name = node_dict.get(NodeKey.op, "unknown").lower()
         node_ref = f"@{op_name}_{node_hash[: config.hash_length]}"
-        node_dict_with_hash = freeze(node_dict | {NodeKey.snapshot_hash: node_hash})
+        node_dict_with_hash = freeze(node_dict | {NodeKey.snapshot_hash: snapshot_hash})
         self.nodes.setdefault(node_ref, node_dict_with_hash)
+        self.see_through.setdefault(
+            node_ref,
+            node_token(node_dict["parent"], self.see_through_hash)
+            if is_transparent_tag(node)
+            else snapshot_hash,
+        )
         frozen = freeze({RefEnum.node_ref: node_ref})
         return frozen
 

@@ -82,5 +82,6 @@ def content_hash(
         case {RefEnum.node_ref: ref}:
             return context.registry.nodes[ref][NodeKey.snapshot_hash]
         case _:
-            # inline (Union, Sort, Limit, ...): hashed as register_node hashes
-            return node_token(translated)
+            # inline (Union, Sort, Limit, ...): hashed as register_node
+            # hashes a snapshot_hash
+            return node_token(translated, context.registry.see_through_hash)
