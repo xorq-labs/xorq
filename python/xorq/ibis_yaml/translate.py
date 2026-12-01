@@ -44,8 +44,8 @@ from xorq.ibis_yaml.common import (
     TranslationContext,
     _translate_type,
     deserialize_callable,
+    pickled_callable,
     register_from_yaml_handler,
-    serialize_callable,
     translate_to_yaml,
 )
 from xorq.ibis_yaml.enums import (
@@ -120,7 +120,7 @@ def _callable_to_yaml(obj: Callable, context: TranslationContext) -> dict:
     return freeze(
         {
             "op": "Callable",
-            "pickled_fn": serialize_callable(obj),
+            "pickled_fn": pickled_callable(obj),
         }
     )
 

@@ -2,16 +2,27 @@ from __future__ import annotations
 
 import copy
 import pickle
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import pytest
+import yaml12
 from toolz import identity
 
 import xorq.api as xo
 import xorq.common.utils.graph_utils as graph_utils
 import xorq.expr.datatypes as dt
+import xorq.ibis_yaml.common as ibis_yaml_common
+import xorq.ibis_yaml.translate as ibis_yaml_translate
+import xorq.ibis_yaml.udf as ibis_yaml_udf
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching import ParquetCache
 from xorq.caching.strategy import SnapshotStrategy
@@ -22,13 +33,20 @@ from xorq.expr import api, udf
 from xorq.expr.relations import (
     CacheTag,
     FlightExpr,
+    FlightUDXF,
     HashingTag,
     Read,
     Tag,
     flight_expr,
 )
+from xorq.flight.exchanger import AbstractExchanger
 from xorq.ibis_yaml.common import TranslationContext
-from xorq.ibis_yaml.compiler import YamlExpressionTranslator, normalize_profiles
+from xorq.ibis_yaml.compiler import (
+    YamlExpressionTranslator,
+    build_expr,
+    load_expr,
+    normalize_profiles,
+)
 from xorq.vendor import ibis
 from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.expr.schema import Schema
@@ -458,3 +476,130 @@ def test_a_literal_spelling_a_tags_ref_keeps_the_serve_hash(t: ibis.Expr) -> Non
     yaml_dict = YamlExpressionTranslator.to_yaml(expr)
     root = yaml_dict["definitions"]["nodes"][yaml_dict["expression"]["node_ref"]]
     assert root["snapshot_hash"] == compute_expr_hash(expr, strategy=SnapshotStrategy())
+
+
+def _udf_over_a_read(tmp_path: Path) -> ibis.Expr:
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"a": [1, 2, 3]}), path)
+    t = xo.deferred_read_parquet(path, xo.duckdb.connect(), table_name="t")
+
+    # defined here, so cloudpickle pickles it by value, as a UDF in a script
+    @xo.udf.scalar.pyarrow
+    def add_one(x: dt.int64) -> dt.int64:
+        return pc.add(x, 1)
+
+    return t.mutate(b=add_one(t.a)).filter(xo._.b > 1)
+
+
+# a UDF defined in the building script's __main__: cloudpickle pickles it by
+# value, and the process that loads it re-pickles it to other bytes
+BUILD_A_UDF_SCRIPT = """
+import sys
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+
+import xorq.api as xo
+import xorq.expr.datatypes as dt
+from xorq.ibis_yaml.compiler import build_expr
+
+tmp_path = Path(sys.argv[1])
+path = tmp_path / "data.parquet"
+pq.write_table(pa.table({"a": [1, 2, 3]}), path)
+t = xo.deferred_read_parquet(path, xo.duckdb.connect(), table_name="t")
+
+
+@xo.udf.scalar.pyarrow
+def add_one(x: dt.int64) -> dt.int64:
+    return pc.add(x, 1)
+
+
+expr = t.mutate(b=add_one(t.a)).filter(xo._.b > 1)
+sys.stdout.write(str(build_expr(expr, builds_dir=tmp_path / "builds", cache_dir=tmp_path)))
+"""
+
+
+def _assert_stored_hashes_find_their_nodes(build_path: Path, cache_dir: Path) -> None:
+    # serve-unbound --to-unbind-hash takes a snapshot_hash copied from
+    # expr.yaml and looks for it on the loaded expression
+    nodes = yaml12.read_yaml(build_path / "expr.yaml")["definitions"]["nodes"]
+    stored = {node["snapshot_hash"] for node in nodes.values()}
+    loaded = load_expr(build_path, cache_dir=cache_dir)
+    found = {
+        compute_expr_hash(node, SnapshotStrategy())
+        for node in walk_nodes(ops.Relation, loaded)
+    }
+    assert stored <= found
+
+
+def test_a_built_sqlite_hash_finds_its_node_after_load(tmp_path: Path) -> None:
+    # the loaded connection gets a fresh profile idx
+    db = tmp_path / "db.sqlite"
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("create table t (a integer)")
+        con.execute("insert into t values (1), (2)")
+        con.commit()
+    t = xo.sqlite.connect(str(db)).table("t")
+    build_path = build_expr(
+        t.filter(t.a > 1), builds_dir=tmp_path / "builds", cache_dir=tmp_path
+    )
+    _assert_stored_hashes_find_their_nodes(build_path, tmp_path)
+
+
+def test_a_hash_built_in_another_process_finds_a_udf_node(tmp_path: Path) -> None:
+    script = tmp_path / "build.py"
+    script.write_text(BUILD_A_UDF_SCRIPT)
+    completed = subprocess.run(
+        [sys.executable, str(script), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    _assert_stored_hashes_find_their_nodes(Path(completed.stdout), tmp_path)
+
+
+def test_pickle_bytes_do_not_reach_the_hash(monkeypatch, tmp_path: Path) -> None:
+    # a function's pickle differs with the bytecode cache's state
+    expr = _udf_over_a_read(tmp_path)
+    expected = content_hash(expr.op())
+
+    def other_bytes(fn: Any) -> str:
+        return "other"
+
+    for module in (ibis_yaml_common, ibis_yaml_udf, ibis_yaml_translate):
+        monkeypatch.setattr(module, "serialize_callable", other_bytes, raising=False)
+    assert content_hash(expr.op()) == expected
+
+
+def test_flight_udxfs_whose_exchangers_inherit_exchange_f_hash_apart() -> None:
+    class ExchangerA(AbstractExchanger):
+        pass
+
+    class ExchangerB(AbstractExchanger):
+        pass
+
+    t = xo.connect().create_table("t", pd.DataFrame({"a": [1, 2]}))
+    udxf = xo.expr.relations.flight_udxf(
+        process_df=identity,
+        maybe_schema_in=lambda schema: True,
+        maybe_schema_out=identity,
+    )
+    (node,) = walk_nodes(FlightUDXF, t.pipe(udxf, name="echo", inner_name="inner"))
+    assert content_hash(node.copy(udxf=ExchangerA)) != content_hash(
+        node.copy(udxf=ExchangerB)
+    )
+
+
+def test_same_config_sqlite_sessions_share_a_snapshot_hash() -> None:
+    # the ref keeps the idx (two definitions), the snapshot_hash drops it,
+    # as SnapshotStrategy does
+    first, second = (
+        xo.sqlite.connect().create_table("t", pd.DataFrame({"a": [1]}))
+        for _ in range(2)
+    )
+    yaml_dicts = [YamlExpressionTranslator.to_yaml(t) for t in (first, second)]
+    refs = {yaml_dict["expression"]["node_ref"] for yaml_dict in yaml_dicts}
+    assert len(refs) == 2
+    assert content_hash(first.op()) == content_hash(second.op())

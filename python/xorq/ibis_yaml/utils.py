@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import datetime
 import pathlib
 from collections.abc import Mapping, Sequence
@@ -28,18 +30,27 @@ def freeze(obj):
 class ProfileName(str):
     """A profile's ``hash_name``, the spelling expr.yaml stores.
 
-    The ``idx`` in it is local to the process, so the hashed view of a node
-    (``tuplify``) reads ``content_hash`` instead; a plain string that happens
-    to spell a profile name is user data and stays as written.
+    The ``idx`` in it is local to the process: a loaded build reconnects
+    under a fresh one. The hashed view of a node (``tuplify``) therefore reads
+    ``content_hash`` for ``snapshot_hash``, for every backend, so a hash
+    copied from expr.yaml finds its node after load. The ref keeps the idx
+    (``ref_token``) where config does not identify the data, so two
+    same-config sqlite sessions stay two definitions. A plain string that
+    happens to spell a profile name is user data and stays as written.
     """
 
-    def __new__(cls, hash_name, content_hash):
+    def __new__(cls, hash_name: str, content_hash: str, keeps_idx: bool) -> ProfileName:
         name = super().__new__(cls, hash_name)
         name.content_hash = content_hash
+        name.keeps_idx = keeps_idx
         return name
 
-    def __getnewargs__(self):
-        return (str(self), self.content_hash)
+    @property
+    def ref_token(self) -> str:
+        return str(self) if self.keeps_idx else self.content_hash
+
+    def __getnewargs__(self) -> tuple[str, str, bool]:
+        return (str(self), self.content_hash, self.keeps_idx)
 
 
 class GeneratedName(str):
@@ -51,21 +62,22 @@ class GeneratedName(str):
     """
 
 
-class UDXFPickle(str):
-    """A FlightUDXF's pickled udxf, the spelling expr.yaml stores.
+class Pickled(str):
+    """A pickled callable, the spelling expr.yaml stores.
 
-    cloudpickle gives a class defined at runtime a fresh tracker id in every
-    process, so the bytes are no identity; the hashed view of a node
-    (``tuplify``) reads ``content_hash``, the udxf's class name and
-    ``exchange_f``, as the structural hash does.
+    The bytes are no identity: cloudpickle gives a class defined at runtime a
+    fresh tracker id in every process, and a function's bytes differ with the
+    bytecode cache's state and between the process that built expr.yaml and
+    the one that loads it. The hashed view of a node (``tuplify``) reads
+    ``content_hash`` instead, the dasher token the structural hash uses.
     """
 
-    def __new__(cls, pickled, content_hash):
-        udxf_pickle = super().__new__(cls, pickled)
-        udxf_pickle.content_hash = content_hash
-        return udxf_pickle
+    def __new__(cls, pickled: str, content_hash: str) -> Pickled:
+        obj = super().__new__(cls, pickled)
+        obj.content_hash = content_hash
+        return obj
 
-    def __getnewargs__(self):
+    def __getnewargs__(self) -> tuple[str, str]:
         return (str(self), self.content_hash)
 
 
@@ -73,16 +85,16 @@ def to_yaml_name(name: str) -> str:
     return GeneratedName(name) if get_uid_prefix(name) else name
 
 
-def to_profile_name(backend) -> str:
+def to_profile_name(backend: Any) -> ProfileName:
     # Only a name-only backend is fully identified by its config; two sqlite
     # or postgres connections with one config may hold different tables, so
-    # their idx stays in the hash. Read from the profile, so a lazy backend
+    # their idx stays in the ref. Read from the profile, so a lazy backend
     # stays unconnected.
     profile = backend._profile  # xorq-style: disable=protected-access
-    return (
-        ProfileName(profile.hash_name, profile.content_hash)
-        if profile.con_name in NAME_ONLY_BACKEND_NAMES
-        else profile.hash_name
+    return ProfileName(
+        profile.hash_name,
+        profile.content_hash,
+        keeps_idx=profile.con_name not in NAME_ONLY_BACKEND_NAMES,
     )
 
 

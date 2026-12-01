@@ -24,7 +24,7 @@ from xorq.common.utils.graph_utils import postorder
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable, Tag, TeeNode
 from xorq.ibis_yaml.config import config
 from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RefEnum, RegistryEnum
-from xorq.ibis_yaml.utils import GeneratedName, ProfileName, UDXFPickle, freeze
+from xorq.ibis_yaml.utils import GeneratedName, Pickled, ProfileName, freeze
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
 from xorq.vendor.ibis.common.graph import Node
 from xorq.vendor.ibis.expr.schema import Schema
@@ -40,20 +40,33 @@ def serialize_callable(fn: callable) -> str:
     return encoded
 
 
+def pickled_callable(fn: callable) -> Pickled:
+    """*fn* serialized for expr.yaml, hashed by its dasher token.
+
+    The structural hash tokenizes a callable the same way; the pickle bytes
+    never reach a hash (see ``Pickled``).
+    """
+    return Pickled(serialize_callable(fn), tokenize(fn))
+
+
 def deserialize_callable(encoded_fn: str) -> callable:
     pickled = base64.b64decode(encoded_fn)
     return cloudpickle.loads(pickled)
 
 
-def tuplify(obj):
+def tuplify(obj, snapshot=False):
     # tokenize sorts dict items, but schema and struct order is meaningful
     match obj:
         case dict():
-            return tuple((key, tuplify(value)) for key, value in obj.items())
+            return tuple((key, tuplify(value, snapshot)) for key, value in obj.items())
         case tuple():
-            return tuple(map(tuplify, obj))
-        case ProfileName() | UDXFPickle():
-            # the hashed view drops the process-local idx or pickle bytes
+            return tuple(tuplify(value, snapshot) for value in obj)
+        case ProfileName():
+            # the hashed view drops the process-local idx: always for a
+            # snapshot_hash, and for a ref where config identifies the data
+            return obj.content_hash if snapshot else obj.ref_token
+        case Pickled():
+            # the hashed view drops the pickle bytes
             return obj.content_hash
         case GeneratedName():
             # the hashed view drops the process-local uid; None is no name
@@ -77,8 +90,10 @@ def node_token(obj, ref_token=None):
     Each nested container is replaced by its own token, so an inline value
     expression of any depth hashes without recursion. With *ref_token*, a
     child reference (``{"node_ref": ref}``) hashes as ``ref_token(ref)``
-    instead of by its name.
+    instead of by its name, and the token is the snapshot view
+    (``tuplify(..., snapshot=True)``); without it, the ref view.
     """
+    snapshot = ref_token is not None
     tokens = {}
     # ids of containers under a DATA_KEYS value: data, never a reference
     data = set()
@@ -107,7 +122,8 @@ def node_token(obj, ref_token=None):
                 flat = tuplify(
                     toolz.valmap(lambda v: tokens.get(id(v), v), current)
                     if isinstance(current, dict)
-                    else tuple(tokens.get(id(v), v) for v in current)
+                    else tuple(tokens.get(id(v), v) for v in current),
+                    snapshot,
                 )
                 tokens[id(current)] = tokenize(flat)
     return tokens[id(obj)]
