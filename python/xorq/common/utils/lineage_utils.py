@@ -25,7 +25,7 @@ from xorq.common.utils.graph_utils import (
     postorder,
     to_node,
 )
-from xorq.ibis_yaml.common import tuplify
+from xorq.ibis_yaml.common import TranslationContext, tuplify
 from xorq.ibis_yaml.utils import to_profile_name
 from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.expr.operations.core import Node
@@ -1034,7 +1034,6 @@ def make_node_hasher() -> Callable[[Node], str]:
     them would buy no cross-reference. Both forms are deterministic, so dedup is
     stable across runs.
     """
-    from xorq.ibis_yaml.common import TranslationContext  # noqa: PLC0415
 
     memo: dict[Node, str] = {}
     # one translation context and one warmed set: the graph is translated
