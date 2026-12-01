@@ -394,7 +394,8 @@ def _translate_literal_value(value: Any, dtype: dt.DataType) -> Any:
         return str(value)
     elif isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
         return value.isoformat()
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
+        # ibis stores an array literal as a tuple
         return [_translate_literal_value(v, dtype.value_type) for v in value]
     elif isinstance(value, dict):
         if isinstance(dtype, dt.Struct):

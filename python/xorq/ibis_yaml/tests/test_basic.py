@@ -145,6 +145,12 @@ def test_array_type(compiler):
     assert roundtrip_expr.type().value_type == lit.type().value_type
 
 
+def test_decimal_array_literal_in_a_relation_roundtrips(t, compiler):
+    lit = ibis.literal([decimal.Decimal("1.5")], type="array<decimal(5, 2)>")
+    expr = t.mutate(x=lit)
+    assert compiler.from_yaml(compiler.to_yaml(expr)).equals(expr)
+
+
 def test_map_type(compiler):
     lit = ibis.literal({"a": 1, "b": 2})
     yaml_dict = compiler.to_yaml(lit)
