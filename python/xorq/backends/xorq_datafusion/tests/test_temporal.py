@@ -1015,3 +1015,18 @@ def test_date_epoch_seconds_matches_duckdb(con):
     expected = xo.duckdb.connect().create_table("t", data).d.epoch_seconds().execute()
     assert_series_equal(t.d.epoch_seconds().execute(), expected)
     assert con.execute(xo.date("2020-01-01").epoch_seconds()) == 1577836800
+
+
+@pytest.mark.parametrize(
+    "to_interval",
+    [
+        pytest.param(lambda i: i.as_interval("D"), id="as_interval"),
+        pytest.param(lambda i: i.cast("interval('D')"), id="cast"),
+    ],
+)
+def test_interval_null_from_integer(to_interval):
+    i = pa.array([3, None], pa.int64())
+    t = xo.memtable(pa.table({"d": [datetime.date(2024, 1, 1)] * 2, "i": i}))
+    result = xo.connect().execute(t.d + to_interval(t.i))
+    assert result.isna().tolist() == [False, True]
+    assert result[0] == datetime.date(2024, 1, 4)
