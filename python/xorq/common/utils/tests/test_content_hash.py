@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import pickle
 from pathlib import Path
 from typing import Any
 
@@ -57,20 +59,27 @@ def t() -> ibis.Expr:
         pytest.param(
             lambda t: t.tag("v1", extra="x"),
             Tag,
-            {"c9b57b186d574971a565af331fc19ae0"},
+            {"d7fb32593b05fa86cd6ce0e6632763af"},
             id="tag",
         ),
         pytest.param(
             lambda t: t.hashing_tag("v1"),
             HashingTag,
-            {"84e392b95fa1a5b1d92639151f4e76f5"},
+            {"74e1c4773b2f9b22caa5205cb4670944"},
             id="hashing_tag",
         ),
         pytest.param(
             lambda t: t.filter(t.a > 1),
             ops.Filter,
-            {"a526e895267968252907150fc05f293d"},
+            {"cbbf0d341b59df41e829dcdca6db151f"},
             id="filter-default",
+        ),
+        pytest.param(
+            # unnamed: the generated uid name is left out of the hash
+            lambda t: xo.memtable(pd.DataFrame({"a": [1, 2]})),
+            ops.InMemoryTable,
+            {"6b5d8b1cbf3175f6b8441212bad657fc"},
+            id="unnamed-memtable",
         ),
     ],
 )
@@ -90,8 +99,8 @@ def test_golden_join_reference_hash_and_is_serialized() -> None:
     t2 = ibis.table({"b": "int64", "k": "int64"}, name="t2")
     expr = t1.join(t2, [("k", "k")])
     expected = {
-        "5b3312ed94692f8d8be7b6dcfb8641d9",
-        "84b88d5f17eb512959d7d37d98df1f87",
+        "29658c8bc56fafddcdf822e24c61900b",
+        "7cc994ec41f9b1420ca8548565aae808",
     }
     nodes = list(walk_nodes(ops.JoinReference, expr))
     assert {content_hash(node) for node in nodes} == expected
@@ -155,12 +164,12 @@ def _filter_chain(n: int) -> ibis.Expr:
     return t
 
 
-def test_tag_is_part_of_its_parents_hash(t: ibis.Expr) -> None:
-    # a tagged relation and its untagged twin are different nodes with
-    # different serialized forms, so they get different refs
-    assert content_hash(t.tag("v1").filter(lambda s: s.a > 1).op()) != content_hash(
-        t.filter(t.a > 1).op()
-    )
+def test_a_union_of_tagged_and_untagged_twins_keeps_its_tag(t: ibis.Expr) -> None:
+    # sharing one ref, the first-registered twin won and the Tag was lost
+    tagged = t.tag("v1")
+    expr = t.filter(t.a > 1).union(tagged.filter(tagged.a > 1))
+    loaded = YamlExpressionTranslator.from_yaml(YamlExpressionTranslator.to_yaml(expr))
+    assert len(list(walk_nodes(Tag, loaded))) == 1
 
 
 def test_content_hash_compiles_no_sql(monkeypatch) -> None:
@@ -286,6 +295,13 @@ def test_a_table_hashes_the_same_on_two_connections() -> None:
     assert content_hash(first.filter(first.a > 1).op()) == content_hash(
         second.filter(second.a > 1).op()
     )
+
+
+def test_a_backend_tables_yaml_survives_deepcopy_and_pickle() -> None:
+    t = xo.connect().create_table("t", pd.DataFrame({"a": [1, 2]}))
+    yaml_dict = YamlExpressionTranslator.to_yaml(t.filter(t.a > 1))
+    assert copy.deepcopy(yaml_dict) == yaml_dict
+    assert pickle.loads(pickle.dumps(yaml_dict)) == yaml_dict
 
 
 def test_joining_a_second_backend_leaves_a_tables_ref_unchanged() -> None:

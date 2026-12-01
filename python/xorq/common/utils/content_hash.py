@@ -3,16 +3,18 @@
 A node's identity is its serialized form: the yaml dict ``ibis_yaml`` builds
 for it, in which every child relation is already a reference named by the
 child's hash and everything else is a primitive. ``Registry.register_node``
-names a node by ``tokenize(tuplify(node_dict))``, the scheme it already uses
-for dtypes and schemas, so hashing every node of an expression costs what
-serializing it costs: one translation, children first. The hashed view leaves
-out what is local to the process (a profile's ``idx``, an unnamed memtable's
-generated name); expr.yaml still stores both. :func:`content_hash` translates a node
-and reads that hash back, so ``ibis_yaml`` (expr.yaml node labels /
-``snapshot_hash``) and lineage extraction key the same node identically. A
-build serializes the prepared expression (memtables become reads) while
-lineage walks the expression as given, so the two cross-reference only where
-preparation leaves a node unchanged.
+names a node by tokenizing that dict as ``tuplify`` orders it, the scheme it
+already uses for dtypes and schemas, nested values children-first so an
+inline value expression of any depth costs no stack. Hashing every node of an
+expression costs what serializing it costs: one translation, children first.
+The hashed view leaves out what is local to the process (a profile's ``idx``,
+an unnamed memtable's generated name); expr.yaml still stores both.
+:func:`content_hash` translates a node and reads that hash back, so
+``ibis_yaml`` (expr.yaml node labels / ``snapshot_hash``) and lineage
+extraction key the same node identically. A build serializes the prepared
+expression (memtables, in-memory backend tables and relocatable reads become
+bundled reads) while lineage walks the expression as given, so the two
+cross-reference only where preparation leaves a node unchanged.
 
 Leaves keep the identity their handlers give them (a backend table its
 profile and name, a ``Read`` its kwargs, a memtable its contents). A value op

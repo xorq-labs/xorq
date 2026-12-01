@@ -31,14 +31,18 @@ class ProfileName(str):
     to spell a profile name is user data and stays as written.
     """
 
-    def __new__(cls, profile):
-        name = super().__new__(cls, profile.hash_name)
-        name.content_hash = profile.content_hash
+    def __new__(cls, hash_name, content_hash):
+        name = super().__new__(cls, hash_name)
+        name.content_hash = content_hash
         return name
+
+    def __getnewargs__(self):
+        return (str(self), self.content_hash)
 
 
 def to_profile_name(backend) -> ProfileName:
-    return ProfileName(backend._profile)  # xorq-style: disable=protected-access
+    profile = backend._profile  # xorq-style: disable=protected-access
+    return ProfileName(profile.hash_name, profile.content_hash)
 
 
 class MissingValue:

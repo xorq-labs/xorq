@@ -2481,6 +2481,16 @@ def test_to_yaml_serializes_a_chain_past_the_old_recursion_limit() -> None:
     assert len(YamlExpressionTranslator.to_yaml(t)["definitions"]["nodes"]) == 251
 
 
+def test_to_yaml_serializes_a_deep_inline_value_expression() -> None:
+    # value ops serialize inline, so the node hash walks 300 nested binary ops
+    t = ibis.table({"a": "int64"}, name="t")
+    x = t.a
+    for _ in range(300):
+        x = x + 1
+    nodes = YamlExpressionTranslator.to_yaml(t.filter(x > 0))["definitions"]["nodes"]
+    assert [ref.split("_")[0] for ref in nodes] == ["@unboundtable", "@filter"]
+
+
 def _stack_depth() -> int:
     frame, depth = sys._getframe(1), 0
     while frame is not None:

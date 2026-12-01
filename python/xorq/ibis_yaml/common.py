@@ -63,6 +63,33 @@ def tuplify(obj):
             return obj
 
 
+def _nested(obj):
+    values = obj.values() if isinstance(obj, dict) else obj
+    return [v for v in values if isinstance(v, dict | tuple)]
+
+
+def node_token(obj):
+    """Tokenize a serialized node, its nested dicts and tuples children-first.
+
+    Each nested container is replaced by its own token, so an inline value
+    expression of any depth hashes without recursion.
+    """
+    tokens = {}
+    stack = [obj]
+    while stack:
+        if pending := [c for c in _nested(stack[-1]) if id(c) not in tokens]:
+            stack.extend(pending)
+            continue
+        current = stack.pop()
+        flat = tuplify(
+            toolz.valmap(lambda v: tokens.get(id(v), v), current)
+            if isinstance(current, dict)
+            else tuple(tokens.get(id(v), v) for v in current)
+        )
+        tokens[id(current)] = tokenize(flat)
+    return tokens[id(obj)]
+
+
 class Registry:
     def __init__(self, dtypes=(), nodes=(), schemas=()):
         self.dtypes = dict(dtypes)
@@ -115,7 +142,7 @@ class Registry:
             if isinstance(node, ops.InMemoryTable) and get_uid_prefix(node.name)
             else node_dict
         )
-        node_hash = tokenize(tuplify(hashed))
+        node_hash = node_token(hashed)
         op_name = node_dict.get(NodeKey.op, "unknown").lower()
         node_ref = f"@{op_name}_{node_hash[: config.hash_length]}"
         node_dict_with_hash = freeze(node_dict | {NodeKey.snapshot_hash: node_hash})
