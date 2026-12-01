@@ -51,6 +51,24 @@ class GeneratedName(str):
     """
 
 
+class UDXFPickle(str):
+    """A FlightUDXF's pickled udxf, the spelling expr.yaml stores.
+
+    cloudpickle gives a class defined at runtime a fresh tracker id in every
+    process, so the bytes are no identity; the hashed view of a node
+    (``tuplify``) reads ``content_hash``, the udxf's class name and
+    ``exchange_f``, as the structural hash does.
+    """
+
+    def __new__(cls, pickled, content_hash):
+        udxf_pickle = super().__new__(cls, pickled)
+        udxf_pickle.content_hash = content_hash
+        return udxf_pickle
+
+    def __getnewargs__(self):
+        return (str(self), self.content_hash)
+
+
 def to_yaml_name(name: str) -> str:
     return GeneratedName(name) if get_uid_prefix(name) else name
 

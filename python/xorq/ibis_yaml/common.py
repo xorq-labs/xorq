@@ -24,7 +24,7 @@ from xorq.common.utils.graph_utils import postorder
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable, Tag, TeeNode
 from xorq.ibis_yaml.config import config
 from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RefEnum, RegistryEnum
-from xorq.ibis_yaml.utils import GeneratedName, ProfileName, freeze
+from xorq.ibis_yaml.utils import GeneratedName, ProfileName, UDXFPickle, freeze
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
 from xorq.vendor.ibis.common.graph import Node
 from xorq.vendor.ibis.expr.schema import Schema
@@ -52,8 +52,8 @@ def tuplify(obj):
             return tuple((key, tuplify(value)) for key, value in obj.items())
         case tuple():
             return tuple(map(tuplify, obj))
-        case ProfileName():
-            # the hashed view drops the process-local idx
+        case ProfileName() | UDXFPickle():
+            # the hashed view drops the process-local idx or pickle bytes
             return obj.content_hash
         case GeneratedName():
             # the hashed view drops the process-local uid; None is no name

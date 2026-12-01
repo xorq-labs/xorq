@@ -143,13 +143,11 @@ def _tuple_from_yaml(yaml_dict: dict, context: TranslationContext) -> Any:
 
 
 @translate_to_yaml.register(frozenset)
-def _frozenset_to_yaml(tpl: tuple, context: TranslationContext) -> dict:
-    return freeze(
-        {
-            "op": "frozenset",
-            "values": [context.translate_to_yaml(value) for value in tpl],
-        }
-    )
+def _frozenset_to_yaml(values: frozenset, context: TranslationContext) -> dict:
+    # a frozenset iterates in hash-seed order: sort, so the yaml and the
+    # content hash read from it are the same in every process
+    translated = (context.translate_to_yaml(value) for value in values)
+    return freeze({"op": "frozenset", "values": sorted(translated, key=repr)})
 
 
 @register_from_yaml_handler("frozenset")

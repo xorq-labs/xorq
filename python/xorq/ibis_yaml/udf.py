@@ -6,6 +6,7 @@ import xorq.expr.datatypes as dt
 import xorq.expr.udf as udf
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.rules as rlz
+from xorq.common.utils.dasher import tokenize
 from xorq.expr.relations import FlightExpr, FlightUDXF
 from xorq.ibis_yaml.common import (
     TranslationContext,
@@ -16,7 +17,7 @@ from xorq.ibis_yaml.common import (
     translate_to_yaml,
 )
 from xorq.ibis_yaml.enums import RefEnum, RegistryEnum
-from xorq.ibis_yaml.utils import freeze, to_yaml_name
+from xorq.ibis_yaml.utils import UDXFPickle, freeze, to_yaml_name
 from xorq.vendor import ibis
 from xorq.vendor.ibis.common.annotations import Argument
 from xorq.vendor.ibis.common.collections import FrozenDict
@@ -381,7 +382,10 @@ def flight_expr_from_yaml(yaml_dict: Dict, context: Any) -> Any:
 @translate_to_yaml.register(FlightUDXF)
 def flight_udxf_to_yaml(op: FlightUDXF, context: any) -> dict:
     input_expr_yaml = context.translate_to_yaml(op.input_expr)
-    udxf_pickle = serialize_callable(op.udxf)
+    udxf_pickle = UDXFPickle(
+        serialize_callable(op.udxf),
+        tokenize((type(op.udxf).__qualname__, getattr(op.udxf, "exchange_f", None))),
+    )
     make_server_pickle = serialize_callable(op.make_server)
     make_connection_pickle = serialize_callable(op.make_connection)
 
