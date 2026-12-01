@@ -19,7 +19,14 @@ from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.lineage_utils import extract_lineage_dag
 from xorq.common.utils.node_utils import walk_nodes
 from xorq.expr import api, udf
-from xorq.expr.relations import CacheTag, HashingTag, Read, Tag
+from xorq.expr.relations import (
+    CacheTag,
+    FlightExpr,
+    HashingTag,
+    Read,
+    Tag,
+    flight_expr,
+)
 from xorq.ibis_yaml.common import TranslationContext
 from xorq.ibis_yaml.compiler import YamlExpressionTranslator, normalize_profiles
 from xorq.vendor import ibis
@@ -78,7 +85,7 @@ def t() -> ibis.Expr:
             # unnamed: the generated uid name is left out of the hash
             lambda t: xo.memtable(pd.DataFrame({"a": [1, 2]})),
             ops.InMemoryTable,
-            {"6b5d8b1cbf3175f6b8441212bad657fc"},
+            {"2d723f711267c52efde1b1642a132566"},
             id="unnamed-memtable",
         ),
     ],
@@ -305,6 +312,16 @@ def test_a_table_hashes_the_same_on_two_connections() -> None:
     )
 
 
+def test_flight_exprs_with_generated_names_hash_the_same() -> None:
+    t = xo.connect().create_table("t", pd.DataFrame({"a": [1, 2]}))
+
+    def build() -> ibis.Expr:
+        unbound = xo.table(t.schema(), name="u")
+        return flight_expr(t.filter(t.a > 0), unbound).filter(xo._.a > 1)
+
+    assert content_hash(build().op()) == content_hash(build().op())
+
+
 def test_a_backend_tables_yaml_survives_deepcopy_and_pickle() -> None:
     t = xo.connect().create_table("t", pd.DataFrame({"a": [1, 2]}))
     yaml_dict = YamlExpressionTranslator.to_yaml(t.filter(t.a > 1))
@@ -361,3 +378,24 @@ def test_a_map_literal_keyed_source_keeps_its_value() -> None:
     assert content_hash(
         t.mutate(m=ibis.literal({"source": profile.hash_name})).op()
     ) != content_hash(t.mutate(m=ibis.literal({"source": profile.content_hash})).op())
+
+
+def test_a_literal_spelling_a_generated_name_keeps_its_value(t: ibis.Expr) -> None:
+    def literal(name: str) -> ibis.Expr:
+        return t.mutate(m=ibis.literal({"op": "FlightExpr", "name": name}))
+
+    assert content_hash(literal("ibis_flight_aaaaaaaaaaaaaa").op()) != content_hash(
+        literal("ibis_flight_bbbbbbbbbbbbbb").op()
+    )
+
+
+def test_a_generated_name_and_an_explicit_name_hash_apart() -> None:
+    t = xo.connect().create_table("t", pd.DataFrame({"a": [1, 2]}))
+
+    def flight_hash(**kwargs: str) -> str:
+        unbound = xo.table(t.schema(), name="u")
+        expr = flight_expr(t.filter(t.a > 0), unbound, **kwargs)
+        (node,) = walk_nodes(FlightExpr, expr)
+        return content_hash(node)
+
+    assert flight_hash() != flight_hash(inner_name="GeneratedName")

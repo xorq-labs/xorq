@@ -64,6 +64,7 @@ from xorq.ibis_yaml.utils import (
     freeze,
     load_cache_from_yaml,
     to_profile_name,
+    to_yaml_name,
     translate_cache,
 )
 from xorq.vendor.ibis.common.collections import FrozenDict, FrozenOrderedDict
@@ -561,7 +562,7 @@ def _in_memory_table_to_yaml(
     return freeze(
         {
             NodeKey.op: "InMemoryTable",
-            NodeKey.name: op.name,
+            NodeKey.name: to_yaml_name(op.name),
             "data": tokenize(normalize_inmemorytable_canonical(op)),
         }
         | context.registry.register_schema(op.schema)

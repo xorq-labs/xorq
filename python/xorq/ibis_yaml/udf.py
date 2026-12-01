@@ -16,7 +16,7 @@ from xorq.ibis_yaml.common import (
     translate_to_yaml,
 )
 from xorq.ibis_yaml.enums import RefEnum, RegistryEnum
-from xorq.ibis_yaml.utils import freeze
+from xorq.ibis_yaml.utils import freeze, to_yaml_name
 from xorq.vendor import ibis
 from xorq.vendor.ibis.common.annotations import Argument
 from xorq.vendor.ibis.common.collections import FrozenDict
@@ -338,7 +338,7 @@ def flight_expr_to_yaml(op: FlightExpr, context: any) -> dict:
     return freeze(
         {
             "op": "FlightExpr",
-            "name": op.name,
+            "name": to_yaml_name(op.name),
             "input_expr": input_expr_yaml,
             "unbound_expr": unbound_expr_yaml,
             "make_server": make_server_pickle,
@@ -388,7 +388,7 @@ def flight_udxf_to_yaml(op: FlightUDXF, context: any) -> dict:
     return freeze(
         {
             "op": "FlightUDXF",
-            "name": op.name,
+            "name": to_yaml_name(op.name),
             "input_expr": input_expr_yaml,
             "udxf": udxf_pickle,
             "make_server": make_server_pickle,

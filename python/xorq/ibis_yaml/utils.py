@@ -10,6 +10,7 @@ from xorq.caching import (
     SourceCache,
     SourceSnapshotCache,
 )
+from xorq.common.utils.name_utils import get_uid_prefix
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
 
 
@@ -38,6 +39,19 @@ class ProfileName(str):
 
     def __getnewargs__(self):
         return (str(self), self.content_hash)
+
+
+class GeneratedName(str):
+    """A name ibis or xorq generated because none was given.
+
+    The uid in it is local to the process, so the hashed view of a node
+    (``tuplify``) leaves it out; a plain string that happens to look
+    generated is user data and stays as written.
+    """
+
+
+def to_yaml_name(name: str) -> str:
+    return GeneratedName(name) if get_uid_prefix(name) else name
 
 
 def to_profile_name(backend) -> ProfileName:
