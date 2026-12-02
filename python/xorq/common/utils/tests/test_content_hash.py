@@ -41,13 +41,14 @@ from xorq.expr.relations import (
     flight_expr,
 )
 from xorq.flight.exchanger import AbstractExchanger
-from xorq.ibis_yaml.common import TranslationContext, node_token
+from xorq.ibis_yaml.common import TranslationContext, node_token, tuplify
 from xorq.ibis_yaml.compiler import (
     YamlExpressionTranslator,
     build_expr,
     load_expr,
     normalize_profiles,
 )
+from xorq.ibis_yaml.utils import GeneratedName, LocalCounter, Pickled, ProfileName
 from xorq.vendor import ibis
 from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.expr.schema import Schema
@@ -366,11 +367,55 @@ def test_flight_exprs_with_generated_names_hash_the_same() -> None:
     assert content_hash(build().op()) == content_hash(build().op())
 
 
-def test_a_backend_tables_yaml_survives_deepcopy_and_pickle() -> None:
+MARKERS = (ProfileName, LocalCounter, Pickled, GeneratedName)
+
+
+def _leaves(obj: Any) -> list[Any]:
+    match obj:
+        case dict():
+            return [leaf for value in obj.values() for leaf in _leaves(value)]
+        case tuple() | list():
+            return [leaf for value in obj for leaf in _leaves(value)]
+        case _:
+            return [obj]
+
+
+@xo.udf.scalar.pyarrow
+def _add_two(x: dt.int64) -> dt.int64:
+    return pc.add(x, 2)
+
+
+@pytest.mark.parametrize(
+    "copier",
+    [
+        pytest.param(copy.copy, id="copy"),
+        pytest.param(copy.deepcopy, id="deepcopy"),
+        *(
+            pytest.param(
+                lambda obj, protocol=protocol: pickle.loads(
+                    pickle.dumps(obj, protocol=protocol)
+                ),
+                id=f"pickle-{protocol}",
+            )
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+        ),
+    ],
+)
+def test_a_yaml_with_every_marker_survives_copy_and_pickle(copier: Any) -> None:
+    # == ignores a marker's fields and its type: compare the hashed views
     t = xo.connect().create_table("t", pd.DataFrame({"a": [1, 2]}))
-    yaml_dict = YamlExpressionTranslator.to_yaml(t.filter(t.a > 1))
-    assert copy.deepcopy(yaml_dict) == yaml_dict
-    assert pickle.loads(pickle.dumps(yaml_dict)) == yaml_dict
+    view = t.view()
+    expr = view.union(xo.memtable(pd.DataFrame({"a": [3]}))).mutate(b=_add_two(xo._.a))
+    yaml_dict = YamlExpressionTranslator.to_yaml(expr)
+    marked = [leaf for leaf in _leaves(yaml_dict) if isinstance(leaf, MARKERS)]
+    assert {type(leaf) for leaf in marked} == set(MARKERS)
+
+    copied = copier(yaml_dict)
+    for snapshot in (True, False):
+        assert tuplify(copied, snapshot) == tuplify(yaml_dict, snapshot)
+    assert [type(leaf) for leaf in _leaves(copied)] == [
+        type(leaf) for leaf in _leaves(yaml_dict)
+    ]
 
 
 def test_same_named_tables_on_two_sqlite_connections_keep_their_data() -> None:
