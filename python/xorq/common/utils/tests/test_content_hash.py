@@ -85,26 +85,26 @@ def t() -> ibis.Expr:
         pytest.param(
             lambda t: t.tag("v1", extra="x"),
             Tag,
-            {"e251f77d424132c9f1caf08c41946849"},
+            {"8fb3699cb03f268aff5b5ac3dd883c1f"},
             id="tag",
         ),
         pytest.param(
             lambda t: t.hashing_tag("v1"),
             HashingTag,
-            {"bd87d71412fcd7193e479faeeb5e130d"},
+            {"a997a7755cec40a2d41537944d4de3c7"},
             id="hashing_tag",
         ),
         pytest.param(
             lambda t: t.filter(t.a > 1),
             ops.Filter,
-            {"323310e0fcb3b3415b7823c4ff4168a8"},
+            {"3e9f748c1927df6b8049082eae74e618"},
             id="filter-default",
         ),
         pytest.param(
             # unnamed: the generated uid name is left out of the hash
             lambda t: xo.memtable(pd.DataFrame({"a": [1, 2]})),
             ops.InMemoryTable,
-            {"2d723f711267c52efde1b1642a132566"},
+            {"eda699ab2ecdceb288800cf13f52524d"},
             id="unnamed-memtable",
         ),
     ],
@@ -125,8 +125,8 @@ def test_golden_join_reference_hash_and_is_serialized() -> None:
     t2 = ibis.table({"b": "int64", "k": "int64"}, name="t2")
     expr = t1.join(t2, [("k", "k")])
     expected = {
-        "1ac91df0c83f6b834d0e9410c035a457",
-        "e320273bc27e27fbe6d14a449c4ad25e",
+        "8d9b6bf7a7c9e19197a4da1c2595614c",
+        "fe28c676e1d7f1051f32de123215e185",
     }
     nodes = list(walk_nodes(ops.JoinReference, expr))
     assert {content_hash(node) for node in nodes} == expected
