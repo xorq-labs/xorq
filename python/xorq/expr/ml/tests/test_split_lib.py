@@ -248,7 +248,7 @@ def test_train_test_splits_with_all_selector():
         assert_frame_equal(s1.execute(), s2.execute())
 
 
-# table order is neither sorted order nor the order a caller names columns in
+# table order is not sorted order; the list key below is neither
 SPLIT_KEY_COLUMNS = "hgfedcba"
 
 
@@ -256,7 +256,7 @@ SPLIT_KEY_COLUMNS = "hgfedcba"
     ("unique_key", "expected"),
     (
         pytest.param("c", ("c",), id="str"),
-        pytest.param(["a", "g"], ("a", "g"), id="list"),
+        pytest.param(["c", "a", "g"], ("c", "a", "g"), id="list"),
         pytest.param(s.all(), tuple(SPLIT_KEY_COLUMNS), id="all"),
         # three names: frozenset order matches table order under some hash
         # seeds, so this case alone does not pin it; the cross-seed test does
@@ -275,9 +275,9 @@ def test_train_test_splits_tag_unique_key_in_column_order(
 def test_train_test_splits_one_shot_iterable_unique_key() -> None:
     table = memtable({name: [0] for name in SPLIT_KEY_COLUMNS})
     splits = tuple(
-        xo.train_test_splits(table, test_sizes=0.5, unique_key=iter(["a", "g"]))
+        xo.train_test_splits(table, test_sizes=0.5, unique_key=iter(["c", "a", "g"]))
     )
-    assert all(split.op().metadata["unique_key"] == ("a", "g") for split in splits)
+    assert all(split.op().metadata["unique_key"] == ("c", "a", "g") for split in splits)
 
 
 SPLIT_BUILD_SCRIPT = """

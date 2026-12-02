@@ -285,7 +285,8 @@ def train_test_splits(
     """
     test_sizes = _ensure_tuple_test_sizes(test_sizes)
     if isinstance(unique_key, Iterator):
-        # read twice below: once for the split, once for the tag
+        # read twice below: once for the split, once for the tag. Iterator,
+        # not Iterable: a column or Deferred key is not iterable (untested)
         unique_key = tuple(unique_key)
     conditions = calc_split_conditions(
         table=table,
