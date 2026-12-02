@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping
 from functools import singledispatch
 from itertools import count
 from typing import Any, Callable, Tuple
+from urllib.parse import parse_qsl, urlsplit
 
 from attrs import evolve, field, frozen
 from attrs.validators import instance_of
@@ -14,6 +15,7 @@ import xorq.expr.relations as rel
 import xorq.expr.udf as udf
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching.strategy import SnapshotStrategy
+from xorq.common.enums import BackendName
 from xorq.common.exceptions import LocalReadPathWarning
 from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.dasher import tokenize
@@ -28,6 +30,7 @@ from xorq.common.utils.graph_utils import (
 from xorq.ibis_yaml.common import TranslationContext, tuplify
 from xorq.ibis_yaml.utils import to_profile_name
 from xorq.vendor.ibis.backends import BaseBackend
+from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.expr.operations.core import Node
 
 
@@ -991,9 +994,35 @@ def _arg_token(value: Any, node_hash: Callable[[Node], str]) -> Any:
     if isinstance(value, (tuple, list)):
         return tuple(_arg_token(v, node_hash) for v in value)
     if isinstance(value, BaseBackend):
-        # the profile as expr.yaml hashes it
-        return tuplify(to_profile_name(value))
+        # the profile as a node_hash hashes it, without the process-local idx,
+        # unless only the idx tells two sessions' data apart
+        profile = value._profile  # xorq-style: disable=protected-access
+        return tuplify(
+            to_profile_name(value), snapshot=not _is_in_memory_sqlite(profile)
+        )
     return str(value)
+
+
+def _is_in_memory_sqlite(profile: Profile) -> bool:
+    """Whether *profile* opens a sqlite database private to its connection.
+
+    Such a database holds per-session data under one config, so only the idx
+    identifies it. Read from the profile, as ``Backend.is_in_memory`` is not:
+    asking the backend would connect a lazy one.
+    """
+    if profile.con_name != BackendName.SQLITE:
+        return False
+    kwargs = dict(profile.kwargs_tuple)
+    database = kwargs.get("database")
+    if database in (None, "", ":memory:"):
+        return True
+    # sqlite reads a "file:" URI only when asked to
+    if not (kwargs.get("uri") and str(database).startswith("file:")):
+        return False
+    parts = urlsplit(str(database))
+    return parts.path in ("", ":memory:") or ("mode", "memory") in parse_qsl(
+        parts.query
+    )
 
 
 def _arg_nodes(value: Any) -> tuple[Node, ...]:

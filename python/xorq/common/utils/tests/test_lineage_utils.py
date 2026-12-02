@@ -25,6 +25,7 @@ from xorq.common.utils.lineage_utils import (
     TextTree,
     _boundary_kind,
     _build_column_tree,
+    _is_in_memory_sqlite,
     _mermaid_id,
     _mermaid_text,
     _redact,
@@ -1688,6 +1689,62 @@ def test_lineage_keeps_apart_queries_on_two_sqlite_connections() -> None:
     )
     dag = extract_lineage_dag(first.union(second))
     assert sum(n["type"] == "SQLQueryResult" for n in dag.nodes) == 2
+
+
+@pytest.mark.parametrize(
+    "database,kwargs",
+    [
+        (None, {}),
+        ("", {}),
+        (":memory:", {}),
+        ("t.db", {}),
+        ("file::memory:", {}),
+        ("file::memory:", {"uri": True}),
+        ("file:m?mode=memory", {}),
+        ("file:m?mode=memory", {"uri": True}),
+        ("file:", {"uri": True}),
+        ("file:t.db", {"uri": True}),
+        ("file:t.db?mode=rwc", {"uri": True}),
+    ],
+)
+def test_in_memory_sqlite_is_read_from_the_profile_as_the_backend_reports_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database, kwargs
+) -> None:
+    # a relative file must land in tmp_path, not the checkout
+    monkeypatch.chdir(tmp_path)
+    con = xo.sqlite.connect(*(() if database is None else (database,)), **kwargs)
+    assert _is_in_memory_sqlite(con._profile) == con.is_in_memory()
+
+
+def test_in_memory_sqlite_check_leaves_a_lazy_backend_unconnected() -> None:
+    lazy = xo.sqlite.connect()._profile.get_con(lazy=True)
+    assert _is_in_memory_sqlite(lazy._profile)
+    assert not lazy.is_connected
+
+
+def test_lineage_of_a_query_on_one_sqlite_file_is_the_same_on_two_connections(
+    tmp_path: Path,
+) -> None:
+    # a node_hash leaves out the process-local profile idx, so the structural
+    # fallback must too
+    path = tmp_path / "t.db"
+    xo.sqlite.connect(str(path)).create_table("t", pd.DataFrame({"a": [1]}))
+    first, second = (
+        extract_lineage_dag(xo.sqlite.connect(str(path)).sql("select a from t"))
+        for _ in range(2)
+    )
+    assert first.nodes[-1]["node_hash"] == second.nodes[-1]["node_hash"]
+
+
+def test_lineage_keeps_apart_one_query_on_two_sqlite_files(tmp_path: Path) -> None:
+    # the profile's content names the file, so two files stay two sources
+    first, second = (
+        extract_lineage_dag(
+            xo.sqlite.connect(str(tmp_path / name)).sql("select 1 as a")
+        )
+        for name in ("x.db", "y.db")
+    )
+    assert first.nodes[-1]["node_hash"] != second.nodes[-1]["node_hash"]
 
 
 def test_a_sidecar_written_before_node_hash_resolves_by_its_old_key() -> None:
