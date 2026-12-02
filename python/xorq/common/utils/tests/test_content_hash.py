@@ -496,6 +496,18 @@ def test_a_views_counter_stays_out_of_the_serve_hash(t: ibis.Expr) -> None:
     )
 
 
+def test_a_views_counter_keeps_two_views_apart_in_the_ref(tmp_path: Path) -> None:
+    # the ref keeps the counter: without it two filtered views of one table
+    # share a ref, and the loaded self-join reads one field twice
+    t = xo.connect().create_table("t", pd.DataFrame({"a": [1, 2, 3]}))
+    first, second = t.view(), t.view()
+    left, right = first.filter(first.a > 1), second.filter(second.a > 1)
+    loaded = load_expr(
+        build_expr(left.join(right, left.a == right.a), builds_dir=tmp_path)
+    )
+    assert len({op.identifier for op in loaded.op().find(ops.SelfReference)}) == 2
+
+
 def test_a_tags_keyword_order_stays_out_of_the_serve_hash(t: ibis.Expr) -> None:
     # the serve hash reads tag metadata as a mapping; expr.yaml and the ref
     # keep the call order

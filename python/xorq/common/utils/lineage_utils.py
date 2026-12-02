@@ -1084,7 +1084,8 @@ def make_node_hasher() -> Callable[[Node], str]:
     token instead: value ops never appear as expr.yaml nodes, so translating
     them would buy no cross-reference. Both forms hash what ``tuplify`` keeps, so
     dedup is stable across runs except for a process-local value no handler
-    marks (a backend table's generated name).
+    marks, such as a backend table's generated name or an unnamed
+    ``ibis.param``'s counter.
     """
 
     memo: dict[Node, str] = {}
