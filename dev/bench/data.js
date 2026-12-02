@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796215497542,
+  "lastUpdate": 1796246142282,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -104318,6 +104318,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.19485226684651147",
             "extra": "mean: 1.7077081576000182 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b68952e056da47340c56aedd2e379affa247191f",
+          "message": "fix(ml): write train_test_splits unique_key in column order (#2766)\n\n## What\n\n`train_test_splits` records its `unique_key` on the `train_test_split`\ntag. For a selector key (including the default, `s.all()`) it recorded\n`Selector.expand_names(table)`, which returns a `frozenset`, so the\nrecorded column order followed Python's string-hash order. Two builds of\none expression in two interpreters could write different tag metadata, a\ndifferent tag `node_hash`, and different `expr.yaml` and\n`expr_metadata.json` bytes.\n\nThis PR records `table.select(unique_key).columns` instead (a `str` key\nwrapped in a list first), which is the order `calc_split_conditions`\nconcatenates the key columns in.\n\n`train_test_splits` reads `unique_key` twice, once for the split\nconditions and once for the tag, so a one-shot iterator key (a\ngenerator, `filter`, `map`) is now turned into a tuple first. Without\nthat, the first read exhausts it and the tag's `select` raises `You must\nselect at least one column`. Every other key form keeps its path, so\nargument errors raise in the same order as before.\n\n## What changes and what does not\n\n- **str, list and tuple keys** record the same tuple as before, so their\ntag and `expr.yaml` are unchanged.\n- **Selector keys** now record table order. Their tag `node_hash` and\nthe `expr.yaml` and `expr_metadata.json` bytes change once, to a value\nthat no longer depends on `PYTHONHASHSEED`. Before this PR they had no\nstable value to preserve.\n- **Key forms outside the annotated `str | tuple | list | Selector`**\nthat `table.select` accepts now record column names: `[s.cols(\"g\"),\n\"a\"]` records `(\"g\", \"a\")` and `table.c` or `lambda t: t.c` record\n`(\"c\",)`, where each recorded the object; `_.c` records `(\"c\",)` where\nit raised `TypeError: unhashable type: 'Deferred'`. A one-shot iterator\nrecords its columns where it recorded `()`. Nothing tests these forms,\nnor that the iterator guard stays `Iterator`-only (a non-`str`\n`Iterable` check would make `table.c` and `_.c` raise); the guard's\ncomment says so.\n- **Unaffected:** the build hash (it already ignored this order), cache\nkeys (a plain `Tag` is stripped before hashing), and which rows land in\nwhich split (`calc_split_conditions` already resolved the key in table\norder).\n- `s.cols(\"a\", \"g\", \"c\")` records the table's order of those columns,\nthe order the split hashes in, not the order the caller wrote.\n\n## Tests\n\nIn `python/xorq/expr/ml/tests/test_split_lib.py`:\n\n- `test_train_test_splits_tag_unique_key_in_column_order`: the recorded\nkey for a str, a list, `s.all()` and `s.cols(...)`, on an 8-column table\nnamed `hgfedcba`, so table order differs from sorted order. The list key\n`[\"c\", \"a\", \"g\"]` is neither sorted nor in table order.\n- `test_train_test_splits_one_shot_iterable_unique_key`: an `iter([\"c\",\n\"a\", \"g\"])` key records its columns, on the same table.\n- `test_train_test_splits_expr_yaml_stable_across_hash_seeds`: on an\n`abcdefgh` table (sorted order, so it does not tell table order from\nsorted order), builds the default-key split in two fresh interpreters\nwith `PYTHONHASHSEED` 0 and 123456, and asserts equal recorded keys and\nequal `expr.yaml` md5s.\n\nWith these tests and `split_lib.py` from `main`, `pytest\ntest_split_lib.py -p no:randomly -k \"column_order or hash_seeds or\none_shot\"` gives `4 failed, 2 passed`: `all`, `cols`, the one-shot test\nand the cross-seed test fail (`'89ad9e62…' != 'b2b8c923…'`); `str` and\n`list` pass. At this branch's head all six pass. The `cols` case alone\ncatches the old behaviour only under some hash seeds, since a 3-name\nfrozenset can come out in table order by chance; the cross-seed test\nruns fixed seeds and catches it every run. A tag that records\n`sorted(expand_names)` fails the `all` and `cols` cases.\n\nLocally, the rest of `test_split_lib.py` and `test_cross_validation.py`\npass except the postgres-backed cases, which need a postgres this\nmachine does not have; CI runs them in the `core` job.\n\nNot run locally: `test_serve_penguins_template` (marked slow). It pins a\n`CachedNode` hash, which a plain `Tag` does not reach.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T16:09:25-05:00",
+          "tree_id": "a8c43be3b85b846c6c8cec8e9aec912d0a9c5891",
+          "url": "https://github.com/xorq-labs/xorq/commit/b68952e056da47340c56aedd2e379affa247191f"
+        },
+        "date": 1796246136645,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 8.32373349222341,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0064326361005044574",
+            "extra": "mean: 120.13839714285268 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.4551762498553162,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06311097875135936",
+            "extra": "mean: 407.3027343999968 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8782916630758,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1902873518827323",
+            "extra": "mean: 1.1385739408000006 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.995087660884629,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013136999347525385",
+            "extra": "mean: 333.8800439999943 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.6443969629688766,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11043211333778814",
+            "extra": "mean: 378.1580504000033 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.395453370861371,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07479007776940498",
+            "extra": "mean: 417.45751020000625 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 201.20813880346503,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006558361503089946",
+            "extra": "mean: 4.9699778843279026 msec\nrounds: 268"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 2.658513391755833,
+            "unit": "iter/sec",
+            "range": "stddev: 0.17712354554858462",
+            "extra": "mean: 376.15007059999925 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 9.163695565775036,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015164194196429306",
+            "extra": "mean: 109.12627911110917 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 0.9655648254527293,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1947161233947882",
+            "extra": "mean: 1.0356632445999936 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 1.3834748518212754,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13737948638084724",
+            "extra": "mean: 722.8176201999986 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 12.315854331307609,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014570101172776222",
+            "extra": "mean: 81.19615359999368 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.520080334840891,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006086173872158941",
+            "extra": "mean: 95.05630833332646 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.24570711530081,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012570972726384423",
+            "extra": "mean: 138.01275487499254 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.822488541062165,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01765368742858487",
+            "extra": "mean: 207.36181983332358 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.701708514644923,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010134964846183337",
+            "extra": "mean: 212.6886421999984 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.3031832733164905,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05876688012223438",
+            "extra": "mean: 434.181687399996 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.2986180023593854,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004727260952457683",
+            "extra": "mean: 303.15726139999697 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.7737571342117093,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10833641357715898",
+            "extra": "mean: 563.775040400003 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.8246495166406294,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09009365430676206",
+            "extra": "mean: 548.0504561999965 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.5991849586263747,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08034895154020537",
+            "extra": "mean: 625.3185378000012 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.5829236546461827,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06990484312727203",
+            "extra": "mean: 631.7424071999994 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.2823448834612898,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09233129450359952",
+            "extra": "mean: 779.8214138000162 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1377787181311303,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11637816415147544",
+            "extra": "mean: 878.9055236000195 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.0055540422034341,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1634493049525873",
+            "extra": "mean: 994.4766347999916 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.5912809061027706,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1402080055043044",
+            "extra": "mean: 1.6912435184000174 sec\nrounds: 5"
           }
         ]
       }
