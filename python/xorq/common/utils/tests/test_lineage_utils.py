@@ -12,6 +12,7 @@ import pytest
 from attrs import evolve as attr_evolve
 
 import xorq.api as xo
+import xorq.common.utils.lineage_utils as lineage_utils
 import xorq.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching import ParquetCache, SourceCache
@@ -1714,6 +1715,24 @@ def test_in_memory_sqlite_is_read_from_the_profile_as_the_backend_reports_it(
     monkeypatch.chdir(tmp_path)
     con = xo.sqlite.connect(*(() if database is None else (database,)), **kwargs)
     assert _is_in_memory_sqlite(con._profile) == con.is_in_memory()
+
+
+@pytest.mark.parametrize("reads_uris", [True, False])
+def test_in_memory_sqlite_follows_whether_the_library_reads_uris_unasked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reads_uris: bool
+) -> None:
+    # both kinds of sqlite build, whichever one this machine has; a build that
+    # reads no URI opens "file::memory:" as a file, so in tmp_path
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        lineage_utils, "_sqlite_reads_uris_by_default", lambda: reads_uris
+    )
+    unasked, asked = (
+        xo.sqlite.connect("file::memory:", **kwargs)._profile
+        for kwargs in ({}, {"uri": True})
+    )
+    assert _is_in_memory_sqlite(unasked) is reads_uris
+    assert _is_in_memory_sqlite(asked)
 
 
 def test_in_memory_sqlite_check_leaves_a_lazy_backend_unconnected() -> None:
