@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import datetime
+import decimal
 import functools
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -84,6 +86,12 @@ def tuplify(obj, snapshot=False):
         case PurePath():
             # dasher has no rule for paths; expr.yaml spells them as strings
             return str(obj)
+        case decimal.Decimal():
+            # dasher has no rule for these either; an array<struct> literal
+            # keeps them raw, so spell them as a scalar Literal's value does
+            return str(obj)
+        case datetime.date() | datetime.time():
+            return obj.isoformat()
         case _:
             return obj
 
@@ -276,8 +284,9 @@ class Registry:
 DATA_KEYS = MappingProxyType({"Literal": "value", "NamedScalarParameter": "default"})
 
 # the key under each op whose mapping node_hash reads without its order: a
-# tag's keyword arguments, as SnapshotStrategy's token did. expr.yaml and the
-# ref keep the call order.
+# tag's keyword arguments. expr.yaml and the ref keep the call order. Only
+# that top-level mapping is sorted: a mapping passed as an argument's value
+# keeps its order in node_hash, where SnapshotStrategy's token ignored it.
 UNORDERED_KEYS = MappingProxyType({"Tag": "metadata", "HashingTag": "metadata"})
 
 
