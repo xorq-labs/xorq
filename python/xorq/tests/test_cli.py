@@ -1511,7 +1511,7 @@ def test_serve_penguins_template(tmpdir, tmp_path):
     if match := re.search(f"{target_dir}/([0-9a-f]+)", stdout.decode("ascii")):
         # a hand-maintained literal, not a snapshot: the two CachedNode splits
         # differ only in their split predicate, so there is no role to pick by
-        serve_hash = "423b3766a79ad2bfd1386bde63d1b9af"  # CachedNode (test split)
+        serve_hash = "3d5498b45e7748a902088cf4374a5575"  # CachedNode (test split)
 
         serve_args = (
             "xorq",
