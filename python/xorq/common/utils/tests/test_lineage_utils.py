@@ -25,6 +25,7 @@ from xorq.common.utils.lineage_utils import (
     TextTree,
     _boundary_kind,
     _build_column_tree,
+    _is_in_memory_sqlite,
     _mermaid_id,
     _mermaid_text,
     _redact,
@@ -1679,25 +1680,46 @@ def test_lineage_of_a_node_yaml_cannot_serialize_is_the_same_on_two_connections(
     assert first.nodes == second.nodes
 
 
-def test_lineage_merges_a_query_on_two_sqlite_sessions_like_a_table() -> None:
-    # only the process-local idx tells two in-memory sessions apart, and a
-    # node_hash leaves it out: a query merges exactly as a table does
+def test_lineage_keeps_apart_queries_on_two_sqlite_connections() -> None:
+    # two sqlite sessions share a config but not their tables
     con = xo.connect()
-    sessions = (xo.sqlite.connect(), xo.sqlite.connect())
-    for session in sessions:
-        session.create_table("t", pd.DataFrame({"a": [1]}))
+    first, second = (
+        xo.sqlite.connect().sql("select 1 as a").into_backend(con, name)
+        for name in ("x", "y")
+    )
+    dag = extract_lineage_dag(first.union(second))
+    assert sum(n["type"] == "SQLQueryResult" for n in dag.nodes) == 2
 
-    def count(make, node_type):
-        first, second = (
-            make(session).into_backend(con, name)
-            for session, name in zip(sessions, ("x", "y"))
-        )
-        dag = extract_lineage_dag(first.union(second))
-        return sum(n["type"] == node_type for n in dag.nodes)
 
-    tables = count(operator.methodcaller("table", "t"), "DatabaseTable")
-    queries = count(operator.methodcaller("sql", "select a from t"), "SQLQueryResult")
-    assert tables == queries == 1
+@pytest.mark.parametrize(
+    "database,kwargs",
+    [
+        (None, {}),
+        ("", {}),
+        (":memory:", {}),
+        ("t.db", {}),
+        ("file::memory:", {}),
+        ("file::memory:", {"uri": True}),
+        ("file:m?mode=memory", {}),
+        ("file:m?mode=memory", {"uri": True}),
+        ("file:", {"uri": True}),
+        ("file:t.db", {"uri": True}),
+        ("file:t.db?mode=rwc", {"uri": True}),
+    ],
+)
+def test_in_memory_sqlite_is_read_from_the_profile_as_the_backend_reports_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database, kwargs
+) -> None:
+    # a relative file must land in tmp_path, not the checkout
+    monkeypatch.chdir(tmp_path)
+    con = xo.sqlite.connect(*(() if database is None else (database,)), **kwargs)
+    assert _is_in_memory_sqlite(con._profile) == con.is_in_memory()
+
+
+def test_in_memory_sqlite_check_leaves_a_lazy_backend_unconnected() -> None:
+    lazy = xo.sqlite.connect()._profile.get_con(lazy=True)
+    assert _is_in_memory_sqlite(lazy._profile)
+    assert not lazy.is_connected
 
 
 def test_lineage_of_a_query_on_one_sqlite_file_is_the_same_on_two_connections(
