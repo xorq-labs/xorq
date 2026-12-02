@@ -171,3 +171,9 @@ def test_read_record_batches_tee_provider_rolls_back_on_table_failure(
         con.read_record_batches(TeeTableProvider(make_reader(3)), "t")
 
     assert not con.con.table_exist("t")
+
+
+def test_xorq_datafusion_refuses_this_backends_tee_provider() -> None:
+    # same class name as xorq_datafusion's own provider; the error names the module
+    with pytest.raises(TypeError, match=r"batchcorder_datafusion\.TeeTableProvider"):
+        xo.connect().read_record_batches(TeeTableProvider(make_reader(1)))

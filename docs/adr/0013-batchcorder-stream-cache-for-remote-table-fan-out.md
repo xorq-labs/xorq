@@ -323,6 +323,28 @@ when the query is planned, so the count comes from the plan, not the SQL.
   registered (`RuntimeError` from the provider's host check), not when it is
   installed: the `datafusion` pin binds only when that extra is requested.
 
+## Amendment (2026-12-02): xorq-datafusion ships its own tee
+
+xorq-datafusion 0.4.0 runs DataFusion 56 and ships a native
+`xorq_datafusion.TeeTableProvider` with the same constructor and methods. The
+two DataFusion backends now sit on different majors, so each names its own
+provider class.
+
+- `tee_provider_class` on a backend replaces `tees_stream_scans = True`:
+  `xorq_datafusion` sets `xorq_datafusion.TeeTableProvider`, `datafusion` sets
+  `batchcorder_datafusion.TeeTableProvider`. A backend without it gets a
+  `StreamCache`. `remote_table_exec.py` imports neither provider at runtime.
+- `pyproject.toml` pins `xorq-datafusion==0.4.0`. `batchcorder-datafusion==55.0.0`
+  moves from the required dependencies to the `datafusion` extra, next to
+  `datafusion>=55,<56`; the previous amendment's size cost now applies only to
+  that extra.
+- The `datafusion` backend imports `batchcorder_datafusion` at module level, so
+  an install with `datafusion` but without the extra fails at backend import
+  (`ModuleNotFoundError`), not at RemoteTable registration.
+- Native-tee sessions carry `TeeFanoutRule`, so a sealed tee scan inside a
+  recursive CTE plans on `xorq_datafusion`. On `datafusion` it fails once a
+  batch has been evicted ("earliest cached batch has been evicted").
+
 ## References
 
 - [Issue #983](https://github.com/xorq-labs/xorq/issues/983) — `asof_join` with `tolerance` and `into_backend` gives empty result

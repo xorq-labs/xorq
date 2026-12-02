@@ -3,11 +3,10 @@ from __future__ import annotations
 import functools
 import weakref
 from collections import Counter
-from typing import Any, Callable, NamedTuple
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
 import pyarrow as pa
 from batchcorder import StreamCache
-from batchcorder_datafusion import TeeTableProvider
 
 from xorq.common.compat import raise_collected_errors
 from xorq.common.utils.arrow_utils import drop_pandas_schema_metadata
@@ -20,6 +19,15 @@ from xorq.vendor.ibis import Expr
 from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.expr import operations as ops
 from xorq.writes import DrainingIterator
+
+
+if TYPE_CHECKING:
+    import batchcorder_datafusion
+    import xorq_datafusion
+
+    TeeTableProvider = (
+        batchcorder_datafusion.TeeTableProvider | xorq_datafusion.TeeTableProvider
+    )
 
 
 logger = get_logger(__name__)
@@ -430,16 +438,22 @@ def bind_scope_to_reader(
     return out
 
 
-def tees_stream_scans(con: BaseBackend) -> bool:
-    """Whether ``con`` fans one stream out to every scan itself.
+def tee_provider_class(con: BaseBackend) -> type[TeeTableProvider] | None:
+    """The ``TeeTableProvider`` class ``con`` takes, or ``None``.
 
-    A backend that sets ``tees_stream_scans = True`` takes a
-    ``TeeTableProvider`` in ``read_record_batches``: the provider reserves a
-    reader per scan its query plans, so no ``max_readers`` is counted up
-    front. Every other backend gets a ``StreamCache`` bounded by
-    ``count_remote_table_readers``.
+    A backend that sets ``tee_provider_class`` takes that provider in
+    ``read_record_batches``: the provider reserves a reader per scan its query
+    plans, so no ``max_readers`` is counted up front. Each backend names its
+    own class because a provider registers over datafusion-ffi, which only
+    works within one DataFusion major. Every other backend gets a
+    ``StreamCache`` bounded by ``count_remote_table_readers``.
     """
-    return getattr(con, "tees_stream_scans", False)
+    return getattr(con, "tee_provider_class", None)
+
+
+def tees_stream_scans(con: BaseBackend) -> bool:
+    """Whether ``con`` fans one stream out to every scan itself."""
+    return tee_provider_class(con) is not None
 
 
 def _make_remote_replacer(
@@ -491,8 +505,8 @@ def _make_remote_replacer(
             cache = scope.adopt_cache(
                 # the provider is registered as is, past the backends' own
                 # pandas-metadata stripping (#2266)
-                TeeTableProvider(drop_pandas_schema_metadata(casting_reader))
-                if tees_stream_scans(node.source)
+                tee(drop_pandas_schema_metadata(casting_reader))
+                if (tee := tee_provider_class(node.source)) is not None
                 else StreamCache(casting_reader, max_readers=reader_counts.get(node))
             )
             # adopt before registering: a partial failure inside

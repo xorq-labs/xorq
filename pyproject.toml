@@ -57,7 +57,7 @@ dependencies = [
     "typing-extensions>=4.3.0",
     "py-yaml12",
     "cloudpickle>=3.1.1",
-    "xorq-datafusion==0.3.0",
+    "xorq-datafusion==0.4.0",
     "opentelemetry-sdk>=1.32.1",
     "opentelemetry-exporter-otlp>=1.32.1",
     "opentelemetry-exporter-otlp-proto-grpc>=1.32.1",
@@ -73,7 +73,6 @@ dependencies = [
     "filelock>=3.13",
     "xorq-dasher>=0.1.1",
     "batchcorder==0.1.4",
-    "batchcorder-datafusion==55.0.0",
 ]
 requires-python = ">=3.10,<3.14"
 authors = [
@@ -117,7 +116,8 @@ duckdb = [
     "duckdb>=1.5",  # 1.5 required for stable Arrow stream registration used by StreamCache
 ]
 datafusion = [
-    "datafusion>=55.0.0,<56; python_version >= '3.10' and python_version < '4.0'"
+    "datafusion>=55.0.0,<56; python_version >= '3.10' and python_version < '4.0'",
+    "batchcorder-datafusion==55.0.0",
 ]
 snowflake = [
     "adbc-driver-snowflake>=1.5.0",

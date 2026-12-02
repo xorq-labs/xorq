@@ -12,8 +12,8 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import pytest
 from batchcorder import StreamCache
-from batchcorder_datafusion import TeeTableProvider
 from pandas.testing import assert_frame_equal
+from xorq_datafusion import TeeTableProvider
 
 import xorq.api as xo
 from xorq.backends.xorq_datafusion.backend import _select_and_cast
