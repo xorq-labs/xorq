@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import itertools
+import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -10,6 +14,7 @@ import xorq.expr.selectors as s
 from xorq.api import memtable
 from xorq.expr.ml import _calculate_bounds
 from xorq.tests.util import assert_frame_equal
+from xorq.vendor.ibis.common.selectors import Selector
 
 
 pytest.importorskip("duckdb")
@@ -241,6 +246,60 @@ def test_train_test_splits_with_all_selector():
     )
     for s1, s2 in zip(splits, splits2):
         assert_frame_equal(s1.execute(), s2.execute())
+
+
+@pytest.mark.parametrize(
+    ("unique_key", "expected"),
+    (
+        pytest.param("c", ("c",), id="str"),
+        pytest.param(["g", "a"], ("g", "a"), id="list"),
+        pytest.param(s.all(), tuple("abcdefgh"), id="all"),
+        pytest.param(s.cols("g", "c", "a"), ("a", "c", "g"), id="cols"),
+    ),
+)
+def test_train_test_splits_tag_unique_key_in_column_order(
+    unique_key: str | list[str] | Selector, expected: tuple[str, ...]
+) -> None:
+    # a selector's expand_names is a frozenset: the tag must not inherit its order
+    table = memtable({name: [0] for name in "abcdefgh"})
+    for split in xo.train_test_splits(table, test_sizes=0.5, unique_key=unique_key):
+        assert split.op().metadata["unique_key"] == expected
+
+
+SPLIT_BUILD_SCRIPT = """
+import hashlib, json, pathlib, sys
+
+import xorq.api as xo
+from xorq.ibis_yaml.compiler import build_expr
+
+table = xo.memtable({name: [0] for name in "abcdefgh"})
+_, test = xo.train_test_splits(table, test_sizes=0.2, random_seed=42)
+path = pathlib.Path(build_expr(test, builds_dir=pathlib.Path(sys.argv[1])))
+json.dump(
+    {
+        "unique_key": list(test.op().metadata["unique_key"]),
+        "expr_yaml_md5": hashlib.md5((path / "expr.yaml").read_bytes()).hexdigest(),
+    },
+    sys.stdout,
+)
+"""
+
+
+def test_train_test_splits_expr_yaml_stable_across_hash_seeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def build_in_fresh_interpreter(seed: str) -> dict:
+        monkeypatch.setenv("PYTHONHASHSEED", seed)
+        proc = subprocess.run(
+            [sys.executable, "-c", SPLIT_BUILD_SCRIPT, str(tmp_path / seed)],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    first, second = map(build_in_fresh_interpreter, ("0", "123456"))
+    assert first == second
 
 
 @pytest.mark.parametrize(

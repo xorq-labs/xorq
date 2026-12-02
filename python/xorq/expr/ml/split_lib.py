@@ -14,7 +14,6 @@ from xorq.vendor.ibis.expr.api import (
     cases,
     literal,
 )
-from xorq.vendor.ibis.util import promote_tuple
 
 
 def _ensure_tuple_test_sizes(test_sizes: Iterable[float] | float):
@@ -296,10 +295,12 @@ def train_test_splits(
         "tag": "train_test_split",
         "test_sizes": test_sizes,
         "num_buckets": num_buckets,
-        "unique_key": promote_tuple(
-            unique_key.expand_names(table)
-            if isinstance(unique_key, Selector)
-            else unique_key
+        # the columns, in the order calc_split_conditions concatenates them:
+        # a Selector's expand_names is a frozenset, whose order varies by process
+        "unique_key": tuple(
+            table.select(
+                [unique_key] if isinstance(unique_key, str) else unique_key
+            ).columns
         ),
     }
 
