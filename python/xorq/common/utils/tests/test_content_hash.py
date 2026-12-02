@@ -40,7 +40,7 @@ from xorq.expr.relations import (
     flight_expr,
 )
 from xorq.flight.exchanger import AbstractExchanger
-from xorq.ibis_yaml.common import TranslationContext
+from xorq.ibis_yaml.common import TranslationContext, node_token
 from xorq.ibis_yaml.compiler import (
     YamlExpressionTranslator,
     build_expr,
@@ -603,3 +603,28 @@ def test_same_config_sqlite_sessions_share_a_node_hash() -> None:
     refs = {yaml_dict["expression"]["node_ref"] for yaml_dict in yaml_dicts}
     assert len(refs) == 2
     assert content_hash(first.op()) == content_hash(second.op())
+
+
+def test_a_string_spelling_a_childs_token_hashes_apart_from_the_child() -> None:
+    child = ("x", 1)
+    assert node_token({"a": child}) != node_token({"a": node_token(child)})
+
+
+def test_an_empty_dict_and_an_empty_tuple_hash_apart() -> None:
+    assert node_token({}) != node_token(())
+
+
+def test_dtype_and_schema_refs_are_pinned(t: ibis.Expr) -> None:
+    # refs name tuplify's output, which node_token's tagging leaves alone:
+    # these values are expr.yaml bytes
+    expr = t.select(c=t.a + 1, s=t.b.cast("string"))
+    definitions = YamlExpressionTranslator.to_yaml(expr)["definitions"]
+    assert sorted(definitions["dtypes"]) == [
+        "dtype_497334fd3e1a",
+        "dtype_b3064a1fc237",
+        "dtype_c0182ef7d96d",
+    ]
+    assert sorted(definitions["schemas"]) == [
+        "schema_cac1a37a6320",
+        "schema_e14435594ed7",
+    ]

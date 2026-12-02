@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import functools
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path, PurePath
@@ -84,10 +84,15 @@ def _nested(obj):
     return [v for v in values if isinstance(v, dict | tuple)]
 
 
-def node_token(obj, ref_token=None):
+_TOKEN_TAG = "__token__"
+
+
+def node_token(
+    obj: Mapping | tuple, ref_token: Callable[[str], str | None] | None = None
+) -> str:
     """Tokenize a serialized node, its nested dicts and tuples children-first.
 
-    Each nested container is replaced by its own token, so an inline value
+    Each nested container is replaced by its own tagged token, so an inline value
     expression of any depth hashes without recursion. With *ref_token*, a
     child reference (``{"node_ref": ref}``) hashes as ``ref_token(ref)``
     instead of by its name, and the token is the snapshot view
@@ -119,13 +124,22 @@ def node_token(obj, ref_token=None):
             ):
                 tokens[id(current)] = token
             case _:
+                # a spliced child token is tagged, so no user string spells
+                # it: every nested container is replaced, so no user value
+                # is a tuple. The kind tags a dict apart from a tuple.
+                # tuplify itself stays untagged: it also names dtype and
+                # schema refs.
+                def splice(v: Any) -> Any:
+                    return (_TOKEN_TAG, tokens[id(v)]) if id(v) in tokens else v
+
+                is_dict = isinstance(current, dict)
                 flat = tuplify(
-                    toolz.valmap(lambda v: tokens.get(id(v), v), current)
-                    if isinstance(current, dict)
-                    else tuple(tokens.get(id(v), v) for v in current),
+                    toolz.valmap(splice, current)
+                    if is_dict
+                    else tuple(map(splice, current)),
                     snapshot,
                 )
-                tokens[id(current)] = tokenize(flat)
+                tokens[id(current)] = tokenize(("dict" if is_dict else "tuple", flat))
     return tokens[id(obj)]
 
 
