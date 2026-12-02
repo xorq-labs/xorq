@@ -182,6 +182,44 @@ def test_struct_array_literal_with_a_scalar_field_roundtrips(
     assert compiler.from_yaml(compiler.to_yaml(expr)).equals(expr)
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "field_type"),
+    [
+        pytest.param(
+            decimal.Decimal("1.5"),
+            decimal.Decimal("2.5"),
+            "decimal(5, 2)",
+            id="decimal",
+        ),
+        pytest.param(
+            datetime.date(2024, 1, 2), datetime.date(2024, 1, 3), "date", id="date"
+        ),
+        pytest.param(
+            datetime.datetime(2024, 1, 2, 3, 4, 5),
+            datetime.datetime(2024, 1, 2, 3, 4, 6),
+            "timestamp",
+            id="timestamp",
+        ),
+        pytest.param(datetime.time(3, 4, 5), datetime.time(3, 4, 6), "time", id="time"),
+    ],
+)
+def test_struct_array_literals_differing_in_a_field_stay_apart(
+    t: ibis.Table,
+    compiler: type[YamlExpressionTranslator],
+    first: object,
+    second: object,
+    field_type: str,
+) -> None:
+    # the two projections share a ref, and so one yaml node, unless the
+    # field's value reaches the hash
+    def project(value: object) -> ibis.Table:
+        dtype = f"array<struct<p: {field_type}>>"
+        return t.mutate(x=ibis.literal([{"p": value}], type=dtype))
+
+    expr = project(first).union(project(second))
+    assert compiler.from_yaml(compiler.to_yaml(expr)).equals(expr)
+
+
 def test_map_type(compiler):
     lit = ibis.literal({"a": 1, "b": 2})
     yaml_dict = compiler.to_yaml(lit)
