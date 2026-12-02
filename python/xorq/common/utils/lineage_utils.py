@@ -1011,8 +1011,10 @@ def _sqlite_reads_uris_by_default() -> bool:
     """Whether this process's sqlite reads a "file:" name as a URI unasked.
 
     A build or config option (SQLITE_USE_URI, SQLITE_CONFIG_URI) decides it,
-    so ask the library: the probe opens only as a URI, since as a path it
-    names a file under a non-directory, and neither outcome writes anything.
+    so ask the library: as a URI the probe opens an in-memory database. As a
+    plain path it is relative to the cwd, and fails unless the cwd holds a
+    ``file:`` directory tree that spells it, in which case it creates a file
+    there and this reads True.
     """
     try:
         with closing(sqlite3.connect(f"file:{os.devnull}/x?mode=memory")):
@@ -1026,7 +1028,8 @@ def _is_in_memory_sqlite(profile: Profile) -> bool:
 
     Such a database holds per-session data under one config, so only the idx
     identifies it. Read from the profile, as ``Backend.is_in_memory`` is not:
-    asking the backend would connect a lazy one.
+    asking the backend would connect a lazy one. The database is read by its
+    spelling, so ``Path(":memory:")`` reads as a file.
     """
     if profile.con_name != BackendName.SQLITE:
         return False
@@ -1079,8 +1082,9 @@ def make_node_hasher() -> Callable[[Node], str]:
     as ``node_hash``. A relation yaml cannot serialize, and every value op
     (``Field``, ``Literal``, ``SortKey``, ``JoinLink``, ...), gets a structural
     token instead: value ops never appear as expr.yaml nodes, so translating
-    them would buy no cross-reference. Both forms are deterministic, so dedup is
-    stable across runs.
+    them would buy no cross-reference. Both forms hash what ``tuplify`` keeps, so
+    dedup is stable across runs except for a process-local value no handler
+    marks (a backend table's generated name).
     """
 
     memo: dict[Node, str] = {}

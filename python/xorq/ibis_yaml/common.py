@@ -24,7 +24,13 @@ from xorq.common.utils.graph_utils import postorder
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable, Tag, TeeNode
 from xorq.ibis_yaml.config import config
 from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RefEnum, RegistryEnum
-from xorq.ibis_yaml.utils import GeneratedName, Pickled, ProfileName, freeze
+from xorq.ibis_yaml.utils import (
+    GeneratedName,
+    LocalCounter,
+    Pickled,
+    ProfileName,
+    freeze,
+)
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
 from xorq.vendor.ibis.common.graph import Node
 from xorq.vendor.ibis.expr.schema import Schema
@@ -68,6 +74,9 @@ def tuplify(obj, snapshot=False):
         case Pickled():
             # the hashed view drops the pickle bytes
             return obj.content_hash
+        case LocalCounter():
+            # a node_hash drops the process-wide count; the ref keeps it
+            return None if snapshot else int(obj)
         case GeneratedName():
             # the hashed view drops the process-local uid; None is no name
             # a user can give
@@ -156,7 +165,7 @@ class Registry:
         self.dtypes = dict(dtypes)
         self.nodes = dict(nodes)
         self.schemas = dict(schemas)
-        # not serialized: only registration reads it
+        # not serialized: registration and content_hash read it
         self.see_through = {}
 
     def getstate(self):
@@ -203,8 +212,9 @@ class Registry:
             node_dict = freeze(node_dict | {NodeKey.read_kwargs: modified_read_kwargs})
         # the serialized form is the identity, as for dtypes and schemas:
         # child relations are already refs named by their hashes. Hashed
-        # without what is local to the process: a profile's idx, and a
-        # generated name (both marked by their handlers, see tuplify).
+        # without the process-local values a handler marks (see tuplify): a
+        # profile's idx, a generated name, a view's counter. One written
+        # unmarked stays in.
         # The ref sees every node, so a tagged relation and its untagged
         # twin are two definitions. node_hash follows SnapshotStrategy's tag
         # rule: a node's own args count, a plain Tag below it does not. It is

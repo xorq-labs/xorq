@@ -4,6 +4,7 @@ import decimal
 import pytest
 
 import xorq.vendor.ibis as ibis
+from xorq.ibis_yaml.compiler import YamlExpressionTranslator
 from xorq.ibis_yaml.enums import RefEnum, RegistryEnum
 from xorq.ibis_yaml.tests.conftest import get_dtype_yaml
 
@@ -147,6 +148,14 @@ def test_array_type(compiler):
 
 def test_decimal_array_literal_in_a_relation_roundtrips(t, compiler):
     lit = ibis.literal([decimal.Decimal("1.5")], type="array<decimal(5, 2)>")
+    expr = t.mutate(x=lit)
+    assert compiler.from_yaml(compiler.to_yaml(expr)).equals(expr)
+
+
+def test_struct_array_literal_in_a_relation_roundtrips(
+    t: ibis.Table, compiler: type[YamlExpressionTranslator]
+) -> None:
+    lit = ibis.literal([{"p": 1}], type="array<struct<p: int64>>")
     expr = t.mutate(x=lit)
     assert compiler.from_yaml(compiler.to_yaml(expr)).equals(expr)
 

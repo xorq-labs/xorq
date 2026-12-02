@@ -36,6 +36,7 @@ from xorq.expr.relations import (
     FlightUDXF,
     HashingTag,
     Read,
+    RemoteTable,
     Tag,
     flight_expr,
 )
@@ -236,6 +237,19 @@ def test_shared_context_agrees_with_standalone_calls() -> None:
         )
 
 
+def test_a_remote_table_hashes_the_same_alone_and_in_a_shared_context() -> None:
+    source = xo.connect().create_table("s", pd.DataFrame({"a": [1, 2]}), temp=True)
+    remote = source.filter(source.a > 0).into_backend(xo.connect())
+    expr = remote.filter(remote.a > 1)
+    context = TranslationContext()
+    with SnapshotStrategy().normalization_context(expr):
+        shared = {
+            node: content_hash(node, context) for node in walk_nodes(ops.Relation, expr)
+        }
+    (remote_node,) = walk_nodes(RemoteTable, expr)
+    assert content_hash(remote_node) == shared[remote_node]
+
+
 def test_any_node_can_be_hashed_first() -> None:
     # a JoinLink is serialized inline, not registered; it hashes like any node
     con = xo.connect()
@@ -384,16 +398,22 @@ def test_joining_a_second_backend_leaves_a_tables_ref_unchanged() -> None:
     u = xo.duckdb.connect().create_table("u", df)
     joined = t.join(u.into_backend(t.op().source), "a")
 
-    def table_hashes(expr: ibis.Expr) -> set[str]:
+    def table_refs(expr: ibis.Expr) -> set[tuple[str, str]]:
         return {
-            node["node_hash"]
-            for node in YamlExpressionTranslator()
+            (ref, node["node_hash"])
+            for ref, node in YamlExpressionTranslator()
             .to_yaml(normalize_profiles(expr))["definitions"]["nodes"]
-            .values()
+            .items()
             if node["op"] == "DatabaseTable"
         }
 
-    assert table_hashes(t) | table_hashes(u) == table_hashes(joined)
+    assert table_refs(t) | table_refs(u) == table_refs(joined)
+
+
+def test_a_mapping_with_a_ref_key_and_more_is_no_reference() -> None:
+    # only a lone {"node_ref": ...} stands for a child
+    node = {"op": "X", "v": {"node_ref": "@r", "k": 1}}
+    assert node_token(node, lambda ref: "one") == node_token(node, lambda ref: "two")
 
 
 def test_identical_unnamed_memtables_hash_the_same() -> None:
@@ -406,6 +426,18 @@ def test_identical_unnamed_memtables_hash_the_same() -> None:
     )
     other = xo.memtable(pd.DataFrame({"a": [3]}))
     assert content_hash(first.op()) != content_hash(other.op())
+
+
+def test_a_views_counter_stays_out_of_the_serve_hash(t: ibis.Expr) -> None:
+    # SelfReference.identifier counts view() calls in the process
+    def tagged(identifier: int) -> ibis.Expr:
+        view = ops.SelfReference(t.op(), identifier=identifier).to_expr()
+        return view.filter(view.a > 1).hashing_tag("x")
+
+    first, second = tagged(5), tagged(6)
+    assert compute_expr_hash(first, SnapshotStrategy()) == compute_expr_hash(
+        second, SnapshotStrategy()
+    )
 
 
 def test_a_literal_spelling_a_profile_name_keeps_its_value() -> None:

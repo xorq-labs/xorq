@@ -62,6 +62,15 @@ class GeneratedName(str):
     """
 
 
+class LocalCounter(int):
+    """A number ibis drew from a process-wide counter, e.g. a view's identifier.
+
+    expr.yaml keeps it, and so does the ref: a loaded build needs two views of
+    one table to stay two. ``node_hash`` leaves it out, as SnapshotStrategy's
+    token did, so the count of earlier ``view()`` calls moves no serve hash.
+    """
+
+
 class Pickled(str):
     """A pickled callable, the spelling expr.yaml stores.
 

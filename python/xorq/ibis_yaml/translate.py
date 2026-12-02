@@ -61,6 +61,7 @@ from xorq.ibis_yaml.normalize_registry import (
 )
 from xorq.ibis_yaml.udf import _scalar_udf_from_yaml, _scalar_udf_to_yaml  # noqa: F401
 from xorq.ibis_yaml.utils import (
+    LocalCounter,
     freeze,
     load_cache_from_yaml,
     to_profile_name,
@@ -393,6 +394,9 @@ def _translate_literal_value(value: Any, dtype: dt.DataType) -> Any:
         return str(value)
     elif isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
         return value.isoformat()
+    elif isinstance(value, (list, tuple)) and dtype.value_type.is_struct():
+        # no struct translation yet: written as ibis holds it, as before
+        return value
     elif isinstance(value, (list, tuple)):
         # ibis stores an array literal as a tuple
         return [_translate_literal_value(v, dtype.value_type) for v in value]
@@ -555,8 +559,9 @@ def _in_memory_table_to_yaml(
     op: ops.InMemoryTable, context: TranslationContext
 ) -> dict:
     # A build turns memtables into deferred reads before serializing, so this
-    # is reached only when hashing an unprepared expression (lineage). The
-    # data is folded in as its canonical token, so the yaml cannot be loaded.
+    # serializes an expression no build prepared: lineage, a raw to_yaml, a
+    # serve hash taken of a loaded build's node. The data is folded in as its
+    # canonical token, so the yaml cannot be loaded.
     return freeze(
         {
             NodeKey.op: "InMemoryTable",
@@ -1283,7 +1288,7 @@ def field_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
 
 @translate_to_yaml.register(ops.SelfReference)
 def _self_reference_to_yaml(op: ops.SelfReference, context: TranslationContext) -> dict:
-    result = {"op": "SelfReference", "identifier": op.identifier}
+    result = {"op": "SelfReference", "identifier": LocalCounter(op.identifier)}
     if op.args:
         result["args"] = [context.translate_to_yaml(op.args[0])]
     return freeze(result)
