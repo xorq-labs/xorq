@@ -32,7 +32,7 @@ class ProfileName(str):
 
     The ``idx`` in it is local to the process: a loaded build reconnects
     under a fresh one. The hashed view of a node (``tuplify``) therefore reads
-    ``content_hash`` for ``snapshot_hash``, for every backend, so a hash
+    ``content_hash`` for ``node_hash``, for every backend, so a hash
     copied from expr.yaml finds its node after load. The ref keeps the idx
     (``ref_token``) where config does not identify the data, so two
     same-config sqlite sessions stay two definitions. A plain string that

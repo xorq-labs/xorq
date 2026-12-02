@@ -63,7 +63,7 @@ def tuplify(obj, snapshot=False):
             return tuple(tuplify(value, snapshot) for value in obj)
         case ProfileName():
             # the hashed view drops the process-local idx: always for a
-            # snapshot_hash, and for a ref where config identifies the data
+            # node_hash, and for a ref where config identifies the data
             return obj.content_hash if snapshot else obj.ref_token
         case Pickled():
             # the hashed view drops the pickle bytes
@@ -161,7 +161,7 @@ class Registry:
         return frozen
 
     def see_through_hash(self, node_ref):
-        # the snapshot_hash a parent folds in for this child: a plain Tag
+        # the node_hash a parent folds in for this child: a plain Tag
         # stands for its own parent; None for a name that is no ref
         return self.see_through.get(node_ref)
 
@@ -192,19 +192,20 @@ class Registry:
         # without what is local to the process: a profile's idx, and a
         # generated name (both marked by their handlers, see tuplify).
         # The ref sees every node, so a tagged relation and its untagged
-        # twin are two definitions. snapshot_hash follows SnapshotStrategy:
-        # a node's own args count, a plain Tag below it does not.
-        node_hash = node_token(node_dict)
-        snapshot_hash = node_token(node_dict, self.see_through_hash)
+        # twin are two definitions. node_hash follows SnapshotStrategy's tag
+        # rule: a node's own args count, a plain Tag below it does not. It is
+        # not a cache key: caches key with dasher (CacheStrategy.calc_key).
+        ref_hash = node_token(node_dict)
+        node_hash = node_token(node_dict, self.see_through_hash)
         op_name = node_dict.get(NodeKey.op, "unknown").lower()
-        node_ref = f"@{op_name}_{node_hash[: config.hash_length]}"
-        node_dict_with_hash = freeze(node_dict | {NodeKey.snapshot_hash: snapshot_hash})
+        node_ref = f"@{op_name}_{ref_hash[: config.hash_length]}"
+        node_dict_with_hash = freeze(node_dict | {NodeKey.node_hash: node_hash})
         self.nodes.setdefault(node_ref, node_dict_with_hash)
         self.see_through.setdefault(
             node_ref,
             node_token(node_dict["parent"], self.see_through_hash)
             if is_transparent_tag(node)
-            else snapshot_hash,
+            else node_hash,
         )
         frozen = freeze({RefEnum.node_ref: node_ref})
         return frozen

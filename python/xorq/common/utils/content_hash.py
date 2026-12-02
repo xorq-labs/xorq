@@ -10,7 +10,7 @@ expression costs what serializing it costs: one translation, children first.
 The hashed view leaves out what is local to the process (a profile's ``idx``,
 an unnamed memtable's generated name); expr.yaml still stores both.
 :func:`content_hash` translates a node and reads that hash back, so
-``ibis_yaml`` (expr.yaml node labels / ``snapshot_hash``) and lineage
+``ibis_yaml`` (expr.yaml node labels / ``node_hash``) and lineage
 extraction key the same node identically. A build serializes the prepared
 expression (memtables, in-memory backend tables and relocatable reads become
 bundled reads) while lineage walks the expression as given, so the two
@@ -21,6 +21,11 @@ profile and name, a ``Read`` its kwargs, a memtable its contents). A value op
 (``Field``, ``JoinLink``, ...) is serialized inline rather than registered and
 hashes the same way. A ``Tag`` is a node like any other, so a tagged relation
 and its untagged twin get different hashes.
+
+This is not a cache key. Caches key with ``CacheStrategy.calc_key``, which
+folds in each node's compiled SQL; computing that for every node is
+quadratic in depth, which is why ``node_hash`` exists. A cache key on a loaded
+build is ``expr.ls.get_keys()``.
 """
 
 from __future__ import annotations
@@ -80,8 +85,8 @@ def content_hash(
         translated = context.translate_to_yaml(node)
     match translated:
         case {RefEnum.node_ref: ref}:
-            return context.registry.nodes[ref][NodeKey.snapshot_hash]
+            return context.registry.nodes[ref][NodeKey.node_hash]
         case _:
             # inline (Union, Sort, Limit, ...): hashed as register_node
-            # hashes a snapshot_hash
+            # hashes a node_hash
             return node_token(translated, context.registry.see_through_hash)

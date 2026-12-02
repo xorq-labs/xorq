@@ -169,12 +169,12 @@ def test_write_hash_is_transparent(t: Table, tmp_path: Path) -> None:
 
 
 def test_a_node_above_a_tee_stores_its_serve_hash(t: Table, tmp_path: Path) -> None:
-    # serve-unbound looks a node up by the snapshot_hash expr.yaml stores
+    # serve-unbound looks a node up by the node_hash expr.yaml stores
     teed = t.tee(ParquetWriteThrough(path=tmp_path / "out.parquet"))
     expr = teed.filter(teed[teed.columns[0]].notnull())
     yaml_dict = YamlExpressionTranslator.to_yaml(expr)
     root = yaml_dict["definitions"]["nodes"][yaml_dict["expression"]["node_ref"]]
-    assert root["snapshot_hash"] == compute_expr_hash(expr, strategy=SnapshotStrategy())
+    assert root["node_hash"] == compute_expr_hash(expr, strategy=SnapshotStrategy())
 
 
 def test_build_hash_distinguishes_writers(t: Table, tmp_path: Path) -> None:

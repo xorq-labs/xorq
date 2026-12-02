@@ -716,7 +716,7 @@ def _(node: ops.Literal) -> str:
     return f"Literal: {node.value}"
 
 
-LINEAGE_VERSION = 2
+LINEAGE_VERSION = 3
 ROOT_SCOPE = "root"
 
 
@@ -741,7 +741,7 @@ class LineageDAG:
     """Typed container for a serialisable, self-contained lineage DAG.
 
     Storage model (a): ONE shared node table (outer + all nested Flight lineage),
-    deduped by ``snapshot_hash``; edges are scope-tagged ``{from, to, scope}``
+    deduped by ``node_hash``; edges are scope-tagged ``{from, to, scope}``
     (``"root"`` for the outer graph, the owning Flight label for nested edges).
     ``compact()`` and ``scope()`` are computed *views* over this table, not
     stored sub-documents.
@@ -786,7 +786,7 @@ class LineageDAG:
     def resolve(self, handle: Any) -> tuple[dict, ...]:
         """Resolve a handle to node dict(s).
 
-        Accepts a ``snapshot_hash``, an ``@label`` id, a tag string, a
+        Accepts a ``node_hash``, an ``@label`` id, a tag string, a
         ``boundary_kind``, or a predicate callable over node dicts.
         """
         by_id = self.by_id
@@ -797,7 +797,8 @@ class LineageDAG:
         matches = tuple(
             n
             for n in self.nodes
-            if n.get("snapshot_hash") == handle
+            # a sidecar written before LINEAGE_VERSION 3 calls it snapshot_hash
+            if n.get("node_hash", n.get("snapshot_hash")) == handle
             or handle in (n.get("boundary_kind"), base_kind(n.get("boundary_kind")))
         )
         if matches:
@@ -1028,7 +1029,7 @@ def make_node_hasher() -> Callable[[Node], str]:
     """Return a memoized ``node -> hash`` function for one extraction pass.
 
     Relations hash with :func:`content_hash`, the identity ``ibis_yaml`` stores
-    as ``snapshot_hash``. A relation yaml cannot serialize, and every value op
+    as ``node_hash``. A relation yaml cannot serialize, and every value op
     (``Field``, ``Literal``, ``SortKey``, ``JoinLink``, ...), gets a structural
     token instead: value ops never appear as expr.yaml nodes, so translating
     them would buy no cross-reference. Both forms are deterministic, so dedup is
@@ -1069,10 +1070,10 @@ def make_node_hasher() -> Callable[[Node], str]:
     return node_hash
 
 
-def _node_dict(node: Node, label: str, snapshot_hash: str) -> dict:
+def _node_dict(node: Node, label: str, node_hash: str) -> dict:
     d: dict[str, Any] = {
         "id": label,
-        "snapshot_hash": snapshot_hash,
+        "node_hash": node_hash,
         "type": type(node).__name__,
         "label": format_node(node),
     }
@@ -1101,7 +1102,7 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
     flattened into the outer graph but recursed as a *nested* sub-DAG whose nodes
     live in the same shared table under a ``scope`` tag (the owning Flight
     label).  Nodes are deduped across scopes by ``content_hash`` (the durable
-    ``snapshot_hash``, shared with expr.yaml); the ``@op_N`` label is a readable
+    ``node_hash``, shared with expr.yaml); the ``@op_N`` label is a readable
     within-doc handle.  BFS dedup guards nested-of-nested recursion.
     """
     root = to_node(expr)

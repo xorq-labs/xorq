@@ -14,6 +14,7 @@ from xorq.common.utils.graph_utils import (
     walk_nodes,
 )
 from xorq.common.utils.node_utils import (
+    _tokenize_untagged,
     compute_expr_hash,
     expr_to_unbound,
     find_by_expr_hash,
@@ -172,24 +173,24 @@ def test_expr_to_unbound(expr_to_hash, tag_value):
         "expr_cached",
     ),
 )
-def test_snapshot_hash_alignment_with_ibis_yaml(to_find_name):
-    """A snapshot_hash copied from expr.yaml finds its node"""
+def test_node_hash_alignment_with_ibis_yaml(to_find_name):
+    """A node_hash copied from expr.yaml finds its node"""
     dct = make_exprs()
     (expr_cached, to_find) = (dct[k] for k in ("expr_cached", to_find_name))
 
     node = to_find.op()
     to_find_yaml = YamlExpressionTranslator.to_yaml(to_find)
     root = to_find_yaml["definitions"]["nodes"][to_find_yaml["expression"]["node_ref"]]
-    snapshot_hash = root["snapshot_hash"]
+    node_hash = root["node_hash"]
     expr_yaml = YamlExpressionTranslator.to_yaml(expr_cached)
-    assert snapshot_hash in {
-        definition["snapshot_hash"]
+    assert node_hash in {
+        definition["node_hash"]
         for definition in expr_yaml["definitions"]["nodes"].values()
     }
 
     typs = (type(node),)
     found = find_by_expr_hash(
-        expr_cached, snapshot_hash, typs=typs, strategy=SnapshotStrategy()
+        expr_cached, node_hash, typs=typs, strategy=SnapshotStrategy()
     )
 
     assert found == node
@@ -236,7 +237,7 @@ def test_expr_to_unbound_keeps_existing_unbound_table():
     assert len(walk_nodes(ops.UnboundTable, unbound)) == 2
 
 
-def test_snapshot_hash_of_an_expression_yaml_cannot_serialize() -> None:
+def test_node_hash_of_an_expression_yaml_cannot_serialize() -> None:
     # a builtin aggregate UDF has no yaml rule, so no build stores its hash;
     # it still hashes, and two such expressions stay apart
     @udf.agg.builtin
@@ -247,3 +248,21 @@ def test_snapshot_hash_of_an_expression_yaml_cannot_serialize() -> None:
     assert compute_expr_hash(first, SnapshotStrategy()) != compute_expr_hash(
         second, SnapshotStrategy()
     )
+
+
+def test_a_hash_from_before_node_hash_still_finds_its_node() -> None:
+    # serve hashes pinned from older builds are the strategy's own token,
+    # which expr.yaml stored before node_hash
+    t = xo.connect().create_table("t", pd.DataFrame({"a": [1, 2]}))
+    expr = t.filter(t.a > 1)
+    strategy = SnapshotStrategy()
+    legacy = _tokenize_untagged(t, strategy)
+    assert legacy != compute_expr_hash(t.op(), strategy)
+    assert find_by_expr_hash(expr, legacy, strategy=strategy) == t.op()
+
+
+def test_a_legacy_hash_is_not_tried_without_the_snapshot_strategy() -> None:
+    t = xo.connect().create_table("t", pd.DataFrame({"a": [1, 2]}))
+    legacy = _tokenize_untagged(t, SnapshotStrategy())
+    with pytest.raises(ValueError, match="found no node"):
+        find_by_expr_hash(t.filter(t.a > 1), legacy)

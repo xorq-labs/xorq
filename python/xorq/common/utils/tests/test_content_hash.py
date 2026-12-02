@@ -52,13 +52,13 @@ from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.expr.schema import Schema
 
 
-def _yaml_snapshot_hashes(expr: ibis.Expr) -> set[str]:
-    """The set of ``snapshot_hash`` values ibis_yaml writes into expr.yaml."""
+def _yaml_node_hashes(expr: ibis.Expr) -> set[str]:
+    """The set of ``node_hash`` values ibis_yaml writes into expr.yaml."""
     yaml_dict = YamlExpressionTranslator().to_yaml(expr)
     return {
-        node["snapshot_hash"]
+        node["node_hash"]
         for node in yaml_dict["definitions"]["nodes"].values()
-        if "snapshot_hash" in node
+        if "node_hash" in node
     }
 
 
@@ -70,7 +70,7 @@ def t() -> ibis.Expr:
 # --- golden identity + ibis_yaml wiring --------------------------------------
 #
 # Golden byte values, NOT `content_hash(node) in yaml_hashes`: the latter is
-# tautological, since content_hash reads back the snapshot_hash register_node
+# tautological, since content_hash reads back the node_hash register_node
 # writes (both sides are the same computation, so it passes for any
 # implementation). Hardcoding the expected hash pins the actual bytes -- a
 # change to the identity fails here even if lineage changes in lockstep -- and
@@ -117,7 +117,7 @@ def test_golden_hash_matches_and_is_serialized(
     assert nodes
     assert {content_hash(node) for node in nodes} == expected
     # ibis_yaml must emit the same bytes (proves the serializer is wired here).
-    assert expected <= _yaml_snapshot_hashes(expr)
+    assert expected <= _yaml_node_hashes(expr)
 
 
 def test_golden_join_reference_hash_and_is_serialized() -> None:
@@ -130,7 +130,7 @@ def test_golden_join_reference_hash_and_is_serialized() -> None:
     }
     nodes = list(walk_nodes(ops.JoinReference, expr))
     assert {content_hash(node) for node in nodes} == expected
-    assert expected <= _yaml_snapshot_hashes(expr)
+    assert expected <= _yaml_node_hashes(expr)
 
 
 def test_read_hash_is_serialized(tmp_path: Path) -> None:
@@ -140,7 +140,7 @@ def test_read_hash_is_serialized(tmp_path: Path) -> None:
     con = xo.connect()
     expr = xo.deferred_read_parquet(path, con, table_name="x").filter(lambda t: t.a > 1)
     (read,) = walk_nodes(Read, expr)
-    assert content_hash(read) in _yaml_snapshot_hashes(expr)
+    assert content_hash(read) in _yaml_node_hashes(expr)
 
 
 # --- per-branch contract -----------------------------------------------------
@@ -386,7 +386,7 @@ def test_joining_a_second_backend_leaves_a_tables_ref_unchanged() -> None:
 
     def table_hashes(expr: ibis.Expr) -> set[str]:
         return {
-            node["snapshot_hash"]
+            node["node_hash"]
             for node in YamlExpressionTranslator()
             .to_yaml(normalize_profiles(expr))["definitions"]["nodes"]
             .values()
@@ -475,7 +475,7 @@ def test_a_literal_spelling_a_tags_ref_keeps_the_serve_hash(t: ibis.Expr) -> Non
     expr = tagged.mutate(m=ibis.literal({"node_ref": tag_ref}))
     yaml_dict = YamlExpressionTranslator.to_yaml(expr)
     root = yaml_dict["definitions"]["nodes"][yaml_dict["expression"]["node_ref"]]
-    assert root["snapshot_hash"] == compute_expr_hash(expr, strategy=SnapshotStrategy())
+    assert root["node_hash"] == compute_expr_hash(expr, strategy=SnapshotStrategy())
 
 
 def _udf_over_a_read(tmp_path: Path) -> ibis.Expr:
@@ -522,10 +522,10 @@ sys.stdout.write(str(build_expr(expr, builds_dir=tmp_path / "builds", cache_dir=
 
 
 def _assert_stored_hashes_find_their_nodes(build_path: Path, cache_dir: Path) -> None:
-    # serve-unbound --to-unbind-hash takes a snapshot_hash copied from
+    # serve-unbound --to-unbind-hash takes a node_hash copied from
     # expr.yaml and looks for it on the loaded expression
     nodes = yaml12.read_yaml(build_path / "expr.yaml")["definitions"]["nodes"]
-    stored = {node["snapshot_hash"] for node in nodes.values()}
+    stored = {node["node_hash"] for node in nodes.values()}
     loaded = load_expr(build_path, cache_dir=cache_dir)
     found = {
         compute_expr_hash(node, SnapshotStrategy())
@@ -592,8 +592,8 @@ def test_flight_udxfs_whose_exchangers_inherit_exchange_f_hash_apart() -> None:
     )
 
 
-def test_same_config_sqlite_sessions_share_a_snapshot_hash() -> None:
-    # the ref keeps the idx (two definitions), the snapshot_hash drops it,
+def test_same_config_sqlite_sessions_share_a_node_hash() -> None:
+    # the ref keeps the idx (two definitions), the node_hash drops it,
     # as SnapshotStrategy does
     first, second = (
         xo.sqlite.connect().create_table("t", pd.DataFrame({"a": [1]}))

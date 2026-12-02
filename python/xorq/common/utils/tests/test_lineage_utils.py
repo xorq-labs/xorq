@@ -478,7 +478,7 @@ def test_lineage_dag_round_trip_via_expr_metadata(sample_expression):
     serialized = metadata.to_dict()
     assert "lineage" in serialized
     assert isinstance(serialized["lineage"], dict)
-    assert serialized["lineage"]["version"] == 2
+    assert serialized["lineage"]["version"] == 3
     # Serialized edges should be JSON-safe {from, to, scope} dicts
     assert isinstance(serialized["lineage"]["edges"], list)
     assert set(serialized["lineage"]["edges"][0]) == {"from", "to", "scope"}
@@ -665,12 +665,12 @@ def test_flight_input_expr_is_leaf_of_outer_walk(udxf_expression):
 
 def test_nested_lineage_nodes_share_the_one_node_table(udxf_expression):
     """Storage model (a): nested nodes live in the shared table, deduped by
-    snapshot_hash -- scope() is a view, not a sub-document."""
+    node_hash -- scope() is a view, not a sub-document."""
     dag = extract_lineage_dag(udxf_expression)
     [udxf] = dag.boundaries(kind="flight_udxf")
 
     ids = [n["id"] for n in dag.nodes]
-    hashes = [n["snapshot_hash"] for n in dag.nodes]
+    hashes = [n["node_hash"] for n in dag.nodes]
     assert len(ids) == len(set(ids))
     assert len(hashes) == len(set(hashes))
     assert {n["id"] for n in dag.scope(udxf["id"])["nodes"]} <= set(ids)
@@ -744,7 +744,7 @@ def test_resolve_accepts_hash_label_kind_and_predicate(udxf_expression):
     [udxf] = dag.boundaries(kind="flight_udxf")
 
     assert dag.resolve(udxf["id"]) == (udxf,)
-    assert dag.resolve(udxf["snapshot_hash"]) == (udxf,)
+    assert dag.resolve(udxf["node_hash"]) == (udxf,)
     assert dag.resolve("flight_udxf") == (udxf,)
     assert dag.resolve(lambda n: n["id"] == udxf["id"]) == (udxf,)
     assert dag.resolve("nope") == ()
@@ -773,7 +773,7 @@ def test_lineage_round_trip_preserves_nested_scopes(udxf_expression):
     restored = LineageDAG.from_dict(dag.to_dict())
 
     assert restored.to_dict() == dag.to_dict()
-    assert restored.version == 2
+    assert restored.version == 3
     [udxf] = restored.boundaries(kind="flight_udxf")
     assert restored.scope(udxf["id"])["nodes"]
     assert format_compact_lineage(restored) == format_compact_lineage(dag)
@@ -1653,7 +1653,7 @@ def test_lineage_hashes_a_chain_past_the_recursion_limit_as_expr_yaml_does() -> 
         t = t.filter(t.a > -i)
     yaml_dict = YamlExpressionTranslator.to_yaml(t)
     root_ref = yaml_dict["expression"]["node_ref"]
-    expected = yaml_dict["definitions"]["nodes"][root_ref]["snapshot_hash"]
+    expected = yaml_dict["definitions"]["nodes"][root_ref]["node_hash"]
     with SnapshotStrategy().normalization_context(t):
         assert make_node_hasher()(t.op()) == expected
 
@@ -1688,3 +1688,18 @@ def test_lineage_keeps_apart_queries_on_two_sqlite_connections() -> None:
     )
     dag = extract_lineage_dag(first.union(second))
     assert sum(n["type"] == "SQLQueryResult" for n in dag.nodes) == 2
+
+
+def test_a_sidecar_written_before_node_hash_resolves_by_its_old_key() -> None:
+    t = xo.table({"a": "int64"}, name="t")
+    raw = extract_lineage_dag(t.filter(t.a > 1)).to_dict()
+    old_nodes = [
+        {
+            ("snapshot_hash" if key == "node_hash" else key): value
+            for key, value in n.items()
+        }
+        for n in raw["nodes"]
+    ]
+    old = LineageDAG.from_dict(raw | {"nodes": old_nodes, "version": 2})
+    handle = old_nodes[0]["snapshot_hash"]
+    assert [n["id"] for n in old.resolve(handle)] == [old_nodes[0]["id"]]
