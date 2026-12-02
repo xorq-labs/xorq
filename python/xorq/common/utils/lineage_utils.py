@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
+import sqlite3
 import warnings
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from functools import singledispatch
+from contextlib import closing
+from functools import cache, singledispatch
 from itertools import count
 from typing import Any, Callable, Tuple
 from urllib.parse import parse_qsl, urlsplit
@@ -1003,6 +1006,21 @@ def _arg_token(value: Any, node_hash: Callable[[Node], str]) -> Any:
     return str(value)
 
 
+@cache
+def _sqlite_reads_uris_by_default() -> bool:
+    """Whether this process's sqlite reads a "file:" name as a URI unasked.
+
+    A build or config option (SQLITE_USE_URI, SQLITE_CONFIG_URI) decides it,
+    so ask the library: the probe opens only as a URI, since as a path it
+    names a file under a non-directory, and neither outcome writes anything.
+    """
+    try:
+        with closing(sqlite3.connect(f"file:{os.devnull}/x?mode=memory")):
+            return True
+    except sqlite3.OperationalError:
+        return False
+
+
 def _is_in_memory_sqlite(profile: Profile) -> bool:
     """Whether *profile* opens a sqlite database private to its connection.
 
@@ -1016,8 +1034,8 @@ def _is_in_memory_sqlite(profile: Profile) -> bool:
     database = kwargs.get("database")
     if database in (None, "", ":memory:"):
         return True
-    # sqlite reads a "file:" URI only when asked to
-    if not (kwargs.get("uri") and str(database).startswith("file:")):
+    reads_uri = kwargs.get("uri") or _sqlite_reads_uris_by_default()
+    if not (reads_uri and str(database).startswith("file:")):
         return False
     parts = urlsplit(str(database))
     return parts.path in ("", ":memory:") or ("mode", "memory") in parse_qsl(
