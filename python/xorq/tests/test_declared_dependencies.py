@@ -32,6 +32,7 @@ SCANNED_PACKAGE = "python/xorq"
 # keeps entries from outliving their imports.
 EXTRAS_GATED_MODULES = {
     "python/xorq/backends/databricks/backend.py": {"databricks"},
+    "python/xorq/backends/datafusion/__init__.py": {"batchcorder_datafusion"},
     "python/xorq/backends/postgres/__init__.py": {"adbc_driver_manager"},
     "python/xorq/backends/pyiceberg/__init__.py": {"pyiceberg"},
     "python/xorq/backends/pyiceberg/compiler.py": {"pyiceberg"},

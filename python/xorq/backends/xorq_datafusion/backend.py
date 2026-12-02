@@ -19,7 +19,7 @@ import pyarrow as pa
 import sqlglot as sg
 import sqlglot.expressions as sge
 from batchcorder import StreamCache
-from batchcorder_datafusion import TeeTableProvider
+from xorq_datafusion import TeeTableProvider
 
 import xorq
 import xorq.common.exceptions as com
@@ -221,7 +221,7 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
     compiler = compiler
     # the remote pass hands read_record_batches a TeeTableProvider, which
     # reserves one reader per planned scan; no reader count is needed
-    tees_stream_scans = True
+    tee_provider_class = TeeTableProvider
 
     @staticmethod
     def _translate_sort(exprs: list[ir.Expr]) -> list[Expr]:
@@ -939,7 +939,12 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
                 target_schema = _target_schema(schema, first.schema)
                 batches = itertools.chain([first], it)
             case _:
-                raise TypeError(f"unsupported source type: {type(source).__name__}")
+                # module-qualified: batchcorder_datafusion's TeeTableProvider
+                # shares the name of the one this backend takes
+                raise TypeError(
+                    "unsupported source type: "
+                    f"{type(source).__module__}.{type(source).__qualname__}"
+                )
         if registered is None:
             registered = _casting_reader(target_schema, batches)
         # Build the ir.Table after registering; if that build fails, deregister

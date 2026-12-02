@@ -45,7 +45,7 @@ class Backend(IbisDatafusionBackend):
     reads_single_path = True
     # the remote pass hands read_record_batches a TeeTableProvider, which
     # reserves one reader per planned scan; no reader count is needed
-    tees_stream_scans = True
+    tee_provider_class = TeeTableProvider
 
     def _register_in_memory_table(self, op: ops.InMemoryTable) -> None:
         self.con.from_arrow(

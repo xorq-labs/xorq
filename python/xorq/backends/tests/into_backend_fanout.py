@@ -4,7 +4,7 @@ datafusion suites.
 Each shape checks the query executes correctly. On a backend that bounds a
 ``StreamCache`` by the reader count the remote pass computes from the compiled
 SQL (duckdb), the shape also pins that count; a backend that tees its own scans
-(``tees_stream_scans``) is not counted. The importing test module supplies the
+(``tee_provider_class``) is not counted. The importing test module supplies the
 ``target`` fixture. This file has no ``test_`` prefix, so pytest collects the
 suite only through the per-backend modules that import it.
 """

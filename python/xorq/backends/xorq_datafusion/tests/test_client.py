@@ -1,8 +1,8 @@
 import pandas as pd
 import pyarrow as pa
 import pytest
-from batchcorder_datafusion import TeeTableProvider
 from pytest import param
+from xorq_datafusion import TeeTableProvider
 
 import xorq.api as xo
 from xorq.tests.util import (
@@ -151,7 +151,7 @@ def test_register_record_batch_reader_sorted(batting_df, keys):
     expr = t.group_by("yearID").agg(max_tiny=t["stint"].max())
 
     physical_plan = xo.get_plans(expr)["physical_plan"]
-    ordering_string = "ordering_mode=Sorted"
+    ordering_string = "group_clustering_mode=Full"
     if keys:
         assert ordering_string in physical_plan
     else:
