@@ -573,6 +573,26 @@ def test_pickle_bytes_do_not_reach_the_hash(monkeypatch, tmp_path: Path) -> None
     assert content_hash(expr.op()) == expected
 
 
+def test_a_new_node_method_leaves_a_udfs_hash_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t = ibis.table({"a": "int64"}, name="t")
+
+    @xo.udf.scalar.pyarrow
+    def add_one(x: dt.int64) -> dt.int64:
+        return pc.add(x, 1)
+
+    expr = t.mutate(b=add_one(t.a))
+    expected_hash = content_hash(expr.op())
+    expected_ref = YamlExpressionTranslator.to_yaml(expr)["expression"]["node_ref"]
+
+    monkeypatch.setattr(ops.Node, "zz_new_method", lambda self: None, raising=False)
+    assert content_hash(expr.op()) == expected_hash
+    assert (
+        YamlExpressionTranslator.to_yaml(expr)["expression"]["node_ref"] == expected_ref
+    )
+
+
 def test_flight_udxfs_whose_exchangers_inherit_exchange_f_hash_apart() -> None:
     class ExchangerA(AbstractExchanger):
         pass
