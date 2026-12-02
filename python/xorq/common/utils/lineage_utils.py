@@ -991,8 +991,8 @@ def _arg_token(value: Any, node_hash: Callable[[Node], str]) -> Any:
     if isinstance(value, (tuple, list)):
         return tuple(_arg_token(v, node_hash) for v in value)
     if isinstance(value, BaseBackend):
-        # the profile as expr.yaml hashes it
-        return tuplify(to_profile_name(value))
+        # the profile as a node_hash hashes it: without the process-local idx
+        return tuplify(to_profile_name(value), snapshot=True)
     return str(value)
 
 

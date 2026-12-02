@@ -1679,15 +1679,50 @@ def test_lineage_of_a_node_yaml_cannot_serialize_is_the_same_on_two_connections(
     assert first.nodes == second.nodes
 
 
-def test_lineage_keeps_apart_queries_on_two_sqlite_connections() -> None:
-    # two sqlite sessions share a config but not their tables
+def test_lineage_merges_a_query_on_two_sqlite_sessions_like_a_table() -> None:
+    # only the process-local idx tells two in-memory sessions apart, and a
+    # node_hash leaves it out: a query merges exactly as a table does
     con = xo.connect()
+    sessions = (xo.sqlite.connect(), xo.sqlite.connect())
+    for session in sessions:
+        session.create_table("t", pd.DataFrame({"a": [1]}))
+
+    def count(make, node_type):
+        first, second = (
+            make(session).into_backend(con, name)
+            for session, name in zip(sessions, ("x", "y"))
+        )
+        dag = extract_lineage_dag(first.union(second))
+        return sum(n["type"] == node_type for n in dag.nodes)
+
+    tables = count(operator.methodcaller("table", "t"), "DatabaseTable")
+    queries = count(operator.methodcaller("sql", "select a from t"), "SQLQueryResult")
+    assert tables == queries == 1
+
+
+def test_lineage_of_a_query_on_one_sqlite_file_is_the_same_on_two_connections(
+    tmp_path: Path,
+) -> None:
+    # a node_hash leaves out the process-local profile idx, so the structural
+    # fallback must too
+    path = tmp_path / "t.db"
+    xo.sqlite.connect(str(path)).create_table("t", pd.DataFrame({"a": [1]}))
     first, second = (
-        xo.sqlite.connect().sql("select 1 as a").into_backend(con, name)
-        for name in ("x", "y")
+        extract_lineage_dag(xo.sqlite.connect(str(path)).sql("select a from t"))
+        for _ in range(2)
     )
-    dag = extract_lineage_dag(first.union(second))
-    assert sum(n["type"] == "SQLQueryResult" for n in dag.nodes) == 2
+    assert first.nodes[-1]["node_hash"] == second.nodes[-1]["node_hash"]
+
+
+def test_lineage_keeps_apart_one_query_on_two_sqlite_files(tmp_path: Path) -> None:
+    # the profile's content names the file, so two files stay two sources
+    first, second = (
+        extract_lineage_dag(
+            xo.sqlite.connect(str(tmp_path / name)).sql("select 1 as a")
+        )
+        for name in ("x.db", "y.db")
+    )
+    assert first.nodes[-1]["node_hash"] != second.nodes[-1]["node_hash"]
 
 
 def test_a_sidecar_written_before_node_hash_resolves_by_its_old_key() -> None:
