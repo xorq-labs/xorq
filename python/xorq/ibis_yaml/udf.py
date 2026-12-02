@@ -32,12 +32,6 @@ def _scalar_udf_to_yaml(op: ops.ScalarUDF, compiler: Any) -> dict:
         raise NotImplementedError(
             f"Translation of UDFs with input type {getattr(op.__class__, '__input_type__', None)} is not supported"
         )
-    arg_names = [
-        name
-        for name in dir(op)
-        if not name.startswith("__") and name not in op.__class__.__slots__
-    ]
-
     # an empty namespace is not written, so expr.yaml of a UDF without
     # database/catalog (and its build hash) is unchanged
     namespace = (
@@ -63,7 +57,9 @@ def _scalar_udf_to_yaml(op: ops.ScalarUDF, compiler: Any) -> dict:
             "pickle": pickled_callable(op.__func__),
             "module": op.__module__,
             "class_name": op.__func_name__,
-            "arg_names": arg_names,
+            # no arg_names: the loader names fields after the args, so a
+            # stored op.__argnames__ would not survive load (and dir(op)
+            # would rehash every UDF node on a new Node method)
         }
         | namespace
         | volatility
