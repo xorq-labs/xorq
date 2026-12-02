@@ -284,6 +284,9 @@ def train_test_splits(
     Split 3 size: 50
     """
     test_sizes = _ensure_tuple_test_sizes(test_sizes)
+    if isinstance(unique_key, Iterator):
+        # read twice below: once for the split, once for the tag
+        unique_key = tuple(unique_key)
     conditions = calc_split_conditions(
         table=table,
         unique_key=unique_key,

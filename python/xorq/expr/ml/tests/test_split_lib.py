@@ -248,22 +248,36 @@ def test_train_test_splits_with_all_selector():
         assert_frame_equal(s1.execute(), s2.execute())
 
 
+# table order is neither sorted order nor the order a caller names columns in
+SPLIT_KEY_COLUMNS = "hgfedcba"
+
+
 @pytest.mark.parametrize(
     ("unique_key", "expected"),
     (
         pytest.param("c", ("c",), id="str"),
-        pytest.param(["g", "a"], ("g", "a"), id="list"),
-        pytest.param(s.all(), tuple("abcdefgh"), id="all"),
-        pytest.param(s.cols("g", "c", "a"), ("a", "c", "g"), id="cols"),
+        pytest.param(["a", "g"], ("a", "g"), id="list"),
+        pytest.param(s.all(), tuple(SPLIT_KEY_COLUMNS), id="all"),
+        # three names: frozenset order matches table order under some hash
+        # seeds, so this case alone does not pin it; the cross-seed test does
+        pytest.param(s.cols("a", "g", "c"), ("g", "c", "a"), id="cols"),
     ),
 )
 def test_train_test_splits_tag_unique_key_in_column_order(
     unique_key: str | list[str] | Selector, expected: tuple[str, ...]
 ) -> None:
     # a selector's expand_names is a frozenset: the tag must not inherit its order
-    table = memtable({name: [0] for name in "abcdefgh"})
+    table = memtable({name: [0] for name in SPLIT_KEY_COLUMNS})
     for split in xo.train_test_splits(table, test_sizes=0.5, unique_key=unique_key):
         assert split.op().metadata["unique_key"] == expected
+
+
+def test_train_test_splits_one_shot_iterable_unique_key() -> None:
+    table = memtable({name: [0] for name in SPLIT_KEY_COLUMNS})
+    splits = tuple(
+        xo.train_test_splits(table, test_sizes=0.5, unique_key=iter(["a", "g"]))
+    )
+    assert all(split.op().metadata["unique_key"] == ("a", "g") for split in splits)
 
 
 SPLIT_BUILD_SCRIPT = """
