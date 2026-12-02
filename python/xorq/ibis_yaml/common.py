@@ -111,6 +111,8 @@ def node_token(
     tokens = {}
     # ids of containers under a DATA_KEYS value: data, never a reference
     data = set()
+    # ids of UNORDERED_KEYS mappings: the snapshot view sorts their items
+    unordered = set()
     stack = [obj]
     while stack:
         top = stack[-1]
@@ -118,6 +120,9 @@ def node_token(
             data.update(map(id, _nested(top)))
         elif isinstance(top, dict) and isinstance(op := top.get(NodeKey.op), str):
             data.update(id(top[key]) for key in (DATA_KEYS.get(op),) if key in top)
+            unordered.update(
+                id(top[key]) for key in (UNORDERED_KEYS.get(op),) if key in top
+            )
         if pending := [c for c in _nested(top) if id(c) not in tokens]:
             stack.extend(pending)
             continue
@@ -148,6 +153,8 @@ def node_token(
                     else tuple(map(splice, current)),
                     snapshot,
                 )
+                if snapshot and is_dict and id(current) in unordered:
+                    flat = tuple(sorted(flat, key=toolz.first))
                 tokens[id(current)] = tokenize(("dict" if is_dict else "tuple", flat))
     return tokens[id(obj)]
 
@@ -267,6 +274,11 @@ class Registry:
 # the key under each op whose value is data, not an edge, even when it holds a
 # mapping that looks like a node_ref
 DATA_KEYS = MappingProxyType({"Literal": "value", "NamedScalarParameter": "default"})
+
+# the key under each op whose mapping node_hash reads without its order: a
+# tag's keyword arguments, as SnapshotStrategy's token did. expr.yaml and the
+# ref keep the call order.
+UNORDERED_KEYS = MappingProxyType({"Tag": "metadata", "HashingTag": "metadata"})
 
 
 def _child_node_refs(registry: Registry, yaml_obj) -> list[str]:

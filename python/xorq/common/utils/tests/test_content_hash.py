@@ -86,7 +86,7 @@ def t() -> ibis.Expr:
         pytest.param(
             lambda t: t.tag("v1", extra="x"),
             Tag,
-            {"8fb3699cb03f268aff5b5ac3dd883c1f"},
+            {"28d970d6998ff0f2e0160ccb9717fda1"},
             id="tag",
         ),
         pytest.param(
@@ -438,6 +438,26 @@ def test_a_views_counter_stays_out_of_the_serve_hash(t: ibis.Expr) -> None:
     assert compute_expr_hash(first, SnapshotStrategy()) == compute_expr_hash(
         second, SnapshotStrategy()
     )
+
+
+def test_a_tags_keyword_order_stays_out_of_the_serve_hash(t: ibis.Expr) -> None:
+    # the serve hash reads tag metadata as a mapping; expr.yaml and the ref
+    # keep the call order
+    first, second = t.hashing_tag("v", x=1, y=2), t.hashing_tag("v", y=2, x=1)
+    changed = t.hashing_tag("v", y=3, x=1)
+    assert compute_expr_hash(first, SnapshotStrategy()) == compute_expr_hash(
+        second, SnapshotStrategy()
+    )
+    assert compute_expr_hash(first, SnapshotStrategy()) != compute_expr_hash(
+        changed, SnapshotStrategy()
+    )
+    first_yaml = YamlExpressionTranslator.to_yaml(first)
+    second_yaml = YamlExpressionTranslator.to_yaml(second)
+    assert first_yaml["expression"] != second_yaml["expression"]
+    for expr, yaml_dict in ((first, first_yaml), (second, second_yaml)):
+        loaded = YamlExpressionTranslator.from_yaml(yaml_dict)
+        assert loaded.equals(expr)
+        assert tuple(loaded.op().metadata) == tuple(expr.op().metadata)
 
 
 def test_a_literal_spelling_a_profile_name_keeps_its_value() -> None:
