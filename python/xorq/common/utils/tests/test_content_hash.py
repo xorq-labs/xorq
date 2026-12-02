@@ -380,6 +380,17 @@ def _leaves(obj: Any) -> list[Any]:
             return [obj]
 
 
+def _copy_each_leaf(obj: Any) -> Any:
+    # copy.copy of the dict shares its leaves, so it can never lose a field
+    match obj:
+        case dict():
+            return {key: _copy_each_leaf(value) for key, value in obj.items()}
+        case tuple() | list():
+            return type(obj)(_copy_each_leaf(value) for value in obj)
+        case _:
+            return copy.copy(obj)
+
+
 @xo.udf.scalar.pyarrow
 def _add_two(x: dt.int64) -> dt.int64:
     return pc.add(x, 2)
@@ -388,7 +399,7 @@ def _add_two(x: dt.int64) -> dt.int64:
 @pytest.mark.parametrize(
     "copier",
     [
-        pytest.param(copy.copy, id="copy"),
+        pytest.param(_copy_each_leaf, id="copy-each-leaf"),
         pytest.param(copy.deepcopy, id="deepcopy"),
         *(
             pytest.param(
