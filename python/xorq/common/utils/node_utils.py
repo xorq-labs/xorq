@@ -112,8 +112,10 @@ def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None):
     typs = get_typs(typs)
     matches = matching(lambda node: compute_expr_hash(node, strategy))
     if not matches and isinstance(strategy, SnapshotStrategy):
-        # a hash from a build made before node_hash: expr.yaml then stored
-        # the strategy's own token, and pinned hashes still carry it
+        # a hash from a build made before node_hash: the strategy's own
+        # token, which this finder matched then and pinned hashes carry. A
+        # Read's snapshot_hash in such an expr.yaml is another token, which
+        # never matched.
         matches = matching(lambda node: _tokenize_untagged(node.to_expr(), strategy))
     return only_match(
         iter(matches),
