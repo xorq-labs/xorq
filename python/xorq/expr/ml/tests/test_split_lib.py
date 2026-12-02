@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import itertools
+import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -10,6 +14,7 @@ import xorq.expr.selectors as s
 from xorq.api import memtable
 from xorq.expr.ml import _calculate_bounds
 from xorq.tests.util import assert_frame_equal
+from xorq.vendor.ibis.common.selectors import Selector
 
 
 pytest.importorskip("duckdb")
@@ -241,6 +246,74 @@ def test_train_test_splits_with_all_selector():
     )
     for s1, s2 in zip(splits, splits2):
         assert_frame_equal(s1.execute(), s2.execute())
+
+
+# table order is not sorted order; the list key below is neither
+SPLIT_KEY_COLUMNS = "hgfedcba"
+
+
+@pytest.mark.parametrize(
+    ("unique_key", "expected"),
+    (
+        pytest.param("c", ("c",), id="str"),
+        pytest.param(["c", "a", "g"], ("c", "a", "g"), id="list"),
+        pytest.param(s.all(), tuple(SPLIT_KEY_COLUMNS), id="all"),
+        # three names: frozenset order matches table order under some hash
+        # seeds, so this case alone does not pin it; the cross-seed test does
+        pytest.param(s.cols("a", "g", "c"), ("g", "c", "a"), id="cols"),
+    ),
+)
+def test_train_test_splits_tag_unique_key_in_column_order(
+    unique_key: str | list[str] | Selector, expected: tuple[str, ...]
+) -> None:
+    # a selector's expand_names is a frozenset: the tag must not inherit its order
+    table = memtable({name: [0] for name in SPLIT_KEY_COLUMNS})
+    for split in xo.train_test_splits(table, test_sizes=0.5, unique_key=unique_key):
+        assert split.op().metadata["unique_key"] == expected
+
+
+def test_train_test_splits_one_shot_iterable_unique_key() -> None:
+    table = memtable({name: [0] for name in SPLIT_KEY_COLUMNS})
+    splits = tuple(
+        xo.train_test_splits(table, test_sizes=0.5, unique_key=iter(["c", "a", "g"]))
+    )
+    assert all(split.op().metadata["unique_key"] == ("c", "a", "g") for split in splits)
+
+
+SPLIT_BUILD_SCRIPT = """
+import hashlib, json, pathlib, sys
+
+import xorq.api as xo
+from xorq.ibis_yaml.compiler import build_expr
+
+table = xo.memtable({name: [0] for name in "abcdefgh"})
+_, test = xo.train_test_splits(table, test_sizes=0.2, random_seed=42)
+path = pathlib.Path(build_expr(test, builds_dir=pathlib.Path(sys.argv[1])))
+json.dump(
+    {
+        "unique_key": list(test.op().metadata["unique_key"]),
+        "expr_yaml_md5": hashlib.md5((path / "expr.yaml").read_bytes()).hexdigest(),
+    },
+    sys.stdout,
+)
+"""
+
+
+def test_train_test_splits_expr_yaml_stable_across_hash_seeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def build_in_fresh_interpreter(seed: str) -> dict:
+        monkeypatch.setenv("PYTHONHASHSEED", seed)
+        proc = subprocess.run(
+            [sys.executable, "-c", SPLIT_BUILD_SCRIPT, str(tmp_path / seed)],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    first, second = map(build_in_fresh_interpreter, ("0", "123456"))
+    assert first == second
 
 
 @pytest.mark.parametrize(
