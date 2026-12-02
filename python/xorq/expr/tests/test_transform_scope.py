@@ -59,26 +59,33 @@ def recording_caches(monkeypatch: pytest.MonkeyPatch) -> list:
 
 @pytest.fixture
 def recording_tee_providers(monkeypatch: pytest.MonkeyPatch) -> list:
+    # (session context of the target backend, provider) pairs: a provider
+    # registers only on a context of its own DataFusion major
     instances = []
-    real = remote_table_exec.TeeTableProvider
+    real = remote_table_exec.tee_provider_class
 
-    def record(*args: object, **kwargs: object):
-        provider = real(*args, **kwargs)
-        instances.append(provider)
-        return provider
+    def record(con: BaseBackend):
+        if (cls := real(con)) is None:
+            return None
 
-    monkeypatch.setattr(remote_table_exec, "TeeTableProvider", record)
+        def make(*args: object, **kwargs: object):
+            provider = cls(*args, **kwargs)
+            instances.append((con.con, provider))
+            return provider
+
+        return make
+
+    monkeypatch.setattr(remote_table_exec, "tee_provider_class", record)
     return instances
 
 
 def assert_all_providers_closed(providers: list) -> None:
     # a closed provider refuses to plan a new scan
     assert providers
-    for provider in providers:
-        ctx = xo.connect().con
-        ctx.register_table_provider("probe", provider)
-        with pytest.raises(ValueError, match="has been closed"):
-            ctx.sql("SELECT * FROM probe").to_arrow_table()
+    for i, (ctx, provider) in enumerate(providers):
+        ctx.register_table_provider(f"probe_{i}", provider)
+        with pytest.raises(Exception, match="has been closed"):
+            ctx.sql(f"SELECT * FROM probe_{i}").to_arrow_table()
 
 
 def make_remote_expr(target: BaseBackend) -> ir.Table:
