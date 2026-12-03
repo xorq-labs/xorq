@@ -16,9 +16,10 @@ but the refusing fallback runs under some case
 those handlers, and of the helpers in ``HELPERS``, runs under some case, less
 refusals and the statements in ``UNCOVERED``
 (``test_every_handler_path_runs_under_a_case``, branch coverage: a path that
-runs is reached, not thereby pinned, and an untaken arm of a conditional
-expression is not seen). The generic ``ops.Node`` handler is covered by a
-sample of the ops it serializes. Cases avoid machine-local values (absolute
+runs is reached, not thereby pinned, and a decision inside one line is not
+seen: an untaken arm of a conditional expression, an or-pattern alternative,
+a boolean operator's short circuit, a comprehension filter). The generic
+``ops.Node`` handler is covered by a sample of the ops it serializes. Cases avoid machine-local values (absolute
 paths, tmp dirs) in what reaches a token.
 
 The ops in ``PER_PYTHON`` keep one golden per Python version, and
@@ -361,13 +362,20 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
         lambda: _t().mutate(y=ibis.literal([{"k": 1}], type="array<struct<k: int64>>")),
     ),
     (
-        # struct members stay raw in the yaml; the token spells date and decimal
+        # struct members stay raw in the yaml; the token spells date, time
+        # and decimal
         "Literal-array-struct-temporal",
         ops.Literal,
         lambda: _t().mutate(
             y=ibis.literal(
-                [{"d": datetime.date(2020, 1, 2), "x": decimal.Decimal("1.5")}],
-                type="array<struct<d: date, x: decimal(5, 2)>>",
+                [
+                    {
+                        "d": datetime.date(2020, 1, 2),
+                        "t": datetime.time(1, 2, 3),
+                        "x": decimal.Decimal("1.5"),
+                    }
+                ],
+                type="array<struct<d: date, t: time, x: decimal(5, 2)>>",
             )
         ),
     ),
@@ -584,7 +592,9 @@ def test_every_handler_is_reached_by_a_case() -> None:
 
 
 # helpers whose arms decide a node's yaml or token, held to the same rule as
-# the handlers (a helper not named here is not)
+# the handlers wherever they are defined. The list is hand-picked: a helper
+# not named here is not gated, existing ones included (serialize_normalize_method's
+# no-method arm runs under no case).
 HELPERS = (
     xorq.ibis_yaml.translate.translate_writer,
     xorq.ibis_yaml.translate._translate_literal_value,
@@ -596,7 +606,10 @@ HELPERS = (
 
 # (function, first line of a statement): a branch no case takes from that
 # line is exempt, and so is the statement itself when none of it runs. A
-# listed statement every path of which some case takes fails the test.
+# listed statement every path of which some case takes fails the test. An
+# entry matches by the line's text: another statement in that function with
+# the same first line is exempt with it, and a listed header stays exempt
+# whichever of its branches goes untaken.
 UNCOVERED = frozenset(
     (
         # a generated name: building one reads the file, and its identity is
@@ -623,22 +636,19 @@ UNCOVERED = frozenset(
 
 def _line_functions() -> list[Callable]:
     # every registered handler defined in xorq.ibis_yaml, but the refusing
-    # fallback, plus HELPERS
+    # fallback, plus HELPERS wherever they are defined
     package = Path(xorq.ibis_yaml.translate.__file__).parent
     handlers = translate_to_yaml.__wrapped__.registry
     functions = {
-        inspect.unwrap(handler)
-        for handler in handlers.values()
-        if handler is not handlers[object]
+        function
+        for function in (
+            inspect.unwrap(handler)
+            for handler in handlers.values()
+            if handler is not handlers[object]
+        )
+        if Path(function.__code__.co_filename).parent == package
     } | set(HELPERS)
-    return sorted(
-        (
-            function
-            for function in functions
-            if Path(function.__code__.co_filename).parent == package
-        ),
-        key=lambda function: function.__qualname__,
-    )
+    return sorted(functions, key=lambda function: function.__qualname__)
 
 
 def _definition(function: Callable, tree: ast.Module) -> ast.FunctionDef:
@@ -750,6 +760,7 @@ def _unrun_paths() -> tuple[dict[str, list[str]], set[tuple[str, str]]]:
 def test_every_handler_path_runs_under_a_case() -> None:
     # a line or branch no case takes can change without moving a golden: add
     # a case that takes it, or list it in UNCOVERED with the reason
+    assert set(HELPERS) <= set(_line_functions())
     unrun, exempted = _unrun_paths()
     assert unrun == {}
     assert exempted == UNCOVERED
