@@ -25,8 +25,10 @@ jobs:
       pull-requests: read
 
   # The ops in test_node_token_goldens.py's PER_PYTHON keep one golden per
-  # Python version, and the linux matrix below runs that module on 3.12 and
-  # 3.10 only: run it on every supported Python, so a stale golden fails here.
+  # Python version. On a pull request the module otherwise runs on 3.12 (the
+  # linux core job; its 3.10 row selects xorq_datafusion, which deselects it)
+  # and 3.10 (ci-test-lowest-direct): run it on every supported Python, so a
+  # stale golden fails here.
   node-token-goldens:
     needs: changes
     if: needs.changes.outputs.code == 'true'

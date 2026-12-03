@@ -12,12 +12,14 @@ sklearn estimator, ...) are pinned directly, as the token of their translation
 Every op type with its own ``translate_to_yaml`` handler has a case
 (``test_every_dedicated_handler_has_a_golden``), and every registered handler
 but the refusing fallback runs under some case
-(``test_every_handler_is_reached_by_a_case``). Every line of those handlers,
-and of the helpers in ``HELPERS``, runs under some case, less refusals and the
-statements in ``UNCOVERED`` (``test_every_handler_line_runs_under_a_case``,
-line coverage: a line that runs is not thereby pinned, only reached). The
-generic ``ops.Node`` handler is covered by a sample of the ops it serializes.
-Cases avoid machine-local values (absolute paths, tmp dirs).
+(``test_every_handler_is_reached_by_a_case``). Every line and branch of
+those handlers, and of the helpers in ``HELPERS``, runs under some case, less
+refusals and the statements in ``UNCOVERED``
+(``test_every_handler_path_runs_under_a_case``, branch coverage: a path that
+runs is reached, not thereby pinned, and an untaken arm of a conditional
+expression is not seen). The generic ``ops.Node`` handler is covered by a
+sample of the ops it serializes. Cases avoid machine-local values (absolute
+paths, tmp dirs) in what reaches a token.
 
 The ops in ``PER_PYTHON`` keep one golden per Python version, and
 ``--snapshot-update`` rewrites only the running version's file. Regenerate
@@ -52,7 +54,9 @@ import toolz
 
 import xorq.api as xo
 import xorq.expr.datatypes as dt
+import xorq.ibis_yaml.common
 import xorq.ibis_yaml.translate  # registers the yaml handlers
+import xorq.ibis_yaml.utils
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching import (
     ParquetCache,
@@ -167,6 +171,21 @@ def _cache_tag() -> ibis.Expr:
     ).to_expr()
 
 
+def _bundled_read() -> ibis.Expr:
+    expr = deferred_read_parquet(
+        "s3://bucket/r.parquet",
+        con=xo.connect(),
+        table_name="r",
+        schema=xo.schema({"a": "int64"}),
+    )
+    read_kwargs = dict(expr.op().read_kwargs) | {
+        "hash_path": "/build/database_tables/r.parquet",
+        "read_path": "database_tables/r.parquet",
+        "relocatable": True,
+    }
+    return expr.op().copy(read_kwargs=tuple(read_kwargs.items())).to_expr()
+
+
 def _window() -> ibis.Expr:
     t = _t()
     return t.mutate(s=t.a.sum().over(group_by=t.b, order_by=t.c, rows=(-2, 0)))
@@ -204,6 +223,9 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
             schema=xo.schema({"a": "int64"}),
         ),
     ),
+    # bundled into a build: the registry writes read_path over hash_path, so
+    # the machine-local hash_path does not reach the token
+    ("Read-bundled", Read, _bundled_read),
     # --- relations ---
     ("Filter", ops.Filter, lambda: _t().filter(_t().a > 1)),
     ("Project", ops.Project, lambda: _t().select("a", y=_t().c * 2)),
@@ -338,6 +360,17 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
         ops.Literal,
         lambda: _t().mutate(y=ibis.literal([{"k": 1}], type="array<struct<k: int64>>")),
     ),
+    (
+        # struct members stay raw in the yaml; the token spells date and decimal
+        "Literal-array-struct-temporal",
+        ops.Literal,
+        lambda: _t().mutate(
+            y=ibis.literal(
+                [{"d": datetime.date(2020, 1, 2), "x": decimal.Decimal("1.5")}],
+                type="array<struct<d: date, x: decimal(5, 2)>>",
+            )
+        ),
+    ),
     ("Literal-binary", ops.Literal, lambda: _t().mutate(y=ibis.literal(b"ab"))),
     (
         "InSubquery",
@@ -345,8 +378,14 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
         lambda: _t().filter(_t().a.isin(ibis.table({"a": "int64"}, name="u").a)),
     ),
     ("WindowFunction", ops.WindowFunction, _window),
+    (
+        "WindowFunction-bare",
+        ops.WindowFunction,
+        lambda: _t().mutate(s=_t().a.sum().over()),
+    ),
     ("WindowBoundary", ops.WindowBoundary, _window),
     ("Lag", ops.Lag, lambda: _t().mutate(p=_t().a.lag(1))),
+    ("Lag-no-offset", ops.Lag, lambda: _t().mutate(p=_t().a.lag())),
     ("Lag-default", ops.Lag, lambda: _t().mutate(p=_t().a.lag(1, default=0))),
     (
         "NamedScalarParameter",
@@ -408,7 +447,9 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
 
 
 def _sklearn_estimator() -> Any:
-    # StandardScaler: three params, long stable across sklearn releases
+    # StandardScaler: three params, long stable across sklearn releases.
+    # Without scikit-learn this case and both handler-coverage tests skip
+    # rather than fail; every CI job that runs this module installs it.
     preprocessing = pytest.importorskip("sklearn.preprocessing")
     return preprocessing.StandardScaler(with_mean=False)
 
@@ -542,32 +583,47 @@ def test_every_handler_is_reached_by_a_case() -> None:
     assert pinnable - _reached_handlers() == set()
 
 
-# helpers whose arms decide a handler's yaml, held to the same line rule as
+# helpers whose arms decide a node's yaml or token, held to the same rule as
 # the handlers (a helper not named here is not)
 HELPERS = (
     xorq.ibis_yaml.translate.translate_writer,
     xorq.ibis_yaml.translate._translate_literal_value,
     xorq.ibis_yaml.translate._snapshot_pin_to_yaml,
+    xorq.ibis_yaml.utils.translate_cache,
+    xorq.ibis_yaml.common.Registry.register_node,
+    xorq.ibis_yaml.common.tuplify,
 )
 
-# (function, first line of a statement no case runs): the whole statement is
-# exempt. A listed statement that a case does run fails the test.
+# (function, first line of a statement): a branch no case takes from that
+# line is exempt, and so is the statement itself when none of it runs. A
+# listed statement every path of which some case takes fails the test.
 UNCOVERED = frozenset(
     (
         # a generated name: building one reads the file, and its identity is
         # undecided
         ("_read_to_yaml", "if prefix := get_uid_prefix(table_name):"),
-        # unreachable: args[1] is the name
+        # unreachable: a Field's args are (rel, name)
+        (
+            "_field_to_yaml",
+            "if op.args and len(op.args) >= 2 and isinstance(op.args[1], str):",
+        ),
         ("_field_to_yaml", "if underlying_name != op.name:"),
         # unreachable: every IntervalUnit is a date or a time unit
         ("_interval_unit_to_yaml", 'unit_name = "IntervalUnit"'),
+        # unreachable: a SelfReference's args are (parent, identifier)
+        ("_self_reference_to_yaml", "if op.args:"),
+        # unreachable: get_state() gives MT19937's 5-tuple or a dict
+        (
+            "_random_state_to_yaml",
+            "case bit_generator, key, pos, has_gauss, cached_gaussian:",
+        ),
     )
 )
 
 
 def _line_functions() -> list[Callable]:
     # every registered handler defined in xorq.ibis_yaml, but the refusing
-    # fallback, plus HELPERS (each a module-level function)
+    # fallback, plus HELPERS
     package = Path(xorq.ibis_yaml.translate.__file__).parent
     handlers = translate_to_yaml.__wrapped__.registry
     functions = {
@@ -585,6 +641,20 @@ def _line_functions() -> list[Callable]:
     )
 
 
+def _definition(function: Callable, tree: ast.Module) -> ast.FunctionDef:
+    # by name and first line (a decorator's, where it has one): a method or a
+    # same-named function elsewhere in the file is not mistaken for it
+    (definition,) = (
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == function.__name__
+        and min((d.lineno for d in node.decorator_list), default=node.lineno)
+        == function.__code__.co_firstlineno
+    )
+    return definition
+
+
 def _statements(node: ast.AST) -> Iterator[ast.AST]:
     for child in ast.walk(node):
         if isinstance(child, (ast.stmt, ast.match_case)):
@@ -595,37 +665,35 @@ def _first_line(node: ast.AST) -> int:
     return node.pattern.lineno if isinstance(node, ast.match_case) else node.lineno
 
 
-def _last_line(node: ast.AST) -> int:
-    return (
-        node.body[-1].end_lineno
-        if isinstance(node, ast.match_case)
-        else node.end_lineno
-    )
-
-
 def _lines(node: ast.AST) -> set[int]:
-    # a compound statement's body only: an if's test runs whether or not its
+    # a compound statement's body only: its header runs whether or not its
     # body does (a match arm's pattern line runs only when the arm is tried)
     if isinstance(node, ast.stmt) and hasattr(node, "body"):
         return set(range(node.body[0].lineno, node.body[-1].end_lineno + 1))
-    return set(range(_first_line(node), _last_line(node) + 1))
+    last = node.body[-1] if isinstance(node, ast.match_case) else node
+    return set(range(_first_line(node), last.end_lineno + 1))
 
 
 def _is_refusal(node: ast.AST) -> bool:
-    # a raise, or a match arm that only raises: nothing to pin
+    # a raise, or a match arm that only raises: nothing to pin. Nothing tests
+    # that this is not too wide: made always true, the gate passes vacuously.
     return isinstance(node, ast.Raise) or (
         isinstance(node, ast.match_case)
         and all(isinstance(stmt, ast.Raise) for stmt in node.body)
     )
 
 
-def _unrun_handler_lines() -> tuple[dict[str, list[str]], set[tuple[str, str]]]:
-    # (unrun lines by function, UNCOVERED entries found and still unrun)
-    # run every case under line coverage of the handlers' files (each case
-    # translates under a fresh context, so no earlier run's cache serves it)
+def _unrun_paths() -> tuple[dict[str, list[str]], set[tuple[str, str]]]:
+    # (unrun lines and branches by function, UNCOVERED entries found and still
+    # partly unrun), with every case run under branch coverage. A dtype in a
+    # schema translates through the process-wide cache (context=None), so a
+    # line reached only that way could be served by an earlier run in this
+    # process; none is today.
     functions = _line_functions()
     files = {function.__code__.co_filename for function in functions}
-    cov = coverage.Coverage(data_file=None, config_file=False, include=sorted(files))
+    cov = coverage.Coverage(
+        data_file=None, config_file=False, include=sorted(files), branch=True
+    )
     cov.start()
     try:
         for _, op_type, build in CORPUS:
@@ -637,36 +705,51 @@ def _unrun_handler_lines() -> tuple[dict[str, list[str]], set[tuple[str, str]]]:
     unrun = {}
     exempted = set()
     for function in functions:
-        name, filename = function.__name__, function.__code__.co_filename
+        name, filename = function.__qualname__, function.__code__.co_filename
         source = Path(filename).read_text()
-        (definition,) = (
-            node
-            for node in ast.parse(source).body
-            if isinstance(node, ast.FunctionDef) and node.name == name
-        )
         lines = source.splitlines()
-        _, statements, _, missing, _ = cov.analysis2(filename)
-        ran = set(statements) - set(missing)
-        exempt = set()
+        definition = _definition(function, ast.parse(source))
+        # coverage's own analysis, for branches (coverage is pinned in the
+        # test group)
+        analysis = cov._analyze(filename)
+        missing = set(analysis.missing)
+        ran = set(analysis.statements) - missing
+        body = set(range(definition.body[0].lineno, definition.end_lineno + 1))
+        branches = {
+            (src, dst)
+            for src, dsts in analysis.missing_branch_arcs().items()
+            if src in body
+            for dst in dsts
+        }
+        exempt, exempt_headers = set(), set()
         for stmt in _statements(definition):
-            key = (name, lines[_first_line(stmt) - 1].strip())
+            header = _first_line(stmt)
+            key = (function.__name__, lines[header - 1].strip())
             if key in UNCOVERED:
-                # listed and still unrun
-                if not _lines(stmt) & ran:
+                unrun_body = not _lines(stmt) & ran
+                if unrun_body or any(src == header for src, _ in branches):
                     exempted.add(key)
-                exempt |= _lines(stmt)
+                exempt_headers.add(header)
+                if unrun_body:
+                    exempt |= _lines(stmt)
             elif _is_refusal(stmt):
                 exempt |= _lines(stmt)
-        body = set(range(definition.body[0].lineno, definition.end_lineno + 1))
-        if unrun_lines := sorted(set(missing) & body - exempt):
-            unrun[name] = [lines[line - 1].strip() for line in unrun_lines]
+        found = [
+            lines[line - 1].strip() for line in sorted(missing & body - exempt)
+        ] + [
+            f"{lines[src - 1].strip()} -> {f'line {dst}' if dst > 0 else 'exit'}"
+            for src, dst in sorted(branches)
+            if src not in exempt | exempt_headers and dst not in exempt
+        ]
+        if found:
+            unrun[name] = found
     return unrun, exempted
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
-def test_every_handler_line_runs_under_a_case() -> None:
-    # a branch no case takes can change without moving a golden: add a case
-    # that takes it, or list it in UNCOVERED with the reason
-    unrun, exempted = _unrun_handler_lines()
+def test_every_handler_path_runs_under_a_case() -> None:
+    # a line or branch no case takes can change without moving a golden: add
+    # a case that takes it, or list it in UNCOVERED with the reason
+    unrun, exempted = _unrun_paths()
     assert unrun == {}
     assert exempted == UNCOVERED
