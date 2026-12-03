@@ -21,6 +21,7 @@ from attr.validators import instance_of
 
 import xorq.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
+from xorq.common.exceptions import SessionTableCollisionError
 from xorq.common.utils.dasher import tokenize
 from xorq.common.utils.graph_utils import postorder
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable, Tag, TeeNode
@@ -175,6 +176,32 @@ def is_transparent_tag(node) -> bool:
     )
 
 
+def _refuse_session_table_collision(
+    node_ref: str, existing: Mapping, node_dict: Mapping
+) -> None:
+    """Refuse a second DatabaseTable on *node_ref* that another session holds.
+
+    A name-only backend's ref drops the idx (``ProfileName.ref_token``), so
+    same-named tables of two same-config connections share one ref, and the
+    registry keeps the first definition. Where config identifies the data (a
+    duckdb file) both connections read the same table and one definition
+    serves. Where the session holds it (``ProfileName.session_held``) the two
+    may differ, and keeping one would read the first table in both places.
+    Only a DatabaseTable is checked: a Read, RemoteTable or CachedNode
+    definition says how its data is made, so one serves either connection.
+    """
+    if node_dict.get(NodeKey.op) != "DatabaseTable":
+        return
+    old, new = existing.get(NodeKey.profile), node_dict.get(NodeKey.profile)
+    if old != new and any(getattr(p, "session_held", False) for p in (old, new)):
+        raise SessionTableCollisionError(
+            f"table {node_dict.get(NodeKey.table)!r} of profiles {old} and {new}"
+            f" serializes as one definition ({node_ref}), but each session"
+            " holds its own, so to_yaml cannot keep them apart; give the"
+            " tables distinct names or create them on one connection."
+        )
+
+
 class Registry:
     def __init__(self, dtypes=(), nodes=(), schemas=()):
         self.dtypes = dict(dtypes)
@@ -239,6 +266,8 @@ class Registry:
         op_name = node_dict.get(NodeKey.op, "unknown").lower()
         node_ref = f"@{op_name}_{ref_hash[: config.hash_length]}"
         node_dict_with_hash = freeze(node_dict | {NodeKey.node_hash: node_hash})
+        if (existing := self.nodes.get(node_ref)) is not None:
+            _refuse_session_table_collision(node_ref, existing, node_dict)
         self.nodes.setdefault(node_ref, node_dict_with_hash)
         self.see_through.setdefault(
             node_ref,

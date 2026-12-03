@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pandas as pd
+import pytest
+
+import xorq.api as xo
+from xorq.common.exceptions import SessionTableCollisionError
+from xorq.common.utils.session_utils import is_session_held
+from xorq.ibis_yaml.common import Registry
+from xorq.ibis_yaml.compiler import YamlExpressionTranslator, build_expr, load_expr
+from xorq.ibis_yaml.enums import NodeKey
+from xorq.ibis_yaml.utils import freeze, to_profile_name
+
+
+SESSION_HELD_NAME_ONLY = [
+    pytest.param(xo.duckdb.connect, id="duckdb", marks=pytest.mark.duckdb),
+    pytest.param(
+        lambda: xo.datafusion.connect(),
+        id="datafusion",
+        marks=pytest.mark.datafusion,
+    ),
+    pytest.param(lambda: xo.pandas.connect(), id="pandas", marks=pytest.mark.pandas),
+]
+
+
+def _union_of_two_sessions(
+    connect: Callable[[], Any],
+) -> tuple[xo.Expr, tuple[Any, Any, Any]]:
+    # two same-config connections, each holding its own "t"
+    first, second, into = connect(), connect(), xo.connect()
+    first.create_table("t", pd.DataFrame({"a": [1, 2]}))
+    second.create_table("t", pd.DataFrame({"a": [10, 20]}))
+    expr = (
+        first.table("t").into_backend(into).union(second.table("t").into_backend(into))
+    )
+    return expr, (first, second, into)
+
+
+def _table_definitions(yaml_dict: dict) -> list[dict]:
+    return [
+        node
+        for node in yaml_dict["definitions"]["nodes"].values()
+        if node["op"] == "DatabaseTable"
+    ]
+
+
+@pytest.mark.parametrize("connect", SESSION_HELD_NAME_ONLY)
+def test_to_yaml_refuses_same_named_tables_of_two_sessions(
+    connect: Callable[[], Any],
+) -> None:
+    # one ref would name both tables, and a round trip would read the first
+    # one twice
+    expr, _ = _union_of_two_sessions(connect)
+    assert sorted(expr.execute()["a"]) == [1, 2, 10, 20]
+    with pytest.raises(SessionTableCollisionError):
+        YamlExpressionTranslator.to_yaml(expr)
+
+
+@pytest.mark.parametrize(
+    "connect",
+    # a build refuses to transfer a pandas table: not this collision
+    [param for param in SESSION_HELD_NAME_ONLY if param.id != "pandas"],
+)
+def test_a_build_of_two_sessions_tables_keeps_both(
+    connect: Callable[[], Any], tmp_path: Path
+) -> None:
+    expr, _ = _union_of_two_sessions(connect)
+    build_path = build_expr(expr, builds_dir=tmp_path / "builds")
+    assert sorted(load_expr(build_path).execute()["a"]) == [1, 2, 10, 20]
+
+
+@pytest.mark.duckdb
+def test_two_connections_to_one_duckdb_file_serialize(tmp_path: Path) -> None:
+    # config identifies a file's tables: both connections read the same one
+    path = tmp_path / "t.duckdb"
+    with closing(duckdb.connect(str(path))) as con:
+        con.execute("create table t as select * from range(1, 3) r(a)")
+    first, second, into = (
+        xo.duckdb.connect(str(path)),
+        xo.duckdb.connect(str(path)),
+        xo.connect(),
+    )
+    expr = (
+        first.table("t").into_backend(into).union(second.table("t").into_backend(into))
+    )
+    yaml_dict = YamlExpressionTranslator.to_yaml(expr)
+    assert len(_table_definitions(yaml_dict)) == 1
+    profiles = {con._profile.hash_name: con for con in (first, second, into)}
+    roundtrip = YamlExpressionTranslator.from_yaml(yaml_dict, profiles=profiles)
+    assert sorted(roundtrip.execute()["a"]) == [1, 1, 2, 2]
+
+
+@pytest.mark.duckdb
+def test_registering_one_table_again_keeps_one_definition() -> None:
+    # register_node is reached once per op (translate_to_yaml is cached), so
+    # register two equal definitions directly
+    con = xo.duckdb.connect()
+    t = con.create_table("t", pd.DataFrame({"a": [1]}))
+    node_dict = freeze(
+        {
+            NodeKey.op: "DatabaseTable",
+            NodeKey.table: "t",
+            NodeKey.profile: to_profile_name(con),
+        }
+    )
+    registry = Registry()
+    refs = {
+        registry.register_node(t.op(), node_dict)["node_ref"],
+        registry.register_node(t.op(), freeze(dict(node_dict)))["node_ref"],
+    }
+    assert len(refs) == len(registry.nodes) == 1
+
+
+@pytest.mark.duckdb
+def test_registering_another_sessions_table_on_one_ref_raises() -> None:
+    # the same two registrations, the second from another session
+    first, second = xo.duckdb.connect(), xo.duckdb.connect()
+    t = first.create_table("t", pd.DataFrame({"a": [1]}))
+
+    def node_dict(con: Any) -> Any:
+        return freeze(
+            {
+                NodeKey.op: "DatabaseTable",
+                NodeKey.table: "t",
+                NodeKey.profile: to_profile_name(con),
+            }
+        )
+
+    registry = Registry()
+    registry.register_node(t.op(), node_dict(first))
+    with pytest.raises(SessionTableCollisionError):
+        registry.register_node(t.op(), node_dict(second))
+
+
+@pytest.mark.parametrize(
+    "connect, held",
+    [
+        pytest.param(
+            lambda: xo.duckdb.connect(), True, id="duckdb", marks=pytest.mark.duckdb
+        ),
+        pytest.param(
+            lambda: xo.duckdb.connect(":memory:"),
+            True,
+            id="duckdb-memory",
+            marks=pytest.mark.duckdb,
+        ),
+        pytest.param(
+            lambda: xo.duckdb.connect(":memory:named"),
+            True,
+            id="duckdb-named-memory",
+            marks=pytest.mark.duckdb,
+        ),
+        pytest.param(
+            lambda path: xo.duckdb.connect(str(path / "t.duckdb")),
+            False,
+            id="duckdb-file",
+            marks=pytest.mark.duckdb,
+        ),
+        pytest.param(
+            lambda: xo.datafusion.connect(),
+            True,
+            id="datafusion",
+            marks=pytest.mark.datafusion,
+        ),
+        pytest.param(
+            lambda: xo.pandas.connect(), True, id="pandas", marks=pytest.mark.pandas
+        ),
+        pytest.param(lambda: xo.connect(), True, id="xorq"),
+        pytest.param(
+            lambda: xo.sqlite.connect(), True, id="sqlite", marks=pytest.mark.sqlite
+        ),
+        pytest.param(
+            lambda path: xo.sqlite.connect(str(path / "t.sqlite")),
+            False,
+            id="sqlite-file",
+            marks=pytest.mark.sqlite,
+        ),
+    ],
+)
+def test_session_held_is_read_from_the_profile(
+    connect: Callable[..., Any], held: bool, tmp_path: Path
+) -> None:
+    con = connect(tmp_path) if connect.__code__.co_argcount else connect()
+    lazy = con._profile.get_con(lazy=True)
+    assert is_session_held(lazy._profile) is held
+    assert not lazy.is_connected

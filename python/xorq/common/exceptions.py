@@ -64,6 +64,10 @@ class UnsupportedOperationError(TranslationError):
     """UnsupportedOperationError."""
 
 
+class SessionTableCollisionError(TranslationError):
+    """Two connections' session-held tables share one expr.yaml ref."""
+
+
 class UnsupportedBackendType(TranslationError):
     """UnsupportedBackendType."""
 
