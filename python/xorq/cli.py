@@ -37,6 +37,7 @@ from xorq.init_templates import InitTemplates
 
 if TYPE_CHECKING:
     from xorq.api import Expr
+    from xorq.vendor.ibis.expr.operations import Node
 
 
 @contextlib.contextmanager
@@ -653,6 +654,28 @@ def arbitrate_output_format(expr, output_path, output_format, batch_size=None):
             raise ValueError(f"Unknown output_format: {output_format}")
 
 
+def _expr_to_unbound_snapshot_first(
+    expr: Expr, *, hash: str | None, tag: str | None, typs: str | None
+) -> Node:
+    """Find the node to unbind by the hash serve-unbound accepts, then by the old one.
+
+    serve-unbound matches ``--to-unbind-hash`` against the SnapshotStrategy
+    hash. run-unbound used to match only ``expr.ls.tokenized``; that hash is
+    still accepted when no node has the SnapshotStrategy hash.
+    """
+    from xorq.caching.strategy import SnapshotStrategy  # noqa: PLC0415
+    from xorq.common.utils.node_utils import expr_to_unbound  # noqa: PLC0415
+
+    try:
+        return expr_to_unbound(
+            expr, hash=hash, tag=tag, typs=typs, strategy=SnapshotStrategy()
+        )
+    except ValueError as e:
+        if hash is None or not str(e).startswith("found no node with hash"):
+            raise
+    return expr_to_unbound(expr, hash=hash, tag=tag, typs=typs)
+
+
 @_lazy_span("cli.run_unbound_command")
 def run_unbound_command(
     expr_path,
@@ -694,7 +717,6 @@ def run_unbound_command(
 
     """
     from xorq.common.utils.io_utils import maybe_open  # noqa: PLC0415
-    from xorq.common.utils.node_utils import expr_to_unbound  # noqa: PLC0415
     from xorq.common.utils.otel_utils import get_current_span  # noqa: PLC0415
     from xorq.expr.api import read_pyarrow_stream  # noqa: PLC0415
     from xorq.flight.exchanger import replace_one_unbound  # noqa: PLC0415
@@ -720,7 +742,7 @@ def run_unbound_command(
 
     # Load the expression and make it unbound
     expr = load_expr(expr_path, cache_dir=cache_dir)
-    unbound_expr = expr_to_unbound(
+    unbound_expr = _expr_to_unbound_snapshot_first(
         expr, hash=to_unbind_hash, tag=to_unbind_tag, typs=typ
     ).to_expr()
 
