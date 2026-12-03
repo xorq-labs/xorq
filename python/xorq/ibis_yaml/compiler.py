@@ -38,7 +38,10 @@ from xorq.caching import (
 )
 from xorq.common.compat import StrEnum
 from xorq.common.constants import REMOTE_SCHEMES
-from xorq.common.exceptions import UnboundExpressionError, XorqError
+from xorq.common.exceptions import (
+    UnboundExpressionError,
+    XorqError,
+)
 from xorq.common.utils.caching_utils import get_xorq_cache_dir
 from xorq.common.utils.dasher import tokenize
 from xorq.common.utils.defer_utils import (
@@ -72,6 +75,11 @@ from xorq.expr.relations import (
     Read,
     relocate_cache,
     relocate_cache_tag,
+)
+from xorq.ibis_yaml.build_format import (
+    BUILD_FORMAT_VERSION,
+    check_build_format_version,
+    parse_build_format_version,
 )
 from xorq.ibis_yaml.common import (
     Registry,
@@ -228,6 +236,15 @@ def _to_yaml_safe(data):
     elif isinstance(data, (list, tuple)):
         return [_to_yaml_safe(v) for v in data]
     return data
+
+
+def read_build_format_version(artifact_store: ArtifactStore) -> int:
+    """The build format version a build records; see ``parse_build_format_version``."""
+    return parse_build_format_version(
+        artifact_store.get_path(DumpFiles.build_metadata).read_bytes()
+        if artifact_store.exists(DumpFiles.build_metadata)
+        else None
+    )
 
 
 @frozen
@@ -793,7 +810,7 @@ class ExprDumper:
 
         metadata = {
             "current_library_version": xorq.__version__,
-            "metadata_version": "0.0.0",  # TODO: make it a real thing
+            "metadata_version": BUILD_FORMAT_VERSION,
             "git_state": lu.get_git_state(hash_diffs=False)
             if lu._git_is_present()
             else None,
@@ -993,6 +1010,7 @@ class ExprLoader:
         lazy: bool = False,
         read_only_parquet_metadata: bool = False,
     ):
+        check_build_format_version(read_build_format_version(self.artifact_store))
         profiles = hydrate_cons(
             self.artifact_store.load_yaml(DumpFiles.profiles),
             lazy=lazy,

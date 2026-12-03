@@ -1532,7 +1532,7 @@ REFUSALS = (
     pytest.param(
         refuse_corrupt_metadata,
         2,
-        "{name} is unreadable: JSONDecodeError",
+        "{name} is unreadable: BuildFormatVersionError",
         id="corrupt-metadata",
     ),
     pytest.param(refuse_without(".whl"), 2, NO_WHEEL, id="no-wheel"),
@@ -2216,6 +2216,7 @@ USAGE_ERRORS = frozenset(
 )
 JSON_REFUSALS = tuple(p for p in REFUSALS if p.id not in USAGE_ERRORS)
 # The refusals that come after the sweep, so their document carries it.
+# Not corrupt-metadata: the record read the sweep starts from refuses it.
 SWEPT_REFUSALS = frozenset(
     (
         "elsewhere-alias-no-drift",
@@ -2229,7 +2230,6 @@ SWEPT_REFUSALS = frozenset(
         # The Python minor is checked just before loading, after the sweep.
         "python-minor",
         "no-python-minor",
-        "corrupt-metadata",
         "unreadable-metadata",
         "dangling-profile",
         "rename-dangling-profile",

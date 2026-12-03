@@ -94,6 +94,10 @@ class BuildVersionMismatchError(ValueError, XorqError):
     """Raised when combining build artifacts recorded under different xorq library versions."""
 
 
+class BuildFormatVersionError(ValueError, XorqError):
+    """Raised when a build's format version is newer than this xorq reads, or unreadable."""
+
+
 class NormalizeMethodError(TranslationError):
     """A Read's normalize_method could not be resolved by name (see #2155)."""
 

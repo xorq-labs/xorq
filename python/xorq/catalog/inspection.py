@@ -12,6 +12,10 @@ So it reads ``expr.yaml`` and ``profiles.yaml`` in place, walks dicts, and
 constructs no node. An entry whose expression can no longer load still reports
 its sources.
 
+It also reads ``build_metadata.json``, to refuse a build format newer than this
+xorq reads, as ``load_expr`` does: a newer ``expr.yaml`` may not mean what this
+walk takes it to.
+
 A source leaf is a reachable node whose ``op`` is ``DatabaseTable`` or ``Read``.
 The walk starts at ``expression`` and follows ``node_ref`` rather than looping
 over ``definitions.nodes``, because the registry also holds nodes the final
@@ -43,6 +47,10 @@ from attr.validators import deep_iterable, in_, instance_of, optional
 
 from xorq.catalog.enums import LeafKind, PinKey, PinOp
 from xorq.catalog.zip_utils import BuildZip
+from xorq.ibis_yaml.build_format import (
+    check_build_format_version,
+    parse_build_format_version,
+)
 from xorq.ibis_yaml.enums import (
     BundledSourceTypes,
     DocKey,
@@ -553,8 +561,16 @@ class BuildRecord:
         return profile
 
     @classmethod
-    def from_reader(cls, read: Callable[[DumpFiles], Any]) -> BuildRecord:
-        """The record from ``read(dump_file)``, the parsed contents of each file."""
+    def from_reader(
+        cls, read: Callable[[DumpFiles], Any], build_metadata: bytes | None
+    ) -> BuildRecord:
+        """The record from ``read(dump_file)``, the parsed contents of each file.
+
+        ``build_metadata`` is the bytes of the build's ``build_metadata.json``, or
+        ``None`` when it holds none. A build format newer than this xorq reads is
+        refused before either document is read, as ``load_expr`` refuses it.
+        """
+        check_build_format_version(parse_build_format_version(build_metadata))
         (expr_doc, profiles) = (
             check_document(
                 read(dump_file), dump_file, empty_ok=dump_file == DumpFiles.profiles
@@ -566,16 +582,19 @@ class BuildRecord:
     @classmethod
     def from_build_zip(cls, build_zip: BuildZip) -> BuildRecord:
         return cls.from_reader(
-            lambda dump_file: build_zip.read_dump_file(dump_file, yaml12.parse_yaml)
+            lambda dump_file: build_zip.read_dump_file(dump_file, yaml12.parse_yaml),
+            build_zip.read_dump_file_bytes(DumpFiles.build_metadata),
         )
 
     @classmethod
     def from_build_dir(cls, build_dir: str | Path) -> BuildRecord:
         """The record of an unzipped build, as ``build_expr`` leaves it."""
+        build_metadata_path = Path(build_dir) / DumpFiles.build_metadata
         return cls.from_reader(
             lambda dump_file: yaml12.parse_yaml(
                 (Path(build_dir) / dump_file).read_text()
-            )
+            ),
+            build_metadata_path.read_bytes() if build_metadata_path.exists() else None,
         )
 
     @classmethod

@@ -115,14 +115,22 @@ class BuildZip:
     def md5sum(self):
         return file_digest(self.path, hashlib.md5)
 
+    def read_member_bytes(self, member_path):
+        """The undecoded bytes of a single member of the zip archive."""
+        with zipfile.ZipFile(self.path, "r") as zf:
+            return zf.read(member_path)
+
     def read_member(self, member_path, read_f):
         """Read and parse a single member from the zip archive."""
-        with zipfile.ZipFile(self.path, "r") as zf:
-            return read_f(zf.read(member_path).decode())
+        return read_f(self.read_member_bytes(member_path).decode())
 
     def read_dump_file(self, dump_file, read_f):
         """Read and parse one of the build's dump files, under the internal prefix."""
         return self.read_member(f"{self.internal_prefix}/{dump_file}", read_f)
+
+    def read_dump_file_bytes(self, dump_file):
+        """The undecoded bytes of one of the build's dump files."""
+        return self.read_member_bytes(f"{self.internal_prefix}/{dump_file}")
 
 
 def extract_wheel(
