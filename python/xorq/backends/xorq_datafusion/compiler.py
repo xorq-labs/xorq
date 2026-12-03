@@ -432,9 +432,10 @@ class DataFusionCompiler(SQLGlotCompiler):
     def visit_WindowFunction(
         self, op: ops.WindowFunction, **kwargs: object
     ) -> sge.Expression:
-        # argmax/argmin lower to an ordered first_value aggregate, and
-        # DataFusion rejects an aggregate ORDER BY inside OVER (...)
-        if isinstance(op.func, (ops.ArgMax, ops.ArgMin)):
+        # argmax/argmin lower to an ordered first_value aggregate, which
+        # DataFusion rejects inside OVER (...); the multi-quantiles lower to
+        # make_array over aggregates, a scalar function OVER cannot wrap
+        if isinstance(op.func, (ops.ArgMax, ops.ArgMin, ops.MultiQuantile)):
             raise com.UnsupportedOperationError(
                 f"{type(op.func).__name__} is not supported as a window function "
                 "in DataFusion"
@@ -988,6 +989,57 @@ class DataFusionCompiler(SQLGlotCompiler):
         if where is not None:
             expr = sge.Filter(this=expr, expression=sge.Where(this=where))
         return expr
+
+    def _visit_multi_quantile(
+        self,
+        op: ops.MultiQuantile,
+        *,
+        arg: sge.Expression,
+        where: sge.Expression | None,
+        quantile_fn: Callable[..., sge.Expression],
+    ) -> sge.Expression:
+        match op.quantile:
+            case ops.Literal(value=quantiles) if quantiles:
+                return self.f.make_array(
+                    *(
+                        quantile_fn(op, arg=arg, quantile=sge.convert(q), where=where)
+                        for q in quantiles
+                    )
+                )
+            case _:
+                raise com.UnsupportedOperationError(
+                    f"{type(op).__name__} in DataFusion needs a non-empty literal "
+                    "array of quantiles"
+                )
+
+    def visit_MultiQuantile(
+        self,
+        op: ops.MultiQuantile,
+        *,
+        arg: sge.Expression,
+        quantile: sge.Expression,
+        where: sge.Expression | None,
+    ) -> sge.Expression:
+        return self._visit_multi_quantile(
+            op, arg=arg, where=where, quantile_fn=self.visit_Quantile
+        )
+
+    def visit_ApproxMultiQuantile(
+        self,
+        op: ops.ApproxMultiQuantile,
+        *,
+        arg: sge.Expression,
+        quantile: sge.Expression,
+        where: sge.Expression | None,
+    ) -> sge.Expression:
+        return self._visit_multi_quantile(
+            op,
+            arg=arg,
+            where=where,
+            quantile_fn=lambda _, *, arg, quantile, where: (
+                self.agg.approx_percentile_cont(arg, quantile, where=where)
+            ),
+        )
 
     def visit_ArrayConcat(self, op, *, arg):
         return reduce(
