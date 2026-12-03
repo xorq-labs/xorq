@@ -562,7 +562,7 @@ class DataFusionCompiler(SQLGlotCompiler):
         return self.f.make_time(hours, minutes, seconds)
 
     def visit_DayOfWeekIndex(self, op, *, arg):
-        return (self.f.date_part("dow", arg) + 6) % 7
+        return sge.paren((self.f.date_part("dow", arg) + 6) % 7, copy=False)
 
     def visit_DayOfWeekName(self, op, *, arg):
         return sg.exp.Case(
