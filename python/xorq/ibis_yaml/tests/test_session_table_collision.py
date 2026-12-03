@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-import duckdb
 import pandas as pd
 import pytest
 
@@ -19,7 +17,7 @@ from xorq.ibis_yaml.utils import freeze, to_profile_name
 
 
 SESSION_HELD_NAME_ONLY = [
-    pytest.param(xo.duckdb.connect, id="duckdb", marks=pytest.mark.duckdb),
+    pytest.param(lambda: xo.duckdb.connect(), id="duckdb", marks=pytest.mark.duckdb),
     pytest.param(
         lambda: xo.datafusion.connect(),
         id="datafusion",
@@ -78,14 +76,10 @@ def test_a_build_of_two_sessions_tables_keeps_both(
 @pytest.mark.duckdb
 def test_two_connections_to_one_duckdb_file_serialize(tmp_path: Path) -> None:
     # config identifies a file's tables: both connections read the same one
-    path = tmp_path / "t.duckdb"
-    with closing(duckdb.connect(str(path))) as con:
-        con.execute("create table t as select * from range(1, 3) r(a)")
-    first, second, into = (
-        xo.duckdb.connect(str(path)),
-        xo.duckdb.connect(str(path)),
-        xo.connect(),
-    )
+    path = str(tmp_path / "t.duckdb")
+    first = xo.duckdb.connect(path)
+    first.create_table("t", pd.DataFrame({"a": [1, 2]}))
+    second, into = xo.duckdb.connect(path), xo.connect()
     expr = (
         first.table("t").into_backend(into).union(second.table("t").into_backend(into))
     )
