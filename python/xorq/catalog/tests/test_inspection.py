@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import json
 import pickle
 import subprocess
 import sys
@@ -39,6 +40,8 @@ from xorq.catalog.inspection import (
 )
 from xorq.catalog.tests.conftest import EntryWheel, entry_wheel_artifacts
 from xorq.catalog.zip_utils import BuildZip
+from xorq.common.exceptions import BuildFormatVersionError
+from xorq.ibis_yaml.build_format import BUILD_FORMAT_VERSION
 from xorq.ibis_yaml.compiler import build_expr
 from xorq.ibis_yaml.enums import BundledSourceTypes, DumpFiles
 
@@ -305,10 +308,10 @@ def test_leaf_order_is_stable(entries: dict[str, CatalogEntry]) -> None:
     assert record.source_leaves == get_source_leaves(entries["bundled_only"])
 
 
-def test_reads_only_two_members_and_never_extracts(
+def test_reads_only_three_members_and_never_extracts(
     entries: dict[str, CatalogEntry], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Two members, read in place: no tempdir, no extraction, no cleanup."""
+    """Three members, read in place: no tempdir, no extraction, no cleanup."""
     read_members = []
     original = BuildZip.read_member
 
@@ -324,7 +327,11 @@ def test_reads_only_two_members_and_never_extracts(
     monkeypatch.setattr(zipfile.ZipFile, "extract", no_extraction)
 
     assert get_source_leaves(entries["sqlite"])
-    assert read_members == [DumpFiles.expr, DumpFiles.profiles]
+    assert read_members == [
+        DumpFiles.build_metadata,
+        DumpFiles.expr,
+        DumpFiles.profiles,
+    ]
 
 
 def test_profile_is_resolvable_from_the_record(
@@ -854,4 +861,67 @@ def test_a_build_dir_with_empty_profiles_still_loads(
     record = BuildRecord.from_build_dir(build_dir)
     assert record.profiles == {}
     (leaf,) = record.source_leaves
+    assert (leaf.kind, leaf.name) == (LeafKind.DATABASE_TABLE, "t")
+
+
+def with_format_version(version: object) -> Callable[[bytes], bytes]:
+    """A ``rewrite_member`` rewrite setting build_metadata.json's version."""
+    return lambda data: json.dumps(
+        json.loads(data) | {"metadata_version": version}
+    ).encode()
+
+
+def test_a_catalog_entry_with_a_newer_build_format_is_refused(
+    tmp_path_factory: pytest.TempPathFactory, world: SimpleNamespace
+) -> None:
+    """Drift, refresh and rebase read entries through the record, not load_expr."""
+    catalog = make_catalog(tmp_path_factory.mktemp("inspection-newer") / "repo")
+    entry = catalog.add(world.con.table("t").filter(xo._.a > 1))
+    newer = BUILD_FORMAT_VERSION + 1
+    rewrite_member(
+        entry.catalog_path, DumpFiles.build_metadata, with_format_version(newer)
+    )
+    with pytest.raises(
+        BuildFormatVersionError,
+        match=f"build format version {newer} is newer than {BUILD_FORMAT_VERSION}",
+    ):
+        BuildRecord.from_catalog_entry(entry)
+
+
+def test_a_catalog_entry_with_an_unreadable_build_format_is_refused(
+    tmp_path_factory: pytest.TempPathFactory, world: SimpleNamespace
+) -> None:
+    catalog = make_catalog(tmp_path_factory.mktemp("inspection-unreadable") / "repo")
+    entry = catalog.add(world.con.table("t").filter(xo._.a > 1))
+    rewrite_member(
+        entry.catalog_path, DumpFiles.build_metadata, with_format_version("2")
+    )
+    with pytest.raises(BuildFormatVersionError, match="is not an integer"):
+        BuildRecord.from_catalog_entry(entry)
+
+
+def test_a_build_dir_with_a_newer_build_format_is_refused(
+    tmp_path: Path, world: SimpleNamespace
+) -> None:
+    """Refused before expr.yaml is read: a newer format may not parse at all."""
+    build_dir = build_expr(
+        world.con.table("t").filter(xo._.a > 1), builds_dir=tmp_path / "builds"
+    )
+    metadata_path = build_dir / DumpFiles.build_metadata
+    metadata_path.write_bytes(
+        with_format_version(BUILD_FORMAT_VERSION + 1)(metadata_path.read_bytes())
+    )
+    (build_dir / DumpFiles.expr).write_text("")
+    with pytest.raises(BuildFormatVersionError, match="is newer than"):
+        BuildRecord.from_build_dir(build_dir)
+
+
+def test_a_build_dir_without_build_metadata_reads_as_legacy(
+    tmp_path: Path, world: SimpleNamespace
+) -> None:
+    build_dir = build_expr(
+        world.con.table("t").filter(xo._.a > 1), builds_dir=tmp_path / "builds"
+    )
+    (build_dir / DumpFiles.build_metadata).unlink()
+    (leaf,) = BuildRecord.from_build_dir(build_dir).source_leaves
     assert (leaf.kind, leaf.name) == (LeafKind.DATABASE_TABLE, "t")

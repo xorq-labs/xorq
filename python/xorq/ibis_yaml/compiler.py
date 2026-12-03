@@ -37,7 +37,6 @@ from xorq.caching import (
 from xorq.common.compat import StrEnum
 from xorq.common.constants import REMOTE_SCHEMES
 from xorq.common.exceptions import (
-    BuildFormatVersionError,
     UnboundExpressionError,
     XorqError,
 )
@@ -74,6 +73,11 @@ from xorq.expr.relations import (
     Read,
     relocate_cache,
     relocate_cache_tag,
+)
+from xorq.ibis_yaml.build_format import (
+    BUILD_FORMAT_VERSION,
+    check_build_format_version,
+    parse_build_format_version,
 )
 from xorq.ibis_yaml.common import (
     Registry,
@@ -222,52 +226,13 @@ def _to_yaml_safe(data):
     return data
 
 
-# The build-directory format: what expr.yaml's schema and the hash scheme it
-# records must agree on with the code that loads it. Bump it with any change to
-# either. 1 is the node_hash format. Builds written before this field carry
-# "0.0.0" or no field, and read as 0 whichever hash scheme they used: the
-# node_hash format predates the field.
-BUILD_FORMAT_VERSION = 1
-LEGACY_BUILD_FORMAT_VERSION = "0.0.0"
-
-
 def read_build_format_version(artifact_store: ArtifactStore) -> int:
-    """The build format version a build records: 0 when it records none or "0.0.0".
-
-    A version it cannot read is refused, not read as 0: a newer build that
-    changed the field's type would otherwise load as a legacy one.
-    """
-    if not artifact_store.exists(DumpFiles.build_metadata):
-        return 0
-    try:
-        metadata = artifact_store.read_json(DumpFiles.build_metadata)
-    except ValueError as e:
-        raise BuildFormatVersionError(
-            f"{DumpFiles.build_metadata} is not valid JSON, so its build format "
-            f"version cannot be read: {e}"
-        ) from e
-    if not isinstance(metadata, dict):
-        raise BuildFormatVersionError(
-            f"{DumpFiles.build_metadata} holds a {type(metadata).__name__}, not an "
-            "object, so its build format version cannot be read"
-        )
-    version = metadata.get("metadata_version", LEGACY_BUILD_FORMAT_VERSION)
-    if version == LEGACY_BUILD_FORMAT_VERSION:
-        return 0
-    if type(version) is int:
-        return version
-    raise BuildFormatVersionError(
-        f"build format version {version!r} is not an integer; "
-        f"this xorq ({xorq.__version__}) reads integers up to {BUILD_FORMAT_VERSION}"
+    """The build format version a build records; see ``parse_build_format_version``."""
+    return parse_build_format_version(
+        artifact_store.read_text(DumpFiles.build_metadata)
+        if artifact_store.exists(DumpFiles.build_metadata)
+        else None
     )
-
-
-def check_build_format_version(version: int) -> None:
-    if version > BUILD_FORMAT_VERSION:
-        raise BuildFormatVersionError(
-            f"build format version {version} is newer than {BUILD_FORMAT_VERSION}, "
-            f"the newest this xorq ({xorq.__version__}) reads; load it with a newer xorq"
-        )
 
 
 @frozen
