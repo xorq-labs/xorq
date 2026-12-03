@@ -1006,10 +1006,28 @@ def _literal_to_yaml(op: ops.Literal, context: TranslationContext) -> dict:
     )
 
 
+def _decode_binary_value(value: Any, dtype: dt.DataType) -> Any:
+    # the yaml writer stores bytes as base64; a binary dtype normalizes only
+    # bytes, so a str in a binary position is always that encoding. Map keys
+    # are not decoded: the writer leaves dict keys raw, so a binary map key
+    # still fails at the yaml write
+    if value is None:
+        return None
+    elif dtype.is_binary():
+        return base64.b64decode(value) if isinstance(value, str) else value
+    elif dtype.is_array():
+        return [_decode_binary_value(v, dtype.value_type) for v in value]
+    elif dtype.is_map():
+        return {k: _decode_binary_value(v, dtype.value_type) for k, v in value.items()}
+    elif dtype.is_struct():
+        return {k: _decode_binary_value(v, dtype[k]) for k, v in value.items()}
+    return value
+
+
 @register_from_yaml_handler("Literal")
 def _literal_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
-    value = yaml_dict["value"]
     dtype = context.translate_from_yaml(yaml_dict["type"])
+    value = _decode_binary_value(yaml_dict["value"], dtype)
     return ibis.literal(value, type=dtype)
 
 
