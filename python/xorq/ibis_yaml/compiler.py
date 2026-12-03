@@ -230,29 +230,6 @@ def _to_yaml_safe(data):
     return data
 
 
-def _contains_bytes(value: Any) -> bool:
-    if isinstance(value, bytes):
-        return True
-    elif isinstance(value, dict):
-        return any(map(_contains_bytes, value.values()))
-    elif isinstance(value, (list, tuple)):
-        return any(map(_contains_bytes, value))
-    return False
-
-
-def _refuse_bytes_profile_kwargs(profiles: dict) -> None:
-    # _to_yaml_safe writes bytes as base64 for literal values; a bytes
-    # connection kwarg (e.g. a DER private key) is a secret, so it must not
-    # reach profiles.yaml in a reversible encoding
-    for hash_name, profile in profiles.items():
-        for key, value in profile["kwargs_tuple"].items():
-            if _contains_bytes(value):
-                raise TypeError(
-                    f"profile {hash_name!r}: connection kwarg {key!r} holds "
-                    "bytes, which a build does not write to profiles.yaml"
-                )
-
-
 @frozen
 class ArtifactStore:
     root_path = field(validator=instance_of(Path), converter=Path)
@@ -523,6 +500,29 @@ def dehydrate_cons(cons):
         )
     )
     return dehydrated
+
+
+def _contains_bytes(value: Any) -> bool:
+    if isinstance(value, bytes):
+        return True
+    elif isinstance(value, dict):
+        return any(map(_contains_bytes, value.values()))
+    elif isinstance(value, (list, tuple)):
+        return any(map(_contains_bytes, value))
+    return False
+
+
+def _refuse_bytes_profile_kwargs(profiles: dict) -> None:
+    # _to_yaml_safe writes bytes as base64 for literal values; a bytes
+    # connection kwarg (e.g. a DER private key) is a secret, so it must not
+    # reach profiles.yaml in a reversible encoding
+    for hash_name, profile in profiles.items():
+        for key, value in profile["kwargs_tuple"].items():
+            if _contains_bytes(value):
+                raise TypeError(
+                    f"profile {hash_name!r}: connection kwarg {key!r} holds "
+                    "bytes, which a build does not write to profiles.yaml"
+                )
 
 
 def hydrate_cons(
