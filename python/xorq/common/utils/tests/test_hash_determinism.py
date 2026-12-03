@@ -41,6 +41,7 @@ import xorq.api as xo
 from xorq.caching import ParquetSnapshotCache
 from xorq.caching.strategy import SnapshotStrategy
 from xorq.common.utils.func_utils import return_constant
+from xorq.common.utils.node_utils import compute_expr_hash
 from xorq.common.utils.provenance_utils import get_expr_hash
 
 echo_udxf = xo.expr.relations.flight_udxf(
@@ -91,6 +92,13 @@ def build_flight_udxf_cached():
     )
 
 
+def build_drop_columns():
+    # DropColumns holds a frozenset: its iteration order follows the hash seed
+    con = xo.connect()
+    t = con.read_parquet(diamonds_path(), "diamonds")
+    return t.drop("carat", "cut", "color", "clarity", "depth")
+
+
 BUILDERS = {
     "flight_udxf": build_flight_udxf,
     "flight_expr": build_flight_expr,
@@ -98,6 +106,7 @@ BUILDERS = {
     "cached_node": build_cached_node,
     "deferred_read": build_deferred_read,
     "flight_udxf_cached": build_flight_udxf_cached,
+    "drop_columns": build_drop_columns,
 }
 
 out = {}
@@ -108,6 +117,8 @@ for name, build in BUILDERS.items():
             "build_hash": get_expr_hash(expr),
             "snapshot_key": SnapshotStrategy().calc_key(expr),
             "tokenized": expr.ls.tokenized,
+            # the hash serve-unbound --to-unbind-hash matches
+            "serve_hash": compute_expr_hash(expr.op(), strategy=SnapshotStrategy()),
         }
     except Exception:
         out[name] = {"error": traceback.format_exc(limit=3)}
@@ -122,9 +133,10 @@ CASES = (
     "cached_node",
     "deferred_read",
     "flight_udxf_cached",
+    "drop_columns",
 )
 
-IDENTITIES = ("build_hash", "snapshot_key", "tokenized")
+IDENTITIES = ("build_hash", "snapshot_key", "tokenized", "serve_hash")
 
 
 def _run_child() -> dict:

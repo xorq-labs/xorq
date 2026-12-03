@@ -6,17 +6,19 @@ import xorq.expr.datatypes as dt
 import xorq.expr.udf as udf
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.rules as rlz
+from xorq.common.utils.dasher import tokenize
 from xorq.expr.relations import FlightExpr, FlightUDXF
 from xorq.ibis_yaml.common import (
     TranslationContext,
     deserialize_callable,
+    pickled_callable,
     register_from_yaml_handler,
     serialize_callable,
     translate_from_yaml,
     translate_to_yaml,
 )
 from xorq.ibis_yaml.enums import RefEnum, RegistryEnum
-from xorq.ibis_yaml.utils import freeze
+from xorq.ibis_yaml.utils import Pickled, freeze, to_yaml_name
 from xorq.vendor import ibis
 from xorq.vendor.ibis.common.annotations import Argument
 from xorq.vendor.ibis.common.collections import FrozenDict
@@ -30,12 +32,6 @@ def _scalar_udf_to_yaml(op: ops.ScalarUDF, compiler: Any) -> dict:
         raise NotImplementedError(
             f"Translation of UDFs with input type {getattr(op.__class__, '__input_type__', None)} is not supported"
         )
-    arg_names = [
-        name
-        for name in dir(op)
-        if not name.startswith("__") and name not in op.__class__.__slots__
-    ]
-
     # an empty namespace is not written, so expr.yaml of a UDF without
     # database/catalog (and its build hash) is unchanged
     namespace = (
@@ -58,10 +54,12 @@ def _scalar_udf_to_yaml(op: ops.ScalarUDF, compiler: Any) -> dict:
             "input_type": str(input_type),
             "args": [compiler.translate_to_yaml(arg) for arg in op.args],
             "type": translate_to_yaml(op.dtype, None),
-            "pickle": serialize_callable(op.__func__),
+            "pickle": pickled_callable(op.__func__),
             "module": op.__module__,
             "class_name": op.__func_name__,
-            "arg_names": arg_names,
+            # no arg_names: the loader names fields after the args, so a
+            # stored op.__argnames__ would not survive load (and dir(op)
+            # would rehash every UDF node on a new Node method)
         }
         | namespace
         | volatility
@@ -333,12 +331,12 @@ def _aggudf_from_yaml(yaml_dict: dict, compiler: any) -> any:
 def flight_expr_to_yaml(op: FlightExpr, context: any) -> dict:
     input_expr_yaml = context.translate_to_yaml(op.input_expr)
     unbound_expr_yaml = context.translate_to_yaml(op.unbound_expr)
-    make_server_pickle = serialize_callable(op.make_server)
-    make_connection_pickle = serialize_callable(op.make_connection)
+    make_server_pickle = pickled_callable(op.make_server)
+    make_connection_pickle = pickled_callable(op.make_connection)
     return freeze(
         {
             "op": "FlightExpr",
-            "name": op.name,
+            "name": to_yaml_name(op.name),
             "input_expr": input_expr_yaml,
             "unbound_expr": unbound_expr_yaml,
             "make_server": make_server_pickle,
@@ -381,14 +379,20 @@ def flight_expr_from_yaml(yaml_dict: Dict, context: Any) -> Any:
 @translate_to_yaml.register(FlightUDXF)
 def flight_udxf_to_yaml(op: FlightUDXF, context: any) -> dict:
     input_expr_yaml = context.translate_to_yaml(op.input_expr)
-    udxf_pickle = serialize_callable(op.udxf)
-    make_server_pickle = serialize_callable(op.make_server)
-    make_connection_pickle = serialize_callable(op.make_connection)
+    # identified as dasher's normalize_flight_udxf does: op.udxf is the
+    # exchanger class (its type is the metaclass), and two exchangers that
+    # inherit exchange_f differ by qualname alone
+    udxf_pickle = Pickled(
+        serialize_callable(op.udxf),
+        tokenize((op.udxf.__qualname__, getattr(op.udxf, "exchange_f", None))),
+    )
+    make_server_pickle = pickled_callable(op.make_server)
+    make_connection_pickle = pickled_callable(op.make_connection)
 
     return freeze(
         {
             "op": "FlightUDXF",
-            "name": op.name,
+            "name": to_yaml_name(op.name),
             "input_expr": input_expr_yaml,
             "udxf": udxf_pickle,
             "make_server": make_server_pickle,

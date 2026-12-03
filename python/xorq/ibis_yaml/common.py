@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import base64
+import datetime
+import decimal
 import functools
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from functools import wraps
-from pathlib import Path
+from pathlib import Path, PurePath
 from types import MappingProxyType
 from typing import Any
 
@@ -19,13 +21,18 @@ from attr.validators import instance_of
 
 import xorq.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
-from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.dasher import tokenize
 from xorq.common.utils.graph_utils import postorder
-from xorq.expr.relations import Read, RemoteTable
+from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable, Tag, TeeNode
 from xorq.ibis_yaml.config import config
 from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RefEnum, RegistryEnum
-from xorq.ibis_yaml.utils import freeze
+from xorq.ibis_yaml.utils import (
+    GeneratedName,
+    LocalCounter,
+    Pickled,
+    ProfileName,
+    freeze,
+)
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
 from xorq.vendor.ibis.common.graph import Node
 from xorq.vendor.ibis.expr.schema import Schema
@@ -41,20 +48,131 @@ def serialize_callable(fn: callable) -> str:
     return encoded
 
 
+def pickled_callable(fn: callable) -> Pickled:
+    """*fn* serialized for expr.yaml, hashed by its dasher token.
+
+    The structural hash tokenizes a callable the same way; the pickle bytes
+    never reach a hash (see ``Pickled``).
+    """
+    return Pickled(serialize_callable(fn), tokenize(fn))
+
+
 def deserialize_callable(encoded_fn: str) -> callable:
     pickled = base64.b64decode(encoded_fn)
     return cloudpickle.loads(pickled)
 
 
-def tuplify(obj):
+def tuplify(obj, snapshot=False):
     # tokenize sorts dict items, but schema and struct order is meaningful
     match obj:
         case dict():
-            return tuple((key, tuplify(value)) for key, value in obj.items())
+            return tuple((key, tuplify(value, snapshot)) for key, value in obj.items())
         case tuple():
-            return tuple(map(tuplify, obj))
+            return tuple(tuplify(value, snapshot) for value in obj)
+        case ProfileName():
+            # the hashed view drops the process-local idx: always for a
+            # node_hash, and for a ref where config identifies the data
+            return obj.content_hash if snapshot else obj.ref_token
+        case Pickled():
+            # the hashed view drops the pickle bytes
+            return obj.content_hash
+        case LocalCounter():
+            # a node_hash drops the process-wide count; the ref keeps it
+            return None if snapshot else int(obj)
+        case GeneratedName():
+            # the hashed view drops the process-local uid; None is no name
+            # a user can give
+            return None
+        case PurePath():
+            # dasher has no rule for paths; expr.yaml spells them as strings
+            return str(obj)
+        case decimal.Decimal():
+            # dasher has no rule for these either; an array<struct> literal
+            # keeps them raw, so spell them as a scalar Literal's value does
+            return str(obj)
+        case datetime.date() | datetime.time():
+            return obj.isoformat()
         case _:
             return obj
+
+
+def _nested(obj):
+    values = obj.values() if isinstance(obj, dict) else obj
+    return [v for v in values if isinstance(v, dict | tuple)]
+
+
+_TOKEN_TAG = "__token__"
+
+
+def node_token(
+    obj: Mapping | tuple, ref_token: Callable[[str], str | None] | None = None
+) -> str:
+    """Tokenize a serialized node, its nested dicts and tuples children-first.
+
+    Each nested container is replaced by its own tagged token, so an inline value
+    expression of any depth hashes without recursion. With *ref_token*, a
+    child reference (``{"node_ref": ref}``) hashes as ``ref_token(ref)``
+    instead of by its name, and the token is the snapshot view
+    (``tuplify(..., snapshot=True)``); without it, the ref view.
+    """
+    snapshot = ref_token is not None
+    tokens = {}
+    # ids of containers under a DATA_KEYS value: data, never a reference
+    data = set()
+    # ids of UNORDERED_KEYS mappings: the snapshot view sorts their items
+    unordered = set()
+    stack = [obj]
+    while stack:
+        top = stack[-1]
+        if id(top) in data:
+            data.update(map(id, _nested(top)))
+        elif isinstance(top, dict) and isinstance(op := top.get(NodeKey.op), str):
+            data.update(id(top[key]) for key in (DATA_KEYS.get(op),) if key in top)
+            unordered.update(
+                id(top[key]) for key in (UNORDERED_KEYS.get(op),) if key in top
+            )
+        if pending := [c for c in _nested(top) if id(c) not in tokens]:
+            stack.extend(pending)
+            continue
+        current = stack.pop()
+        match current:
+            # a column named node_ref is no reference either: only a ref the
+            # registry holds resolves
+            case {RefEnum.node_ref: str(ref)} if (
+                ref_token is not None
+                and len(current) == 1
+                and id(current) not in data
+                and (token := ref_token(ref)) is not None
+            ):
+                tokens[id(current)] = token
+            case _:
+                # a spliced child token is tagged, so no user string spells
+                # it: every nested container is replaced, so no user value
+                # is a tuple. The kind tags a dict apart from a tuple.
+                # tuplify itself stays untagged: it also names dtype and
+                # schema refs.
+                def splice(v: Any) -> Any:
+                    return (_TOKEN_TAG, tokens[id(v)]) if id(v) in tokens else v
+
+                is_dict = isinstance(current, dict)
+                flat = tuplify(
+                    toolz.valmap(splice, current)
+                    if is_dict
+                    else tuple(map(splice, current)),
+                    snapshot,
+                )
+                if snapshot and is_dict and id(current) in unordered:
+                    flat = tuple(sorted(flat, key=toolz.first))
+                tokens[id(current)] = tokenize(("dict" if is_dict else "tuple", flat))
+    return tokens[id(obj)]
+
+
+def is_transparent_tag(node) -> bool:
+    # what expr.ls.untagged strips: a plain Tag or a TeeNode leaves the
+    # snapshot hash unchanged; a HashingTag or CacheTag carries identity
+    return isinstance(node, TeeNode) or (
+        isinstance(node, Tag) and not isinstance(node, HashingTag | CacheTag)
+    )
 
 
 class Registry:
@@ -62,6 +180,8 @@ class Registry:
         self.dtypes = dict(dtypes)
         self.nodes = dict(nodes)
         self.schemas = dict(schemas)
+        # not serialized: registration and content_hash read it
+        self.see_through = {}
 
     def getstate(self):
         return freeze(
@@ -78,16 +198,17 @@ class Registry:
         frozen = freeze({RefEnum.dtype_ref: dtype_ref})
         return frozen
 
+    def see_through_hash(self, node_ref):
+        # the node_hash a parent folds in for this child: a plain Tag
+        # stands for its own parent; None for a name that is no ref
+        return self.see_through.get(node_ref)
+
     def register_node(self, node, node_dict):
         """Register a node and return its name.
 
         Returns a name like '@read_{hash}', '@filter_{hash}', etc.
         """
 
-        node_hash = content_hash(node)
-        op_name = node_dict.get(NodeKey.op, "unknown").lower()
-        node_ref = f"@{op_name}_{node_hash[: config.hash_length]}"
-        node_dict_with_hash = freeze(node_dict | {NodeKey.snapshot_hash: node_hash})
         if isinstance(node, Read) and ReadKwarg.read_path in dict(node.read_kwargs):
             # Reads whose parquet was materialized into the build bundle carry
             # a build-relative `read_path`. The absolute `hash_path` assigned
@@ -98,15 +219,33 @@ class Registry:
             # the stored value to the relative read_path is lossless.
             from xorq.common.utils.node_utils import update_read_kwargs  # noqa: PLC0415
 
-            old_read_kwargs = node_dict_with_hash[NodeKey.read_kwargs]
+            old_read_kwargs = node_dict[NodeKey.read_kwargs]
             new_path = Path(dict(old_read_kwargs)[ReadKwarg.read_path])
             modified_read_kwargs = update_read_kwargs(
                 old_read_kwargs, ((ReadKwarg.hash_path, new_path),)
             )
-            node_dict_with_hash = freeze(
-                node_dict_with_hash | {NodeKey.read_kwargs: modified_read_kwargs}
-            )
+            node_dict = freeze(node_dict | {NodeKey.read_kwargs: modified_read_kwargs})
+        # the serialized form is the identity, as for dtypes and schemas:
+        # child relations are already refs named by their hashes. Hashed
+        # without the process-local values a handler marks (see tuplify): a
+        # profile's idx, a generated name, a view's counter. One written
+        # unmarked stays in.
+        # The ref sees every node, so a tagged relation and its untagged
+        # twin are two definitions. node_hash follows SnapshotStrategy's tag
+        # rule: a node's own args count, a plain Tag below it does not. It is
+        # not a cache key: caches key with dasher (CacheStrategy.calc_key).
+        ref_hash = node_token(node_dict)
+        node_hash = node_token(node_dict, self.see_through_hash)
+        op_name = node_dict.get(NodeKey.op, "unknown").lower()
+        node_ref = f"@{op_name}_{ref_hash[: config.hash_length]}"
+        node_dict_with_hash = freeze(node_dict | {NodeKey.node_hash: node_hash})
         self.nodes.setdefault(node_ref, node_dict_with_hash)
+        self.see_through.setdefault(
+            node_ref,
+            node_token(node_dict["parent"], self.see_through_hash)
+            if is_transparent_tag(node)
+            else node_hash,
+        )
         frozen = freeze({RefEnum.node_ref: node_ref})
         return frozen
 
@@ -143,6 +282,12 @@ class Registry:
 # the key under each op whose value is data, not an edge, even when it holds a
 # mapping that looks like a node_ref
 DATA_KEYS = MappingProxyType({"Literal": "value", "NamedScalarParameter": "default"})
+
+# the key under each op whose mapping node_hash reads without its order: a
+# tag's keyword arguments. expr.yaml and the ref keep the call order. Only
+# that top-level mapping is sorted: a mapping passed as an argument's value
+# keeps its order in node_hash, where SnapshotStrategy's token ignored it.
+UNORDERED_KEYS = MappingProxyType({"Tag": "metadata", "HashingTag": "metadata"})
 
 
 def _child_node_refs(registry: Registry, yaml_obj) -> list[str]:

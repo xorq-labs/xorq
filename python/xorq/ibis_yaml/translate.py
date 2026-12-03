@@ -23,6 +23,7 @@ import xorq.vendor.ibis.expr.types as ir
 from xorq.common.enums import BackendName
 from xorq.common.exceptions import LocalReadPathWarning
 from xorq.common.utils.dasher import tokenize
+from xorq.common.utils.dasher._canonical import normalize_inmemorytable_canonical
 from xorq.common.utils.defer_utils import is_multi_read_path
 from xorq.common.utils.name_utils import get_uid_prefix
 from xorq.common.utils.node_utils import update_read_kwargs
@@ -43,8 +44,8 @@ from xorq.ibis_yaml.common import (
     TranslationContext,
     _translate_type,
     deserialize_callable,
+    pickled_callable,
     register_from_yaml_handler,
-    serialize_callable,
     translate_to_yaml,
 )
 from xorq.ibis_yaml.enums import (
@@ -60,8 +61,11 @@ from xorq.ibis_yaml.normalize_registry import (
 )
 from xorq.ibis_yaml.udf import _scalar_udf_from_yaml, _scalar_udf_to_yaml  # noqa: F401
 from xorq.ibis_yaml.utils import (
+    LocalCounter,
     freeze,
     load_cache_from_yaml,
+    to_profile_name,
+    to_yaml_name,
     translate_cache,
 )
 from xorq.vendor.ibis.common.collections import FrozenDict, FrozenOrderedDict
@@ -117,7 +121,7 @@ def _callable_to_yaml(obj: Callable, context: TranslationContext) -> dict:
     return freeze(
         {
             "op": "Callable",
-            "pickled_fn": serialize_callable(obj),
+            "pickled_fn": pickled_callable(obj),
         }
     )
 
@@ -140,13 +144,11 @@ def _tuple_from_yaml(yaml_dict: dict, context: TranslationContext) -> Any:
 
 
 @translate_to_yaml.register(frozenset)
-def _frozenset_to_yaml(tpl: tuple, context: TranslationContext) -> dict:
-    return freeze(
-        {
-            "op": "frozenset",
-            "values": [context.translate_to_yaml(value) for value in tpl],
-        }
-    )
+def _frozenset_to_yaml(values: frozenset, context: TranslationContext) -> dict:
+    # a frozenset iterates in hash-seed order: sort, so the yaml and the
+    # content hash read from it are the same in every process
+    translated = (context.translate_to_yaml(value) for value in values)
+    return freeze({"op": "frozenset", "values": sorted(translated, key=repr)})
 
 
 @register_from_yaml_handler("frozenset")
@@ -392,7 +394,11 @@ def _translate_literal_value(value: Any, dtype: dt.DataType) -> Any:
         return str(value)
     elif isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
         return value.isoformat()
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)) and dtype.value_type.is_struct():
+        # no struct translation yet: written as ibis holds it, as before
+        return value
+    elif isinstance(value, (list, tuple)):
+        # ibis stores an array literal as a tuple
         return [_translate_literal_value(v, dtype.value_type) for v in value]
     elif isinstance(value, dict):
         if isinstance(dtype, dt.Struct):
@@ -547,10 +553,37 @@ def _unbound_table_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir
     return ibis.table(schema, name=table_name, catalog=catalog, database=database)
 
 
+@translate_to_yaml.register(ops.InMemoryTable)
+@convert_to_node_ref
+def _in_memory_table_to_yaml(
+    op: ops.InMemoryTable, context: TranslationContext
+) -> dict:
+    # A build turns memtables into deferred reads before serializing, so this
+    # serializes an expression no build prepared: lineage, a raw to_yaml, a
+    # serve hash taken of a loaded build's node. The data is folded in as its
+    # canonical token, so the yaml cannot be loaded.
+    return freeze(
+        {
+            NodeKey.op: "InMemoryTable",
+            NodeKey.name: to_yaml_name(op.name),
+            "data": tokenize(normalize_inmemorytable_canonical(op)),
+        }
+        | context.registry.register_schema(op.schema)
+    )
+
+
+@register_from_yaml_handler("InMemoryTable")
+def in_memory_table_from_yaml(yaml_dict: dict, context: TranslationContext):
+    raise NotImplementedError(
+        "an InMemoryTable node carries a token of its data, not the data;"
+        " build the expression (build_expr) to serialize a memtable"
+    )
+
+
 @translate_to_yaml.register(ops.DatabaseTable)
 @convert_to_node_ref
 def _database_table_to_yaml(op: ops.DatabaseTable, context: TranslationContext) -> dict:
-    profile_name = op.source._profile.hash_name
+    profile_name = to_profile_name(op.source)
     namespace_dict = freeze(
         {
             NamespaceKey.catalog: op.namespace.catalog,
@@ -627,7 +660,7 @@ def _cached_node_to_yaml(op: CachedNode, context: any) -> dict:
             "op": "CachedNode",
             "name": op.name,
             "parent": context.translate_to_yaml(op.parent),
-            "source": op.source._profile.hash_name,
+            "source": to_profile_name(op.source),
             "cache": translate_cache(op.cache, context),
         }
         | context.registry.register_schema(op.schema)
@@ -689,7 +722,7 @@ def translate_writer(writer: Any) -> dict:
             return freeze(
                 {
                     "kind": type(writer).__name__,
-                    "profile": writer.con._profile.hash_name,  # xorq-style: disable=protected-access
+                    "profile": to_profile_name(writer.con),
                     "table_name": writer.table_name,
                     "mode": writer.mode.value,
                 }
@@ -782,7 +815,7 @@ def _tee_node_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr
 @convert_to_node_ref
 def _remotetable_to_yaml(op: RemoteTable, context: TranslationContext) -> dict:
     deterministic_name = tokenize(op)
-    profile_name = op.source._profile.hash_name
+    profile_name = to_profile_name(op.source)
     with context.remote_table_scope(op.name):
         remote_expr_yaml = context.translate_to_yaml(op.remote_expr)
     return freeze(
@@ -855,7 +888,7 @@ def warn_on_local_path(items: Iterable[tuple[str, Any]]) -> None:
 @convert_to_node_ref
 def _read_to_yaml(op: Read, context: TranslationContext) -> dict:
     profile_hash_name = (
-        op.source._profile.hash_name if hasattr(op.source, "_profile") else None
+        to_profile_name(op.source) if hasattr(op.source, "_profile") else None
     )
 
     warn_on_local_path(op.read_kwargs)
@@ -1255,7 +1288,7 @@ def field_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
 
 @translate_to_yaml.register(ops.SelfReference)
 def _self_reference_to_yaml(op: ops.SelfReference, context: TranslationContext) -> dict:
-    result = {"op": "SelfReference", "identifier": op.identifier}
+    result = {"op": "SelfReference", "identifier": LocalCounter(op.identifier)}
     if op.args:
         result["args"] = [context.translate_to_yaml(op.args[0])]
     return freeze(result)

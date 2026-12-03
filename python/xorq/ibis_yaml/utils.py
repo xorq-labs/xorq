@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import datetime
 import pathlib
 from collections.abc import Mapping, Sequence
@@ -10,6 +12,8 @@ from xorq.caching import (
     SourceCache,
     SourceSnapshotCache,
 )
+from xorq.common.constants import NAME_ONLY_BACKEND_NAMES
+from xorq.common.utils.name_utils import get_uid_prefix
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
 
 
@@ -21,6 +25,86 @@ def freeze(obj):
     elif isinstance(obj, tuple):
         return tuple(freeze(x) for x in obj)
     return obj
+
+
+class ProfileName(str):
+    """A profile's ``hash_name``, the spelling expr.yaml stores.
+
+    The ``idx`` in it is local to the process: a loaded build reconnects
+    under a fresh one. The hashed view of a node (``tuplify``) therefore reads
+    ``content_hash`` for ``node_hash``, for every backend, so a hash
+    copied from expr.yaml finds its node after load. The ref keeps the idx
+    (``ref_token``) where config does not identify the data, so two
+    same-config sqlite sessions stay two definitions. A plain string that
+    happens to spell a profile name is user data and stays as written.
+    """
+
+    def __new__(cls, hash_name: str, content_hash: str, keeps_idx: bool) -> ProfileName:
+        name = super().__new__(cls, hash_name)
+        name.content_hash = content_hash
+        name.keeps_idx = keeps_idx
+        return name
+
+    @property
+    def ref_token(self) -> str:
+        return str(self) if self.keeps_idx else self.content_hash
+
+    def __getnewargs__(self) -> tuple[str, str, bool]:
+        return (str(self), self.content_hash, self.keeps_idx)
+
+
+class GeneratedName(str):
+    """A name ibis or xorq generated because none was given.
+
+    The uid in it is local to the process, so the hashed view of a node
+    (``tuplify``) leaves it out; a plain string that happens to look
+    generated is user data and stays as written.
+    """
+
+
+class LocalCounter(int):
+    """A number ibis drew from a process-wide counter, e.g. a view's identifier.
+
+    expr.yaml keeps it, and so does the ref: a loaded build needs two views of
+    one table to stay two. ``node_hash`` leaves it out, as SnapshotStrategy's
+    token did, so the count of earlier ``view()`` calls moves no serve hash.
+    """
+
+
+class Pickled(str):
+    """A pickled callable, the spelling expr.yaml stores.
+
+    The bytes are no identity: cloudpickle gives a class defined at runtime a
+    fresh tracker id in every process, and a function's bytes differ with the
+    bytecode cache's state and between the process that built expr.yaml and
+    the one that loads it. The hashed view of a node (``tuplify``) reads
+    ``content_hash`` instead, the dasher token the structural hash uses.
+    """
+
+    def __new__(cls, pickled: str, content_hash: str) -> Pickled:
+        obj = super().__new__(cls, pickled)
+        obj.content_hash = content_hash
+        return obj
+
+    def __getnewargs__(self) -> tuple[str, str]:
+        return (str(self), self.content_hash)
+
+
+def to_yaml_name(name: str) -> str:
+    return GeneratedName(name) if get_uid_prefix(name) else name
+
+
+def to_profile_name(backend: Any) -> ProfileName:
+    # Only a name-only backend is fully identified by its config; two sqlite
+    # or postgres connections with one config may hold different tables, so
+    # their idx stays in the ref. Read from the profile, so a lazy backend
+    # stays unconnected.
+    profile = backend._profile  # xorq-style: disable=protected-access
+    return ProfileName(
+        profile.hash_name,
+        profile.content_hash,
+        keeps_idx=profile.con_name not in NAME_ONLY_BACKEND_NAMES,
+    )
 
 
 class MissingValue:
@@ -130,31 +214,31 @@ def translate_cache(cache, translation_context: Any) -> Dict:
     if isinstance(cache, SourceCache):
         return {
             "type": "SourceCache",
-            "source": cache.storage.source._profile.hash_name,
+            "source": to_profile_name(cache.storage.source),
         }
     elif isinstance(cache, ParquetCache):
         return {
             "type": "ParquetCache",
-            "source": cache.storage.source._profile.hash_name,
+            "source": to_profile_name(cache.storage.source),
             "relative_path": str(cache.storage.relative_path),
         }
     elif isinstance(cache, ParquetSnapshotCache):
         return {
             "type": "ParquetSnapshotCache",
-            "source": cache.storage.source._profile.hash_name,
+            "source": to_profile_name(cache.storage.source),
             "relative_path": str(cache.storage.relative_path),
         }
     elif isinstance(cache, ParquetTTLSnapshotCache):
         return {
             "type": "ParquetTTLSnapshotCache",
-            "source": cache.storage.source._profile.hash_name,
+            "source": to_profile_name(cache.storage.source),
             "relative_path": str(cache.storage.relative_path),
             "ttl_seconds": cache.storage.ttl.total_seconds(),
         }
     elif isinstance(cache, SourceSnapshotCache):
         return {
             "type": "SourceSnapshotCache",
-            "source": cache.storage.source._profile.hash_name,
+            "source": to_profile_name(cache.storage.source),
         }
     else:
         raise NotImplementedError(f"Unknown cache type: {type(cache)}")
