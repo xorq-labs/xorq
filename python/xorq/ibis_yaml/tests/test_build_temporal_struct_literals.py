@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import sqlglot.expressions as sge
 
 import xorq.api as xo
 import xorq.vendor.ibis.expr.operations as ops
@@ -13,6 +14,24 @@ from xorq.ibis_yaml.compiler import build_expr, load_expr
 
 TS = datetime.datetime(2024, 1, 2, 3, 4, 5, 6)
 TS_UTC = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+
+
+def sqlglot_converts_time() -> bool:
+    try:
+        sge.convert(datetime.time(0))
+    except ValueError:
+        return False
+    return True
+
+
+# The datafusion compiler hands struct field values to sqlglot's convert
+# unvisited, and convert learned datetime.time after the sqlglot floor.
+OLD_SQLGLOT_TIME = pytest.mark.xfail(
+    not sqlglot_converts_time(),
+    raises=ValueError,
+    strict=True,
+    reason="this sqlglot cannot convert a time struct field to SQL",
+)
 
 
 @pytest.mark.parametrize(
@@ -26,7 +45,10 @@ TS_UTC = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
             [{"f": TS_UTC}], "array<struct<f: timestamp('UTC')>>", id="timestamp_tz"
         ),
         pytest.param(
-            [{"f": datetime.time(3, 4, 5, 6)}], "array<struct<f: time>>", id="time"
+            [{"f": datetime.time(3, 4, 5, 6)}],
+            "array<struct<f: time>>",
+            id="time",
+            marks=OLD_SQLGLOT_TIME,
         ),
         pytest.param(
             [{"f": {"k": datetime.date(2024, 1, 2)}}],
