@@ -224,12 +224,19 @@ def test_timestamp_range(
         param(("2024-01-01", None), id="null-stop"),
     ],
 )
+@pytest.mark.parametrize(
+    "step",
+    [
+        param(xo.interval(hours=6), id="nonzero-step"),
+        param(xo.interval(seconds=0), id="zero-step"),
+    ],
+)
 def test_timestamp_range_null_bound(
-    con: xo.Backend, bounds: tuple[str | None, str | None]
+    con: xo.Backend, bounds: tuple[str | None, str | None], step: ir.IntervalValue
 ) -> None:
     # pandas cannot build a range from NaT; SQL propagates the NULL bound
     start, stop = (xo.literal(b, type="timestamp") for b in bounds)
-    assert con.execute(xo.range(start, stop, xo.interval(hours=6))) is None
+    assert con.execute(xo.range(start, stop, step)) is None
 
 
 @pytest.mark.parametrize(
