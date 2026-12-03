@@ -8,6 +8,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Details
 
+## [0.5.2] - 2026-12-03
+### Details
+#### Changed
+- Reach fonts and the wordmark relative to the stylesheet by @hussainsultan in [#2744](https://github.com/xorq-labs/xorq/pull/2744)
+- Serve the docs at xorq.dev/opensource by @hussainsultan in [#2745](https://github.com/xorq-labs/xorq/pull/2745)
+- Move to xorq-datafusion 0.4.0 native TeeTableProvider by @mesejo in [#2765](https://github.com/xorq-labs/xorq/pull/2765)
+- Compile asof joins to DataFusion's native ASOF JOIN by @mesejo in [#2767](https://github.com/xorq-labs/xorq/pull/2767)
+- Compile argmax and argmin via ordered first_value by @mesejo in [#2768](https://github.com/xorq-labs/xorq/pull/2768)
+- Compile RowID as a zero-based row number by @mesejo in [#2769](https://github.com/xorq-labs/xorq/pull/2769)
+- Compile TimestampRange to DataFusion range() by @mesejo in [#2770](https://github.com/xorq-labs/xorq/pull/2770)
+- Compile ArrayZip to DataFusion arrays_zip by @mesejo in [#2772](https://github.com/xorq-labs/xorq/pull/2772)
+- Compile multi-quantiles as make_array of percentiles by @mesejo in [#2775](https://github.com/xorq-labs/xorq/pull/2775)
+- Document tz-aware calendar steps in range by @mesejo in [#2776](https://github.com/xorq-labs/xorq/pull/2776)
+
+#### Fixed
+- Quote database and catalog names in DDL by @mesejo in [#2723](https://github.com/xorq-labs/xorq/pull/2723)
+- Name the command when an exchange is unknown by @mesejo in [#2722](https://github.com/xorq-labs/xorq/pull/2722)
+- Cast to int8 and unsigned ints via arrow_cast by @mesejo in [#2725](https://github.com/xorq-labs/xorq/pull/2725)
+- Pin create_table from a zero-row DataFrame by @mesejo in [#2726](https://github.com/xorq-labs/xorq/pull/2726)
+- Raise TypeError for geography instead of asserting by @mesejo in [#2730](https://github.com/xorq-labs/xorq/pull/2730)
+- Keep nulls in month delta by @mesejo in [#2729](https://github.com/xorq-labs/xorq/pull/2729)
+- Drop duplicate self in FlightClient.upload by @mesejo in [#2728](https://github.com/xorq-labs/xorq/pull/2728)
+- Pass table name to pragma_table_info as a string literal by @mesejo in [#2727](https://github.com/xorq-labs/xorq/pull/2727)
+- List tables of the given database in list_tables by @mesejo in [#2731](https://github.com/xorq-labs/xorq/pull/2731)
+- Pin create_table into a second database by @mesejo in [#2732](https://github.com/xorq-labs/xorq/pull/2732)
+- Read the insert target's schema from its database by @mesejo in [#2733](https://github.com/xorq-labs/xorq/pull/2733)
+- Resolve the session's default catalog and schema by @mesejo in [#2734](https://github.com/xorq-labs/xorq/pull/2734)
+- Cover default-catalog drop and runtime SET by @mesejo in [#2735](https://github.com/xorq-labs/xorq/pull/2735)
+- Arrow_cast nested and try casts to int8/unsigned by @mesejo in [#2736](https://github.com/xorq-labs/xorq/pull/2736)
+- Raise on unknown command in get_exchange by @mesejo in [#2737](https://github.com/xorq-labs/xorq/pull/2737)
+- Arrow_cast uuid, json, inet and macaddr leaves as Utf8 by @mesejo in [#2738](https://github.com/xorq-labs/xorq/pull/2738)
+- Name the view on a qualified insert by @mesejo in [#2739](https://github.com/xorq-labs/xorq/pull/2739)
+- Arrow_try_cast to large string, decimal, timestamp by @mesejo in [#2740](https://github.com/xorq-labs/xorq/pull/2740)
+- Cast to struct, map, uuid, json, inet; emit TRY_CAST by @mesejo in [#2741](https://github.com/xorq-labs/xorq/pull/2741)
+- Make insert overwrite=True replace rows by @mesejo in [#2742](https://github.com/xorq-labs/xorq/pull/2742)
+- Abort upload_batches when the reader raises by @mesejo in [#2743](https://github.com/xorq-labs/xorq/pull/2743)
+- Compile DateDelta to the date_delta UDF by @mesejo in [#2747](https://github.com/xorq-labs/xorq/pull/2747)
+- Refuse distinct exchangers sharing a command by @mesejo in [#2748](https://github.com/xorq-labs/xorq/pull/2748)
+- Return the table written to database= from create_table and upsert by @mesejo in [#2746](https://github.com/xorq-labs/xorq/pull/2746)
+- Raise ValueError from create_table without obj or schema by @mesejo in [#2749](https://github.com/xorq-labs/xorq/pull/2749)
+- Compile date literals to Date32 by @mesejo in [#2751](https://github.com/xorq-labs/xorq/pull/2751)
+- Unpack a (catalog, database) tuple in table() by @mesejo in [#2750](https://github.com/xorq-labs/xorq/pull/2750)
+- Count whole weeks in week delta like duckdb by @mesejo in [#2752](https://github.com/xorq-labs/xorq/pull/2752)
+- Keep the table when create_table(overwrite=True) fails by @mesejo in [#2753](https://github.com/xorq-labs/xorq/pull/2753)
+- Cast create_table obj to the given schema by @mesejo in [#2754](https://github.com/xorq-labs/xorq/pull/2754)
+- Compute epoch_seconds on dates from day counts by @mesejo in [#2755](https://github.com/xorq-labs/xorq/pull/2755)
+- Raise on create_table(temp=True) by @mesejo in [#2756](https://github.com/xorq-labs/xorq/pull/2756)
+- Drop the pandas index when writing a DataFrame by @mesejo in [#2757](https://github.com/xorq-labs/xorq/pull/2757)
+- Execute a foreign expr on its own backend in writes by @mesejo in [#2758](https://github.com/xorq-labs/xorq/pull/2758)
+- Overwrite create_table in place in one commit by @mesejo in [#2759](https://github.com/xorq-labs/xorq/pull/2759)
+- Hash value nodes children-first without recursion by @mesejo in [#2762](https://github.com/xorq-labs/xorq/pull/2762)
+- Pin NULL integer to interval yields NULL by @mesejo in [#2760](https://github.com/xorq-labs/xorq/pull/2760)
+- Write train_test_splits unique_key in column order by @dlovell in [#2766](https://github.com/xorq-labs/xorq/pull/2766)
+- Pin Sample as a random() filter, not TABLESAMPLE by @mesejo in [#2771](https://github.com/xorq-labs/xorq/pull/2771)
+- Name nodes by their serialized form, not a SQL compile by @mesejo in [#2399](https://github.com/xorq-labs/xorq/pull/2399)
+- Bracket bitwise NOT so arithmetic on it is correct by @mesejo in [#2777](https://github.com/xorq-labs/xorq/pull/2777)
+- Bracket day-of-week index so arithmetic on it is correct by @mesejo in [#2780](https://github.com/xorq-labs/xorq/pull/2780)
+
 ## [0.5.1] - 2026-11-24
 ### Details
 #### Changed
