@@ -202,6 +202,8 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
     ("Sort", ops.Sort, lambda: _t().order_by(_t().a.desc())),
     ("Limit", ops.Limit, lambda: _t().limit(5, offset=1)),
     ("Distinct", ops.Distinct, lambda: _t().distinct()),
+    # reaches the float handler through its fraction
+    ("Sample", ops.Sample, lambda: _t().sample(0.25, seed=1)),
     # --- tags, caches, side effects ---
     ("Tag", Tag, lambda: _t().tag("v1", extra="x")),
     ("HashingTag", HashingTag, lambda: _t().hashing_tag("v1")),
@@ -358,8 +360,7 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
     ("CountStar", ops.CountStar, lambda: _t().aggregate(n=_t().count())),
     ("CountDistinct", ops.CountDistinct, lambda: _t().aggregate(n=_t().b.nunique())),
     ("SortKey", ops.SortKey, lambda: _t().order_by(_t().a.desc())),
-    # each reaches a handler for a non-Node argument: float, a unit
-    ("Sample", ops.Sample, lambda: _t().sample(0.25, seed=1)),
+    # each reaches a handler for a non-Node argument: a unit
     (
         "TimestampFromUNIX",
         ops.TimestampFromUNIX,
