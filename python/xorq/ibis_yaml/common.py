@@ -189,6 +189,12 @@ def _refuse_session_table_collision(
     may differ, and keeping one would read the first table in both places.
     Only a DatabaseTable is checked: a Read, RemoteTable or CachedNode
     definition says how its data is made, so one serves either connection.
+
+    The registry also backs ``content_hash`` and ``compute_expr_hash``, so
+    they refuse such an expression too, where they used to hash the one kept
+    definition. The check reads the profile, not the table: a file ATTACHed
+    into two in-memory duckdb sessions is refused, and two TEMP tables of one
+    name on a duckdb file are not.
     """
     if node_dict.get(NodeKey.op) != "DatabaseTable":
         return
@@ -196,9 +202,10 @@ def _refuse_session_table_collision(
     if old != new and any(getattr(p, "session_held", False) for p in (old, new)):
         raise SessionTableCollisionError(
             f"table {node_dict.get(NodeKey.table)!r} of profiles {old} and {new}"
-            f" serializes as one definition ({node_ref}), but each session"
-            " holds its own, so to_yaml cannot keep them apart; give the"
-            " tables distinct names or create them on one connection."
+            f" share one definition ({node_ref}), but each session holds its"
+            " own, so neither expr.yaml nor the content hash can keep them"
+            " apart; give the tables distinct names or create them on one"
+            " connection."
         )
 
 

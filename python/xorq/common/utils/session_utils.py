@@ -64,13 +64,13 @@ def is_in_memory_sqlite(profile: Profile) -> bool:
 def is_in_memory_duckdb(profile: Profile) -> bool:
     """Whether *profile* opens a duckdb database private to its connection.
 
-    duckdb opens ":memory:" when no database is given, and ":memory:<name>"
-    names an in-memory database.
+    duckdb opens ":memory:" when no database is given. A named in-memory
+    database (":memory:<name>") is shared by every open connection to that
+    name in the process, so its config identifies the data, as a file's does.
     """
     if profile.con_name != BackendName.DUCKDB:
         return False
-    database = dict(profile.kwargs_tuple).get("database")
-    return database in (None, "") or str(database).startswith(":memory:")
+    return dict(profile.kwargs_tuple).get("database", ":memory:") == ":memory:"
 
 
 def is_session_held(profile: Profile) -> bool:

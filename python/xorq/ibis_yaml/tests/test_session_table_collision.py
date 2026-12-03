@@ -9,11 +9,13 @@ import pytest
 
 import xorq.api as xo
 from xorq.common.exceptions import SessionTableCollisionError
-from xorq.common.utils.session_utils import is_session_held
+from xorq.common.utils.content_hash import content_hash
+from xorq.common.utils.session_utils import is_in_memory_duckdb, is_session_held
 from xorq.ibis_yaml.common import Registry
 from xorq.ibis_yaml.compiler import YamlExpressionTranslator, build_expr, load_expr
 from xorq.ibis_yaml.enums import NodeKey
 from xorq.ibis_yaml.utils import freeze, to_profile_name
+from xorq.vendor.ibis.backends.profiles import Profile
 
 
 SESSION_HELD_NAME_ONLY = [
@@ -68,6 +70,8 @@ def test_to_yaml_refuses_same_named_tables_of_two_sessions(
 def test_a_build_of_two_sessions_tables_keeps_both(
     connect: Callable[[], Any], tmp_path: Path
 ) -> None:
+    # a control, not a pin of the raise: it passes on origin/main too, and
+    # with the raise removed or made unconditional
     expr, _ = _union_of_two_sessions(connect)
     build_path = build_expr(expr, builds_dir=tmp_path / "builds")
     assert sorted(load_expr(build_path).execute()["a"]) == [1, 2, 10, 20]
@@ -88,6 +92,44 @@ def test_two_connections_to_one_duckdb_file_serialize(tmp_path: Path) -> None:
     profiles = {con._profile.hash_name: con for con in (first, second, into)}
     roundtrip = YamlExpressionTranslator.from_yaml(yaml_dict, profiles=profiles)
     assert sorted(roundtrip.execute()["a"]) == [1, 1, 2, 2]
+
+
+@pytest.mark.parametrize("connect", SESSION_HELD_NAME_ONLY)
+def test_content_hash_refuses_same_named_tables_of_two_sessions(
+    connect: Callable[[], Any],
+) -> None:
+    # content_hash reads the same registry: one ref, one kept definition
+    expr, _ = _union_of_two_sessions(connect)
+    with pytest.raises(SessionTableCollisionError):
+        content_hash(expr.op())
+
+
+@pytest.mark.duckdb
+def test_two_connections_to_one_named_memory_duckdb_serialize(
+    tmp_path: Path,
+) -> None:
+    # a named in-memory database is shared by its connections, as a file is
+    name = f":memory:{tmp_path.name}"
+    first = xo.duckdb.connect(name)
+    first.create_table("t", pd.DataFrame({"a": [1, 2]}))
+    second, into = xo.duckdb.connect(name), xo.connect()
+    expr = (
+        first.table("t").into_backend(into).union(second.table("t").into_backend(into))
+    )
+    yaml_dict = YamlExpressionTranslator.to_yaml(expr)
+    assert len(_table_definitions(yaml_dict)) == 1
+    profiles = {con._profile.hash_name: con for con in (first, second, into)}
+    roundtrip = YamlExpressionTranslator.from_yaml(yaml_dict, profiles=profiles)
+    assert sorted(roundtrip.execute()["a"]) == [1, 1, 2, 2]
+
+
+def test_a_duckdb_profile_with_no_database_is_in_memory() -> None:
+    assert is_in_memory_duckdb(Profile(con_name="duckdb", kwargs_tuple=()))
+
+
+def test_an_in_memory_sqlite_profile_is_not_in_memory_duckdb() -> None:
+    profile = Profile(con_name="sqlite", kwargs_tuple=(("database", ":memory:"),))
+    assert not is_in_memory_duckdb(profile)
 
 
 def _table_node_dict(con: Any) -> Any:
@@ -121,6 +163,22 @@ def test_registering_another_sessions_table_on_one_ref_raises() -> None:
     t = first.create_table("t", pd.DataFrame({"a": [1]}))
     registry = Registry()
     registry.register_node(t.op(), _table_node_dict(first))
+    with pytest.raises(SessionTableCollisionError):
+        registry.register_node(t.op(), _table_node_dict(second))
+
+
+@pytest.mark.duckdb
+def test_another_session_on_a_plain_string_profile_raises() -> None:
+    # a definition whose profile is a plain string (as yaml loads it) carries
+    # no session_held: the new definition's flag alone decides
+    first, second = xo.duckdb.connect(), xo.duckdb.connect()
+    t = first.create_table("t", pd.DataFrame({"a": [1]}))
+    registry = Registry()
+    node_ref = registry.register_node(t.op(), _table_node_dict(first))["node_ref"]
+    stored = registry.nodes[node_ref]
+    registry.nodes[node_ref] = freeze(
+        dict(stored) | {NodeKey.profile: str(stored[NodeKey.profile])}
+    )
     with pytest.raises(SessionTableCollisionError):
         registry.register_node(t.op(), _table_node_dict(second))
 
@@ -160,7 +218,7 @@ def test_one_file_read_into_two_sessions_serializes(tmp_path: Path) -> None:
         ),
         pytest.param(
             lambda: xo.duckdb.connect(":memory:named"),
-            True,
+            False,
             id="duckdb-named-memory",
             marks=pytest.mark.duckdb,
         ),
