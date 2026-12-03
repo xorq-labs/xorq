@@ -4,22 +4,40 @@ A node's identity is its handler's output (``xorq.common.utils.content_hash``),
 so adding, renaming or reordering a key in any ``*_to_yaml`` handler rehashes
 that op and every ancestor. Each case below builds an expression holding the
 op and pins ``content_hash`` (the ``node_hash`` view) of every node of exactly
-that type in it, one golden file per op type. Regenerate deliberately, with
-``--snapshot-update``, only when a rehash is the point of the change.
+that type in it, one golden file per case. Values whose handler no node case
+reaches (numpy scalars, a RandomState, an sklearn estimator, ...) are pinned
+directly, as the token of their translation (``VALUES``).
 
 Every op type with its own ``translate_to_yaml`` handler has a case
-(``test_every_dedicated_handler_has_a_golden``); the generic ``ops.Node``
-handler is covered by a sample of the value ops it serializes. Cases avoid
-machine-local values (absolute paths, tmp dirs). The ops in ``PER_PYTHON``
-keep one golden per Python version; a version with no file fails until one is
-generated on it.
+(``test_every_dedicated_handler_has_a_golden``), and every registered handler
+but the refusing fallback runs under some case
+(``test_every_handler_is_reached_by_a_case``). The generic ``ops.Node``
+handler is covered by a sample of the ops it serializes. Branches inside a
+handler are pinned only where a case takes them. Cases avoid machine-local
+values (absolute paths, tmp dirs).
+
+The ops in ``PER_PYTHON`` keep one golden per Python version, and
+``--snapshot-update`` rewrites only the running version's file. Regenerate
+deliberately, only when a rehash is the point of the change, on every
+supported version::
+
+    for v in 3.10 3.11 3.12 3.13; do
+        uv run --isolated --python "$v" --group test pytest \
+            python/xorq/common/utils/tests/test_node_token_goldens.py --snapshot-update
+    done
+
+A version with no file fails until one is generated on it.
 """
 
 from __future__ import annotations
 
+import datetime
+import decimal
+import functools
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pandas as pd
 import pyarrow.compute as pc
 import pytest
@@ -29,7 +47,13 @@ import xorq.api as xo
 import xorq.expr.datatypes as dt
 import xorq.ibis_yaml.translate  # noqa: F401 -- registers the yaml handlers
 import xorq.vendor.ibis.expr.operations as ops
-from xorq.caching import ParquetCache
+from xorq.caching import (
+    ParquetCache,
+    ParquetSnapshotCache,
+    ParquetTTLSnapshotCache,
+    SourceCache,
+    SourceSnapshotCache,
+)
 from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.common.utils.graph_utils import walk_nodes
@@ -49,9 +73,15 @@ from xorq.expr.relations import (
     flight_expr,
     flight_udxf,
 )
-from xorq.ibis_yaml.common import translate_to_yaml
+from xorq.ibis_yaml.common import TranslationContext, node_token, translate_to_yaml
 from xorq.vendor import ibis
-from xorq.writes import ParquetWriteThrough
+from xorq.vendor.ibis.common.collections import FrozenDict
+from xorq.writes import (
+    BackendWriteThrough,
+    ParquetWriteThrough,
+    ThreadedBackendWriteThrough,
+    WritePrimaryWriteThrough,
+)
 
 
 if TYPE_CHECKING:
@@ -73,6 +103,13 @@ def _db_table() -> ibis.Expr:
     return xo.connect().create_table("db", _df())
 
 
+def _tt() -> ibis.Expr:
+    return ibis.table({"tm": "time"}, name="tt")
+
+
+# The UDF goldens also pin this module's name and the helpers' qualnames
+# (the UDF handler writes op.__module__, and the callable is tokenized):
+# renaming or moving this file, or renaming a helper, moves them.
 @xo.udf.scalar.pyarrow
 def _add_two(x: dt.int64) -> dt.int64:
     return pc.add(x, 2)
@@ -177,9 +214,58 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
     ),
     ("CacheTag", CacheTag, _cache_tag),
     (
+        "CachedNode-SourceCache",
+        CachedNode,
+        lambda: _db_table().cache(SourceCache.from_kwargs(source=xo.connect())),
+    ),
+    (
+        "CachedNode-ParquetSnapshotCache",
+        CachedNode,
+        lambda: _db_table().cache(
+            ParquetSnapshotCache.from_kwargs(relative_path="cache", source=xo.connect())
+        ),
+    ),
+    (
+        "CachedNode-ParquetTTLSnapshotCache",
+        CachedNode,
+        lambda: _db_table().cache(
+            ParquetTTLSnapshotCache.from_kwargs(
+                relative_path="cache",
+                source=xo.connect(),
+                ttl=datetime.timedelta(hours=1),
+            )
+        ),
+    ),
+    (
+        "CachedNode-SourceSnapshotCache",
+        CachedNode,
+        lambda: _db_table().cache(SourceSnapshotCache.from_kwargs(source=xo.connect())),
+    ),
+    (
         "TeeNode",
         TeeNode,
         lambda: _db_table().tee(ParquetWriteThrough(path="out.parquet")),
+    ),
+    (
+        "TeeNode-BackendWriteThrough",
+        TeeNode,
+        lambda: _db_table().tee(
+            BackendWriteThrough(con=xo.connect(), table_name="sink")
+        ),
+    ),
+    (
+        "TeeNode-ThreadedBackendWriteThrough",
+        TeeNode,
+        lambda: _db_table().tee(
+            ThreadedBackendWriteThrough(con=xo.connect(), table_name="sink")
+        ),
+    ),
+    (
+        "TeeNode-WritePrimaryWriteThrough",
+        TeeNode,
+        lambda: _db_table().tee(
+            WritePrimaryWriteThrough(inner=ParquetWriteThrough(path="out.parquet"))
+        ),
     ),
     (
         "RemoteTable",
@@ -207,6 +293,24 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
     # --- values with a dedicated handler ---
     ("Field", ops.Field, lambda: _t().select("a")),
     ("Literal", ops.Literal, lambda: _t().filter(_t().b == "x")),
+    ("Literal-null", ops.Literal, lambda: _t().mutate(y=ibis.null("int64"))),
+    (
+        "Literal-decimal",
+        ops.Literal,
+        lambda: _t().mutate(y=ibis.literal(decimal.Decimal("1.5"))),
+    ),
+    (
+        "Literal-date",
+        ops.Literal,
+        lambda: _t().filter(_t().d == datetime.date(2020, 1, 2)),
+    ),
+    (
+        "Literal-time",
+        ops.Literal,
+        lambda: _t().mutate(y=ibis.literal(datetime.time(1, 2, 3))),
+    ),
+    ("Literal-array", ops.Literal, lambda: _t().mutate(y=ibis.literal([1, 2]))),
+    ("Literal-map", ops.Literal, lambda: _t().mutate(y=ibis.literal({"k": 1}))),
     (
         "InSubquery",
         ops.InSubquery,
@@ -215,6 +319,7 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
     ("WindowFunction", ops.WindowFunction, _window),
     ("WindowBoundary", ops.WindowBoundary, _window),
     ("Lag", ops.Lag, lambda: _t().mutate(p=_t().a.lag(1))),
+    ("Lag-default", ops.Lag, lambda: _t().mutate(p=_t().a.lag(1, default=0))),
     (
         "NamedScalarParameter",
         NamedScalarParameter,
@@ -253,6 +358,43 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
     ("CountStar", ops.CountStar, lambda: _t().aggregate(n=_t().count())),
     ("CountDistinct", ops.CountDistinct, lambda: _t().aggregate(n=_t().b.nunique())),
     ("SortKey", ops.SortKey, lambda: _t().order_by(_t().a.desc())),
+    # each reaches a handler for a non-Node argument: float, a unit
+    ("Sample", ops.Sample, lambda: _t().sample(0.25, seed=1)),
+    (
+        "TimestampFromUNIX",
+        ops.TimestampFromUNIX,
+        lambda: _t().mutate(y=_t().a.as_timestamp("s")),
+    ),
+    ("TimeTruncate", ops.TimeTruncate, lambda: _tt().mutate(y=_tt().tm.truncate("m"))),
+    (
+        "IntervalFromInteger",
+        ops.IntervalFromInteger,
+        lambda: _t().mutate(y=_t().a.as_interval("D")),
+    ),
+    # Branches no case takes: Read with a generated name (building one reads
+    # the file, and a generated name's identity is undecided), an iceberg
+    # snapshot pin, and Field's original_name (unreachable: args[1] is name).
+)
+
+
+def _sklearn_estimator() -> Any:
+    # StandardScaler: its get_params() is the same on every supported sklearn
+    preprocessing = pytest.importorskip("sklearn.preprocessing")
+    return preprocessing.StandardScaler(with_mean=False)
+
+
+# (id, builder) for values whose handler no node case reaches (they arrive as
+# sklearn estimator params): each golden is the token of the value's yaml
+VALUES: tuple[tuple[str, Callable[[], Any]], ...] = (
+    ("float16", lambda: np.float16(1.5)),
+    ("float32", lambda: np.float32(1.5)),
+    ("bool_", lambda: np.bool_(True)),
+    ("integer", lambda: np.int64(3)),
+    ("RandomState", lambda: np.random.RandomState(0)),
+    ("FrozenDict", lambda: FrozenDict({"k": 1})),
+    ("dict", lambda: {"k": 1}),
+    ("bytes", lambda: b"ab"),
+    ("SklearnEstimator", _sklearn_estimator),
 )
 
 
@@ -280,6 +422,8 @@ PER_PYTHON = frozenset(
     ("name", "op_type", "build"),
     [pytest.param(*case, id=case[0]) for case in CORPUS],
 )
+# A golden directory no case names (a case renamed or removed) is not
+# detected: delete it with its case.
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_node_token_golden(
     name: str, op_type: type, build: Callable, snapshot: Snapshot
@@ -293,6 +437,21 @@ def test_node_token_golden(
     snapshot.assert_match("\n".join(tokens) + "\n", filename)
 
 
+def _value_token(value: Any) -> str:
+    context = TranslationContext()
+    return node_token(
+        context.translate_to_yaml(value), context.registry.see_through_hash
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "build"),
+    [pytest.param(*case, id=case[0]) for case in VALUES],
+)
+def test_value_token_golden(name: str, build: Callable, snapshot: Snapshot) -> None:
+    snapshot.assert_match(_value_token(build()) + "\n", "value_token.txt")
+
+
 def test_per_python_names_are_cases() -> None:
     assert PER_PYTHON <= {name for name, _, _ in CORPUS}
 
@@ -300,6 +459,8 @@ def test_per_python_names_are_cases() -> None:
 def test_corpus_ids_are_unique() -> None:
     names = [name for name, _, _ in CORPUS]
     assert len(names) == len(set(names))
+    values = [name for name, _ in VALUES]
+    assert len(values) == len(set(values))
 
 
 def test_every_dedicated_handler_has_a_golden() -> None:
@@ -310,3 +471,42 @@ def test_every_dedicated_handler_has_a_golden() -> None:
         if isinstance(cls, type) and issubclass(cls, ops.Node) and cls is not ops.Node
     }
     assert handled - {op_type for _, op_type, _ in CORPUS} == set()
+
+
+def _reached_handlers() -> set[type]:
+    # wrap every registered handler to record its type, run every case, and
+    # restore the registry whatever happens
+    dispatcher = translate_to_yaml.__wrapped__
+    handlers = dict(dispatcher.registry)
+    reached = set()
+
+    def recording(cls: type, handler: Callable) -> Callable:
+        @functools.wraps(handler)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            reached.add(cls)
+            return handler(*args, **kwargs)
+
+        return wrapper
+
+    translate_to_yaml.cache_clear()
+    try:
+        for cls, handler in handlers.items():
+            dispatcher.register(cls, recording(cls, handler))
+        for _, op_type, build in CORPUS:
+            _tokens(op_type, build())
+        for _, build in VALUES:
+            _value_token(build())
+    finally:
+        for cls, handler in handlers.items():
+            dispatcher.register(cls, handler)
+        translate_to_yaml.cache_clear()
+    return reached
+
+
+def test_every_handler_is_reached_by_a_case() -> None:
+    # a handler no case runs can change without moving a golden; the refusing
+    # fallback (object, and np.timedelta64 sent back to it) has nothing to pin
+    handlers = translate_to_yaml.__wrapped__.registry
+    refusal = handlers[object]
+    pinnable = {cls for cls, handler in handlers.items() if handler is not refusal}
+    assert pinnable - _reached_handlers() == set()
