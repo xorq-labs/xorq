@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796312577663,
+  "lastUpdate": 1796325923864,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -107614,6 +107614,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.1659767223487807",
             "extra": "mean: 1.6876690553999993 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "743cb56c63395163a072fe07799e8a631d3eecbd",
+          "message": "test(ibis_yaml): pin a golden node_token per op type (#2779)\n\nA node's identity is now its yaml handler's output (#2399), so adding,\nrenaming or reordering a key in any `*_to_yaml` handler rehashes that op\nand every ancestor. Before this, only a handful of node hashes were\npinned, and a change that rehashed every UDF, Flight and Callable node\nmoved none of them.\n\nThis adds `python/xorq/common/utils/tests/test_node_token_goldens.py`\nand its pytest-snapshot goldens (103 new files), and one job in\n`ci-test.yml`, the only existing file changed (`git diff --name-status\norigin/main...HEAD`).\n\n## What it pins\n\n- **78 node cases**, each named for its op (a variant adds a suffix,\ne.g. `CachedNode-SourceCache`). A case builds a small expression and\nsnapshots the `content_hash` (the `node_hash` view) of every node of\nthat op type in it, less subtypes that have their own case.\n- 54 cases on the 33 op types that have their own `translate_to_yaml`\nhandler. Extra cases take the paths a single case would miss: the five\ncache types, the four write-through types, Lag with a `default` and with\nno offset, a window with no grouping, order or frame, a pinned iceberg\nsnapshot, a Read bundled into a build, and null, decimal, date, time,\narray, array-of-struct (one holding a date, a time and a decimal), map\nand binary literals.\n- 24 cases through the generic `ops.Node` handler: 20 on 19 value ops\n(an hour interval beside a day one) and 4 relations (Sort, Limit,\nDistinct, Sample). This is a sample, not every op.\n- **9 value cases** (`VALUES`): numpy scalars, a RandomState, an sklearn\nestimator, `FrozenDict`, `dict` and `bytes`. No node case reaches a\nvalue of these types, so each golden is the token of the value's own\nyaml.\n- **Three coverage tests:**\n- `test_every_dedicated_handler_has_a_golden` fails when an op type gets\nits own handler but has no case.\n- `test_every_handler_is_reached_by_a_case` runs every case with each\nregistered handler wrapped. It fails on any handler that no case runs,\nexcept the refusing fallback (`object`, and `np.timedelta64`, which is\nsent back to it).\n- `test_every_handler_path_runs_under_a_case` runs every case under\ncoverage.py with branch coverage. It fails on any unexecuted line or\nuntaken branch of a registered handler defined in `xorq.ibis_yaml` (61\nfunctions with the helpers), or of the six helpers in `HELPERS`\n(`translate_writer`, `_translate_literal_value`,\n`_snapshot_pin_to_yaml`, `translate_cache`, `Registry.register_node`,\n`tuplify`) wherever a helper is defined, less refusals (a `raise`, or a\nmatch arm that only raises) and the statements in `UNCOVERED`. An\n`UNCOVERED` entry all of whose paths some case takes, or that no longer\nmatches a statement, fails it too. A path that runs is reached, not\nthereby pinned: a key whose value no case varies can still change\nunseen.\n\n**Five goldens are per Python version.** FlightExpr, FlightUDXF,\nScalarUDF, AggUDF and ExprScalarUDF hash differently on each of 3.10,\n3.11, 3.12 and 3.13, so each keeps a `node_token-py3XX.txt`, as\n`test_cache.py`'s UDF snapshots already do. All five carry a Python\ncallable. That the callable is the cause is reasoned, not isolated. The\nnew `node-token-goldens` job in `ci-test.yml` runs this module alone on\nall four versions, on pull requests and pushes alike.\n\n**To regenerate on purpose,** run the loop in the module docstring, then\nsay in the PR which goldens moved. The loop runs `--snapshot-update`\nonce on each of 3.10 to 3.13, because a single run rewrites only the\nrunning version's file. Each run that rewrites a file ends with\npytest-snapshot's error, and the loop's exit status is the last run's.\n\n## Limits\n\n- **Paths no case takes (`UNCOVERED`):**\n- Read with a generated name: building one reads the file, and how a\ngenerated name should hash is not yet settled.\n- Field's `original_name` and the check before it. Both are unreachable:\na Field's args are `(rel, name)`.\n- SelfReference's `if op.args:` skip path. It is unreachable: its args\nare `(parent, identifier)`.\n- RandomState's last match arm failing to match. It is unreachable:\n`get_state()` gives MT19937's 5-tuple or a dict.\n- The `IntervalUnit` fallback in the interval-unit handler. It is\nunreachable: every `IntervalUnit` is a date or a time unit.\n- **Coverage does not see a decision inside one line**: an untaken arm\nof a conditional expression (`a if c else b`), an or-pattern\nalternative, a boolean operator's short circuit or a comprehension\nfilter. Those are not held to the rule. The third reviewer counted 11\nconditional expressions, 3 boolean operators, 2 or-patterns and 1\ncomprehension filter in the 61 gated functions.\n- **Helpers outside `HELPERS` are not held to the rule.** The list is\nhand-picked: a helper a handler calls, new or existing, is covered only\nonce it is listed. `serialize_normalize_method`'s no-method arm runs\nunder no case, and `Read-bundled` is a hand-built bundled Read with no\n`normalize_method`, unlike one a build makes.\n- **Nothing tests that the gate reports anything.** Made always true,\nthe refusal, branch-header or unrun-body exemption leaves it passing\nvacuously, and so does dropping its report (third reviewer's probes).\n- **An `UNCOVERED` entry matches by its line's text.** Another statement\nin that function with the same first line is exempt with it, and a\nlisted header stays exempt whichever of its branches goes untaken.\n- **Without scikit-learn, the sklearn value case and both\nhandler-coverage tests skip** rather than fail. Every CI job that runs\nthe module installs it.\n- **The UDF goldens also pin this module's name and its helpers'\nnames.** Renaming or moving the file, or renaming a helper, moves them.\n- **A golden directory that no case names is not detected.** One left\nbehind by a renamed or removed case passes silently.\n\n## Checks\n\nThe original three probes and the stability checks were re-run on the\noriginal 55-test module by a reviewer who did not write it. A second\nreviewer re-ran the line gate's clause probes on the 88-test module and\nread the new CI job's logs on all four versions (88 passed each). A\nthird reviewer read the branch gate's commit and ran its clause probes\nand mutants of the new cases on the 92-test module (3.13; a subset on\n3.10 and 3.12). The probes of the third round's fixes and everything\nelse were run by the author only.\n\n- **A handler edit fails these tests.** Each probe was run in a scratch\ncopy, then reverted.\n  - Swapping two keys in the Filter handler fails only `[Filter]`.\n- Adding a key to the generic `ops.Node` handler fails 24 cases. That\ncount is from the original 55-test module.\n- Registering a handler for `ops.Max` fails the dedicated-handler test.\n- Adding a key to each handler and arm the first review round added a\ncase for fails at least one case (on the 83-test module).\n- Removing the `bytes` value case or the `TimeTruncate` case fails\n`test_every_handler_is_reached_by_a_case`, naming `bytes` or `TimeUnit`\n(on the 83-test module).\n- **The line gate, before it moved to branches** (88-test module, the\ngate run alone unless noted):\n- Removing the `Literal-binary` case fails it:\n`{'_translate_literal_value': ['return value']}`.\n- Removing the `DatabaseTable-snapshot` case fails it on\n`_snapshot_pin_to_yaml`; writing the snapshot id plus one fails\n`[DatabaseTable-snapshot]` (whole module).\n- The second review round showed it blind to an `if` whose skip path no\ncase takes: making the window `group_by` key or the Lag `offset` key\nunconditional passed all 88.\n- **The branch gate** (92-test module, the gate run alone unless noted):\n- Making the window `group_by` key unconditional fails\n`[WindowFunction-bare]`; making the Lag `offset` key unconditional fails\n`[Lag-no-offset]` (whole module).\n- With those two cases removed, it fails naming `if op.group_by: -> line\n464`, the three other window conditions, and `if op.offset is not None:\n-> line 1045`.\n- Adding an untaken `if not op.predicates: return ...` arm to the Filter\nhandler fails it, naming the `if` and the `return`.\n- Removing `CachedNode-SourceSnapshotCache`, `Read-bundled` or\n`Literal-array-struct-temporal` fails it on `translate_cache`, on\n`Registry.register_node` and `tuplify`, or on `tuplify`'s decimal and\ndate arms.\n- Removing the SelfReference or RandomState `UNCOVERED` entry fails it,\nnaming the untaken branch; listing a statement all of whose paths run\nfails it.\n- Disabling the refusal exemption, the branch-header exemption, the\nunrun-body exemption or `branch=True` each fails it.\n- Dropping the `datetime.time()` alternative from `tuplify` fails\n`[Literal-array-struct-temporal]` (whole module, 3 failed); before its\ncase gained a time member, the same edit passed all 92.\n- Listing a helper defined outside `xorq.ibis_yaml`\n(`node_utils.update_read_kwargs`) measures it (61 gated functions become\n62); with the helper filter as it was, the gate's `set(HELPERS) <=\nset(_line_functions())` assertion fails, and without that assertion the\ngate passed.\n  - With every edit reverted, 92 passed.\n- **The CI job**, its install and pytest commands run as written in a\nscratch copy on the 88-test module: 88 passed on each of 3.10.12,\n3.11.0rc1, 3.12.11 and 3.13.5. With the py311 ScalarUDF golden made\nstale, only the 3.11 run failed (`[ScalarUDF]`).\n- **92 passed on 3.10.12, 3.11.0rc1, 3.12.11 and 3.13.5** at this head,\nmain merged in (scratch copy).\n- **Stable on one machine** (before the third round, on the same 92\ntests): 92 passed under `PYTHONHASHSEED=7`, under `-n 4`, with the gate\nrun first, and under `--cov` on 3.10 and 3.13 (and on 3.13 with\n`COVERAGE_CORE=sysmon`, where the gate falls back to the default core,\nwhich can measure branches, with a `CoverageWarning`). Under `--cov`,\nthe outer collection resumes after the gate's own coverage stops: with\nthe line gate, `test_tee.py`'s coverage of `translate.py` was the same\n(43%) run after the gate or alone.\n- **Not checked:**\n  - macOS.\n- Any Python outside 3.10–3.13. On a version with no golden file, the\nfive per-version tests fail until one is generated on it.\n- The dependency floor (Python 3.10, pandas 2.3.0, pyarrow 20.0.0) for\nthe new cases; `ci-test-lowest-direct` runs it on this PR.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T14:19:12-05:00",
+          "tree_id": "73ef9572cbb9449de67699695d70fff336a5c3e0",
+          "url": "https://github.com/xorq-labs/xorq/commit/743cb56c63395163a072fe07799e8a631d3eecbd"
+        },
+        "date": 1796325917649,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 5.5959564091536125,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01516709573526606",
+            "extra": "mean: 178.70046277777382 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.446348887694472,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05570379846682802",
+            "extra": "mean: 408.7724384000012 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.7654473396724587,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1529439482052753",
+            "extra": "mean: 1.3064256000000056 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.7484978197854004,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009866476448068637",
+            "extra": "mean: 363.8351076000049 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.7039769408739502,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04450895766797723",
+            "extra": "mean: 369.8256390000097 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.420889883204774,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09048274732350374",
+            "extra": "mean: 413.0712457999948 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 182.00714276977453,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007038058106137997",
+            "extra": "mean: 5.494289865672609 msec\nrounds: 268"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 3.5301852930927677,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12407604464508405",
+            "extra": "mean: 283.2712498000092 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 11.8441889988617,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013757827417953805",
+            "extra": "mean: 84.42958822221651 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 9.661162534450087,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09004328416753324",
+            "extra": "mean: 103.50721214286247 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 17.31105950851098,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012152525734338494",
+            "extra": "mean: 57.76653933332909 msec\nrounds: 18"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 12.455323476533856,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006773650579298988",
+            "extra": "mean: 80.28695536362628 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.042622542539036,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006421082562101814",
+            "extra": "mean: 99.57558354544847 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 6.788008495613592,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009534319297991853",
+            "extra": "mean: 147.31861349999775 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.697549099793147,
+            "unit": "iter/sec",
+            "range": "stddev: 0.016468717492610176",
+            "extra": "mean: 212.8769660000008 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.4548741562202805,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01939917859483406",
+            "extra": "mean: 224.47323199999119 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.0222978430750693,
+            "unit": "iter/sec",
+            "range": "stddev: 0.045010724936901086",
+            "extra": "mean: 494.4870031999926 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.0715187236624355,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008005766166151953",
+            "extra": "mean: 325.5718391999949 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.7240457581977384,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0754433313984591",
+            "extra": "mean: 580.0310086000081 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.8221736420524595,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06207790363223227",
+            "extra": "mean: 548.7951186000146 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.3915712096547521,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11220181197632735",
+            "extra": "mean: 718.6121652000111 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.5045656560900276,
+            "unit": "iter/sec",
+            "range": "stddev: 0.109957392099923",
+            "extra": "mean: 664.643643799991 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.129381724363776,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13513302075662514",
+            "extra": "mean: 885.4402177999987 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 0.9817608332979972,
+            "unit": "iter/sec",
+            "range": "stddev: 0.16089604046099218",
+            "extra": "mean: 1.0185780141999885 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 0.860446571106148,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10064860875319621",
+            "extra": "mean: 1.1621872101999884 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.5129741179482334,
+            "unit": "iter/sec",
+            "range": "stddev: 0.27636614915049273",
+            "extra": "mean: 1.949416091399985 sec\nrounds: 5"
           }
         ]
       }
