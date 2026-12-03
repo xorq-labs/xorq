@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from pathlib import Path
+
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import xorq.api as xo
@@ -128,3 +133,47 @@ def test_distinct_after_select_dropping_sort_column_is_refused():
         com.UnsupportedOperationError, match="DISTINCT.*ORDER BY.*does not select"
     ):
         expr.execute()
+
+
+def _register_memory(con: xo.Backend, table: pa.Table, tmp_path: Path) -> xo.Table:
+    return con.register(table, table_name="sample_mem")
+
+
+def _read_parquet(con: xo.Backend, table: pa.Table, tmp_path: Path) -> xo.Table:
+    path = tmp_path / "sample.parquet"
+    # several row groups; random() is volatile, so the filter stays a
+    # FilterExec above the scan rather than being pushed into it
+    pq.write_table(table, path, row_group_size=1_000)
+    return con.read_parquet(path, table_name="sample_parquet")
+
+
+@pytest.mark.parametrize(
+    "make_table",
+    [
+        pytest.param(_register_memory, id="memory"),
+        pytest.param(_read_parquet, id="parquet"),
+    ],
+)
+@pytest.mark.parametrize(
+    "method", [pytest.param("row", id="row"), pytest.param("block", id="block")]
+)
+def test_sample_filters_rows_without_tablesample(
+    make_table: Callable[[xo.Backend, pa.Table, Path], xo.Table],
+    method: str,
+    tmp_path: Path,
+) -> None:
+    # DataFusion 56 parses TABLESAMPLE and returns every row, so Sample must
+    # stay lowered to a random() filter.
+    con = xo.connect()
+    t = make_table(con, pa.table({"x": range(10_000)}), tmp_path)
+    expr = t.sample(0.1, method=method)
+
+    assert "TABLESAMPLE" not in xo.to_sql(expr).upper()
+    # ~Binomial(10_000, 0.1): sd ~30, so this bound is >15 sd wide
+    assert 500 <= expr.count().execute() <= 1_500
+
+
+def test_sample_with_seed_raises() -> None:
+    t = xo.connect().register(pa.table({"x": range(10)}), table_name="sample_seed")
+    with pytest.raises(com.UnsupportedOperationError, match="seed"):
+        t.sample(0.1, seed=1).execute()

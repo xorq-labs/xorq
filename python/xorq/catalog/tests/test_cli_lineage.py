@@ -131,7 +131,7 @@ def test_lineage_raw_is_the_stored_dag_as_json(
     assert result.exit_code == 0, result.output
     raw = json.loads(result.output)
 
-    assert raw["version"] == 2
+    assert raw["version"] == 3
     assert raw["root"].startswith("@")
     # every node, not just the boundaries the compact view keeps
     assert len(raw["nodes"]) > len([n for n in raw["nodes"] if n.get("is_boundary")])
@@ -176,7 +176,7 @@ def test_lineage_node_by_hash_and_by_label_agree(
     [udxf] = dag.boundaries(kind="flight_udxf")
 
     by_hash = runner.invoke(
-        cli, ["--path", catalog_path, "lineage", name, "--node", udxf["snapshot_hash"]]
+        cli, ["--path", catalog_path, "lineage", name, "--node", udxf["node_hash"]]
     )
     by_label = runner.invoke(
         cli, ["--path", catalog_path, "lineage", name, "--node", udxf["id"]]
@@ -512,7 +512,7 @@ def test_lineage_expand_accepts_the_same_handles_as_node(
             cli,
             ["--path", catalog_path, "lineage", name, "-f", "mermaid", "--expand", h],
         )
-        for h in ("join", join["id"], join["snapshot_hash"])
+        for h in ("join", join["id"], join["node_hash"])
     )
 
     assert by_kind.exit_code == 0, by_kind.output

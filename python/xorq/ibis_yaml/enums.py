@@ -79,7 +79,7 @@ class NodeKey(StrEnum):
     method_name = "method_name"
     read_kwargs = "read_kwargs"
     normalize_method = "normalize_method"
-    snapshot_hash = "snapshot_hash"
+    node_hash = "node_hash"
     snapshot_id = "snapshot_id"
 
 

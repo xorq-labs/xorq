@@ -6,6 +6,8 @@ import toolz
 
 import xorq.expr.relations as rel
 import xorq.vendor.ibis.expr.operations as ops
+from xorq.caching.strategy import SnapshotStrategy
+from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.graph_utils import (
     bfs,
     find_all_sources,
@@ -34,15 +36,31 @@ def compute_expr_hash(expr, strategy=None):
         strategy: Optional normalization strategy for consistent hashing
 
     Returns:
-        Hash string for the expression
+        Hash string for the expression. Under ``SnapshotStrategy`` this is the
+        ``node_hash`` expr.yaml stores, not the strategy's cache key: a cache
+        keys with ``strategy.calc_key``.
     """
     # Convert to expr if it's a node
     if hasattr(expr, "to_expr"):
         expr = expr.to_expr()
 
-    if strategy is None:
-        return expr.ls.tokenized
+    match strategy:
+        case None:
+            return expr.ls.tokenized
+        case SnapshotStrategy():
+            # the node_hash expr.yaml stores, so a hash copied from a
+            # build finds its node; a plain Tag at the root is stripped too.
+            # An expression yaml cannot serialize has no stored hash to
+            # match, and hashes by its tokens instead
+            try:
+                return content_hash(expr.ls.untagged.op())
+            except NotImplementedError:
+                return _tokenize_untagged(expr, strategy)
+        case _:
+            return _tokenize_untagged(expr, strategy)
 
+
+def _tokenize_untagged(expr, strategy):
     with strategy.normalization_context(expr) as hasher:
         return hasher.tokenize(expr.ls.untagged)
 
@@ -85,12 +103,22 @@ def only_match(matches, description):
 
 
 def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None):
-    def matches_hash(node):
-        return compute_expr_hash(node, strategy) == to_replace_hash
+    def matching(hash_of):
+        nodes = walk_nodes(typs, expr)
+        # two matches already prove ambiguity: stop before hashing the rest
+        found = (node for node in nodes if hash_of(node) == to_replace_hash)
+        return tuple(itertools.islice(found, 2))
 
     typs = get_typs(typs)
+    matches = matching(lambda node: compute_expr_hash(node, strategy))
+    if not matches and isinstance(strategy, SnapshotStrategy):
+        # a hash from a build made before node_hash: the strategy's own
+        # token, which this finder matched then and pinned hashes carry. A
+        # Read's snapshot_hash in such an expr.yaml is another token, which
+        # never matched.
+        matches = matching(lambda node: _tokenize_untagged(node.to_expr(), strategy))
     return only_match(
-        filter(matches_hash, walk_nodes(typs, expr)),
+        iter(matches),
         f"hash {to_replace_hash!r} among {[typ.__name__ for typ in typs]}",
     )
 

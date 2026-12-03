@@ -7,13 +7,16 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from attrs import evolve as attr_evolve
 
 import xorq.api as xo
+import xorq.common.utils.lineage_utils as lineage_utils
 import xorq.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching import ParquetCache, SourceCache
+from xorq.caching.strategy import SnapshotStrategy
 from xorq.common.utils.graph_utils import gen_children_of, opaque_ops, to_node
 from xorq.common.utils.lineage_utils import (
     COLUMN_KIND,
@@ -23,6 +26,7 @@ from xorq.common.utils.lineage_utils import (
     TextTree,
     _boundary_kind,
     _build_column_tree,
+    _is_in_memory_sqlite,
     _mermaid_id,
     _mermaid_text,
     _redact,
@@ -34,12 +38,17 @@ from xorq.common.utils.lineage_utils import (
     extract_lineage_dag,
     format_compact_lineage,
     format_mermaid_lineage,
+    make_node_hasher,
     node_columns,
     schema_diff,
 )
 from xorq.expr.udf import make_pandas_expr_udf
 from xorq.flight.exchanger import UnboundExprExchanger
-from xorq.ibis_yaml.compiler import build_expr, load_expr
+from xorq.ibis_yaml.compiler import (
+    YamlExpressionTranslator,
+    build_expr,
+    load_expr,
+)
 from xorq.vendor.ibis.expr.operations.core import Node
 from xorq.vendor.ibis.expr.operations.reductions import Sum
 from xorq.vendor.ibis.expr.types.core import Expr, ExprMetadata
@@ -471,7 +480,7 @@ def test_lineage_dag_round_trip_via_expr_metadata(sample_expression):
     serialized = metadata.to_dict()
     assert "lineage" in serialized
     assert isinstance(serialized["lineage"], dict)
-    assert serialized["lineage"]["version"] == 2
+    assert serialized["lineage"]["version"] == 3
     # Serialized edges should be JSON-safe {from, to, scope} dicts
     assert isinstance(serialized["lineage"]["edges"], list)
     assert set(serialized["lineage"]["edges"][0]) == {"from", "to", "scope"}
@@ -658,12 +667,12 @@ def test_flight_input_expr_is_leaf_of_outer_walk(udxf_expression):
 
 def test_nested_lineage_nodes_share_the_one_node_table(udxf_expression):
     """Storage model (a): nested nodes live in the shared table, deduped by
-    snapshot_hash -- scope() is a view, not a sub-document."""
+    node_hash -- scope() is a view, not a sub-document."""
     dag = extract_lineage_dag(udxf_expression)
     [udxf] = dag.boundaries(kind="flight_udxf")
 
     ids = [n["id"] for n in dag.nodes]
-    hashes = [n["snapshot_hash"] for n in dag.nodes]
+    hashes = [n["node_hash"] for n in dag.nodes]
     assert len(ids) == len(set(ids))
     assert len(hashes) == len(set(hashes))
     assert {n["id"] for n in dag.scope(udxf["id"])["nodes"]} <= set(ids)
@@ -737,7 +746,7 @@ def test_resolve_accepts_hash_label_kind_and_predicate(udxf_expression):
     [udxf] = dag.boundaries(kind="flight_udxf")
 
     assert dag.resolve(udxf["id"]) == (udxf,)
-    assert dag.resolve(udxf["snapshot_hash"]) == (udxf,)
+    assert dag.resolve(udxf["node_hash"]) == (udxf,)
     assert dag.resolve("flight_udxf") == (udxf,)
     assert dag.resolve(lambda n: n["id"] == udxf["id"]) == (udxf,)
     assert dag.resolve("nope") == ()
@@ -766,7 +775,7 @@ def test_lineage_round_trip_preserves_nested_scopes(udxf_expression):
     restored = LineageDAG.from_dict(dag.to_dict())
 
     assert restored.to_dict() == dag.to_dict()
-    assert restored.version == 2
+    assert restored.version == 3
     [udxf] = restored.boundaries(kind="flight_udxf")
     assert restored.scope(udxf["id"])["nodes"]
     assert format_compact_lineage(restored) == format_compact_lineage(dag)
@@ -1628,3 +1637,145 @@ def test_deep_value_chain_extracts_lineage() -> None:
 
     assert dag.by_id[dag.root]["type"] == "Project"
     assert sum(n["type"] == "Add" for n in dag.nodes) == 300
+
+
+def test_lineage_survives_a_node_yaml_cannot_serialize() -> None:
+    # con.sql's result carries a backend with no yaml rule; the structural
+    # fallback keeps lineage extraction working, as it must never break a build
+    con = xo.connect()
+    con.create_table("t", pd.DataFrame({"a": [1]}))
+    assert extract_lineage_dag(con.sql("select a from t")).nodes
+
+
+def test_lineage_hashes_a_chain_past_the_recursion_limit_as_expr_yaml_does() -> None:
+    # 250 ops: hashing the root before its inputs recursed past the limit
+    # and the uncached retry made it exponential
+    t = xo.memtable({"a": [1]}, name="t")
+    for i in range(250):
+        t = t.filter(t.a > -i)
+    yaml_dict = YamlExpressionTranslator.to_yaml(t)
+    root_ref = yaml_dict["expression"]["node_ref"]
+    expected = yaml_dict["definitions"]["nodes"][root_ref]["node_hash"]
+    with SnapshotStrategy().normalization_context(t):
+        assert make_node_hasher()(t.op()) == expected
+
+
+def test_lineage_falls_back_on_a_chain_past_the_recursion_limit() -> None:
+    # con.sql's backend has no yaml rule, so every relation above it takes
+    # the structural fallback, which must not recurse once per op either
+    con = xo.connect()
+    con.create_table("t", pd.DataFrame({"a": [1]}))
+    expr = con.sql("select a from t")
+    for i in range(250):
+        expr = expr.filter(expr.a > -i)
+    assert extract_lineage_dag(expr).nodes
+
+
+def test_lineage_of_a_node_yaml_cannot_serialize_is_the_same_on_two_connections() -> (
+    None
+):
+    # the structural fallback keys a backend on its profile, not its address
+    first, second = (
+        extract_lineage_dag(xo.connect().sql("select 1 as a")) for _ in range(2)
+    )
+    assert first.nodes == second.nodes
+
+
+def test_lineage_keeps_apart_queries_on_two_sqlite_connections() -> None:
+    # two sqlite sessions share a config but not their tables
+    con = xo.connect()
+    first, second = (
+        xo.sqlite.connect().sql("select 1 as a").into_backend(con, name)
+        for name in ("x", "y")
+    )
+    dag = extract_lineage_dag(first.union(second))
+    assert sum(n["type"] == "SQLQueryResult" for n in dag.nodes) == 2
+
+
+@pytest.mark.parametrize(
+    "database,kwargs",
+    [
+        (None, {}),
+        ("", {}),
+        (":memory:", {}),
+        ("t.db", {}),
+        ("file::memory:", {}),
+        ("file::memory:", {"uri": True}),
+        ("file:m?mode=memory", {}),
+        ("file:m?mode=memory", {"uri": True}),
+        ("file:", {"uri": True}),
+        ("file:t.db", {"uri": True}),
+        ("file:t.db?mode=rwc", {"uri": True}),
+    ],
+)
+def test_in_memory_sqlite_is_read_from_the_profile_as_the_backend_reports_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database, kwargs
+) -> None:
+    # a relative file must land in tmp_path, not the checkout
+    monkeypatch.chdir(tmp_path)
+    con = xo.sqlite.connect(*(() if database is None else (database,)), **kwargs)
+    assert _is_in_memory_sqlite(con._profile) == con.is_in_memory()
+
+
+@pytest.mark.parametrize("reads_uris", [True, False])
+def test_in_memory_sqlite_follows_whether_the_library_reads_uris_unasked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reads_uris: bool
+) -> None:
+    # both kinds of sqlite build, whichever one this machine has; a build that
+    # reads no URI opens "file::memory:" as a file, so in tmp_path
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        lineage_utils, "_sqlite_reads_uris_by_default", lambda: reads_uris
+    )
+    unasked, asked = (
+        xo.sqlite.connect("file::memory:", **kwargs)._profile
+        for kwargs in ({}, {"uri": True})
+    )
+    assert _is_in_memory_sqlite(unasked) is reads_uris
+    assert _is_in_memory_sqlite(asked)
+
+
+def test_in_memory_sqlite_check_leaves_a_lazy_backend_unconnected() -> None:
+    lazy = xo.sqlite.connect()._profile.get_con(lazy=True)
+    assert _is_in_memory_sqlite(lazy._profile)
+    assert not lazy.is_connected
+
+
+def test_lineage_of_a_query_on_one_sqlite_file_is_the_same_on_two_connections(
+    tmp_path: Path,
+) -> None:
+    # a node_hash leaves out the process-local profile idx, so the structural
+    # fallback must too
+    path = tmp_path / "t.db"
+    xo.sqlite.connect(str(path)).create_table("t", pd.DataFrame({"a": [1]}))
+    first, second = (
+        extract_lineage_dag(xo.sqlite.connect(str(path)).sql("select a from t"))
+        for _ in range(2)
+    )
+    assert first.nodes[-1]["node_hash"] == second.nodes[-1]["node_hash"]
+
+
+def test_lineage_keeps_apart_one_query_on_two_sqlite_files(tmp_path: Path) -> None:
+    # the profile's content names the file, so two files stay two sources
+    first, second = (
+        extract_lineage_dag(
+            xo.sqlite.connect(str(tmp_path / name)).sql("select 1 as a")
+        )
+        for name in ("x.db", "y.db")
+    )
+    assert first.nodes[-1]["node_hash"] != second.nodes[-1]["node_hash"]
+
+
+def test_a_sidecar_written_before_node_hash_resolves_by_its_old_key() -> None:
+    t = xo.table({"a": "int64"}, name="t")
+    raw = extract_lineage_dag(t.filter(t.a > 1)).to_dict()
+    old_nodes = [
+        {
+            ("snapshot_hash" if key == "node_hash" else key): value
+            for key, value in n.items()
+        }
+        for n in raw["nodes"]
+    ]
+    old = LineageDAG.from_dict(raw | {"nodes": old_nodes, "version": 2})
+    handle = old_nodes[0]["snapshot_hash"]
+    assert [n["id"] for n in old.resolve(handle)] == [old_nodes[0]["id"]]
