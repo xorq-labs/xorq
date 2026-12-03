@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796307716978,
+  "lastUpdate": 1796309310157,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -107202,6 +107202,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.06408043824843364",
             "extra": "mean: 1.9501413402000025 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ee6e7d10bcdf49f5b0f7e1a448a68dd4d205bb86",
+          "message": "fix(ibis_yaml): build literals holding nested temporals or binary values (#2774)\n\n## Problem\n\n`build_expr` raises at the write to `expr.yaml` for two kinds of literal\nvalue:\n\n- **Temporals inside a struct within an array**, e.g. `xo.literal([{\"f\":\ndatetime.date(2024, 1, 2)}], type=\"array<struct<f: date>>\")`, raise\n`TypeError: unsupported type for YAML conversion`. Affected field types:\ndate, timestamp (naive and tz-aware), time, and a `map<string, date>`\nfield. The literal translator leaves struct field values as Python\nobjects, and `_to_yaml_safe` (the pre-pass in\n`ArtifactStore.write_yaml`) passed them through to `yaml12.write_yaml`,\nwhich refuses them.\n- **Bytes anywhere in a literal**: a top-level `binary`,\n`array<binary>`, `map<string, binary>`, or a binary struct field. All of\nthese raise `TypeError: bytes and bytearray are not supported for YAML\nconversion`, because no layer converts bytes before `yaml12`.\n\nIn-memory `to_yaml` / `from_yaml` handle all of these; only the yaml\nwrite refuses.\n\n## Change\n\n- `_to_yaml_safe` writes `datetime.date` / `datetime.datetime` /\n`datetime.time` values as `isoformat()` strings. The `Literal` loader\nalready calls `ibis.literal(value, type=dtype)`, which coerces those\nstrings back to the declared type.\n- `_to_yaml_safe` writes `bytes` as base64. The `Literal` loader\n(`_literal_from_yaml`) now decodes every binary position of the\nliteral's dtype (`_decode_binary_value` in `translate.py`), through\narrays, map values and struct fields. A binary dtype normalizes only\nbytes (`dt.normalize` refuses a `str`), so a string at a binary position\nis always that encoding.\n\n- The `profiles.yaml` write refuses a connection kwarg holding a bytes\nvalue, in nested dict values and list or tuple items too, with\n`TypeError` before any build file is written. The build directory itself\nis already created, so a refusal leaves it empty. A bytes dict *key*\ninside a kwarg value is not checked; `yaml12` refuses it mid-write\ninstead, as it refused every bytes kwarg before this PR, leaving a\npartial build with an empty `profiles.yaml`. Before the base64 branch,\n`yaml12` refused such a kwarg; without this check the base64 branch\nwould write a bytes secret (a snowflake DER `private_key`) to\n`profiles.yaml` in a reversible encoding.\n\nNo existing build's `expr.yaml` or build name changes. `yaml12` refuses\n`date`, `datetime`, `time` and `bytes`, so any build reaching either new\nbranch raised before. Top-level temporal literals were already\nisoformatted by the translator.\n\nBoth conversions are keyed on type, not on position: they apply to any\nsuch value in any written yaml. Only the `Literal` loader decodes bytes,\nand only the `Literal` and `NamedScalarParameter` loaders coerce\ntemporals back. A comment at the temporal branch names this; for\nexample, `pd.NaT` in a struct field (an expression that does not execute\neither) now builds and then fails at load instead of at build.\n\n## Not fixed\n\n- A **time** struct field still fails to build on the lowest supported\nsqlglot. Lowest-direct installs sqlglot 23.6.3 (from `sqlglot>=23.4`),\nwhose `convert` has no `datetime.time` case. `build_expr` hashes the\nexpression through `to_sql`, and the datafusion compiler hands struct\nfield values to `convert` unvisited, so it raises `ValueError: Cannot\nconvert 03:04:05.000006` before the yaml write. The test strict-xfails\nthat case when `convert` refuses a `datetime.time`. That compiler path\npredates this PR and is not changed here: changing it would change the\nSQL, and so the hash, of struct literals.\n- A **binary map key** (`map<binary, ...>`) still raises at the yaml\nwrite: the writer converts dict values, not keys, and the decode skips\nkeys to match. A comment in `_decode_binary_value` names this.\n- A **date, timestamp, time or bytes `xo.param` default** fails\n`build_expr` earlier, in the expression-metadata JSON write, which this\nPR does not touch. So the `NamedScalarParameter` loader gets no binary\ndecode here.\n- A **uuid** struct field raises earlier, in `to_yaml` itself;\nuntouched.\n- A top-level **struct** literal (`struct<f: date>`, `struct<f:\nbinary>`) raises `NotImplementedError` in the translator; untouched.\n\n## Tests\n\nThe test module is\n`python/xorq/ibis_yaml/tests/test_build_temporal_struct_literals.py`. It\nkeeps its name although it now also holds binary cases.\n\n- `test_build_expr_round_trips_temporal_nested_literal` is parametrized\nover date, timestamp, tz-aware timestamp, an aware value under a naive\ntimestamp dtype, time, and map-of-date struct fields. It builds twice in\none process (same build name, byte-identical `expr.yaml`), loads, and\ncompares the loaded literal's value and dtype with the original's. The\nvalue comparison is what pins the fix; the build-twice and dtype checks\nshow same-process determinism only.\n- `test_build_expr_round_trips_binary_literal` is parametrized over\n`binary`, `array<struct<f: binary>>`, `array<binary>` (with a null\nelement), `map<string, binary>` and a null `array<binary>` literal,\nusing bytes that are not valid utf-8. It builds, loads, and compares the\nloaded literal's value and dtype.\n- `test_translator_round_trips_raw_binary_literal` round-trips a binary\nliteral through in-memory `to_yaml`/`from_yaml`, where the value stays\nraw bytes, so the decode must pass a non-str value through.\n- `test_build_expr_refuses_bytes_profile_kwarg` gives the backend's\nprofile a bytes `private_key` kwarg (top-level, nested in a dict, and in\na list) and checks that `build_expr` raises and writes no\n`profiles.yaml`.\n\nRun locally on this branch with main merged in at 96efce22, `uv run\n--group test pytest\npython/xorq/ibis_yaml/tests/test_build_temporal_struct_literals.py -p\nno:randomly`. These counts predate the last three tests above:\n\n- sqlglot 28.6.0: `10 passed`.\n- `--with sqlglot==23.6.3`: `9 passed, 1 xfailed` (`[time]`).\n- With the temporal branch in `_to_yaml_safe` disabled: `6 failed, 4\npassed`. Every temporal case fails on `TypeError: unsupported type for\nYAML conversion`.\n- With the bytes branch in `_to_yaml_safe` disabled: `4 failed, 6\npassed`. Every binary case fails on `TypeError: bytes and bytearray are\nnot supported for YAML conversion`.\n- With the `_literal_from_yaml` decode removed: `4 failed, 6 passed`.\nEvery binary case fails on `TypeError: string argument without an\nencoding`.\n- With the temporal branch mutated to drop a datetime's tzinfo before\n`isoformat()`: `1 failed, 9 passed`. The failure is\n`[timestamp_aware_value]`.\n\nWith the last three tests in place the module has 15 tests: `15 passed`\non this head (main merged in at c54b753b). Each guard was deleted on its\nown. Every probe but the list-arm one ran before that merge, before the\nrefusal moved beside `dehydrate_cons` (a move with no other change) and\nbefore the `[list_bytes]` case was added, so those count 14 tests:\n\n- The `profiles.yaml` refusal call removed: `2 failed, 12 passed`, both\n`test_build_expr_refuses_bytes_profile_kwarg` cases.\n- The refusal's walk into dict values removed: `1 failed, 13 passed`,\n`[nested_bytes]`.\n- The refusal's walk into list and tuple items removed (on this head):\n`1 failed, 14 passed`, `[list_bytes]`. Before that case was added, a\nreview agent's mutant of the same arm left the module at `14 passed`.\n- `_decode_binary_value`'s None guard removed: `1 failed, 13 passed`,\n`[null_array_binary]`.\n- Its str guard removed (always base64-decode): `1 failed, 13 passed`,\n`test_translator_round_trips_raw_binary_literal`.\n\nThe `python/xorq/ibis_yaml` suite (`-n 8`), run once the refusal was\nadded and before the `[list_bytes]` case, fails 6 test IDs\n(postgres-environment and SQL-plan tests): 709 passed, 1 skipped, 3\nxfailed, 1 xpassed. The same 6 IDs fail with `compiler.py` replaced by\nits version before the refusal, and they failed before the binary change\ntoo.\n\n## Checks\n\n- CI on this head: green.\n- A fresh review agent ran its own probes on the binary change, before\nthe `profiles.yaml` refusal and the guard tests were added. A second\nfresh review agent then probed the refusal and the guard tests, before\nthe `[list_bytes]` case: hand-picked mutants applied by monkeypatch (no\nmutation generator), container shapes through `build_expr`, and an\nunpatched duckdb backend with a bytes kwarg, which the refusal stopped.\nIts list-arm mutant survived, which the `[list_bytes]` case now catches;\nthe rest were caught. Its monkeypatched mutants of each half fail the\nbinary cases, and its build/load round-trips cover deeper nestings\n(`array<array<binary>>`, struct-in-struct, map-in-struct) and in-memory\n`to_yaml`/`from_yaml`. The counts above are from the authoring session\nand were not independently re-run, except that the earlier review agent\nre-ran the temporal module and the disabled-branch probe on a previous\nhead.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T09:42:24-05:00",
+          "tree_id": "43e4405fd45a2894ce0e2397c0ed9a1f7e9377b6",
+          "url": "https://github.com/xorq-labs/xorq/commit/ee6e7d10bcdf49f5b0f7e1a448a68dd4d205bb86"
+        },
+        "date": 1796309304262,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 7.947062708006844,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009322676165409929",
+            "extra": "mean: 125.83265500000115 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.373662355217566,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06601398961888899",
+            "extra": "mean: 421.28991000000156 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.822326617375726,
+            "unit": "iter/sec",
+            "range": "stddev: 0.151828790708001",
+            "extra": "mean: 1.2160618164000083 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.7114373651375123,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06064169610704572",
+            "extra": "mean: 368.80807679999066 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.9478971541484467,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01294783319084727",
+            "extra": "mean: 339.2248602000052 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.8848879970997188,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03706183953683066",
+            "extra": "mean: 346.63390780000327 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 155.77756642415912,
+            "unit": "iter/sec",
+            "range": "stddev: 0.020447701872277516",
+            "extra": "mean: 6.41940956554135 msec\nrounds: 267"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 3.1808257179276933,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1283899201498227",
+            "extra": "mean: 314.383775999994 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 10.440683828457326,
+            "unit": "iter/sec",
+            "range": "stddev: 0.022225611022244643",
+            "extra": "mean: 95.77916699999871 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 9.918096149466344,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08006260700043047",
+            "extra": "mean: 100.82580214286452 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 18.085454130668854,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010046201008148018",
+            "extra": "mean: 55.293054449997214 msec\nrounds: 20"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 12.870781859198209,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00670255144997018",
+            "extra": "mean: 77.6953576666628 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 9.749475336859566,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005903035568698235",
+            "extra": "mean: 102.56962199999914 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 6.910795935009841,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008870960131219834",
+            "extra": "mean: 144.70113274999719 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.643819339902426,
+            "unit": "iter/sec",
+            "range": "stddev: 0.028287615121874488",
+            "extra": "mean: 215.3399878000016 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.565637243732158,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01253237319194275",
+            "extra": "mean: 219.0274756000008 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.16515412427706,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0949938410201889",
+            "extra": "mean: 461.8608849999987 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.0419553730995412,
+            "unit": "iter/sec",
+            "range": "stddev: 0.026255713787605914",
+            "extra": "mean: 328.7359206000019 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.7312614594316877,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12268232433783859",
+            "extra": "mean: 577.6135051999972 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.7410151130126084,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09317383206347202",
+            "extra": "mean: 574.3775528000015 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.4324336154290427,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12515618147193075",
+            "extra": "mean: 698.1126309999922 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.4914955652212722,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10919412545755604",
+            "extra": "mean: 670.4679673999863 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.1666892897831487,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1331355712824697",
+            "extra": "mean: 857.1262363999836 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1029561564804966,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14064095345759983",
+            "extra": "mean: 906.6543525999919 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 0.9275272422792726,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15657456545217754",
+            "extra": "mean: 1.078135449199999 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.5558243783486728,
+            "unit": "iter/sec",
+            "range": "stddev: 0.22481144065439065",
+            "extra": "mean: 1.7991294353999934 sec\nrounds: 5"
           }
         ]
       }
