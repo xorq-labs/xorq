@@ -24,6 +24,46 @@ jobs:
       contents: read
       pull-requests: read
 
+  # The ops in test_node_token_goldens.py's PER_PYTHON keep one golden per
+  # Python version. On a pull request the module otherwise runs on 3.12 (the
+  # linux core job; its 3.10 row selects xorq_datafusion, which deselects it)
+  # and 3.10 (ci-test-lowest-direct; 3.13 too when a PR changes dependencies):
+  # run it on every supported Python, so a stale golden fails here.
+  node-token-goldens:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install the project
+        run: uv sync --locked --group dev --group test
+        working-directory: ${{ github.workspace }}
+
+      # no -m: the core marker comes from python/xorq/backends/conftest.py,
+      # which this path alone does not load
+      - name: pytest
+        timeout-minutes: 10
+        run: >
+          uv run --no-sync pytest
+          --import-mode=importlib
+          python/xorq/common/utils/tests/test_node_token_goldens.py
+          -v
+        working-directory: ${{ github.workspace }}
+
   linux:
     needs: changes
     if: needs.changes.outputs.code == 'true'
