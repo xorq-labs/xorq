@@ -586,6 +586,19 @@ def test_argextreme_where(
 
 
 @pytest.mark.parametrize(("method", "idx"), argextreme_params)
+def test_argextreme_where_or_keeps_null_keys_out(
+    con: Backend, method: str, idx: str
+) -> None:
+    df = pd.DataFrame({"x": [7], "y": [None], "p": [False], "q": [True]})
+    t = xo.memtable(
+        df, schema={"x": "int64", "y": "int64", "p": "boolean", "q": "boolean"}
+    )
+    expr = t.aggregate(r=getattr(t.x, method)(t.y, where=t.p | t.q))
+    result = _none_if_na(con.execute(expr).r.iat[0])
+    assert result in _argextreme_candidates(df[df.p | df.q], idx)
+
+
+@pytest.mark.parametrize(("method", "idx"), argextreme_params)
 def test_argextreme_grouped(
     con: Backend,
     argextreme_table: ir.Table,

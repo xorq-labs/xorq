@@ -396,9 +396,8 @@ class DataFusionCompiler(SQLGlotCompiler):
         where: sge.Expression | None,
         desc: bool,
     ) -> sge.Expression:
-        cond = key.is_(sg.not_(NULL, copy=False))
-        if where is not None:
-            cond = sge.And(this=cond, expression=where)
+        # sg.and_ parenthesizes a compound where; sge.And would not
+        cond = sg.and_(key.is_(sg.not_(NULL, copy=False)), where)
         order = sge.Ordered(this=key, desc=desc, nulls_first=False)
         return self.agg.first_value(arg, where=cond, order_by=[order])
 
