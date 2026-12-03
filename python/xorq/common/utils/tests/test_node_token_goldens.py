@@ -3,18 +3,21 @@
 A node's identity is its handler's output (``xorq.common.utils.content_hash``),
 so adding, renaming or reordering a key in any ``*_to_yaml`` handler rehashes
 that op and every ancestor. Each case below builds an expression holding the
-op and pins ``content_hash`` (the ``node_hash`` view) of every node of exactly
-that type in it, one golden file per case. Values whose handler no node case
-reaches (numpy scalars, a RandomState, an sklearn estimator, ...) are pinned
-directly, as the token of their translation (``VALUES``).
+op and pins ``content_hash`` (the ``node_hash`` view) of every node of that
+type in it, less subtypes that have their own case, one golden file per case.
+Values whose handler no node case reaches (numpy scalars, a RandomState, an
+sklearn estimator, ...) are pinned directly, as the token of their translation
+(``VALUES``).
 
 Every op type with its own ``translate_to_yaml`` handler has a case
 (``test_every_dedicated_handler_has_a_golden``), and every registered handler
 but the refusing fallback runs under some case
-(``test_every_handler_is_reached_by_a_case``). The generic ``ops.Node``
-handler is covered by a sample of the ops it serializes. Branches inside a
-handler are pinned only where a case takes them. Cases avoid machine-local
-values (absolute paths, tmp dirs).
+(``test_every_handler_is_reached_by_a_case``). Every line of those handlers,
+and of the helpers in ``HELPERS``, runs under some case, less refusals and the
+statements in ``UNCOVERED`` (``test_every_handler_line_runs_under_a_case``,
+line coverage: a line that runs is not thereby pinned, only reached). The
+generic ``ops.Node`` handler is covered by a sample of the ops it serializes.
+Cases avoid machine-local values (absolute paths, tmp dirs).
 
 The ops in ``PER_PYTHON`` keep one golden per Python version, and
 ``--snapshot-update`` rewrites only the running version's file. Regenerate
@@ -31,12 +34,16 @@ A version with no file fails until one is generated on it.
 
 from __future__ import annotations
 
+import ast
 import datetime
 import decimal
 import functools
-from collections.abc import Callable
+import inspect
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import coverage
 import numpy as np
 import pandas as pd
 import pyarrow.compute as pc
@@ -45,7 +52,7 @@ import toolz
 
 import xorq.api as xo
 import xorq.expr.datatypes as dt
-import xorq.ibis_yaml.translate  # noqa: F401 -- registers the yaml handlers
+import xorq.ibis_yaml.translate  # registers the yaml handlers
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching import (
     ParquetCache,
@@ -66,6 +73,7 @@ from xorq.expr.relations import (
     FlightExpr,
     FlightUDXF,
     HashingTag,
+    PyIcebergTable,
     Read,
     RemoteTable,
     Tag,
@@ -174,6 +182,18 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
         lambda: xo.memtable(_df(), name="m"),
     ),
     ("DatabaseTable", ops.DatabaseTable, _db_table),
+    # a snapshot pin, built directly: binding one needs no iceberg catalog
+    (
+        "DatabaseTable-snapshot",
+        ops.DatabaseTable,
+        lambda: PyIcebergTable(
+            name="ice",
+            schema=xo.schema({"a": "int64"}),
+            source=xo.connect(),
+            namespace=ops.Namespace(),
+            snapshot_id=7,
+        ).to_expr(),
+    ),
     (
         "Read",
         Read,
@@ -314,6 +334,12 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
     ("Literal-array", ops.Literal, lambda: _t().mutate(y=ibis.literal([1, 2]))),
     ("Literal-map", ops.Literal, lambda: _t().mutate(y=ibis.literal({"k": 1}))),
     (
+        "Literal-array-struct",
+        ops.Literal,
+        lambda: _t().mutate(y=ibis.literal([{"k": 1}], type="array<struct<k: int64>>")),
+    ),
+    ("Literal-binary", ops.Literal, lambda: _t().mutate(y=ibis.literal(b"ab"))),
+    (
         "InSubquery",
         ops.InSubquery,
         lambda: _t().filter(_t().a.isin(ibis.table({"a": "int64"}, name="u").a)),
@@ -372,9 +398,12 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
         ops.IntervalFromInteger,
         lambda: _t().mutate(y=_t().a.as_interval("D")),
     ),
-    # Branches no case takes: Read with a generated name (building one reads
-    # the file, and a generated name's identity is undecided), an iceberg
-    # snapshot pin, and Field's original_name (unreachable: args[1] is name).
+    (
+        "IntervalFromInteger-time",
+        ops.IntervalFromInteger,
+        lambda: _t().mutate(y=_t().a.as_interval("h")),
+    ),
+    # Statements no case runs are listed in UNCOVERED, each with its reason.
 )
 
 
@@ -511,3 +540,133 @@ def test_every_handler_is_reached_by_a_case() -> None:
     refusal = handlers[object]
     pinnable = {cls for cls, handler in handlers.items() if handler is not refusal}
     assert pinnable - _reached_handlers() == set()
+
+
+# helpers whose arms decide a handler's yaml, held to the same line rule as
+# the handlers (a helper not named here is not)
+HELPERS = (
+    xorq.ibis_yaml.translate.translate_writer,
+    xorq.ibis_yaml.translate._translate_literal_value,
+    xorq.ibis_yaml.translate._snapshot_pin_to_yaml,
+)
+
+# (function, first line of a statement no case runs): the whole statement is
+# exempt. A listed statement that a case does run fails the test.
+UNCOVERED = frozenset(
+    (
+        # a generated name: building one reads the file, and its identity is
+        # undecided
+        ("_read_to_yaml", "if prefix := get_uid_prefix(table_name):"),
+        # unreachable: args[1] is the name
+        ("_field_to_yaml", "if underlying_name != op.name:"),
+        # unreachable: every IntervalUnit is a date or a time unit
+        ("_interval_unit_to_yaml", 'unit_name = "IntervalUnit"'),
+    )
+)
+
+
+def _line_functions() -> list[Callable]:
+    # every registered handler defined in xorq.ibis_yaml, but the refusing
+    # fallback, plus HELPERS (each a module-level function)
+    package = Path(xorq.ibis_yaml.translate.__file__).parent
+    handlers = translate_to_yaml.__wrapped__.registry
+    functions = {
+        inspect.unwrap(handler)
+        for handler in handlers.values()
+        if handler is not handlers[object]
+    } | set(HELPERS)
+    return sorted(
+        (
+            function
+            for function in functions
+            if Path(function.__code__.co_filename).parent == package
+        ),
+        key=lambda function: function.__qualname__,
+    )
+
+
+def _statements(node: ast.AST) -> Iterator[ast.AST]:
+    for child in ast.walk(node):
+        if isinstance(child, (ast.stmt, ast.match_case)):
+            yield child
+
+
+def _first_line(node: ast.AST) -> int:
+    return node.pattern.lineno if isinstance(node, ast.match_case) else node.lineno
+
+
+def _last_line(node: ast.AST) -> int:
+    return (
+        node.body[-1].end_lineno
+        if isinstance(node, ast.match_case)
+        else node.end_lineno
+    )
+
+
+def _lines(node: ast.AST) -> set[int]:
+    # a compound statement's body only: an if's test runs whether or not its
+    # body does (a match arm's pattern line runs only when the arm is tried)
+    if isinstance(node, ast.stmt) and hasattr(node, "body"):
+        return set(range(node.body[0].lineno, node.body[-1].end_lineno + 1))
+    return set(range(_first_line(node), _last_line(node) + 1))
+
+
+def _is_refusal(node: ast.AST) -> bool:
+    # a raise, or a match arm that only raises: nothing to pin
+    return isinstance(node, ast.Raise) or (
+        isinstance(node, ast.match_case)
+        and all(isinstance(stmt, ast.Raise) for stmt in node.body)
+    )
+
+
+def _unrun_handler_lines() -> tuple[dict[str, list[str]], set[tuple[str, str]]]:
+    # (unrun lines by function, UNCOVERED entries found and still unrun)
+    # run every case under line coverage of the handlers' files (each case
+    # translates under a fresh context, so no earlier run's cache serves it)
+    functions = _line_functions()
+    files = {function.__code__.co_filename for function in functions}
+    cov = coverage.Coverage(data_file=None, config_file=False, include=sorted(files))
+    cov.start()
+    try:
+        for _, op_type, build in CORPUS:
+            _tokens(op_type, build())
+        for _, build in VALUES:
+            _value_token(build())
+    finally:
+        cov.stop()
+    unrun = {}
+    exempted = set()
+    for function in functions:
+        name, filename = function.__name__, function.__code__.co_filename
+        source = Path(filename).read_text()
+        (definition,) = (
+            node
+            for node in ast.parse(source).body
+            if isinstance(node, ast.FunctionDef) and node.name == name
+        )
+        lines = source.splitlines()
+        _, statements, _, missing, _ = cov.analysis2(filename)
+        ran = set(statements) - set(missing)
+        exempt = set()
+        for stmt in _statements(definition):
+            key = (name, lines[_first_line(stmt) - 1].strip())
+            if key in UNCOVERED:
+                # listed and still unrun
+                if not _lines(stmt) & ran:
+                    exempted.add(key)
+                exempt |= _lines(stmt)
+            elif _is_refusal(stmt):
+                exempt |= _lines(stmt)
+        body = set(range(definition.body[0].lineno, definition.end_lineno + 1))
+        if unrun_lines := sorted(set(missing) & body - exempt):
+            unrun[name] = [lines[line - 1].strip() for line in unrun_lines]
+    return unrun, exempted
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_every_handler_line_runs_under_a_case() -> None:
+    # a branch no case takes can change without moving a golden: add a case
+    # that takes it, or list it in UNCOVERED with the reason
+    unrun, exempted = _unrun_handler_lines()
+    assert unrun == {}
+    assert exempted == UNCOVERED
