@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796297239893,
+  "lastUpdate": 1796297509600,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -105966,6 +105966,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.23581752101919062",
             "extra": "mean: 1.6327108692000025 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mesejoleon@gmail.com",
+            "name": "Daniel Mesejo",
+            "username": "mesejo"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "438b178358e092dd5dc685d7d5b1182c8f5befac",
+          "message": "fix(content_hash): name nodes by their serialized form, not a SQL compile (#2399)\n\n## What\n\nRegistry node names no longer come from a per-node SQL compile.\n`register_node` hashes the dict `ibis_yaml` builds for each node,\nchildren first and without recursion, and stores two hashes:\n\n- The ref (`@op_<hash>`) hashes every field, so a tagged relation and\nits untagged twin are two definitions. On main they shared one, and a\nunion of the two lost its Tag on load.\n- `node_hash` (called `snapshot_hash` on main) counts a node's own\nfields and HashingTag/CacheTag, but not a plain Tag or tee below it, the\nsame rule `SnapshotStrategy` applies. `serve-unbound --to-unbind-hash`\nfinds a node by it. `content_hash` and lineage read it.\n\n`snapshot_hash` is renamed `node_hash` in expr.yaml and in the lineage\nsidecar (`LINEAGE_VERSION` 3), because it is not a cache key: use\n`expr.ls.get_keys()` on a loaded build for those. A serve hash pinned\nfrom an older build is still found: when no node has that `node_hash`,\n`find_by_expr_hash` falls back to the token it matched on main. (A\nRead's `snapshot_hash` stored in an older expr.yaml is another token,\nwhich did not match on main either.)\n\nThe hashed view leaves out these process-local values (one a handler\nwrites unmarked stays in; see Not addressed):\n- a profile's idx. `node_hash` drops it for every backend, as\n`SnapshotStrategy` does, so two sqlite or postgres sessions with one\nconfig share one `node_hash`, as on main. The ref keeps it for backends\nother than duckdb, datafusion and pandas: two sqlite or postgres\nsessions with one config may hold different tables, so they stay two\ndefinitions.\n- the uid name ibis or xorq generates for an unnamed memtable or a\nFlight op.\n- a view's identifier, which ibis draws from a process-wide counter.\nexpr.yaml and the ref keep it, since a loaded self-join needs its two\nviews to stay two; `node_hash` drops it, so the number of earlier\n`view()` calls does not move a serve hash.\n- cloudpickle bytes. A ScalarUDF, a Flight\n`make_server`/`make_connection`, a Callable and a FlightUDXF's exchanger\nhash by their dasher token, so a UDF node's hash no longer depends on\nthe process or the bytecode cache.\n\n`node_hash` reads a Tag's or HashingTag's keyword arguments without\ntheir order: `hashing_tag(\"v\", x=1, y=2)` and `hashing_tag(\"v\", y=2,\nx=1)` share one, as on main. expr.yaml and the ref keep the call order,\nso each loads back as written. Only that top-level mapping is read\nunordered: a mapping passed as an argument's value keeps its order in\n`node_hash`, where main's serve hash ignored it (see Not addressed).\n\nTwo more inputs no longer move the hash:\n- A ScalarUDF no longer writes `arg_names`. It held ibis `Node`'s method\nnames, not the UDF's arguments, so any new method on `Node` rehashed\nevery UDF node; nothing read it back.\n- Each nested value is spliced into its parent as a tagged token, and a\nmapping and a sequence are tokenized under different kinds. A string\nthat spells a child's token no longer collides with that child, and `{}`\nno longer hashes like `()`. Dtype and schema refs are unchanged.\n\nLineage hashes a backend argument (for a relation with no yaml rule,\nsuch as `con.sql`) without its idx, so such a node keeps its lineage\n`node_hash` across processes and across connections to one sqlite file.\nAn in-memory sqlite backend keeps the idx: each session holds its own\ndata under one config.\n\nThe yaml keeps its shape. The ref suffix and the `node_hash` prefix\ndiffer for every node with a child relation (the ref names a child by\nits ref, `node_hash` by its hash), for a sqlite or postgres leaf (the\nidx), and where a plain Tag sits below. A grep of non-test code under\n`python/xorq` found nothing that derives one from the other.\n\nAn `array<struct>` literal is written as ibis holds it, as on main. Its\ndecimal, date, time and timestamp fields hash as a scalar literal's\nvalue is written (`str`, `isoformat`); without that, `to_yaml`,\n`build_expr` and the serve hash raised `ValueError`. On main, `to_yaml`\nhandles all four. `build_expr` handles the decimal one and fails on the\ntemporal ones when it writes the yaml, on main and on this branch alike\n(see Not addressed).\n\n## Why\n\n`content_hash` compiled each node's whole subtree to SQL, so\n`build_expr` was quadratic (#2351). Hashing the yaml text was tried\nfirst and dropped: it ties every ref to yaml12's formatter. Plain\n`tokenize` sorts mapping items and loses column order, so `tuplify`\nkeeps it.\n\n## Verification\n\n```\nuv run --group test pytest -n 8 python/xorq/common/utils/tests/{test_content_hash,test_lineage_utils,test_node_utils,test_hashing_tag,test_hash_contract,test_hash_determinism}.py python/xorq/ibis_yaml/tests python/xorq/tests/test_write_through.py python/xorq/expr/tests/test_cache_pin.py python/xorq/backends/sqlite/tests python/xorq/catalog/tests/test_cli_lineage.py -m \"not postgres and not slow\"\n```\n\nOn this head it gives `3 failed, 1242 passed, 3 skipped, 3 xfailed`: the\nthree failures are `test_benchmark.py::test_baseball_stats_compilation`,\n`test_sql.py::test_find_tables` and\n`test_sql.py::test_generate_sql_plans_complex_example`, each `KeyError:\n'POSTGRES_USER'` (unmarked tests that need postgres). The regenerated\nserve-hash snapshots and the penguins literal are `slow`: `pytest\npython/xorq/tests/test_cli.py -m slow -k \"test_serve_unbound_hash or\ntest_serve_penguins_template\"` gives `5 passed`.\n\nA full local run of `python/xorq`, excluding postgres, slow and\ncloud-backend markers, fails on the same tests as this branch's base.\nThe rest of the failures need postgres, databricks, gizmosql or S3\ncredentials.\n`catalog/tests/test_cli_run_compose.py::test_run_cached_single_entry`\nfails in some parallel runs on both sides:\n`xorq_datafusion/tests/test_cache.py::test_cache_default_path_set`\nleaves an absolute `default_relative_path` behind for the rest of its\nworker.\n\nEach new test fails without its fix. These cover: a deep inline value\nexpression, a Decimal array literal, a deep sort key, generated Flight\nnames, two sqlite sessions, a table on a lazy connection, a\ntagged/untagged union, a plain Tag under a filter, a node above a tee,\nliterals that spell a profile name, a generated name or a node ref, a\nUDF node's hash from another process, a new `Node` method, a string\nspelling a child's token, `{}` against `()`, lineage on one and two\nsqlite files, a view's counter, an `array<struct>` literal with an int,\ndecimal, date, timestamp or time field, two such literals differing only\nin that field's value, a self-join of two filtered views loaded back\nfrom a build, a RemoteTable hashed alone and in a shared context, a\nmapping holding a ref key and more, a table's ref when a second backend\njoins it, and a tag's keyword order. A copy/pickle test builds a yaml\nholding every marker (profile name, view counter, pickled callable,\ngenerated name) and compares both hashed views and each value's type\nafter copying each value, a deepcopy and each pickle protocol; it is\nseen failing when a `__reduce__` injected into a marker returns a wrong\nfield, its plain base type or a flipped `keeps_idx`. A wrong field\nreturned by the `__getnewargs__` the markers define is not caught: a\nreviewer's mutants of `ProfileName`'s and `Pickled`'s survived. That is\nreasoned harmless, not verified: copy and pickle set the instance's\nattributes after `__getnewargs__`. The serve-unbound hash snapshots, the\nbuild-stability md5 snapshots, the golden hashes and the penguins\ntemplate literal were regenerated.\n\nBuild hashes (`get_expr_hash`) are unchanged against main for a filter,\na tagged select and a UDF expression. The fallback for serve hashes\npinned before `node_hash` is covered by a test, and by a reviewer's\nprobe: 9 hashes computed on main across 6 main-built builds (Read,\nHashingTag, CachedNode, RemoteTable, InMemoryTable, DatabaseTable), all\nfound after load on this branch.\n\nA third reviewer re-ran the probes for the two latest fixes (the\n`array<struct>` field spelling and the ref keeping a view's counter):\neach one's test fails with the fix reverted. Three mutants of the field\nspelling survived that test (a constant for a Decimal, a constant or a\ndate-only string for a temporal value); the test for two literals\ndiffering only in the field's value was added after and fails under\neach. The earlier fix commits and reviewers' probes were not\nindependently re-run, except the view-counter regression, which was\nreproduced on both trees before it was fixed, and the copy/pickle test's\nmutation probes, which a second session re-ran.\n\n`build_expr` on a filter chain, same machine: main 0.24s / 2.97s /\n13.15s at 10 / 50 / 100 steps, branch 0.09s / 0.25s / 0.45s.\n\n## Not addressed\n\n- Every node ref and `node_hash` value changes; a serve hash pinned from\nan older build is still found through the fallback above. Entry names,\ndtype and schema refs, and build hashes (`get_expr_hash`) do not change.\n- An expression yaml cannot serialize (a builtin aggregate UDF) still\nhashes under `SnapshotStrategy` by its tokens, as on main. No build\nstores its hash.\n- After a build that bundles a memtable or in-memory table, the loaded\nexpression hashes differently from expr.yaml, so serve-unbound cannot\nfind nodes above it. Same on main.\n- `t.tag(\"x\").tag(\"x\")` gives one lineage node with a self-loop. Same on\nmain.\n- A RemoteTable over an unnamed memtable or generated-name read hashes\ndifferently per construction on a raw expression. Builds canonicalize\nfirst and are stable.\n- Each lineage extraction keeps its own entries in the unbounded\ntranslate cache.\n- Lineage still uses a structural token for value nodes and for\nrelations with no yaml rule (such as `con.sql`), quadratic on long\nchains of those; accepted.\n- Two same-config name-only connections holding different data under one\ntable name collapse into one definition, same as main.\n- In lineage, two same-config sessions of a server backend reading a\nsession's temp table through `con.sql` share one node.\n- A chain of `order_by` serializes exponentially, on main too.\n- `build_expr` fails with `TypeError` when it writes the yaml for an\n`array<struct>` literal with a date, timestamp, time or binary field.\nSame on main.\n- A backend table read without `table_name`, or `ibis.table` with no\nname, keeps its generated name in the hash, so its lineage `node_hash`\nchanges per run. Same on main.\n- The in-memory sqlite check reads the database by its spelling, so\n`Path(\":memory:\")` counts as a file.\n- A mapping passed as a tag argument's value, such as `hashing_tag(\"v\",\np=FrozenOrderedDict(...))`, keeps its key order in `node_hash`; main's\nserve hash ignored it. Accepted: it needs a hashable mapping as a tag\nargument.\n- An unnamed `ibis.param`'s counter, drawn from a process-wide counter,\nstays in the hash, so two unnamed params give one filter two serve\nhashes. On main computing that serve hash raises\n`OperationNotDefinedError`; `xo.param` is unaffected.\n- #2470 moves `freeze` out of `ibis_yaml/utils.py`, which conflicts\ntextually with the classes this PR adds there. #2677 adds a shared\nnode-ref helper that `node_token` does not use yet. #2527 builds the\nyaml dispatchers from rule tables and conflicts with this PR in\n`ibis_yaml/common.py`, `ibis_yaml/translate.py` and\n`ibis_yaml/tests/test_basic.py`; whichever lands second keeps this PR's\ntranslators inside its rule tables.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Fable 5.1 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-03T06:26:53-05:00",
+          "tree_id": "72f55a171f43217714edf3c5acdb5b93d8c9418a",
+          "url": "https://github.com/xorq-labs/xorq/commit/438b178358e092dd5dc685d7d5b1182c8f5befac"
+        },
+        "date": 1796297505342,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 11.807338034067598,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007088903121801934",
+            "extra": "mean: 84.69309484616343 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.538836827098195,
+            "unit": "iter/sec",
+            "range": "stddev: 0.030686913763194473",
+            "extra": "mean: 282.57872540000335 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.143774134685082,
+            "unit": "iter/sec",
+            "range": "stddev: 0.22921634266478103",
+            "extra": "mean: 874.2984910000018 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.7378866382474207,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04206792703976718",
+            "extra": "mean: 267.5308527999846 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 4.514949429189276,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005918751930999509",
+            "extra": "mean: 221.4864231999968 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.3555522252968384,
+            "unit": "iter/sec",
+            "range": "stddev: 0.060394290538389656",
+            "extra": "mean: 298.013540799991 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 323.0337762785688,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003280174551695062",
+            "extra": "mean: 3.0956515183033 msec\nrounds: 519"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 4.890023504501037,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1261689775884134",
+            "extra": "mean: 204.49799455555726 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 18.524506842432192,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011994124238786798",
+            "extra": "mean: 53.98254369230507 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 18.80484431164606,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07944607817368422",
+            "extra": "mean: 53.177786714282355 msec\nrounds: 28"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 34.591760450413666,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0041712171929180015",
+            "extra": "mean: 28.908618323530323 msec\nrounds: 34"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 17.203833628779368,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01085110750296001",
+            "extra": "mean: 58.12657931817904 msec\nrounds: 22"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 12.756217251662147,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01559702521779956",
+            "extra": "mean: 78.39314588889579 msec\nrounds: 18"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 10.381029921846768,
+            "unit": "iter/sec",
+            "range": "stddev: 0.017222816903541122",
+            "extra": "mean: 96.32955569230279 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 7.630246466384722,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01190319681936162",
+            "extra": "mean: 131.05736549999136 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 7.228719128583088,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007011564201742895",
+            "extra": "mean: 138.33709433333752 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 4.05687784278003,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0476030853819272",
+            "extra": "mean: 246.49497440000232 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 4.554292066404143,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04739860411618417",
+            "extra": "mean: 219.57309399999758 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.6164743809090893,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08872697944111323",
+            "extra": "mean: 382.1936906000019 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 3.430771679295212,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015804077585642933",
+            "extra": "mean: 291.4796125999942 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 2.297994897558742,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07420503704305212",
+            "extra": "mean: 435.16197580000835 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 2.4371086076995176,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06758290514194663",
+            "extra": "mean: 410.32229619997906 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.981732763126053,
+            "unit": "iter/sec",
+            "range": "stddev: 0.055902120941932136",
+            "extra": "mean: 504.60890519999566 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.6538003102852488,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13675183722872894",
+            "extra": "mean: 604.6679238000138 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.4340954334736027,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11331147546043795",
+            "extra": "mean: 697.3036638000053 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.8656961943615863,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11163082034145735",
+            "extra": "mean: 1.1551396511999883 sec\nrounds: 5"
           }
         ]
       }
