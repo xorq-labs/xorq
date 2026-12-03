@@ -13,7 +13,7 @@ import pyarrow as pa
 import pyarrow.ipc
 import pyarrow.parquet as pq
 import pytest
-import yaml
+import yaml12
 
 import xorq.api as xo
 from xorq.caching.strategy import SnapshotStrategy
@@ -41,7 +41,7 @@ def loaded_read(build: Path) -> Read:
 
 def expr_yaml_read_hash(build: Path) -> tuple[str, str]:
     """Return (key, hash) of the build's one Read, under whichever key it has."""
-    nodes = yaml.safe_load((build / "expr.yaml").read_text())["definitions"]["nodes"]
+    nodes = yaml12.parse_yaml((build / "expr.yaml").read_text())["definitions"]["nodes"]
     (node,) = (node for node in nodes.values() if node["op"] == "Read")
     (key,) = {"snapshot_hash", "node_hash"} & set(node)
     return key, node[key]
