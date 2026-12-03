@@ -233,6 +233,22 @@ def test_timestamp_range_null_bound(
 
 
 @pytest.mark.parametrize(
+    "step",
+    [
+        param(xo.interval(seconds=0), id="literal"),
+        param(xo.literal(0).as_interval("h"), id="from-integer"),
+    ],
+)
+def test_timestamp_range_zero_step(con: xo.Backend, step: ir.IntervalValue) -> None:
+    # pandas rejects a zero freq; ibis.range documents an empty array
+    start, stop = (
+        xo.literal(pd.Timestamp("2024-01-01")),
+        xo.literal(pd.Timestamp("2024-01-02")),
+    )
+    assert list(con.execute(xo.range(start, stop, step))) == []
+
+
+@pytest.mark.parametrize(
     ("data", "expected"),
     [
         param(
