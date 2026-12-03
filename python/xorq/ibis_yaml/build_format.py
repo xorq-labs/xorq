@@ -36,7 +36,7 @@ def parse_build_format_version(data: bytes | None) -> int:
         return 0
     try:
         metadata = json.loads(data.decode())
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise BuildFormatVersionError(
             f"{DumpFiles.build_metadata} is not valid JSON, so its build format "
             f"version cannot be read: {e}"

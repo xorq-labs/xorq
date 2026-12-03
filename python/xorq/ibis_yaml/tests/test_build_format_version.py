@@ -115,6 +115,7 @@ def test_load_refuses_unrecognised_format_version(
         pytest.param(b"{not json", id="truncated"),
         pytest.param(b'{"metadata_version": 1, "x": "\xff\xfe"}', id="not_utf8"),
         pytest.param('{"metadata_version": 1}'.encode("utf-16"), id="utf16"),
+        pytest.param(b"[" * 200_000, id="too_deep"),
     ),
 )
 def test_load_refuses_build_metadata_that_is_not_json(
