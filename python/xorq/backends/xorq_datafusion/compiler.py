@@ -30,6 +30,7 @@ from xorq.vendor.ibis.backends.sql.rewrites import (
     split_select_distinct_with_order_by,
     split_select_with_shadowed_sort_key,
 )
+from xorq.vendor.ibis.common.patterns import replace
 from xorq.vendor.ibis.common.temporal import IntervalUnit, TimestampUnit
 from xorq.vendor.ibis.expr.operations.udf import InputType
 
@@ -224,6 +225,13 @@ def _arrow_type(dtype):
             )
 
 
+@replace(ops.RowID)
+def rowid_to_row_number(_: ops.RowID, **kwargs: object) -> ops.Value:
+    # DataFusion has no physical rowid; a window op (not raw SQL) lets ibis
+    # keep it out of WHERE and stop a later filter merging under it
+    return ops.Subtract(ops.WindowFunction(ops.RowNumber()), 1)
+
+
 class DataFusionCompiler(SQLGlotCompiler):
     __slots__ = ()
 
@@ -231,6 +239,8 @@ class DataFusionCompiler(SQLGlotCompiler):
     type_mapper = DataFusionType
 
     agg = AggGen(supports_filter=True, supports_order_by=True)
+
+    rewrites = (rowid_to_row_number, *SQLGlotCompiler.rewrites)
 
     post_rewrites = (
         hoist_sort_keys_out_of_subquery,
@@ -242,7 +252,6 @@ class DataFusionCompiler(SQLGlotCompiler):
         ops.ArrayFilter,
         ops.ArrayMap,
         ops.ArrayZip,
-        ops.RowID,
     )
 
     SIMPLE_OPS = {

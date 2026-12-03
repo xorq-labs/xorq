@@ -671,3 +671,33 @@ def test_typeof(con):
     result = con.execute(expr)
 
     assert result is not None
+
+
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        param(lambda t: t.select(t.rowid()), id="alone"),
+        param(lambda t: t.select("id", t.rowid(), "string_col"), id="with_columns"),
+    ],
+)
+def test_rowid_is_zero_based_and_unique(alltypes, make_expr) -> None:
+    # no stable row order to compare against, so assert the set of values
+    result = make_expr(alltypes).execute()
+    n = alltypes.count().execute()
+    assert sorted(result["rowid"]) == list(range(n))
+
+
+def test_rowid_survives_a_later_filter(alltypes) -> None:
+    # rowid numbers the table, so a filter after it keeps ids, not renumbers
+    expr = alltypes.select("int_col", alltypes.rowid()).filter(_.int_col > 4)
+    result = expr.execute()
+    n = alltypes.count().execute()
+    assert len(result) == alltypes.filter(alltypes.int_col > 4).count().execute()
+    assert result["rowid"].is_unique
+    assert result["rowid"].between(0, n - 1).all()
+    assert result["rowid"].max() >= len(result)
+
+
+def test_filter_on_rowid(alltypes) -> None:
+    result = alltypes.filter(alltypes.rowid() < 3).execute()
+    assert len(result) == 3
