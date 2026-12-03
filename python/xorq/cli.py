@@ -37,6 +37,7 @@ from xorq.init_templates import InitTemplates
 
 if TYPE_CHECKING:
     from xorq.api import Expr
+    from xorq.vendor.ibis.expr.operations import Node
 
 
 @contextlib.contextmanager
@@ -653,6 +654,31 @@ def arbitrate_output_format(expr, output_path, output_format, batch_size=None):
             raise ValueError(f"Unknown output_format: {output_format}")
 
 
+def _expr_to_unbound_snapshot_first(
+    expr: Expr, *, hash: str | None, tag: str | None, typs: str | None
+) -> Node:
+    """Return ``expr`` with its node to unbind replaced, as ``expr_to_unbound`` does.
+
+    A hash is looked up first with SnapshotStrategy, as serve-unbound does
+    (that lookup also accepts the strategy token, see ``find_by_expr_hash``). Only if
+    no node matches it is the hash looked up again as ``expr.ls.tokenized``,
+    the one hash run-unbound matched before. A tag lookup is not retried.
+    """
+    from xorq.caching.strategy import SnapshotStrategy  # noqa: PLC0415
+    from xorq.common.utils.node_utils import expr_to_unbound  # noqa: PLC0415
+
+    try:
+        return expr_to_unbound(
+            expr, hash=hash, tag=tag, typs=typs, strategy=SnapshotStrategy()
+        )
+    except ValueError as e:
+        # Any other ValueError (several nodes match, no connections) re-raises
+        # so its message reaches the user; no test pins that narrowing.
+        if hash is None or not str(e).startswith("found no node with hash"):
+            raise
+    return expr_to_unbound(expr, hash=hash, tag=tag, typs=typs)
+
+
 @_lazy_span("cli.run_unbound_command")
 def run_unbound_command(
     expr_path,
@@ -694,7 +720,6 @@ def run_unbound_command(
 
     """
     from xorq.common.utils.io_utils import maybe_open  # noqa: PLC0415
-    from xorq.common.utils.node_utils import expr_to_unbound  # noqa: PLC0415
     from xorq.common.utils.otel_utils import get_current_span  # noqa: PLC0415
     from xorq.expr.api import read_pyarrow_stream  # noqa: PLC0415
     from xorq.flight.exchanger import replace_one_unbound  # noqa: PLC0415
@@ -720,7 +745,7 @@ def run_unbound_command(
 
     # Load the expression and make it unbound
     expr = load_expr(expr_path, cache_dir=cache_dir)
-    unbound_expr = expr_to_unbound(
+    unbound_expr = _expr_to_unbound_snapshot_first(
         expr, hash=to_unbind_hash, tag=to_unbind_tag, typs=typ
     ).to_expr()
 
