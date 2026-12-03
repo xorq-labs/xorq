@@ -1,0 +1,312 @@
+"""Golden node_token per op type: a yaml handler edit that rehashes an op fails here.
+
+A node's identity is its handler's output (``xorq.common.utils.content_hash``),
+so adding, renaming or reordering a key in any ``*_to_yaml`` handler rehashes
+that op and every ancestor. Each case below builds an expression holding the
+op and pins ``content_hash`` (the ``node_hash`` view) of every node of exactly
+that type in it, one golden file per op type. Regenerate deliberately, with
+``--snapshot-update``, only when a rehash is the point of the change.
+
+Every op type with its own ``translate_to_yaml`` handler has a case
+(``test_every_dedicated_handler_has_a_golden``); the generic ``ops.Node``
+handler is covered by a sample of the value ops it serializes. Cases avoid
+machine-local values (absolute paths, tmp dirs). The ops in ``PER_PYTHON``
+keep one golden per Python version; a version with no file fails until one is
+generated on it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+import pandas as pd
+import pyarrow.compute as pc
+import pytest
+import toolz
+
+import xorq.api as xo
+import xorq.expr.datatypes as dt
+import xorq.ibis_yaml.translate  # noqa: F401 -- registers the yaml handlers
+import xorq.vendor.ibis.expr.operations as ops
+from xorq.caching import ParquetCache
+from xorq.common.utils.content_hash import content_hash
+from xorq.common.utils.defer_utils import deferred_read_parquet
+from xorq.common.utils.graph_utils import walk_nodes
+from xorq.common.utils.inspect_utils import get_python_version_no_dot
+from xorq.expr import udf
+from xorq.expr.operations import NamedScalarParameter
+from xorq.expr.relations import (
+    CachedNode,
+    CacheTag,
+    FlightExpr,
+    FlightUDXF,
+    HashingTag,
+    Read,
+    RemoteTable,
+    Tag,
+    TeeNode,
+    flight_expr,
+    flight_udxf,
+)
+from xorq.ibis_yaml.common import translate_to_yaml
+from xorq.vendor import ibis
+from xorq.writes import ParquetWriteThrough
+
+
+if TYPE_CHECKING:
+    from pytest_snapshot.plugin import Snapshot
+
+
+SCHEMA = {"a": "int64", "b": "string", "c": "float64", "d": "date"}
+
+
+def _t() -> ibis.Expr:
+    return ibis.table(SCHEMA, name="t")
+
+
+def _df() -> pd.DataFrame:
+    return pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
+
+
+def _db_table() -> ibis.Expr:
+    return xo.connect().create_table("db", _df())
+
+
+@xo.udf.scalar.pyarrow
+def _add_two(x: dt.int64) -> dt.int64:
+    return pc.add(x, 2)
+
+
+def _agg_udf() -> ibis.Expr:
+    t = _db_table()
+
+    @udf.agg.pandas_df(schema=t.schema(), return_type=dt.int64, name="my_sum")
+    def my_sum(frame):
+        return frame["a"].sum()
+
+    return t.aggregate(s=my_sum.on_expr(t))
+
+
+def _expr_scalar_udf() -> ibis.Expr:
+    base = xo.memtable(pd.DataFrame({"x": [1.0, 2.0]}), name="base")
+    other = xo.memtable(pd.DataFrame({"x": [1.0, 2.0]}), name="other")
+
+    @udf.agg.pandas_df(schema=other.schema(), return_type=dt.float64, name="my_sum")
+    def my_sum(frame):
+        return frame["x"].astype(float).sum()
+
+    predict = udf.make_pandas_expr_udf(
+        computed_kwargs_expr=my_sum.on_expr(other).name("my_sum").as_table(),
+        fn=lambda value, frame, **kw: frame["x"] + float(value),
+        schema=base.schema(),
+        name="add_sum",
+        return_type=dt.float64,
+        post_process_fn=toolz.identity,
+    )
+    return base.mutate(out=predict.on_expr(base))
+
+
+def _join() -> ibis.Expr:
+    t = _t()
+    u = ibis.table({"a": "int64", "e": "string"}, name="u")
+    return t.join(u, "a")
+
+
+def _cache_tag() -> ibis.Expr:
+    # a pinned cache: built directly, as pinning needs a materialized cache
+    t = _db_table()
+    cache = ParquetCache.from_kwargs(relative_path="cache", source=xo.connect())
+    return CacheTag(
+        schema=t.schema(), parent=t.op(), uncached=t.op(), cache=cache
+    ).to_expr()
+
+
+def _window() -> ibis.Expr:
+    t = _t()
+    return t.mutate(s=t.a.sum().over(group_by=t.b, order_by=t.c, rows=(-2, 0)))
+
+
+# (id, op type, builder): the id names the op; one golden file per id
+CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
+    # --- leaves ---
+    ("UnboundTable", ops.UnboundTable, _t),
+    (
+        "InMemoryTable",
+        ops.InMemoryTable,
+        lambda: xo.memtable(_df(), name="m"),
+    ),
+    ("DatabaseTable", ops.DatabaseTable, _db_table),
+    (
+        "Read",
+        Read,
+        lambda: deferred_read_parquet(
+            "s3://bucket/r.parquet",
+            con=xo.connect(),
+            table_name="r",
+            schema=xo.schema({"a": "int64"}),
+        ),
+    ),
+    # --- relations ---
+    ("Filter", ops.Filter, lambda: _t().filter(_t().a > 1)),
+    ("Project", ops.Project, lambda: _t().select("a", y=_t().c * 2)),
+    (
+        "Aggregate",
+        ops.Aggregate,
+        lambda: _t().aggregate(by="b", n=_t().a.sum()),
+    ),
+    ("JoinChain", ops.JoinChain, _join),
+    ("JoinReference", ops.JoinReference, _join),
+    ("SelfReference", ops.SelfReference, lambda: _t().view()),
+    ("DropColumns", ops.DropColumns, lambda: _t().drop("b")),
+    ("Union", ops.Union, lambda: _t().union(_t())),
+    ("Intersection", ops.Intersection, lambda: _t().intersect(_t())),
+    ("Difference", ops.Difference, lambda: _t().difference(_t())),
+    ("Sort", ops.Sort, lambda: _t().order_by(_t().a.desc())),
+    ("Limit", ops.Limit, lambda: _t().limit(5, offset=1)),
+    ("Distinct", ops.Distinct, lambda: _t().distinct()),
+    # --- tags, caches, side effects ---
+    ("Tag", Tag, lambda: _t().tag("v1", extra="x")),
+    ("HashingTag", HashingTag, lambda: _t().hashing_tag("v1")),
+    (
+        "CachedNode",
+        CachedNode,
+        lambda: _db_table().cache(
+            ParquetCache.from_kwargs(relative_path="cache", source=xo.connect())
+        ),
+    ),
+    ("CacheTag", CacheTag, _cache_tag),
+    (
+        "TeeNode",
+        TeeNode,
+        lambda: _db_table().tee(ParquetWriteThrough(path="out.parquet")),
+    ),
+    (
+        "RemoteTable",
+        RemoteTable,
+        lambda: _db_table().into_backend(xo.connect(), "moved"),
+    ),
+    (
+        "FlightExpr",
+        FlightExpr,
+        lambda: flight_expr(
+            _db_table(), xo.table(_db_table().schema(), name="u"), con=xo.connect()
+        ),
+    ),
+    (
+        "FlightUDXF",
+        FlightUDXF,
+        lambda: flight_udxf(
+            _db_table(),
+            process_df=toolz.identity,
+            maybe_schema_in=lambda schema: True,
+            maybe_schema_out=toolz.identity,
+            con=xo.connect(),
+        ),
+    ),
+    # --- values with a dedicated handler ---
+    ("Field", ops.Field, lambda: _t().select("a")),
+    ("Literal", ops.Literal, lambda: _t().filter(_t().b == "x")),
+    (
+        "InSubquery",
+        ops.InSubquery,
+        lambda: _t().filter(_t().a.isin(ibis.table({"a": "int64"}, name="u").a)),
+    ),
+    ("WindowFunction", ops.WindowFunction, _window),
+    ("WindowBoundary", ops.WindowBoundary, _window),
+    ("Lag", ops.Lag, lambda: _t().mutate(p=_t().a.lag(1))),
+    (
+        "NamedScalarParameter",
+        NamedScalarParameter,
+        lambda: _t().filter(_t().c > xo.param("threshold", "float64", default=0.5)),
+    ),
+    (
+        "Argument",
+        ops.Argument,
+        lambda: ibis.table({"xs": "array<int64>"}, name="arr").select(
+            ys=xo._.xs.map(lambda x: x + 1)
+        ),
+    ),
+    ("ScalarUDF", ops.ScalarUDF, lambda: _t().mutate(y=_add_two(_t().a))),
+    ("AggUDF", ops.AggUDF, _agg_udf),
+    ("ExprScalarUDF", udf.ExprScalarUDF, _expr_scalar_udf),
+    # --- values through the generic ops.Node handler (a sample) ---
+    ("Add", ops.Add, lambda: _t().mutate(y=_t().a + 1)),
+    ("Greater", ops.Greater, lambda: _t().filter(_t().a > 1)),
+    ("And", ops.And, lambda: _t().mutate(y=(_t().a > 1) & (_t().c < 2.0))),
+    ("Cast", ops.Cast, lambda: _t().mutate(y=_t().a.cast("float64"))),
+    ("IsNull", ops.IsNull, lambda: _t().filter(_t().b.isnull())),
+    ("IfElse", ops.IfElse, lambda: _t().mutate(y=(_t().a > 1).ifelse("hi", "lo"))),
+    (
+        "SearchedCase",
+        ops.SearchedCase,
+        lambda: _t().mutate(
+            y=ibis.cases((_t().a > 1, "hi"), (_t().a < 0, "neg"), else_="lo")
+        ),
+    ),
+    ("StringLength", ops.StringLength, lambda: _t().mutate(y=_t().b.length())),
+    ("Lowercase", ops.Lowercase, lambda: _t().mutate(y=_t().b.lower())),
+    ("ExtractYear", ops.ExtractYear, lambda: _t().mutate(y=_t().d.year())),
+    ("DateTruncate", ops.DateTruncate, lambda: _t().mutate(y=_t().d.truncate("M"))),
+    ("Sum", ops.Sum, lambda: _t().aggregate(s=_t().a.sum())),
+    ("Mean", ops.Mean, lambda: _t().aggregate(m=_t().c.mean())),
+    ("CountStar", ops.CountStar, lambda: _t().aggregate(n=_t().count())),
+    ("CountDistinct", ops.CountDistinct, lambda: _t().aggregate(n=_t().b.nunique())),
+    ("SortKey", ops.SortKey, lambda: _t().order_by(_t().a.desc())),
+)
+
+
+def _tokens(op_type: type, expr: ibis.Expr) -> list[str]:
+    # a subtype with its own case is left to it (Read is a DatabaseTable,
+    # HashingTag a Tag); one without (each UDF is its own class) stays here
+    others = tuple(
+        other
+        for _, other, _ in CORPUS
+        if other is not op_type and issubclass(other, op_type)
+    )
+    nodes = [node for node in walk_nodes(op_type, expr) if not isinstance(node, others)]
+    assert nodes, f"the {op_type.__name__} case builds no {op_type.__name__}"
+    return sorted({content_hash(node) for node in nodes})
+
+
+# the ops whose token differs between Python versions, each one carrying a
+# Python callable (a UDF's function, a Flight exchanger): one golden per version
+PER_PYTHON = frozenset(
+    ("FlightExpr", "FlightUDXF", "ScalarUDF", "AggUDF", "ExprScalarUDF")
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "op_type", "build"),
+    [pytest.param(*case, id=case[0]) for case in CORPUS],
+)
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_node_token_golden(
+    name: str, op_type: type, build: Callable, snapshot: Snapshot
+) -> None:
+    tokens = _tokens(op_type, build())
+    filename = (
+        f"node_token-py{get_python_version_no_dot()}.txt"
+        if name in PER_PYTHON
+        else "node_token.txt"
+    )
+    snapshot.assert_match("\n".join(tokens) + "\n", filename)
+
+
+def test_per_python_names_are_cases() -> None:
+    assert PER_PYTHON <= {name for name, _, _ in CORPUS}
+
+
+def test_corpus_ids_are_unique() -> None:
+    names = [name for name, _, _ in CORPUS]
+    assert len(names) == len(set(names))
+
+
+def test_every_dedicated_handler_has_a_golden() -> None:
+    # a new op handler, or a node type moved onto its own handler, needs a case
+    handled = {
+        cls
+        for cls in translate_to_yaml.registry
+        if isinstance(cls, type) and issubclass(cls, ops.Node) and cls is not ops.Node
+    }
+    assert handled - {op_type for _, op_type, _ in CORPUS} == set()
