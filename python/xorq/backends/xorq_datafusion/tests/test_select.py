@@ -141,7 +141,8 @@ def _register_memory(con: xo.Backend, table: pa.Table, tmp_path: Path) -> xo.Tab
 
 def _read_parquet(con: xo.Backend, table: pa.Table, tmp_path: Path) -> xo.Table:
     path = tmp_path / "sample.parquet"
-    # several row groups, so a filter pushed into the scan is exercised
+    # several row groups; random() is volatile, so the filter stays a
+    # FilterExec above the scan rather than being pushed into it
     pq.write_table(table, path, row_group_size=1_000)
     return con.read_parquet(path, table_name="sample_parquet")
 
@@ -153,14 +154,19 @@ def _read_parquet(con: xo.Backend, table: pa.Table, tmp_path: Path) -> xo.Table:
         pytest.param(_read_parquet, id="parquet"),
     ],
 )
+@pytest.mark.parametrize(
+    "method", [pytest.param("row", id="row"), pytest.param("block", id="block")]
+)
 def test_sample_filters_rows_without_tablesample(
-    make_table: Callable[[xo.Backend, pa.Table, Path], xo.Table], tmp_path: Path
+    make_table: Callable[[xo.Backend, pa.Table, Path], xo.Table],
+    method: str,
+    tmp_path: Path,
 ) -> None:
     # DataFusion 56 parses TABLESAMPLE and returns every row, so Sample must
     # stay lowered to a random() filter.
     con = xo.connect()
     t = make_table(con, pa.table({"x": range(10_000)}), tmp_path)
-    expr = t.sample(0.1)
+    expr = t.sample(0.1, method=method)
 
     assert "TABLESAMPLE" not in xo.to_sql(expr).upper()
     # ~Binomial(10_000, 0.1): sd ~30, so this bound is >15 sd wide
