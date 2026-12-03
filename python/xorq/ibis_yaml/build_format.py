@@ -22,18 +22,20 @@ BUILD_FORMAT_VERSION = 1
 LEGACY_BUILD_FORMAT_VERSION = "0.0.0"
 
 
-def parse_build_format_version(text: str | None) -> int:
-    """The build format version ``build_metadata.json``'s ``text`` records.
+def parse_build_format_version(data: bytes | None) -> int:
+    """The build format version ``build_metadata.json``'s bytes ``data`` records.
 
-    ``None`` means the build holds no such file. That, a missing field, or
+    ``None`` means the build holds no such file. The bytes are decoded here, so
+    that a file that is not UTF-8 is refused as not valid JSON rather than
+    escaping as ``UnicodeDecodeError`` from the reader. That, a missing field, or
     "0.0.0" read as 0. A version it cannot read is refused, not read as 0: a
     newer build that changed the field's type would otherwise load as a legacy
     one.
     """
-    if text is None:
+    if data is None:
         return 0
     try:
-        metadata = json.loads(text)
+        metadata = json.loads(data.decode())
     except ValueError as e:
         raise BuildFormatVersionError(
             f"{DumpFiles.build_metadata} is not valid JSON, so its build format "

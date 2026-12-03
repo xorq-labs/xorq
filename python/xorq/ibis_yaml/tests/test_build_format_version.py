@@ -109,16 +109,18 @@ def test_load_refuses_unrecognised_format_version(
 
 
 @pytest.mark.parametrize(
-    "text",
+    "data",
     (
-        pytest.param("", id="empty"),
-        pytest.param("{not json", id="truncated"),
+        pytest.param(b"", id="empty"),
+        pytest.param(b"{not json", id="truncated"),
+        pytest.param(b'{"metadata_version": 1, "x": "\xff\xfe"}', id="not_utf8"),
+        pytest.param('{"metadata_version": 1}'.encode("utf-16"), id="utf16"),
     ),
 )
 def test_load_refuses_build_metadata_that_is_not_json(
-    build_path: Path, text: str
+    build_path: Path, data: bytes
 ) -> None:
-    (build_path / DumpFiles.build_metadata).write_text(text)
+    (build_path / DumpFiles.build_metadata).write_bytes(data)
 
     with pytest.raises(BuildFormatVersionError, match="is not valid JSON"):
         load_expr(build_path)

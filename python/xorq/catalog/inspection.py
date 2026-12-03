@@ -562,11 +562,11 @@ class BuildRecord:
 
     @classmethod
     def from_reader(
-        cls, read: Callable[[DumpFiles], Any], build_metadata: str | None
+        cls, read: Callable[[DumpFiles], Any], build_metadata: bytes | None
     ) -> BuildRecord:
         """The record from ``read(dump_file)``, the parsed contents of each file.
 
-        ``build_metadata`` is the text of the build's ``build_metadata.json``, or
+        ``build_metadata`` is the bytes of the build's ``build_metadata.json``, or
         ``None`` when it holds none. A build format newer than this xorq reads is
         refused before either document is read, as ``load_expr`` refuses it.
         """
@@ -583,7 +583,7 @@ class BuildRecord:
     def from_build_zip(cls, build_zip: BuildZip) -> BuildRecord:
         return cls.from_reader(
             lambda dump_file: build_zip.read_dump_file(dump_file, yaml12.parse_yaml),
-            build_zip.read_dump_file(DumpFiles.build_metadata, str),
+            build_zip.read_dump_file_bytes(DumpFiles.build_metadata),
         )
 
     @classmethod
@@ -594,7 +594,7 @@ class BuildRecord:
             lambda dump_file: yaml12.parse_yaml(
                 (Path(build_dir) / dump_file).read_text()
             ),
-            build_metadata_path.read_text() if build_metadata_path.exists() else None,
+            build_metadata_path.read_bytes() if build_metadata_path.exists() else None,
         )
 
     @classmethod

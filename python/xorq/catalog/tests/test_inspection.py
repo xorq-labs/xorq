@@ -313,16 +313,16 @@ def test_reads_only_three_members_and_never_extracts(
 ) -> None:
     """Three members, read in place: no tempdir, no extraction, no cleanup."""
     read_members = []
-    original = BuildZip.read_member
+    original = BuildZip.read_member_bytes
 
-    def spy(self, member_path, read_f):
+    def spy(self, member_path):
         read_members.append(Path(member_path).name)
-        return original(self, member_path, read_f)
+        return original(self, member_path)
 
     def no_extraction(*args, **kwargs):
         raise AssertionError("build archive must not be extracted")
 
-    monkeypatch.setattr(BuildZip, "read_member", spy)
+    monkeypatch.setattr(BuildZip, "read_member_bytes", spy)
     monkeypatch.setattr(zipfile.ZipFile, "extractall", no_extraction)
     monkeypatch.setattr(zipfile.ZipFile, "extract", no_extraction)
 
@@ -898,6 +898,34 @@ def test_a_catalog_entry_with_an_unreadable_build_format_is_refused(
     )
     with pytest.raises(BuildFormatVersionError, match="is not an integer"):
         BuildRecord.from_catalog_entry(entry)
+
+
+NOT_UTF8_BUILD_METADATA = b'{"metadata_version": 1, "x": "\xff\xfe"}'
+
+
+def test_a_catalog_entry_with_non_utf8_build_metadata_is_refused(
+    tmp_path_factory: pytest.TempPathFactory, world: SimpleNamespace
+) -> None:
+    catalog = make_catalog(tmp_path_factory.mktemp("inspection-not-utf8") / "repo")
+    entry = catalog.add(world.con.table("t").filter(xo._.a > 1))
+    rewrite_member(
+        entry.catalog_path,
+        DumpFiles.build_metadata,
+        lambda _: NOT_UTF8_BUILD_METADATA,
+    )
+    with pytest.raises(BuildFormatVersionError, match="is not valid JSON"):
+        BuildRecord.from_catalog_entry(entry)
+
+
+def test_a_build_dir_with_non_utf8_build_metadata_is_refused(
+    tmp_path: Path, world: SimpleNamespace
+) -> None:
+    build_dir = build_expr(
+        world.con.table("t").filter(xo._.a > 1), builds_dir=tmp_path / "builds"
+    )
+    (build_dir / DumpFiles.build_metadata).write_bytes(NOT_UTF8_BUILD_METADATA)
+    with pytest.raises(BuildFormatVersionError, match="is not valid JSON"):
+        BuildRecord.from_build_dir(build_dir)
 
 
 def test_a_build_dir_with_a_newer_build_format_is_refused(

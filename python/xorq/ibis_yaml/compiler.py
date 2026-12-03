@@ -229,7 +229,7 @@ def _to_yaml_safe(data):
 def read_build_format_version(artifact_store: ArtifactStore) -> int:
     """The build format version a build records; see ``parse_build_format_version``."""
     return parse_build_format_version(
-        artifact_store.read_text(DumpFiles.build_metadata)
+        artifact_store.get_path(DumpFiles.build_metadata).read_bytes()
         if artifact_store.exists(DumpFiles.build_metadata)
         else None
     )
