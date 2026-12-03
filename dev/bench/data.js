@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796309310157,
+  "lastUpdate": 1796312577663,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -107408,6 +107408,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.22481144065439065",
             "extra": "mean: 1.7991294353999934 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5e1f48b605e66670345b81dc2619a791251dbda2",
+          "message": "feat(ibis_yaml): record an integer build format version and refuse newer ones (#2778)\n\n## What\n\n`build_metadata.json` wrote `\"metadata_version\": \"0.0.0\"` (marked TODO),\nand nothing read it, so a build written in a newer format could not be\ntold apart from an older one.\n\n- `BUILD_FORMAT_VERSION = 1` (new `ibis_yaml/build_format.py`) is\nwritten as `metadata_version`. It counts the build-directory format:\n`expr.yaml`'s schema and the hash scheme it records, together. 1 is the\n`node_hash` format. Bump it with any change to either. The module\nimports nothing heavy, so `catalog.inspection` checks the version\nwithout importing the compiler.\n- `load_expr` reads it first, before hydrating profiles or opening a\nconnection, and raises `BuildFormatVersionError` (new, in\n`xorq.common.exceptions`) when the build's version is newer than\n`BUILD_FORMAT_VERSION`, naming both.\n- `BuildRecord.from_reader` runs the same check before reading\n`expr.yaml`, so `from_build_zip`, `from_build_dir` and\n`from_catalog_entry` refuse a newer build too. Catalog drift, and the\nrecord reads in refresh and rebase, go through `BuildRecord` rather than\n`load_expr`; without this they would read a newer build as if it were\ncurrent, whatever its `expr.yaml` now means (reasoned: no newer format\nexists yet).\n- `\"0.0.0\"`, a missing field, or a missing `build_metadata.json` reads\nas 0 and loads as before. Version 0 covers builds of both hash schemes:\nbuilds written by main after the `node_hash` change and before this PR\ncarry `\"0.0.0\"` too.\n- A version it cannot read is refused with `BuildFormatVersionError`\nrather than read as 0: a `metadata_version` that is not an integer (a\nfloat, a string other than `\"0.0.0\"`, a list, a bool, `null`), or a\n`build_metadata.json` that is not UTF-8 JSON (a UTF-16 file included),\nis nested too deeply for `json.loads`, or is not a JSON object. The\nreaders hand the file's bytes to the parse, which decodes them inside\nits not-valid-JSON refusal. Before this PR neither `load_expr` nor\n`BuildRecord` read the file, so a build with a corrupt\n`build_metadata.json` loaded and inspected; it now refuses. In `rebase`,\nthat refusal now comes at the record read, before the drift sweep, and\nnames `BuildFormatVersionError` where it named `JSONDecodeError` (same\nexit code, 2).\n\nOther readers of `build_metadata.json` use other keys\n(`current_library_version` in combine, `sys-version_info` in the\npackager and rebase, the rebase keys in the catalog); the catalog's\nrebase merges into the existing file, so `metadata_version` survives it\n(read, not tested).\n\n## Checks\n\nRun locally, with `origin/main` merged in. A reviewer who did not write\nthe change ran 28 of the mutants below before the `RecursionError` fix\nand caught all of them; the author re-ran all 29 at the head. The suite\nruns below are the author's only.\n\n- `python/xorq/ibis_yaml/tests/test_build_format_version.py` and\n`python/xorq/catalog/tests/test_inspection.py`: `89 passed`. Each clause\nwas broken alone, in a scratch copy of the head, and that file pair\nre-run (29 hand-picked mutants; no mutation generator is installed).\nEvery one was caught:\n- the parse: the explicit UTF-8 decode dropped (`1 failed`, `[utf16]`);\nthe non-JSON arm always refusing (`36 failed`); its `except` narrowed to\n`JSONDecodeError` (`4 failed`); `RecursionError` dropped from it (`1\nfailed`, `[too_deep]`); the decode hoisted out of the `try` (`4\nfailed`); decoding with `errors=\"replace\"` or `\"ignore\"` (`3 failed`\neach); the non-JSON arm reading as 0 (`7 failed`); the absent-file arm\ndeleted (`2 failed`) or always taken (`21 failed`); an unreadable\nversion read as 0 (`7 failed`); `type(version) is int` widened to\n`isinstance` (`1 failed`, `[bool]`); the non-object arm reading as 0 (`3\nfailed`); the `\"0.0.0\"` arm deleted (`2 failed`); the newer check never\nrefusing (`4 failed`);\n- `load_expr`: the check moved below profile hydration (`1 failed`);\n`build_metadata.json` read as decoded text (`2 failed`, `[not_utf8]` and\n`[utf16]`); its exists check deleted (`1 failed`); the reader handing no\ncontents (`16 failed`);\n- `BuildRecord`: `from_build_zip` reading decoded text (`1 failed`) or\nhanding no contents (`4 failed`); `from_build_dir` reading decoded text\n(`1 failed`), handing no contents (`2 failed`) or reading without its\nexists check (`1 failed`); the check removed from `from_reader` (`5\nfailed`) or moved after the documents are read (`1 failed`);\n- `BuildZip`: `read_member` not decoding (`7 failed, 12 errors`);\n`read_member_bytes` returning decoded text (`7 failed, 12 errors`);\n`read_dump_file_bytes` without the internal prefix (`19 failed`).\n- Build output (author, before review, on the branch base): the same\nexpression built with and without this change gives the same build name\nand byte-identical `expr.yaml`, `expr_metadata.json` and\n`profiles.yaml`; only `build_metadata.json` differs. No snapshot covers\n`build_metadata.json`.\n- `XORQ_DEFAULT_CATALOG=default pytest python/xorq/ibis_yaml\npython/xorq/catalog -n 8`, before the latest `origin/main` merge: `6\nfailed, 2869 passed, 49 skipped`. The same 6 test IDs fail on the tree\nbefore the non-UTF-8 fix: three postgres lazy-load tests (`KeyError:\n'POSTGRES_USER'`, local environment), two in `test_sql.py` and one in\n`test_benchmark.py` (`KeyError`).\n- The same command after the `origin/main` merge, before the\n`RecursionError` fix, also fails 7 `test_catalog.py` `[pointer]` tests\nand errors 19 `[annex]` setups, all on one xdist worker, twice.\n`python/xorq/catalog` alone with `-n 8` passes on that tree (`2155\npassed, 48 skipped`), and on `origin/main`'s own tree the full command\nfails only the 6 tests above (`6 failed, 2859 passed`); the cause is not\nfound. PR CI on that tree passed, both catalog jobs included.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T10:36:53-05:00",
+          "tree_id": "dae97f2227bbc23058095f7e3ca7a9bd2d234336",
+          "url": "https://github.com/xorq-labs/xorq/commit/5e1f48b605e66670345b81dc2619a791251dbda2"
+        },
+        "date": 1796312571114,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 6.354235084127759,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03278559502494476",
+            "extra": "mean: 157.3753546666694 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.9360027018928876,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01347255271849688",
+            "extra": "mean: 340.5991416000006 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.9059527063762013,
+            "unit": "iter/sec",
+            "range": "stddev: 0.19605977364802885",
+            "extra": "mean: 1.1038103788 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.0322261489861604,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011618829527658902",
+            "extra": "mean: 329.7907051999914 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.054317820747682,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01262009191015669",
+            "extra": "mean: 327.4053515999867 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.7162953987305434,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07031592539052124",
+            "extra": "mean: 368.1484717999922 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 168.28522397845418,
+            "unit": "iter/sec",
+            "range": "stddev: 0.019734104392011256",
+            "extra": "mean: 5.942292355554825 msec\nrounds: 270"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 2.858902480580183,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12105219141068117",
+            "extra": "mean: 349.78457879999496 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 8.62883520121609,
+            "unit": "iter/sec",
+            "range": "stddev: 0.035878427669561744",
+            "extra": "mean: 115.89049699999678 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 12.987899346485268,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0078110395281993",
+            "extra": "mean: 76.9947451333318 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 17.402023523537963,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010602942836280861",
+            "extra": "mean: 57.46458155555305 msec\nrounds: 18"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 13.404006269146478,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004995010691399446",
+            "extra": "mean: 74.60456075000603 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.277172079666212,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005701128060233282",
+            "extra": "mean: 97.30303163635251 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.05876619087605,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0028693060574897867",
+            "extra": "mean: 141.66781742857128 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 5.014848301352968,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012765891399379028",
+            "extra": "mean: 199.40782649999753 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.6899724611479385,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010020893945042395",
+            "extra": "mean: 213.22086819998844 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.2277448035705127,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05359379616826583",
+            "extra": "mean: 448.8844495999956 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.25544335048621,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011695752524535778",
+            "extra": "mean: 307.1778225999992 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.7281469303810795,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11583012251902441",
+            "extra": "mean: 578.6545012000147 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.80842664272883,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13422096720211374",
+            "extra": "mean: 552.966858800005 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.4257992853139356,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13049310614489526",
+            "extra": "mean: 701.3609911999765 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.5200236011997397,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10551205268583877",
+            "extra": "mean: 657.884521799997 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.278060195652638,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10743710986024892",
+            "extra": "mean: 782.4357596000027 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1435865139712242,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1343565616631113",
+            "extra": "mean: 874.4419314000083 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.0085290417590045,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1721865535275249",
+            "extra": "mean: 991.5430876000073 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.5925332320340418,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1659767223487807",
+            "extra": "mean: 1.6876690553999993 sec\nrounds: 5"
           }
         ]
       }
