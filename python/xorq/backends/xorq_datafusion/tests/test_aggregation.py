@@ -8,6 +8,7 @@ from pytest import param
 import xorq.api as xo
 import xorq.common.exceptions as com
 import xorq.expr.datatypes as dt
+import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.types as ir
 from xorq.backends.xorq_datafusion import Backend
 from xorq.tests.util import assert_frame_equal, reduction_tolerance
@@ -466,6 +467,142 @@ def test_quantile(
     result = expr.execute().squeeze()
     expected = expected_fn(alltypes_df, pandas_cond(alltypes_df))
     assert pytest.approx(result) == expected
+
+
+QUANTILES = [0.1, 0.25, 0.5, 0.9]
+
+# group "c" is all NULL and group "d" is emptied by every `where` below: SQL
+# returns an array of NULLs there, which executes to NaN like pandas
+MULTI_QUANTILE_DF = pd.DataFrame(
+    {
+        "g": ["a", "a", "a", "a", "b", "b", "b", "c", "c", "d"],
+        "x": [1.0, 7.0, None, 2.5, 3.0, 5.0, -4.0, None, None, 9.0],
+        "y": [1, 7, 4, 2, 3, 5, -4, 6, 8, 9],
+    }
+)
+
+MULTI_QUANTILE_WHERES = [
+    param(None, slice(None), id="no_where"),
+    param(_.y < 6, MULTI_QUANTILE_DF.y < 6, id="where"),
+    param(
+        (_.y < 3) | _.x.isnull(),
+        (MULTI_QUANTILE_DF.y < 3) | MULTI_QUANTILE_DF.x.isna(),
+        id="or_where",
+    ),
+]
+
+
+def _assert_grouped_quantiles(
+    result: pd.DataFrame, expected: dict, abs: float | None = None
+) -> None:
+    actual = {key: list(value) for key, value in result.itertuples(index=False)}
+    assert actual.keys() == expected.keys()
+    for key, value in expected.items():
+        assert actual[key] == pytest.approx(value, abs=abs, nan_ok=True), key
+
+
+@pytest.mark.parametrize("column", [param("x", id="float"), param("y", id="int")])
+@pytest.mark.parametrize(("where", "mask"), MULTI_QUANTILE_WHERES)
+def test_multi_quantile_grouped_matches_pandas(
+    con: Backend, column: str, where: object, mask: object
+) -> None:
+    t = xo.memtable(MULTI_QUANTILE_DF)
+    expr = t.group_by("g").agg(q=t[column].quantile(QUANTILES, where=where))
+    assert expr.q.type() == dt.Array(dt.float64)
+    filtered = MULTI_QUANTILE_DF[mask]
+    expected = {
+        key: list(filtered.loc[filtered.g == key, column].quantile(QUANTILES))
+        for key in MULTI_QUANTILE_DF.g.unique()
+    }
+    _assert_grouped_quantiles(con.execute(expr), expected)
+
+
+@pytest.mark.parametrize(("where", "mask"), MULTI_QUANTILE_WHERES)
+def test_multi_quantile_matches_pandas(
+    con: Backend, where: object, mask: object
+) -> None:
+    t = xo.memtable(MULTI_QUANTILE_DF)
+    result = con.execute(t.x.quantile(QUANTILES, where=where))
+    expected = list(MULTI_QUANTILE_DF[mask].x.quantile(QUANTILES))
+    assert list(result) == pytest.approx(expected, nan_ok=True)
+
+
+def test_multi_quantile_of_all_null_column_is_nulls(con: Backend) -> None:
+    t = xo.memtable({"x": [None, None]}, schema={"x": "float64"})
+    assert np.isnan(con.execute(t.x.quantile(QUANTILES))).all()
+
+
+# t-digest error on 1000 evenly spaced values stays well inside 1% of the range
+APPROX_ABS_TOLERANCE = 10.0
+
+
+@pytest.mark.parametrize("column", [param("x", id="float"), param("y", id="int")])
+@pytest.mark.parametrize(
+    ("where", "mask"),
+    [
+        param(None, lambda df: slice(None), id="no_where"),
+        param(_.y > 300, lambda df: df.y > 300, id="where"),
+        param(
+            (_.y % 2 == 0) | (_.y > 500),
+            lambda df: (df.y % 2 == 0) | (df.y > 500),
+            id="or_where",
+        ),
+    ],
+)
+def test_approx_multi_quantile_grouped_within_tolerance(
+    con: Backend, column: str, where: object, mask: object
+) -> None:
+    n = 3000
+    df = pd.DataFrame(
+        {
+            "g": np.arange(n) % 3,
+            "x": [None if i % 50 == 0 else float(i // 3) for i in range(n)],
+            "y": np.arange(n) // 3,
+        }
+    )
+    t = xo.memtable(df)
+    expr = t.group_by("g").agg(q=t[column].approx_quantile(QUANTILES, where=where))
+    assert expr.q.type() == dt.Array(dt.float64)
+    filtered = df[mask(df)]
+    expected = {
+        key: list(filtered.loc[filtered.g == key, column].quantile(QUANTILES))
+        for key in range(3)
+    }
+    _assert_grouped_quantiles(con.execute(expr), expected, abs=APPROX_ABS_TOLERANCE)
+
+
+def test_approx_multi_quantile_of_all_null_column_is_nulls(con: Backend) -> None:
+    t = xo.memtable({"x": [None, None]}, schema={"x": "float64"})
+    assert np.isnan(con.execute(t.x.approx_quantile(QUANTILES))).all()
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        param(ops.MultiQuantile, id="exact"),
+        param(ops.ApproxMultiQuantile, id="approx"),
+    ],
+)
+def test_multi_quantile_non_literal_quantiles_raise(
+    con: Backend, op: type[ops.MultiQuantile]
+) -> None:
+    # the public API only builds these ops from a list of literals; a computed
+    # quantile array reaches the compiler through the op itself
+    t = xo.memtable(MULTI_QUANTILE_DF)
+    quantiles = xo.array([L(0.25) + 0, L(0.75)])
+    expr = op(t.x, quantiles, where=None).to_expr()
+    with pytest.raises(com.UnsupportedOperationError):
+        con.execute(expr)
+
+
+@pytest.mark.parametrize(
+    "method", [param("quantile", id="exact"), param("approx_quantile", id="approx")]
+)
+def test_multi_quantile_window_raises(con: Backend, method: str) -> None:
+    t = xo.memtable(MULTI_QUANTILE_DF)
+    expr = t.mutate(q=getattr(t.x, method)(QUANTILES).over(group_by="g"))
+    with pytest.raises(com.UnsupportedOperationError):
+        con.execute(expr)
 
 
 @pytest.mark.parametrize(
