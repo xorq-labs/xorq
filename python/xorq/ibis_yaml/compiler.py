@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import contextlib
+import datetime
 import functools
 import json
 import operator
@@ -219,6 +221,16 @@ def _to_yaml_safe(data):
         return {name: str(dtype) for name, dtype in zip(data.names, data.types)}
     elif isinstance(data, (pathlib.PurePath, StrEnum)):
         return str(data)
+    elif isinstance(data, (datetime.date, datetime.time)):
+        # a temporal nested in a struct literal reaches here raw; the yaml
+        # writer refuses it, and Literal's loader coerces the iso string back.
+        # Keyed on type, not on position: only Literal and NamedScalarParameter
+        # loaders coerce back, so a temporal elsewhere loads as str (and pd.NaT,
+        # a datetime, writes "NaT", which the loader refuses)
+        return data.isoformat()
+    elif isinstance(data, bytes):
+        # a binary literal value reaches here raw; Literal's loader decodes it
+        return base64.b64encode(data).decode("ascii")
     elif isinstance(data, dict):
         return {k: _to_yaml_safe(v) for k, v in data.items()}
     elif isinstance(data, (list, tuple)):
@@ -505,6 +517,29 @@ def dehydrate_cons(cons):
         )
     )
     return dehydrated
+
+
+def _contains_bytes(value: Any) -> bool:
+    if isinstance(value, bytes):
+        return True
+    elif isinstance(value, dict):
+        return any(map(_contains_bytes, value.values()))
+    elif isinstance(value, (list, tuple)):
+        return any(map(_contains_bytes, value))
+    return False
+
+
+def _refuse_bytes_profile_kwargs(profiles: dict) -> None:
+    # _to_yaml_safe writes bytes as base64 for literal values; a bytes
+    # connection kwarg (e.g. a DER private key) is a secret, so it must not
+    # reach profiles.yaml in a reversible encoding
+    for hash_name, profile in profiles.items():
+        for key, value in profile["kwargs_tuple"].items():
+            if _contains_bytes(value):
+                raise TypeError(
+                    f"profile {hash_name!r}: connection kwarg {key!r} holds "
+                    "bytes, which a build does not write to profiles.yaml"
+                )
 
 
 def hydrate_cons(
@@ -819,6 +854,7 @@ class ExprDumper:
         )
 
     def _prepare_profiles_file(self, profiles: dict) -> WritePlan:
+        _refuse_bytes_profile_kwargs(profiles)
         return WritePlan.build(
             self.artifact_store,
             self.artifact_store.write_yaml,
