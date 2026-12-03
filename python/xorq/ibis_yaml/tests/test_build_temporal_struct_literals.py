@@ -117,8 +117,8 @@ def test_build_expr_round_trips_binary_literal(
 
 
 def test_translator_round_trips_raw_binary_literal() -> None:
-    # to_yaml leaves bytes raw (only the file writer encodes them), so the
-    # loader must pass a non-str binary value through undecoded
+    # to_yaml leaves a literal's bytes value raw (the file writer encodes it),
+    # so the loader must pass a non-str binary value through undecoded
     con = xo.connect()
     expr = con.create_table("t", {"a": [1]}).mutate(x=xo.literal(BLOB, type="binary"))
     profiles = {con._profile.hash_name: con}
