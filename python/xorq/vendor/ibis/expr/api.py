@@ -1903,7 +1903,15 @@ def range(start, stop, step) -> ir.ArrayValue:
     stop
         Upper bound of the range, exclusive.
     step
-        Step value. Optional, defaults to 1.
+        Step value. For integer ranges it is optional and defaults to 1;
+        timestamp ranges require an interval. For timezone-aware
+        timestamps, day and month steps add calendar units in the
+        timestamps' own time zone on the xorq_datafusion backend (pandas
+        does the same for day steps), so each value keeps its local
+        wall-clock time across a DST change. DuckDB adds them in the
+        session time zone (UTC by default), so values shift by the DST
+        offset unless the session time zone matches. Hour and smaller
+        steps are elapsed time on both.
 
     Returns
     -------
