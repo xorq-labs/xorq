@@ -214,7 +214,10 @@ def _to_yaml_safe(data):
         return str(data)
     elif isinstance(data, (datetime.date, datetime.time)):
         # a temporal nested in a struct literal reaches here raw; the yaml
-        # writer refuses it, and Literal's loader coerces the iso string back
+        # writer refuses it, and Literal's loader coerces the iso string back.
+        # Keyed on type, not on position: only Literal and NamedScalarParameter
+        # loaders coerce back, so a temporal elsewhere loads as str (and pd.NaT,
+        # a datetime, writes "NaT", which the loader refuses)
         return data.isoformat()
     elif isinstance(data, dict):
         return {k: _to_yaml_safe(v) for k, v in data.items()}

@@ -44,6 +44,11 @@ OLD_SQLGLOT_TIME = pytest.mark.xfail(
         pytest.param(
             [{"f": TS_UTC}], "array<struct<f: timestamp('UTC')>>", id="timestamp_tz"
         ),
+        # an aware value under a naive dtype keeps its tzinfo, so a writer that
+        # drops the offset loads back a different (naive) value
+        pytest.param(
+            [{"f": TS_UTC}], "array<struct<f: timestamp>>", id="timestamp_aware_value"
+        ),
         pytest.param(
             [{"f": datetime.time(3, 4, 5, 6)}],
             "array<struct<f: time>>",
@@ -66,6 +71,7 @@ def test_build_expr_round_trips_temporal_nested_literal(
     rebuild_path = build_expr(expr, builds_dir=tmp_path / "second")
     loaded = load_expr(build_path)
 
+    # same-process determinism only; the value check below is what pins the fix
     assert build_path.name == rebuild_path.name
     assert (build_path / "expr.yaml").read_bytes() == (
         rebuild_path / "expr.yaml"
