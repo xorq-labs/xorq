@@ -378,12 +378,12 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
 
 
 def _sklearn_estimator() -> Any:
-    # StandardScaler: its get_params() is the same on every supported sklearn
+    # StandardScaler: three params, long stable across sklearn releases
     preprocessing = pytest.importorskip("sklearn.preprocessing")
     return preprocessing.StandardScaler(with_mean=False)
 
 
-# (id, builder) for values whose handler no node case reaches (they arrive as
+# (id, builder) for values of a type no node case reaches (most arrive as
 # sklearn estimator params): each golden is the token of the value's yaml
 VALUES: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("float16", lambda: np.float16(1.5)),
