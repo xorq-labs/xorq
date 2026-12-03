@@ -433,9 +433,9 @@ class DataFusionCompiler(SQLGlotCompiler):
     def visit_WindowFunction(
         self, op: ops.WindowFunction, **kwargs: object
     ) -> sge.Expression:
-        # argmax/argmin lower to an ordered first_value aggregate and the
-        # multi-quantiles to make_array over aggregates; DataFusion rejects
-        # both inside OVER (...)
+        # argmax/argmin lower to an ordered first_value aggregate, which
+        # DataFusion rejects inside OVER (...); the multi-quantiles lower to
+        # make_array over aggregates, a scalar function OVER cannot wrap
         if isinstance(op.func, (ops.ArgMax, ops.ArgMin, ops.MultiQuantile)):
             raise com.UnsupportedOperationError(
                 f"{type(op.func).__name__} is not supported as a window function "
