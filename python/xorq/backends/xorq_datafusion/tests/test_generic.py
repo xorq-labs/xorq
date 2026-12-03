@@ -671,3 +671,27 @@ def test_typeof(con):
     result = con.execute(expr)
 
     assert result is not None
+
+
+@pytest.mark.parametrize(
+    ("make_expr", "make_rows"),
+    [
+        param(lambda t: t.select(t.rowid()), lambda t: t, id="alone"),
+        param(
+            lambda t: t.select("id", t.rowid(), "string_col"),
+            lambda t: t,
+            id="with_columns",
+        ),
+        param(
+            lambda t: t.select("int_col", t.rowid()).filter(_.int_col > 4),
+            lambda t: t.filter(t.int_col > 4),
+            id="filtered",
+        ),
+    ],
+)
+def test_rowid_is_zero_based_and_unique(alltypes, make_expr, make_rows) -> None:
+    # no stable row order to compare against, so assert the set of values
+    result = make_expr(alltypes).execute()
+    n = make_rows(alltypes).count().execute()
+    assert 0 < n
+    assert sorted(result["rowid"]) == list(range(n))

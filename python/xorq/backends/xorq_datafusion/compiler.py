@@ -244,7 +244,6 @@ class DataFusionCompiler(SQLGlotCompiler):
         ops.ArrayFilter,
         ops.ArrayMap,
         ops.ArrayZip,
-        ops.RowID,
     )
 
     SIMPLE_OPS = {
@@ -736,6 +735,9 @@ class DataFusionCompiler(SQLGlotCompiler):
 
     def visit_TypeOf(self, op, *, arg):
         return self.f.arrow_typeof(arg)
+
+    def visit_RowID(self, op, *, table):
+        return sge.Window(this=self.f.row_number()) - 1
 
     def visit_BitwiseNot(self, op, *, arg):
         # https://stackoverflow.com/q/69648488/4001592
