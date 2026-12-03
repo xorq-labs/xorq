@@ -136,6 +136,7 @@ def test_translator_round_trips_raw_binary_literal() -> None:
     (
         pytest.param(b"\x30\x82secret", id="bytes"),
         pytest.param({"k": b"\x30\x82secret"}, id="nested_bytes"),
+        pytest.param([b"\x30\x82secret"], id="list_bytes"),
     ),
 )
 def test_build_expr_refuses_bytes_profile_kwarg(
