@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796297213170,
+  "lastUpdate": 1796297239893,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -105760,6 +105760,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.07871262470707359",
             "extra": "mean: 1.7710050575999958 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mesejoleon@gmail.com",
+            "name": "Daniel Mesejo",
+            "username": "mesejo"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d8f8247756c6880e68485159d819457830f08845",
+          "message": "feat(xorq_datafusion): compile multi-quantiles as make_array of percentiles (#2775)\n\n## What\n\nThe xorq_datafusion compiler now lowers `quantile([...])` to\n`make_array` of one `percentile_cont(q) WITHIN GROUP (ORDER BY x)` per\nquantile, and `approx_quantile([...])` the same with\n`approx_percentile_cont(x, q)`. Each element carries the shared `FILTER\n(WHERE ...)`.\n\n## Why\n\nBoth ops raised `OperationNotDefinedError`. The single-quantile visitors\nalready exist, so each element reuses them. The quantile list must be a\nnon-empty literal array: a computed array or an empty one raises\n`UnsupportedOperationError` (an empty `make_array()` holds no aggregate\nand returned one row per input row). Windowed use also raises at compile\ntime, since `OVER` cannot wrap the outer `make_array`.\n\nThe vanilla `datafusion` backend (pinned <56) could take the same\nvisitor: the identical SQL, with an OR filter, runs on DataFusion\n55.0.0.\n\n## Verification\n\n`PYTHONPATH=$PWD/python .venv/bin/pytest -q -p no:cacheprovider\npython/xorq/backends/xorq_datafusion/tests/test_aggregation.py`: 146\npassed on xorq-datafusion 0.4.0.\n\nThe 23 new tests compare against pandas `Series.quantile(list)`\n(linear): exact for float and int columns, grouped and ungrouped, with\nno `where`, a `where`, and an OR `where`, over NULLs, an all-NULL group\nand a group the filter empties (SQL returns NULLs, which execute as NaN\nlike pandas). The approx op is checked within an absolute 10 on values\nspread over 0..999 (1% of the range). Non-literal, empty and windowed\ncases assert `UnsupportedOperationError`.\n\nRevert probe: compiler.py from origin/main makes all 23 new tests fail.\n\n## Not addressed\n\n- Windowed `approx_quantile([...])` could work by putting `OVER` on each\nelement inside `make_array`; it raises for now.\n- A windowed single `quantile`, and `quantile` on a string column,\nalready fail at DataFusion planning with a raw error on main; left for\ntheir own PR.\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T12:21:09+01:00",
+          "tree_id": "4cafc051f766dbbdb8b1a1e138bed4d1d5a825f0",
+          "url": "https://github.com/xorq-labs/xorq/commit/d8f8247756c6880e68485159d819457830f08845"
+        },
+        "date": 1796297233401,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 6.7191848406793975,
+            "unit": "iter/sec",
+            "range": "stddev: 0.023687946042673085",
+            "extra": "mean: 148.82757711110787 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.3618865444443764,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08154542026734773",
+            "extra": "mean: 423.39036240000496 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8263801884701788,
+            "unit": "iter/sec",
+            "range": "stddev: 0.17155647373796348",
+            "extra": "mean: 1.2100967738000008 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.337545151484494,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0634056502015584",
+            "extra": "mean: 427.7992232000031 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.6560805467092106,
+            "unit": "iter/sec",
+            "range": "stddev: 0.050488899898109195",
+            "extra": "mean: 376.4946064000071 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.8722408667578834,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012512496916758145",
+            "extra": "mean: 348.1602157999987 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 198.17206285985347,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00571361098716339",
+            "extra": "mean: 5.046119950354436 msec\nrounds: 282"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 4.0139531433587825,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11394072385776673",
+            "extra": "mean: 249.13096000000223 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 14.666059349339749,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011448599867333431",
+            "extra": "mean: 68.18464157142655 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 1.1661617365936112,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14480565925508465",
+            "extra": "mean: 857.5139868000008 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 1.4966067896709379,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11244817316217418",
+            "extra": "mean: 668.178179399996 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 10.929321134482898,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01411452137365917",
+            "extra": "mean: 91.49699123076533 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 9.080371237539483,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014763600365796764",
+            "extra": "mean: 110.12765599999531 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 6.90249552764126,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005012033815435637",
+            "extra": "mean: 144.87513914286052 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.900614623912692,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011363804716392461",
+            "extra": "mean: 204.05603720000158 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.604371988965919,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005488819526913114",
+            "extra": "mean: 217.18488480001952 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.280393485033708,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04639484084498665",
+            "extra": "mean: 438.5208107999915 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.180601384929235,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01760842369521434",
+            "extra": "mean: 314.4059500000026 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.925482598818867,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07154834231456014",
+            "extra": "mean: 519.3503179999766 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.9014123398423572,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09902925144227742",
+            "extra": "mean: 525.9248501999878 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.568585707162438,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10433531404282126",
+            "extra": "mean: 637.5169653999933 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.5173027294893993,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1212281457793491",
+            "extra": "mean: 659.0642596000066 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.2799793669783388,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11115971293228631",
+            "extra": "mean: 781.2625936000131 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1835531602718092,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11016552715847644",
+            "extra": "mean: 844.9134636000167 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 0.9910155558381837,
+            "unit": "iter/sec",
+            "range": "stddev: 0.16129912778934577",
+            "extra": "mean: 1.009065896200002 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.6124783137445402,
+            "unit": "iter/sec",
+            "range": "stddev: 0.23581752101919062",
+            "extra": "mean: 1.6327108692000025 sec\nrounds: 5"
           }
         ]
       }
