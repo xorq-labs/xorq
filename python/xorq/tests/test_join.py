@@ -64,26 +64,23 @@ def test_join_on_column_selected_over_join_after_mutate():
     )
 
 
-def test_asof_join_on_column_selected_over_join():
-    # executed on duckdb: the default backend rejects `ASOF LEFT JOIN` syntax
-    # for any asof over a join chain, which is unrelated to how the predicate
-    # is dereferenced
+def test_asof_join_on_column_selected_over_join() -> None:
     j = pub_over_join("outer")
     m = xo.memtable({"pid": [1]})
     expr = j.asof_join(m, on=j.pub >= m.pid)
     pd.testing.assert_frame_equal(
-        sort_pub_pid(xo.duckdb.connect().execute(expr)),
+        executed_pub_pid(expr),
         pd.DataFrame({"pub": [-1, 1, 2], "pid": [None, 1, 1]}, dtype="float64"),
     )
 
 
-def test_asof_join_to_its_own_filtered_result():
-    # executed on duckdb, as above; the inequality's left side binds to the
-    # chain, not to the table derived from it
+def test_asof_join_to_its_own_filtered_result() -> None:
+    # the inequality's left side binds to the chain, not to the table derived
+    # from it
     j = pub_over_join("outer")
     r = j.filter(j.pub >= 1)
     expr = j.asof_join(r, on=j.pub >= r.pub)
-    df = xo.duckdb.connect().execute(expr).sort_values("pub").reset_index(drop=True)
+    df = expr.execute().sort_values("pub").reset_index(drop=True)
     pd.testing.assert_frame_equal(
         df[["pub", "pub_right"]].astype("float64"),
         pd.DataFrame({"pub": [-1, 1, 2], "pub_right": [None, 1, 2]}, dtype="float64"),

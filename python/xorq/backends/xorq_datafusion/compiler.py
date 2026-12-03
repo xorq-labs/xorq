@@ -266,6 +266,34 @@ class DataFusionCompiler(SQLGlotCompiler):
         str_value = str(value) if literal else value
         return self.f.arrow_cast(str_value, _timestamp_arrow_type(target_dtype))
 
+    def visit_JoinLink(
+        self,
+        op: ops.JoinLink,
+        *,
+        how: str,
+        table: sge.Expression,
+        predicates: tuple[sge.Expression, ...],
+    ) -> sge.Join:
+        if how != "asof":
+            return super().visit_JoinLink(
+                op, how=how, table=table, predicates=predicates
+            )
+        # the match condition is the first predicate by construction; DataFusion
+        # takes only AND-ed equalities in ON, and a post-filter would change
+        # which right row is matched, so anything else is refused here
+        match_condition, *on = predicates
+        if rejected := [p.sql(self.dialect) for p in on if not isinstance(p, sge.EQ)]:
+            raise com.UnsupportedOperationError(
+                "DataFusion ASOF JOIN accepts only equality predicates besides "
+                f"the match condition, got: {', '.join(rejected)}"
+            )
+        return sge.Join(
+            this=table,
+            kind="asof",
+            on=sg.and_(*on) if on else None,
+            match_condition=match_condition,
+        )
+
     def visit_NonNullLiteral(self, op, *, value, dtype):
         if dtype.is_decimal():
             return self.cast(

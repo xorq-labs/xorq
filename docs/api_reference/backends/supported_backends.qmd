@@ -20,7 +20,7 @@ Xorq currently supports:
 Choose engines based on their strengths:
 
 1. **DuckDB**: Local processing, AsOf joins, efficient file formats
-2. **DataFusion**: Custom UDFs, streaming processing
+2. **DataFusion**: Custom UDFs, streaming processing, AsOf joins
 3. **Trino**: Distributed queries, federation, security
 4. **Snowflake/BigQuery**: Managed infrastructure, scalability
 5. **GizmoSQL**: DuckDB over Arrow Flight SQL, client-server analytics
