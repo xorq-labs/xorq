@@ -150,7 +150,7 @@ print(f"Result shape: {result.shape}")
 
 :::{.callout-tip}
 ### When to move data
-Move data to a different backend when you need specific features (like DuckDB's AsOf joins) or better performance for your query type.
+Move data to a different backend when you need specific features (like Trino's federation) or better performance for your query type.
 :::
 
 ## Compare backend performance
@@ -211,6 +211,7 @@ Here's when to use each backend:
 - Default choice for most workloads.
 - Excellent UDF support.
 - Fast analytical queries.
+- AsOf joins.
 - No external dependencies.
 
 **DuckDB:**

@@ -60,6 +60,26 @@ def _int_div_sql(self: DataFusion.Generator, expression: exp.IntDiv) -> str:
     return f"{self.sql(expression, 'this')} / {self.sql(expression, 'expression')}"
 
 
+_FLIPPED_COMPARISONS = {
+    sge.GT: sge.LT,
+    sge.GTE: sge.LTE,
+    sge.LT: sge.GT,
+    sge.LTE: sge.GTE,
+}
+
+
+def _references_both_sides(pred: ops.Value, right: ops.Relation) -> bool:
+    return right in pred.relations and bool(pred.relations - {right})
+
+
+def _conjuncts(pred: ops.Value) -> tuple[ops.Value, ...]:
+    match pred:
+        case ops.And(left=left, right=right):
+            return _conjuncts(left) + _conjuncts(right)
+        case _:
+            return (pred,)
+
+
 class DataFusion(Postgres):
     class Generator(Postgres.Generator):
         TRANSFORMS = Postgres.Generator.TRANSFORMS.copy() | {
@@ -265,6 +285,49 @@ class DataFusionCompiler(SQLGlotCompiler):
     def _to_timestamp(self, value, target_dtype, literal=False):
         str_value = str(value) if literal else value
         return self.f.arrow_cast(str_value, _timestamp_arrow_type(target_dtype))
+
+    def visit_JoinLink(
+        self,
+        op: ops.JoinLink,
+        *,
+        how: str,
+        table: sge.Expression,
+        predicates: tuple[sge.Expression, ...],
+    ) -> sge.Join:
+        if how != "asof":
+            return super().visit_JoinLink(
+                op, how=how, table=table, predicates=predicates
+            )
+        # the match condition is the first predicate by construction; DataFusion
+        # takes only AND-ed equalities between both inputs in ON, and a
+        # post-filter would change which right row is matched, so anything
+        # else is refused here
+        match_op, *on_ops = op.predicates
+        match_condition, *on = predicates
+        if rejected := [
+            p.name
+            for p in (leaf for p_op in on_ops for leaf in _conjuncts(p_op))
+            if not (isinstance(p, ops.Equals) and _references_both_sides(p, op.table))
+        ]:
+            raise com.UnsupportedOperationError(
+                "DataFusion ASOF JOIN accepts only equality predicates between "
+                "the left and right inputs besides the match condition, got: "
+                f"{', '.join(rejected)}"
+            )
+        # DataFusion wants the left input's operand first in MATCH_CONDITION
+        if (flipped := _FLIPPED_COMPARISONS.get(type(match_condition))) and (
+            op.table in match_op.left.relations
+            and op.table not in match_op.right.relations
+        ):
+            match_condition = flipped(
+                this=match_condition.expression, expression=match_condition.this
+            )
+        return sge.Join(
+            this=table,
+            kind="asof",
+            on=sg.and_(*on) if on else None,
+            match_condition=match_condition,
+        )
 
     def visit_NonNullLiteral(self, op, *, value, dtype):
         if dtype.is_decimal():

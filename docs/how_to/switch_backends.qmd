@@ -23,7 +23,7 @@ The win comes from putting each step where it's strongest. Typical reasons to mo
 | Move to | When |
 |---|---|
 | PostgreSQL (or your warehouse) | The data already lives there and the step reduces it: filter and aggregate before pulling anything out |
-| DuckDB | The step needs analytical strength: AsOf joins, window-heavy queries, scanning Parquet files |
+| DuckDB | The step needs analytical strength: window-heavy queries, scanning Parquet files |
 | Embedded (DataFusion) | The step uses Xorq features tied to the embedded engine: Python UDFs, ML steps, Flight serving |
 | Nowhere (stay put) | The current backend handles the step fine; every hop has a cost, so don't pay it without a reason |
 
