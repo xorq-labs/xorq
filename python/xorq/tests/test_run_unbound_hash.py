@@ -1,7 +1,8 @@
 """`xorq run-unbound --to-unbind-hash` accepts the hashes serve-unbound accepts.
 
 serve-unbound matches the SnapshotStrategy hash; run-unbound matches it first
-and falls back to the tokenized hash it used to match only.
+and falls back to the tokenized hash it matched before. `--to-unbind-tag`
+goes through the same lookup and must keep working.
 """
 
 from __future__ import annotations
@@ -26,11 +27,16 @@ from xorq.ibis_yaml.compiler import build_expr, load_expr
 DATA = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
 
 
+SOURCE_TAG = "source"
+
+
 @pytest.fixture
 def filter_build(tmp_path: Path) -> Path:
     parquet_path = tmp_path / "data.parquet"
     DATA.to_parquet(parquet_path)
-    t = xo.deferred_read_parquet(parquet_path, con=xo.connect(), table_name="t")
+    t = xo.deferred_read_parquet(parquet_path, con=xo.connect(), table_name="t").tag(
+        SOURCE_TAG
+    )
     return build_expr(t.filter(t.a > 1), builds_dir=tmp_path / "builds")
 
 
@@ -39,15 +45,16 @@ def loaded_read(build: Path) -> Read:
     return read
 
 
-def expr_yaml_read_hash(build: Path) -> tuple[str, str]:
-    """Return (key, hash) of the build's one Read, under whichever key it has."""
+def expr_yaml_read_hash(build: Path) -> str:
+    """Return the node_hash expr.yaml records for the build's one Read."""
     nodes = yaml12.parse_yaml((build / "expr.yaml").read_text())["definitions"]["nodes"]
     (node,) = (node for node in nodes.values() if node["op"] == "Read")
-    (key,) = {"snapshot_hash", "node_hash"} & set(node)
-    return key, node[key]
+    return node["node_hash"]
 
 
-def run_unbound(build: Path, to_unbind_hash: str, output_path: Path) -> pd.DataFrame:
+def run_unbound(
+    build: Path, to_unbind: tuple[str, str], output_path: Path
+) -> pd.DataFrame:
     sink = pa.BufferOutputStream()
     table = pa.Table.from_pandas(DATA, preserve_index=False)
     with pyarrow.ipc.new_stream(sink, table.schema) as writer:
@@ -57,8 +64,7 @@ def run_unbound(build: Path, to_unbind_hash: str, output_path: Path) -> pd.DataF
             "xorq",
             "run-unbound",
             str(build),
-            "--to-unbind-hash",
-            to_unbind_hash,
+            *to_unbind,
             "--output-path",
             str(output_path),
             "--format",
@@ -79,29 +85,23 @@ def test_run_unbound_accepts_snapshot_strategy_hash(
     filter_build: Path, tmp_path: Path
 ) -> None:
     serve_hash = compute_expr_hash(loaded_read(filter_build), SnapshotStrategy())
-    assert_filtered(run_unbound(filter_build, serve_hash, tmp_path / "out.parquet"))
+    to_unbind = ("--to-unbind-hash", serve_hash)
+    assert_filtered(run_unbound(filter_build, to_unbind, tmp_path / "out.parquet"))
 
 
 def test_run_unbound_still_accepts_tokenized_hash(
     filter_build: Path, tmp_path: Path
 ) -> None:
     tokenized = compute_expr_hash(loaded_read(filter_build))
-    assert_filtered(run_unbound(filter_build, tokenized, tmp_path / "out.parquet"))
+    to_unbind = ("--to-unbind-hash", tokenized)
+    assert_filtered(run_unbound(filter_build, to_unbind, tmp_path / "out.parquet"))
 
 
-def test_run_unbound_accepts_expr_yaml_hash(
-    filter_build: Path, tmp_path: Path, request: pytest.FixtureRequest
-) -> None:
-    (key, yaml_hash) = expr_yaml_read_hash(filter_build)
-    if key == "snapshot_hash":
-        # expr.yaml's snapshot_hash for a Read whose parquet the build relocated
-        # is not the SnapshotStrategy hash of the loaded Read: serve-unbound
-        # cannot find it either. The node_hash key that replaces it can be.
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="snapshot_hash of a relocated Read resolves under no strategy",
-            )
-        )
-    assert_filtered(run_unbound(filter_build, yaml_hash, tmp_path / "out.parquet"))
+def test_run_unbound_accepts_expr_yaml_hash(filter_build: Path, tmp_path: Path) -> None:
+    to_unbind = ("--to-unbind-hash", expr_yaml_read_hash(filter_build))
+    assert_filtered(run_unbound(filter_build, to_unbind, tmp_path / "out.parquet"))
+
+
+def test_run_unbound_accepts_tag(filter_build: Path, tmp_path: Path) -> None:
+    to_unbind = ("--to-unbind-tag", SOURCE_TAG)
+    assert_filtered(run_unbound(filter_build, to_unbind, tmp_path / "out.parquet"))

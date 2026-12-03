@@ -657,11 +657,12 @@ def arbitrate_output_format(expr, output_path, output_format, batch_size=None):
 def _expr_to_unbound_snapshot_first(
     expr: Expr, *, hash: str | None, tag: str | None, typs: str | None
 ) -> Node:
-    """Find the node to unbind by the hash serve-unbound accepts, then by the old one.
+    """Return ``expr`` with its node to unbind replaced, as ``expr_to_unbound`` does.
 
-    serve-unbound matches ``--to-unbind-hash`` against the SnapshotStrategy
-    hash. run-unbound used to match only ``expr.ls.tokenized``; that hash is
-    still accepted when no node has the SnapshotStrategy hash.
+    A hash is looked up first with SnapshotStrategy, as serve-unbound does
+    (that lookup also accepts the strategy token, see ``find_by_expr_hash``). Only if
+    no node matches it is the hash looked up again as ``expr.ls.tokenized``,
+    the one hash run-unbound matched before. A tag lookup is not retried.
     """
     from xorq.caching.strategy import SnapshotStrategy  # noqa: PLC0415
     from xorq.common.utils.node_utils import expr_to_unbound  # noqa: PLC0415
@@ -671,6 +672,8 @@ def _expr_to_unbound_snapshot_first(
             expr, hash=hash, tag=tag, typs=typs, strategy=SnapshotStrategy()
         )
     except ValueError as e:
+        # Any other ValueError (several nodes match, no connections) re-raises
+        # so its message reaches the user; no test pins that narrowing.
         if hash is None or not str(e).startswith("found no node with hash"):
             raise
     return expr_to_unbound(expr, hash=hash, tag=tag, typs=typs)
