@@ -562,7 +562,7 @@ class DataFusionCompiler(SQLGlotCompiler):
         return self.f.make_time(hours, minutes, seconds)
 
     def visit_DayOfWeekIndex(self, op, *, arg):
-        return (self.f.date_part("dow", arg) + 6) % 7
+        return sge.paren((self.f.date_part("dow", arg) + 6) % 7, copy=False)
 
     def visit_DayOfWeekName(self, op, *, arg):
         return sg.exp.Case(
@@ -803,7 +803,7 @@ class DataFusionCompiler(SQLGlotCompiler):
 
     def visit_BitwiseNot(self, op, *, arg):
         # https://stackoverflow.com/q/69648488/4001592
-        return sge.BitwiseXor(this=arg, expression=sg.exp.convert(-1))
+        return sge.Paren(this=sge.BitwiseXor(this=arg, expression=sg.exp.convert(-1)))
 
     def visit_Clip(self, op, *, arg, lower, upper):
         ifs = []
