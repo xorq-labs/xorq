@@ -1030,3 +1030,11 @@ def test_interval_null_from_integer(to_interval):
     result = xo.connect().execute(t.d + to_interval(t.i))
     assert result.isna().tolist() == [False, True]
     assert result[0] == datetime.date(2024, 1, 4)
+
+
+def test_day_of_week_index_in_arithmetic() -> None:
+    df = pd.DataFrame({"d": pd.date_range("2024-01-01", periods=7).date, "n": [2] * 7})
+    t = xo.memtable(df)
+    result = xo.connect().execute(t.n * t.d.day_of_week.index())
+    expected = df.n * pd.to_datetime(df.d).dt.dayofweek
+    assert result.tolist() == expected.tolist()
