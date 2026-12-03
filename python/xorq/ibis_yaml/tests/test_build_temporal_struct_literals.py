@@ -6,10 +6,15 @@ from typing import Any
 
 import pytest
 import sqlglot.expressions as sge
+from attr import evolve
 
 import xorq.api as xo
 import xorq.vendor.ibis.expr.operations as ops
-from xorq.ibis_yaml.compiler import build_expr, load_expr
+from xorq.ibis_yaml.compiler import (
+    YamlExpressionTranslator,
+    build_expr,
+    load_expr,
+)
 
 
 TS = datetime.datetime(2024, 1, 2, 3, 4, 5, 6)
@@ -94,6 +99,8 @@ BLOB = b"\x00\xffab"
         pytest.param([{"f": BLOB}], "array<struct<f: binary>>", id="struct_binary"),
         pytest.param([BLOB, None], "array<binary>", id="array_binary"),
         pytest.param({"k": BLOB}, "map<string, binary>", id="map_binary"),
+        # a null container: the loader must not recurse into None
+        pytest.param(None, "array<binary>", id="null_array_binary"),
     ),
 )
 def test_build_expr_round_trips_binary_literal(
@@ -107,3 +114,50 @@ def test_build_expr_round_trips_binary_literal(
     (actual,) = loaded.op().find(ops.Literal)
     assert actual.value == expected.value
     assert actual.dtype == expected.dtype
+
+
+def test_translator_round_trips_raw_binary_literal() -> None:
+    # to_yaml leaves bytes raw (only the file writer encodes them), so the
+    # loader must pass a non-str binary value through undecoded
+    con = xo.connect()
+    expr = con.create_table("t", {"a": [1]}).mutate(x=xo.literal(BLOB, type="binary"))
+    profiles = {con._profile.hash_name: con}
+
+    loaded = YamlExpressionTranslator.from_yaml(
+        YamlExpressionTranslator.to_yaml(expr, profiles), profiles
+    )
+
+    (actual,) = loaded.op().find(ops.Literal)
+    assert actual.value == BLOB
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        pytest.param(b"\x30\x82secret", id="bytes"),
+        pytest.param({"k": b"\x30\x82secret"}, id="nested_bytes"),
+    ),
+)
+def test_build_expr_refuses_bytes_profile_kwarg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: Any
+) -> None:
+    # a bytes connection kwarg is a secret (a snowflake DER private_key); the
+    # base64 encode for literal values must not write it to profiles.yaml
+    con = xo.connect()
+    expr = con.create_table("t", {"a": [1]}).mutate(b=1)
+    profile = con._profile
+    # idx=0 is already canonical, so normalize_profiles does not re-connect
+    # the backend with a kwarg its connect does not take
+    monkeypatch.setattr(
+        con,
+        "_profile",
+        evolve(
+            profile,
+            kwargs_tuple=(*profile.kwargs_tuple, ("private_key", value)),
+            idx=0,
+        ),
+    )
+
+    with pytest.raises(TypeError, match="'private_key' holds bytes"):
+        build_expr(expr, builds_dir=tmp_path)
+    assert not tuple(tmp_path.rglob("profiles.yaml"))
