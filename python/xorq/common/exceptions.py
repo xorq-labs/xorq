@@ -91,7 +91,7 @@ class BuildVersionMismatchError(ValueError, XorqError):
 
 
 class BuildFormatVersionError(ValueError, XorqError):
-    """Raised when loading a build written in a newer build format than this xorq reads."""
+    """Raised when a build's format version is newer than this xorq reads, or unreadable."""
 
 
 class NormalizeMethodError(TranslationError):

@@ -224,16 +224,42 @@ def _to_yaml_safe(data):
 
 # The build-directory format: what expr.yaml's schema and the hash scheme it
 # records must agree on with the code that loads it. Bump it with any change to
-# either. 1 is the node_hash format; builds written before carry "0.0.0".
+# either. 1 is the node_hash format. Builds written before this field carry
+# "0.0.0" or no field, and read as 0 whichever hash scheme they used: the
+# node_hash format predates the field.
 BUILD_FORMAT_VERSION = 1
+LEGACY_BUILD_FORMAT_VERSION = "0.0.0"
 
 
 def read_build_format_version(artifact_store: ArtifactStore) -> int:
-    """The build format version a build records; 0 when it records none."""
+    """The build format version a build records: 0 when it records none or "0.0.0".
+
+    A version it cannot read is refused, not read as 0: a newer build that
+    changed the field's type would otherwise load as a legacy one.
+    """
     if not artifact_store.exists(DumpFiles.build_metadata):
         return 0
-    version = artifact_store.read_json(DumpFiles.build_metadata).get("metadata_version")
-    return version if isinstance(version, int) and not isinstance(version, bool) else 0
+    try:
+        metadata = artifact_store.read_json(DumpFiles.build_metadata)
+    except ValueError as e:
+        raise BuildFormatVersionError(
+            f"{DumpFiles.build_metadata} is not valid JSON, so its build format "
+            f"version cannot be read: {e}"
+        ) from e
+    if not isinstance(metadata, dict):
+        raise BuildFormatVersionError(
+            f"{DumpFiles.build_metadata} holds a {type(metadata).__name__}, not an "
+            "object, so its build format version cannot be read"
+        )
+    version = metadata.get("metadata_version", LEGACY_BUILD_FORMAT_VERSION)
+    if version == LEGACY_BUILD_FORMAT_VERSION:
+        return 0
+    if type(version) is int:
+        return version
+    raise BuildFormatVersionError(
+        f"build format version {version!r} is not an integer; "
+        f"this xorq ({xorq.__version__}) reads integers up to {BUILD_FORMAT_VERSION}"
+    )
 
 
 def check_build_format_version(version: int) -> None:
@@ -983,12 +1009,12 @@ class ExprLoader:
         lazy: bool = False,
         read_only_parquet_metadata: bool = False,
     ):
+        check_build_format_version(read_build_format_version(self.artifact_store))
         profiles = hydrate_cons(
             self.artifact_store.load_yaml(DumpFiles.profiles),
             lazy=lazy,
             con_cache=self.con_cache,
         )
-        check_build_format_version(read_build_format_version(self.artifact_store))
         yaml_dict = self.artifact_store.load_yaml(DumpFiles.expr)
         entry = self.artifact_store.read_json(DumpFiles.expr_metadata)
         if raise_on_unbound and entry.get("kind") == ExprKind.UnboundExpr:

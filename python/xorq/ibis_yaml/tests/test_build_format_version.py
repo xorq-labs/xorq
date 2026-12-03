@@ -70,3 +70,72 @@ def test_load_accepts_build_without_build_metadata(build_path: Path) -> None:
     (build_path / DumpFiles.build_metadata).unlink()
 
     assert load_expr(build_path).execute()["b"].tolist() == [2, 3]
+
+
+def test_load_refuses_newer_format_version_before_reading_profiles(
+    build_path: Path,
+) -> None:
+    write_build_metadata(
+        build_path,
+        read_build_metadata(build_path)
+        | {"metadata_version": BUILD_FORMAT_VERSION + 1},
+    )
+    (build_path / DumpFiles.profiles).unlink()
+
+    with pytest.raises(BuildFormatVersionError, match="is newer than"):
+        load_expr(build_path)
+
+
+@pytest.mark.parametrize(
+    "version",
+    (
+        pytest.param(2.0, id="float"),
+        pytest.param("2", id="int_string"),
+        pytest.param("2.0.0", id="semver_string"),
+        pytest.param([2], id="list"),
+        pytest.param(True, id="bool"),
+        pytest.param(None, id="null"),
+    ),
+)
+def test_load_refuses_unrecognised_format_version(
+    build_path: Path, version: Any
+) -> None:
+    write_build_metadata(
+        build_path, read_build_metadata(build_path) | {"metadata_version": version}
+    )
+
+    with pytest.raises(BuildFormatVersionError, match="is not an integer"):
+        load_expr(build_path)
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        pytest.param("", id="empty"),
+        pytest.param("{not json", id="truncated"),
+    ),
+)
+def test_load_refuses_build_metadata_that_is_not_json(
+    build_path: Path, text: str
+) -> None:
+    (build_path / DumpFiles.build_metadata).write_text(text)
+
+    with pytest.raises(BuildFormatVersionError, match="is not valid JSON"):
+        load_expr(build_path)
+
+
+@pytest.mark.parametrize(
+    "document",
+    (
+        pytest.param([], id="list"),
+        pytest.param(None, id="null"),
+        pytest.param(2, id="int"),
+    ),
+)
+def test_load_refuses_build_metadata_that_is_not_an_object(
+    build_path: Path, document: Any
+) -> None:
+    (build_path / DumpFiles.build_metadata).write_text(json.dumps(document))
+
+    with pytest.raises(BuildFormatVersionError, match="not an object"):
+        load_expr(build_path)
