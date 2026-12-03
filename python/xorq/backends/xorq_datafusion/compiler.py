@@ -269,6 +269,7 @@ class DataFusionCompiler(SQLGlotCompiler):
         ops.ArrayMin: "array_min",
         ops.ArrayMax: "array_max",
         ops.IntegerRange: "range",
+        ops.TimestampRange: "range",
         ops.ArrayDistinct: "array_distinct",
         ops.Unnest: "unnest",
         ops.StringToDate: "to_date",

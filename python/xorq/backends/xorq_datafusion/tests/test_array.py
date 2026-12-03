@@ -180,6 +180,59 @@ def test_range_single_argument(con, n):
 
 
 @pytest.mark.parametrize(
+    ("start", "stop", "step"),
+    [
+        param("2024-01-01", "2024-01-02", pd.Timedelta(hours=6), id="positive"),
+        param("2024-01-01", "2024-01-02 00:00:01", pd.Timedelta(hours=6), id="ragged"),
+        param("2024-01-02", "2024-01-01", pd.Timedelta(hours=-6), id="negative"),
+        param("2024-01-01", "2024-01-02", pd.Timedelta(hours=-6), id="away"),
+        param("2024-01-01", "2024-01-01", pd.Timedelta(hours=6), id="empty"),
+        param(
+            pd.Timestamp("2024-03-10", tz="America/New_York"),
+            pd.Timestamp("2024-03-13", tz="America/New_York"),
+            pd.Timedelta(days=1),
+            id="tz-dst-day",
+        ),
+        param(
+            pd.Timestamp("2024-03-10", tz="America/New_York"),
+            pd.Timestamp("2024-03-10 12:00", tz="America/New_York"),
+            pd.Timedelta(hours=3),
+            id="tz-dst-hours",
+        ),
+    ],
+)
+def test_timestamp_range(
+    con: xo.Backend,
+    start: str | pd.Timestamp,
+    stop: str | pd.Timestamp,
+    step: pd.Timedelta,
+) -> None:
+    start, stop = pd.Timestamp(start), pd.Timestamp(stop)
+    expr = xo.range(xo.literal(start), xo.literal(stop), step)
+    # pandas keeps start when start == stop even with inclusive="left";
+    # ibis follows Python's range, which is empty there
+    expected = pd.date_range(start, stop, freq=step, inclusive="left").drop(
+        stop, errors="ignore"
+    )
+    assert list(con.execute(expr)) == list(expected)
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        param((None, "2024-01-02"), id="null-start"),
+        param(("2024-01-01", None), id="null-stop"),
+    ],
+)
+def test_timestamp_range_null_bound(
+    con: xo.Backend, bounds: tuple[str | None, str | None]
+) -> None:
+    # pandas cannot build a range from NaT; SQL propagates the NULL bound
+    start, stop = (xo.literal(b, type="timestamp") for b in bounds)
+    assert con.execute(xo.range(start, stop, xo.interval(hours=6))) is None
+
+
+@pytest.mark.parametrize(
     ("data", "expected"),
     [
         param(
