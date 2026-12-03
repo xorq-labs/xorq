@@ -422,6 +422,18 @@ class DataFusionCompiler(SQLGlotCompiler):
     ) -> sge.Expression:
         return self._visit_arg_extreme(arg=arg, key=key, where=where, desc=False)
 
+    def visit_WindowFunction(
+        self, op: ops.WindowFunction, **kwargs: object
+    ) -> sge.Expression:
+        # argmax/argmin lower to an ordered first_value aggregate, and
+        # DataFusion rejects an aggregate ORDER BY inside OVER (...)
+        if isinstance(op.func, (ops.ArgMax, ops.ArgMin)):
+            raise com.UnsupportedOperationError(
+                f"{type(op.func).__name__} is not supported as a window function "
+                "in DataFusion"
+            )
+        return super().visit_WindowFunction(op, **kwargs)
+
     def visit_Variance(self, op, *, arg, how, where):
         if how == "sample":
             return self.agg.var_samp(arg, where=where)

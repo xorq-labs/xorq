@@ -601,3 +601,16 @@ def test_argextreme_grouped(
     }
     assert result.keys() == expected.keys()
     assert all(result[g] in expected[g] for g in expected)
+
+
+@pytest.mark.parametrize(
+    "method",
+    [pytest.param("argmax", id="argmax"), pytest.param("argmin", id="argmin")],
+)
+def test_argextreme_window_raises(
+    con: Backend, argextreme_table: ir.Table, method: str
+) -> None:
+    t = argextreme_table
+    expr = t.mutate(r=getattr(t.x, method)(t.y).over(group_by="g"))
+    with pytest.raises(com.UnsupportedOperationError):
+        con.execute(expr)
