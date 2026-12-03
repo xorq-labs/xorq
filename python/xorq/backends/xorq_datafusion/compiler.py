@@ -803,7 +803,7 @@ class DataFusionCompiler(SQLGlotCompiler):
 
     def visit_BitwiseNot(self, op, *, arg):
         # https://stackoverflow.com/q/69648488/4001592
-        return sge.BitwiseXor(this=arg, expression=sg.exp.convert(-1))
+        return sge.Paren(this=sge.BitwiseXor(this=arg, expression=sg.exp.convert(-1)))
 
     def visit_Clip(self, op, *, arg, lower, upper):
         ifs = []
