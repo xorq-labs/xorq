@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import datetime
 import functools
@@ -219,6 +220,9 @@ def _to_yaml_safe(data):
         # loaders coerce back, so a temporal elsewhere loads as str (and pd.NaT,
         # a datetime, writes "NaT", which the loader refuses)
         return data.isoformat()
+    elif isinstance(data, bytes):
+        # a binary literal value reaches here raw; Literal's loader decodes it
+        return base64.b64encode(data).decode("ascii")
     elif isinstance(data, dict):
         return {k: _to_yaml_safe(v) for k, v in data.items()}
     elif isinstance(data, (list, tuple)):

@@ -83,13 +83,27 @@ def test_build_expr_round_trips_temporal_nested_literal(
     assert actual.dtype == expected.dtype
 
 
-@pytest.mark.xfail(
-    raises=TypeError,
-    strict=True,
-    reason="a binary literal value reaches the yaml writer as bytes",
-)
-def test_build_expr_binary_nested_literal(tmp_path: Path) -> None:
-    lit = xo.literal([{"f": b"\x00\x01ab"}], type="array<struct<f: binary>>")
-    expr = xo.memtable({"a": [1]}).mutate(x=lit)
+# bytes that are not utf-8, so a writer that decodes them as text fails
+BLOB = b"\x00\xffab"
 
-    build_expr(expr, builds_dir=tmp_path)
+
+@pytest.mark.parametrize(
+    ("value", "dtype"),
+    (
+        pytest.param(BLOB, "binary", id="binary"),
+        pytest.param([{"f": BLOB}], "array<struct<f: binary>>", id="struct_binary"),
+        pytest.param([BLOB, None], "array<binary>", id="array_binary"),
+        pytest.param({"k": BLOB}, "map<string, binary>", id="map_binary"),
+    ),
+)
+def test_build_expr_round_trips_binary_literal(
+    tmp_path: Path, value: Any, dtype: str
+) -> None:
+    expr = xo.memtable({"a": [1]}).mutate(x=xo.literal(value, type=dtype))
+
+    loaded = load_expr(build_expr(expr, builds_dir=tmp_path))
+
+    (expected,) = expr.op().find(ops.Literal)
+    (actual,) = loaded.op().find(ops.Literal)
+    assert actual.value == expected.value
+    assert actual.dtype == expected.dtype
