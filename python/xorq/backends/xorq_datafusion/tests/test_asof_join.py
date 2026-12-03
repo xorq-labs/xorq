@@ -150,3 +150,17 @@ def test_asof_join_one_sided_equality_raises_at_compile() -> None:
     expr = left.asof_join(right, on=left.t >= right.rt, predicates=[right.rk == "a"])
     with pytest.raises(com.UnsupportedOperationError, match="equality"):
         xo.to_sql(expr)
+
+
+def test_asof_join_and_of_equalities_matches_merge_asof() -> None:
+    left, right = xo.memtable(LEFT), xo.memtable(RIGHT)
+    expr = left.asof_join(
+        right,
+        on=left.t >= right.rt,
+        predicates=(left.k == right.rk) & (left.k.upper() == right.rk.upper()),
+    )
+    pd.testing.assert_frame_equal(
+        execute_sorted(expr, COLUMNS),
+        expected_asof(operator.ge, by=True),
+        check_dtype=False,
+    )

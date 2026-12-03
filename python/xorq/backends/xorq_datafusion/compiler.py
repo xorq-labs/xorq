@@ -72,6 +72,14 @@ def _references_both_sides(pred: ops.Value, right: ops.Relation) -> bool:
     return right in pred.relations and bool(pred.relations - {right})
 
 
+def _conjuncts(pred: ops.Value) -> tuple[ops.Value, ...]:
+    match pred:
+        case ops.And(left=left, right=right):
+            return _conjuncts(left) + _conjuncts(right)
+        case _:
+            return (pred,)
+
+
 class DataFusion(Postgres):
     class Generator(Postgres.Generator):
         TRANSFORMS = Postgres.Generator.TRANSFORMS.copy() | {
@@ -297,9 +305,9 @@ class DataFusionCompiler(SQLGlotCompiler):
         match_op, *on_ops = op.predicates
         match_condition, *on = predicates
         if rejected := [
-            p.sql(self.dialect)
-            for p_op, p in zip(on_ops, on)
-            if not isinstance(p, sge.EQ) or not _references_both_sides(p_op, op.table)
+            p.name
+            for p in (leaf for p_op in on_ops for leaf in _conjuncts(p_op))
+            if not (isinstance(p, ops.Equals) and _references_both_sides(p, op.table))
         ]:
             raise com.UnsupportedOperationError(
                 "DataFusion ASOF JOIN accepts only equality predicates between "
