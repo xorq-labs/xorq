@@ -1,66 +1,94 @@
 """Content hash for expression-graph nodes.
 
-Single source of truth for a node's content-addressed identity. The hash is the
-dasher token of the node's *untagged*, snapshot-normalized representation, with
-per-type special-casing so structurally-equal nodes collapse to one identity.
+A node's identity is its serialized form: the yaml dict ``ibis_yaml`` builds
+for it, in which every child relation is already a reference named by the
+child's hash and everything else is a primitive. ``Registry.register_node``
+names a node by tokenizing that dict as ``tuplify`` orders it, the scheme it
+already uses for dtypes and schemas, nested values children-first so an
+inline value expression of any depth costs no stack. Hashing every node of an
+expression costs what serializing it costs: one translation, children first.
+The hashed view leaves out the process-local values a handler marks (a
+profile's ``idx``, a generated memtable or Flight name, a view's counter);
+expr.yaml still stores them. A value a handler writes unmarked stays in, e.g.
+the generated name of a backend table read without ``table_name``.
+:func:`content_hash` translates a node and reads that hash back, so
+``ibis_yaml`` (expr.yaml node labels / ``node_hash``) and lineage
+extraction key the same node identically. A build serializes the prepared
+expression (memtables, in-memory backend tables and relocatable reads become
+bundled reads) while lineage walks the expression as given, so the two
+cross-reference only where preparation leaves a node unchanged.
 
-Consumed by ``ibis_yaml`` (expr.yaml node labels / ``snapshot_hash``) and by
-lineage extraction (``lineage_utils``), so a relation keys identically in both
-artifacts and can be cross-referenced by hash. Lineage only calls this for
-relations; value ops (``Field``, ``SortKey``, …) never appear in expr.yaml and are
-not all normalizable, so they get a structural token instead.
+Leaves keep the identity their handlers give them (a backend table its
+profile and name, a ``Read`` its kwargs, a memtable its contents). A value op
+(``Field``, ``JoinLink``, ...) is serialized inline rather than registered and
+hashes the same way. A ``Tag`` is a node like any other, so a tagged relation
+and its untagged twin get different hashes.
+
+This is not a cache key. Caches key with ``CacheStrategy.calc_key``, which
+folds in each node's compiled SQL; computing that for every node is
+quadratic in depth, which is why ``node_hash`` exists. A cache key on a loaded
+build is ``expr.ls.get_keys()``.
 """
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import Any
 
-import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching.strategy import SnapshotStrategy
 from xorq.common.utils.dasher import tokenize
-from xorq.expr.relations import CacheTag, HashingTag, Read, Tag
+from xorq.ibis_yaml.enums import NodeKey, RefEnum
+from xorq.vendor.ibis.common.graph import Node
 from xorq.vendor.ibis.expr.schema import Schema
 
 
-def content_hash(node: Any) -> str:
+def content_hash(
+    node: Node | Schema, context: Any = None, warmed: set[Node] | None = None
+) -> str:
     """Return the content hash of *node*.
 
-    The hash is derived purely from ``node``, so any caller (``ibis_yaml``
-    serialization today, lineage extraction once wired) computes the same value
-    for the same node and it can be cross-referenced by hash. A plain ``Tag``
-    folds in its raw ``node.metadata`` -- never a serialization-specific form --
-    so callers agree regardless of how they reach this helper.
+    Parameters
+    ----------
+    node
+        An operation node, or a ``Schema`` (hashed directly).
+    context
+        A ``TranslationContext`` to translate through. Share one across the
+        nodes of an expression so the graph is translated once. A caller
+        that passes one owns the snapshot normalization context: it must
+        open ``SnapshotStrategy().normalization_context`` over the whole
+        expression first (lineage does), or a ``RemoteTable`` hashes
+        differently from the standalone call. Without *context* a fresh one
+        and a normalization context for *node* are used.
+    warmed
+        Nodes already translated into *context*, shared with the other
+        calls on the same context so each node is warmed once. Mutated.
+
+    Contract
+    --------
+    Raises what the node's yaml handler raises (``NotImplementedError`` for a
+    type with no translation rule) and warns what it warns.
     """
-    # Schema is not a graph node and has no to_expr(); hash it directly.
     if isinstance(node, Schema):
         return tokenize(node)
+    # ibis_yaml imports this module; resolve the cycle at call time
+    import xorq.ibis_yaml.translate  # noqa: PLC0415, F401
+    from xorq.ibis_yaml.common import (  # noqa: PLC0415
+        TranslationContext,
+        node_token,
+        warm_translate_to_yaml,
+    )
 
-    strategy = SnapshotStrategy()
-    expr = node.to_expr()
-    match node:
-        case HashingTag():
-            tagged_repr = expr.ls.untagged
-            with strategy.normalization_context(expr):
-                return tokenize(tagged_repr)
-        case CacheTag():
-            untagged_repr = ("CacheTag", node.parent.to_expr(), node.uncached)
-            with strategy.normalization_context(expr):
-                return tokenize(untagged_repr)
-        case Tag():
-            untagged_repr = ("Tag", node.parent.to_expr(), node.metadata)
-            with strategy.normalization_context(expr):
-                return tokenize(untagged_repr)
-        case ops.JoinReference():
-            with strategy.normalization_context(expr):
-                parent_hash = tokenize(expr.ls.untagged)
-            return tokenize((parent_hash, node.identifier))
-        case Read():
-            # Include node.name so two Reads with identical content but different
-            # table names get distinct identities (prevents silent dedup).
-            untagged_repr = expr.ls.untagged
-            with strategy.normalization_context(expr):
-                return tokenize((untagged_repr, node.name))
+    with ExitStack() as stack:
+        if context is None:
+            context = TranslationContext()
+            stack.enter_context(SnapshotStrategy().normalization_context(node))
+        # children first, so the handlers' recursion stays one level deep
+        warm_translate_to_yaml(node, context, warmed)
+        translated = context.translate_to_yaml(node)
+    match translated:
+        case {RefEnum.node_ref: ref}:
+            return context.registry.nodes[ref][NodeKey.node_hash]
         case _:
-            untagged_repr = expr.ls.untagged
-            with strategy.normalization_context(expr):
-                return tokenize(untagged_repr)
+            # inline (Union, Sort, Limit, ...): hashed as register_node
+            # hashes a node_hash
+            return node_token(translated, context.registry.see_through_hash)

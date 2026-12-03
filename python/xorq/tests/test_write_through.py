@@ -28,6 +28,7 @@ from xorq.expr.relations import (
 )
 from xorq.expr.remote_table_exec import RemoteTableScope
 from xorq.expr.transform import TransformCtx, apply_pass
+from xorq.ibis_yaml.compiler import YamlExpressionTranslator
 from xorq.writes import (
     BackendWriteThrough,
     DrainingIterator,
@@ -165,6 +166,15 @@ def test_write_hash_is_transparent(t: Table, tmp_path: Path) -> None:
     assert compute_expr_hash(teed, strategy=strategy) == compute_expr_hash(
         t, strategy=strategy
     )
+
+
+def test_a_node_above_a_tee_stores_its_serve_hash(t: Table, tmp_path: Path) -> None:
+    # serve-unbound looks a node up by the node_hash expr.yaml stores
+    teed = t.tee(ParquetWriteThrough(path=tmp_path / "out.parquet"))
+    expr = teed.filter(teed[teed.columns[0]].notnull())
+    yaml_dict = YamlExpressionTranslator.to_yaml(expr)
+    root = yaml_dict["definitions"]["nodes"][yaml_dict["expression"]["node_ref"]]
+    assert root["node_hash"] == compute_expr_hash(expr, strategy=SnapshotStrategy())
 
 
 def test_build_hash_distinguishes_writers(t: Table, tmp_path: Path) -> None:
