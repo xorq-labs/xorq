@@ -8,6 +8,8 @@ from pytest import param
 import xorq.api as xo
 import xorq.common.exceptions as com
 import xorq.expr.datatypes as dt
+import xorq.vendor.ibis.expr.types as ir
+from xorq.backends.xorq_datafusion import Backend
 from xorq.tests.util import assert_frame_equal, reduction_tolerance
 from xorq.vendor.ibis import _
 from xorq.vendor.ibis import literal as L
@@ -509,3 +511,93 @@ def test_group_key_shadowing_a_column_aggregates_the_column(con):
         {"a": 0, "s": 2, "n": 1, "m": 1},
         {"a": 1, "s": 4, "n": 2, "m": 2},
     ]
+
+
+def _none_if_na(value: object) -> object:
+    return None if pd.isna(value) else value
+
+
+def _argextreme_candidates(df: pd.DataFrame, idx: str) -> set:
+    key = df.y.dropna()
+    if key.empty:
+        # pandas idxmax/idxmin raise on an all-NULL key; SQL returns NULL
+        return {None}
+    best = key.loc[getattr(key, idx)()]
+    # ties: pandas picks the first occurrence, SQL has no stable tie order,
+    # so any arg in the tied set is correct
+    return {_none_if_na(v) for v in df.x[df.y == best]}
+
+
+argextreme_params = [
+    pytest.param("argmax", "idxmax", id="argmax"),
+    pytest.param("argmin", "idxmin", id="argmin"),
+]
+
+
+@pytest.fixture
+def argextreme_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "g": ["a", "a", "a", "b", "b", "b", "c", "c"],
+            # NULL keys are skipped; the argmin row of "a" has a NULL arg,
+            # which is returned as is; "b" ties on its max key
+            "y": [3, None, 1, 5, 5, 2, None, None],
+            "x": [10, 20, None, 40, 50, 60, 70, 80],
+            "keep": [True, True, False, True, False, True, True, True],
+        }
+    )
+
+
+@pytest.fixture
+def argextreme_table(argextreme_df: pd.DataFrame) -> ir.Table:
+    return xo.memtable(
+        argextreme_df,
+        schema={"g": "string", "y": "int64", "x": "int64", "keep": "boolean"},
+    )
+
+
+@pytest.mark.parametrize(("method", "idx"), argextreme_params)
+def test_argextreme(
+    con: Backend,
+    argextreme_table: ir.Table,
+    argextreme_df: pd.DataFrame,
+    method: str,
+    idx: str,
+) -> None:
+    t = argextreme_table
+    expr = t.aggregate(r=getattr(t.x, method)(t.y))
+    result = _none_if_na(con.execute(expr).r.iat[0])
+    assert result in _argextreme_candidates(argextreme_df, idx)
+
+
+@pytest.mark.parametrize(("method", "idx"), argextreme_params)
+def test_argextreme_where(
+    con: Backend,
+    argextreme_table: ir.Table,
+    argextreme_df: pd.DataFrame,
+    method: str,
+    idx: str,
+) -> None:
+    t = argextreme_table
+    expr = t.aggregate(r=getattr(t.x, method)(t.y, where=t.keep))
+    result = _none_if_na(con.execute(expr).r.iat[0])
+    expected = _argextreme_candidates(argextreme_df[argextreme_df.keep], idx)
+    assert result in expected
+
+
+@pytest.mark.parametrize(("method", "idx"), argextreme_params)
+def test_argextreme_grouped(
+    con: Backend,
+    argextreme_table: ir.Table,
+    argextreme_df: pd.DataFrame,
+    method: str,
+    idx: str,
+) -> None:
+    t = argextreme_table
+    expr = t.group_by("g").aggregate(r=getattr(t.x, method)(t.y))
+    result = {g: _none_if_na(r) for g, r in con.execute(expr).itertuples(index=False)}
+    expected = {
+        g: _argextreme_candidates(group, idx) for g, group in argextreme_df.groupby("g")
+    }
+    assert result.keys() == expected.keys()
+    assert all(result[g] in expected[g] for g in expected)

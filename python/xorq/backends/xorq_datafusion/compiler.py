@@ -239,8 +239,6 @@ class DataFusionCompiler(SQLGlotCompiler):
     )
 
     UNSUPPORTED_OPS = (
-        ops.ArgMax,
-        ops.ArgMin,
         ops.ArrayFilter,
         ops.ArrayMap,
         ops.ArrayZip,
@@ -389,6 +387,40 @@ class DataFusionCompiler(SQLGlotCompiler):
         if where is not None:
             cond &= where
         return self.agg.first_value(arg, where=cond)
+
+    def _visit_arg_extreme(
+        self,
+        *,
+        arg: sge.Expression,
+        key: sge.Expression,
+        where: sge.Expression | None,
+        desc: bool,
+    ) -> sge.Expression:
+        cond = key.is_(sg.not_(NULL, copy=False))
+        if where is not None:
+            cond = sge.And(this=cond, expression=where)
+        order = sge.Ordered(this=key, desc=desc, nulls_first=False)
+        return self.agg.first_value(arg, where=cond, order_by=[order])
+
+    def visit_ArgMax(
+        self,
+        op: ops.ArgMax,
+        *,
+        arg: sge.Expression,
+        key: sge.Expression,
+        where: sge.Expression | None,
+    ) -> sge.Expression:
+        return self._visit_arg_extreme(arg=arg, key=key, where=where, desc=True)
+
+    def visit_ArgMin(
+        self,
+        op: ops.ArgMin,
+        *,
+        arg: sge.Expression,
+        key: sge.Expression,
+        where: sge.Expression | None,
+    ) -> sge.Expression:
+        return self._visit_arg_extreme(arg=arg, key=key, where=where, desc=False)
 
     def visit_Variance(self, op, *, arg, how, where):
         if how == "sample":
