@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import functools
 import json
 import operator
@@ -211,6 +212,10 @@ def _to_yaml_safe(data):
         return {name: str(dtype) for name, dtype in zip(data.names, data.types)}
     elif isinstance(data, (pathlib.PurePath, StrEnum)):
         return str(data)
+    elif isinstance(data, (datetime.date, datetime.time)):
+        # a temporal nested in a struct literal reaches here raw; the yaml
+        # writer refuses it, and Literal's loader coerces the iso string back
+        return data.isoformat()
     elif isinstance(data, dict):
         return {k: _to_yaml_safe(v) for k, v in data.items()}
     elif isinstance(data, (list, tuple)):

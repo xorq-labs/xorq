@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+import datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import xorq.api as xo
+import xorq.vendor.ibis.expr.operations as ops
+from xorq.ibis_yaml.compiler import build_expr, load_expr
+
+
+TS = datetime.datetime(2024, 1, 2, 3, 4, 5, 6)
+TS_UTC = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("value", "dtype"),
+    (
+        pytest.param(
+            [{"f": datetime.date(2024, 1, 2)}], "array<struct<f: date>>", id="date"
+        ),
+        pytest.param([{"f": TS}], "array<struct<f: timestamp>>", id="timestamp"),
+        pytest.param(
+            [{"f": TS_UTC}], "array<struct<f: timestamp('UTC')>>", id="timestamp_tz"
+        ),
+        pytest.param(
+            [{"f": datetime.time(3, 4, 5, 6)}], "array<struct<f: time>>", id="time"
+        ),
+        pytest.param(
+            [{"f": {"k": datetime.date(2024, 1, 2)}}],
+            "array<struct<f: map<string, date>>>",
+            id="map_date",
+        ),
+    ),
+)
+def test_build_expr_round_trips_temporal_nested_literal(
+    tmp_path: Path, value: Any, dtype: str
+) -> None:
+    expr = xo.memtable({"a": [1]}).mutate(x=xo.literal(value, type=dtype))
+
+    build_path = build_expr(expr, builds_dir=tmp_path / "first")
+    rebuild_path = build_expr(expr, builds_dir=tmp_path / "second")
+    loaded = load_expr(build_path)
+
+    assert build_path.name == rebuild_path.name
+    assert (build_path / "expr.yaml").read_bytes() == (
+        rebuild_path / "expr.yaml"
+    ).read_bytes()
+    assert loaded.x.type() == expr.x.type()
+    (expected,) = expr.op().find(ops.Literal)
+    (actual,) = loaded.op().find(ops.Literal)
+    assert actual.value == expected.value
+    assert actual.dtype == expected.dtype
+
+
+@pytest.mark.xfail(
+    raises=TypeError,
+    strict=True,
+    reason="a binary literal value reaches the yaml writer as bytes",
+)
+def test_build_expr_binary_nested_literal(tmp_path: Path) -> None:
+    lit = xo.literal([{"f": b"\x00\x01ab"}], type="array<struct<f: binary>>")
+    expr = xo.memtable({"a": [1]}).mutate(x=lit)
+
+    build_expr(expr, builds_dir=tmp_path)
