@@ -96,23 +96,26 @@ def test_two_connections_to_one_duckdb_file_serialize(tmp_path: Path) -> None:
     assert sorted(roundtrip.execute()["a"]) == [1, 1, 2, 2]
 
 
-@pytest.mark.duckdb
-def test_registering_one_table_again_keeps_one_definition() -> None:
-    # register_node is reached once per op (translate_to_yaml is cached), so
-    # register two equal definitions directly
-    con = xo.duckdb.connect()
-    t = con.create_table("t", pd.DataFrame({"a": [1]}))
-    node_dict = freeze(
+def _table_node_dict(con: Any) -> Any:
+    return freeze(
         {
             NodeKey.op: "DatabaseTable",
             NodeKey.table: "t",
             NodeKey.profile: to_profile_name(con),
         }
     )
+
+
+@pytest.mark.duckdb
+def test_registering_one_table_again_keeps_one_definition() -> None:
+    # register_node is reached once per op (translate_to_yaml is cached), so
+    # register two equal definitions directly
+    con = xo.duckdb.connect()
+    t = con.create_table("t", pd.DataFrame({"a": [1]}))
     registry = Registry()
     refs = {
-        registry.register_node(t.op(), node_dict)["node_ref"],
-        registry.register_node(t.op(), freeze(dict(node_dict)))["node_ref"],
+        registry.register_node(t.op(), _table_node_dict(con))["node_ref"]
+        for _ in range(2)
     }
     assert len(refs) == len(registry.nodes) == 1
 
@@ -122,20 +125,31 @@ def test_registering_another_sessions_table_on_one_ref_raises() -> None:
     # the same two registrations, the second from another session
     first, second = xo.duckdb.connect(), xo.duckdb.connect()
     t = first.create_table("t", pd.DataFrame({"a": [1]}))
-
-    def node_dict(con: Any) -> Any:
-        return freeze(
-            {
-                NodeKey.op: "DatabaseTable",
-                NodeKey.table: "t",
-                NodeKey.profile: to_profile_name(con),
-            }
-        )
-
     registry = Registry()
-    registry.register_node(t.op(), node_dict(first))
+    registry.register_node(t.op(), _table_node_dict(first))
     with pytest.raises(SessionTableCollisionError):
-        registry.register_node(t.op(), node_dict(second))
+        registry.register_node(t.op(), _table_node_dict(second))
+
+
+@pytest.mark.duckdb
+def test_one_file_read_into_two_sessions_serializes(tmp_path: Path) -> None:
+    # a Read says how its data is made, so one definition serves both
+    path = tmp_path / "t.parquet"
+    pd.DataFrame({"a": [1, 2]}).to_parquet(path)
+    into = xo.connect()
+    first, second = (
+        xo.deferred_read_parquet(
+            str(path), xo.duckdb.connect(), table_name="t"
+        ).into_backend(into)
+        for _ in range(2)
+    )
+    yaml_dict = YamlExpressionTranslator.to_yaml(first.union(second))
+    reads = [
+        node
+        for node in yaml_dict["definitions"]["nodes"].values()
+        if node["op"] == "Read"
+    ]
+    assert len(reads) == 1
 
 
 @pytest.mark.parametrize(
