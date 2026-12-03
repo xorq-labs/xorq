@@ -583,14 +583,20 @@ def test_approx_multi_quantile_of_all_null_column_is_nulls(con: Backend) -> None
         param(ops.ApproxMultiQuantile, id="approx"),
     ],
 )
-def test_multi_quantile_non_literal_quantiles_raise(
-    con: Backend, op: type[ops.MultiQuantile]
+@pytest.mark.parametrize(
+    "quantiles",
+    [
+        param(lambda: xo.array([L(0.25) + 0, L(0.75)]), id="non_literal"),
+        param(lambda: L([], type=dt.Array(dt.float64)), id="empty"),
+    ],
+)
+def test_multi_quantile_unsupported_quantiles_raise(
+    con: Backend, op: type[ops.MultiQuantile], quantiles: object
 ) -> None:
-    # the public API only builds these ops from a list of literals; a computed
-    # quantile array reaches the compiler through the op itself
+    # the public API only builds these ops from a non-empty list of literals;
+    # other quantile arrays reach the compiler through the op itself
     t = xo.memtable(MULTI_QUANTILE_DF)
-    quantiles = xo.array([L(0.25) + 0, L(0.75)])
-    expr = op(t.x, quantiles, where=None).to_expr()
+    expr = t.agg(q=op(t.x, quantiles(), where=None).to_expr())
     with pytest.raises(com.UnsupportedOperationError):
         con.execute(expr)
 

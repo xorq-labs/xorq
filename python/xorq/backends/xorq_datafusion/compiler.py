@@ -988,7 +988,7 @@ class DataFusionCompiler(SQLGlotCompiler):
         quantile_fn: Callable[..., sge.Expression],
     ) -> sge.Expression:
         match op.quantile:
-            case ops.Literal(value=quantiles):
+            case ops.Literal(value=quantiles) if quantiles:
                 return self.f.make_array(
                     *(
                         quantile_fn(op, arg=arg, quantile=sge.convert(q), where=where)
@@ -997,8 +997,8 @@ class DataFusionCompiler(SQLGlotCompiler):
                 )
             case _:
                 raise com.UnsupportedOperationError(
-                    f"{type(op).__name__} in DataFusion needs a literal array "
-                    "of quantiles"
+                    f"{type(op).__name__} in DataFusion needs a non-empty literal "
+                    "array of quantiles"
                 )
 
     def visit_MultiQuantile(
