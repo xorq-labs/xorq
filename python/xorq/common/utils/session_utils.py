@@ -65,8 +65,8 @@ def is_in_memory_duckdb(profile: Profile) -> bool:
     """Whether *profile* opens a duckdb database private to its connection.
 
     duckdb opens ":memory:" when no database is given. A named in-memory
-    database (":memory:<name>") is shared by every open connection to that
-    name in the process, so its config identifies the data, as a file's does.
+    database (":memory:<name>") is shared by the connections open to that
+    name in one process, so its config identifies the data, as a file's does.
     """
     if profile.con_name != BackendName.DUCKDB:
         return False
@@ -78,8 +78,10 @@ def is_session_held(profile: Profile) -> bool:
 
     Two same-config connections of such a profile may hold different tables
     under one name, so only the idx tells their data apart. pandas and
-    datafusion hold every table in the session; sqlite and duckdb do when
-    their database is in memory.
+    datafusion register their tables in the session; sqlite and duckdb hold
+    them there when their database is in memory. This reads the profile, not
+    the table, so a table read from a file into such a session still counts
+    as session-held.
     """
     return (
         profile.con_name in (BackendName.PANDAS, *DATAFUSION_BACKEND_NAMES)
