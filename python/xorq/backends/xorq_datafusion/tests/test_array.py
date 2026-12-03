@@ -534,3 +534,48 @@ def test_array_reduction(con, method, expected):
     )
     result = con.execute(getattr(t.a, method)())
     assert [None if pd.isna(v) else v for v in result] == expected
+
+
+ZIP_DATA = {
+    "a": [[1, 2], [1, 2, 3], [1, None], None, [1], [], []],
+    "b": [["x", "y"], ["x"], ["x", None], ["x"], None, ["x"], []],
+    "c": [[True, False], [True], [None], [True], [False], [], [True]],
+}
+
+
+def _zip_rows(*arrays: list | None) -> list[dict] | None:
+    # ibis pads the shorter arrays with NULL and returns NULL for a NULL array
+    if any(array is None for array in arrays):
+        return None
+    return [
+        {
+            f"f{i}": array[j] if j < len(array) else None
+            for i, array in enumerate(arrays, start=1)
+        }
+        for j in range(max(map(len, arrays)))
+    ]
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        pytest.param(("a", "b"), id="two"),
+        pytest.param(("a", "b", "c"), id="three"),
+    ],
+)
+def test_array_zip(con: xo.Backend, columns: tuple[str, ...]) -> None:
+    t = xo.memtable(
+        ZIP_DATA,
+        schema={"a": "array<int64>", "b": "array<string>", "c": "array<boolean>"},
+    )
+    first, *rest = (t[column] for column in columns)
+    result = con.execute(first.zip(*rest))
+    expected = [
+        _zip_rows(*row) for row in zip(*(ZIP_DATA[column] for column in columns))
+    ]
+    assert [None if value is None else list(value) for value in result] == expected
+
+
+def test_array_zip_field_access(con: xo.Backend) -> None:
+    expr = xo.array([1, 2]).zip(xo.array(["x"]))[0].f2
+    assert con.execute(expr) == "x"

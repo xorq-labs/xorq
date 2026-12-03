@@ -251,7 +251,6 @@ class DataFusionCompiler(SQLGlotCompiler):
     UNSUPPORTED_OPS = (
         ops.ArrayFilter,
         ops.ArrayMap,
-        ops.ArrayZip,
     )
 
     SIMPLE_OPS = {
@@ -645,6 +644,18 @@ class DataFusionCompiler(SQLGlotCompiler):
 
     def visit_ArrayPosition(self, op, *, arg, other):
         return self.f.coalesce(self.f.array_position(arg, other), 0)
+
+    def visit_ArrayZip(self, op, *, arg):
+        # arrays_zip names the struct fields "1", "2", ...; a List-to-List cast
+        # matches struct fields by name and fails, a cast to LargeList renames
+        # them by position. arrays_zip pads a NULL array like an empty one, ibis
+        # returns NULL
+        value_type = _arrow_type(op.dtype.value_type)
+        zipped = self.f.arrow_cast(
+            self.f.arrow_cast(self.f.arrays_zip(*arg), f"LargeList({value_type})"),
+            f"List({value_type})",
+        )
+        return self.if_(sg.or_(*(array.is_(NULL) for array in arg)), NULL, zipped)
 
     def visit_CountDistinctStar(self, op, *, arg, where):
         # COUNT(DISTINCT a, b) is rejected; a struct is never null, so a row
