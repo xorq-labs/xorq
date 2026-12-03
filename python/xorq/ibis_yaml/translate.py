@@ -1008,7 +1008,9 @@ def _literal_to_yaml(op: ops.Literal, context: TranslationContext) -> dict:
 
 def _decode_binary_value(value: Any, dtype: dt.DataType) -> Any:
     # the yaml writer stores bytes as base64; a binary dtype normalizes only
-    # bytes, so a str in a binary position is always that encoding
+    # bytes, so a str in a binary position is always that encoding. Map keys
+    # are not decoded: the writer leaves dict keys raw, so a binary map key
+    # still fails at the yaml write
     if value is None:
         return None
     elif dtype.is_binary():
