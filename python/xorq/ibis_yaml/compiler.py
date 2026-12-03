@@ -36,7 +36,11 @@ from xorq.caching import (
 )
 from xorq.common.compat import StrEnum
 from xorq.common.constants import REMOTE_SCHEMES
-from xorq.common.exceptions import UnboundExpressionError, XorqError
+from xorq.common.exceptions import (
+    BuildFormatVersionError,
+    UnboundExpressionError,
+    XorqError,
+)
 from xorq.common.utils.caching_utils import get_xorq_cache_dir
 from xorq.common.utils.dasher import tokenize
 from xorq.common.utils.defer_utils import (
@@ -216,6 +220,28 @@ def _to_yaml_safe(data):
     elif isinstance(data, (list, tuple)):
         return [_to_yaml_safe(v) for v in data]
     return data
+
+
+# The build-directory format: what expr.yaml's schema and the hash scheme it
+# records must agree on with the code that loads it. Bump it with any change to
+# either. 1 is the node_hash format; builds written before carry "0.0.0".
+BUILD_FORMAT_VERSION = 1
+
+
+def read_build_format_version(artifact_store: ArtifactStore) -> int:
+    """The build format version a build records; 0 when it records none."""
+    if not artifact_store.exists(DumpFiles.build_metadata):
+        return 0
+    version = artifact_store.read_json(DumpFiles.build_metadata).get("metadata_version")
+    return version if isinstance(version, int) and not isinstance(version, bool) else 0
+
+
+def check_build_format_version(version: int) -> None:
+    if version > BUILD_FORMAT_VERSION:
+        raise BuildFormatVersionError(
+            f"build format version {version} is newer than {BUILD_FORMAT_VERSION}, "
+            f"the newest this xorq ({xorq.__version__}) reads; load it with a newer xorq"
+        )
 
 
 @frozen
@@ -758,7 +784,7 @@ class ExprDumper:
 
         metadata = {
             "current_library_version": xorq.__version__,
-            "metadata_version": "0.0.0",  # TODO: make it a real thing
+            "metadata_version": BUILD_FORMAT_VERSION,
             "git_state": lu.get_git_state(hash_diffs=False)
             if lu._git_is_present()
             else None,
@@ -962,6 +988,7 @@ class ExprLoader:
             lazy=lazy,
             con_cache=self.con_cache,
         )
+        check_build_format_version(read_build_format_version(self.artifact_store))
         yaml_dict = self.artifact_store.load_yaml(DumpFiles.expr)
         entry = self.artifact_store.read_json(DumpFiles.expr_metadata)
         if raise_on_unbound and entry.get("kind") == ExprKind.UnboundExpr:
