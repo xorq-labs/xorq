@@ -60,6 +60,18 @@ def _int_div_sql(self: DataFusion.Generator, expression: exp.IntDiv) -> str:
     return f"{self.sql(expression, 'this')} / {self.sql(expression, 'expression')}"
 
 
+_FLIPPED_COMPARISONS = {
+    sge.GT: sge.LT,
+    sge.GTE: sge.LTE,
+    sge.LT: sge.GT,
+    sge.LTE: sge.GTE,
+}
+
+
+def _references_both_sides(pred: ops.Value, right: ops.Relation) -> bool:
+    return right in pred.relations and bool(pred.relations - {right})
+
+
 class DataFusion(Postgres):
     class Generator(Postgres.Generator):
         TRANSFORMS = Postgres.Generator.TRANSFORMS.copy() | {
@@ -279,13 +291,28 @@ class DataFusionCompiler(SQLGlotCompiler):
                 op, how=how, table=table, predicates=predicates
             )
         # the match condition is the first predicate by construction; DataFusion
-        # takes only AND-ed equalities in ON, and a post-filter would change
-        # which right row is matched, so anything else is refused here
+        # takes only AND-ed equalities between both inputs in ON, and a
+        # post-filter would change which right row is matched, so anything
+        # else is refused here
+        match_op, *on_ops = op.predicates
         match_condition, *on = predicates
-        if rejected := [p.sql(self.dialect) for p in on if not isinstance(p, sge.EQ)]:
+        if rejected := [
+            p.sql(self.dialect)
+            for p_op, p in zip(on_ops, on)
+            if not isinstance(p, sge.EQ) or not _references_both_sides(p_op, op.table)
+        ]:
             raise com.UnsupportedOperationError(
-                "DataFusion ASOF JOIN accepts only equality predicates besides "
-                f"the match condition, got: {', '.join(rejected)}"
+                "DataFusion ASOF JOIN accepts only equality predicates between "
+                "the left and right inputs besides the match condition, got: "
+                f"{', '.join(rejected)}"
+            )
+        # DataFusion wants the left input's operand first in MATCH_CONDITION
+        if (flipped := _FLIPPED_COMPARISONS.get(type(match_condition))) and (
+            op.table in match_op.left.relations
+            and op.table not in match_op.right.relations
+        ):
+            match_condition = flipped(
+                this=match_condition.expression, expression=match_condition.this
             )
         return sge.Join(
             this=table,

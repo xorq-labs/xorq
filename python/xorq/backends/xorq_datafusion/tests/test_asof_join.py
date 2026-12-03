@@ -123,3 +123,30 @@ def test_asof_join_non_equality_predicate_raises_at_compile() -> None:
     )
     with pytest.raises(com.UnsupportedOperationError, match="equality"):
         xo.to_sql(expr)
+
+
+@pytest.mark.parametrize("compare", COMPARES)
+def test_asof_join_right_operand_first_matches_merge_asof(compare: Callable) -> None:
+    # `right.rt <= left.t` means the same as `left.t >= right.rt`
+    flipped = {
+        operator.ge: operator.le,
+        operator.gt: operator.lt,
+        operator.le: operator.ge,
+        operator.lt: operator.gt,
+    }[compare]
+    left, right = xo.memtable(LEFT), xo.memtable(RIGHT)
+    expr = left.asof_join(
+        right, on=flipped(right.rt, left.t), predicates=[left.k == right.rk]
+    )
+    pd.testing.assert_frame_equal(
+        execute_sorted(expr, COLUMNS),
+        expected_asof(compare, by=True),
+        check_dtype=False,
+    )
+
+
+def test_asof_join_one_sided_equality_raises_at_compile() -> None:
+    left, right = xo.memtable(LEFT), xo.memtable(RIGHT)
+    expr = left.asof_join(right, on=left.t >= right.rt, predicates=[right.rk == "a"])
+    with pytest.raises(com.UnsupportedOperationError, match="equality"):
+        xo.to_sql(expr)
