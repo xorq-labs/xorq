@@ -190,9 +190,11 @@ def _refuse_session_table_collision(
     Only a DatabaseTable is checked: a Read, RemoteTable or CachedNode
     definition says how its data is made, so one serves either connection.
 
-    The registry also backs ``content_hash`` and ``compute_expr_hash``, so
-    they refuse such an expression too, where they used to hash the one kept
-    definition. The check reads the profile, not the table: a file ATTACHed
+    The registry also backs ``content_hash``, and ``compute_expr_hash`` under
+    ``SnapshotStrategy``, which hashes through it, so they refuse such an
+    expression too, where they used to hash the one kept definition; its other
+    strategies tokenize the expression and never reach the registry. The check
+    reads the profile, not the table: a file ATTACHed
     into two in-memory duckdb sessions is refused, and two TEMP tables of one
     name on a duckdb file are not.
     """

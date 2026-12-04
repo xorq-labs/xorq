@@ -8,8 +8,10 @@ import pandas as pd
 import pytest
 
 import xorq.api as xo
+from xorq.caching.strategy import SnapshotStrategy
 from xorq.common.exceptions import SessionTableCollisionError
 from xorq.common.utils.content_hash import content_hash
+from xorq.common.utils.node_utils import compute_expr_hash
 from xorq.common.utils.session_utils import is_in_memory_duckdb, is_session_held
 from xorq.ibis_yaml.common import Registry
 from xorq.ibis_yaml.compiler import YamlExpressionTranslator, build_expr, load_expr
@@ -102,6 +104,16 @@ def test_content_hash_refuses_same_named_tables_of_two_sessions(
     expr, _ = _union_of_two_sessions(connect)
     with pytest.raises(SessionTableCollisionError):
         content_hash(expr.op())
+
+
+@pytest.mark.parametrize("connect", SESSION_HELD_NAME_ONLY)
+def test_snapshot_expr_hash_refuses_same_named_tables_of_two_sessions(
+    connect: Callable[[], Any],
+) -> None:
+    # SnapshotStrategy hashes through content_hash, so the registry refuses
+    expr, _ = _union_of_two_sessions(connect)
+    with pytest.raises(SessionTableCollisionError):
+        compute_expr_hash(expr, SnapshotStrategy())
 
 
 @pytest.mark.duckdb
