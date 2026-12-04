@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796396195119,
+  "lastUpdate": 1796397501616,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -108644,6 +108644,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.23401646662717235",
             "extra": "mean: 1.6790669822000155 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mesejoleon@gmail.com",
+            "name": "Daniel Mesejo",
+            "username": "mesejo"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3538e845935336c967428c8db8294940d351efb1",
+          "message": "fix(flight): stop reading an exchange's input once the call has ended (#2517)\n\n## What\n\nA Flight exchange whose expression stops before reading all its input,\nsuch as `unbound.limit(3)`, now returns its rows. Before, it segfaulted\nthe server on duckdb and failed on the client on the xorq backend.\n\n- `flight/server.py`: `FlightServerDelegate.do_exchange` wraps every\nexchanger's input in a new `CallScopedReader` and closes it when the\nhandler returns. After `close`, iteration ends instead of reading, and\n`close` waits for a read already in progress.\n- `flight/client.py`: in `do_exchange_batches`, a write that fails with\n`ArrowInvalid: Destination already closed` stops the writes, through a\nnew `write_unless_closed`. The result stream then ends normally, and the\nreturned future succeeds with `stopped_early: True`; `n_writes` counts\nonly the batches the server took. Every other write or input error fails\nthe exchange as before.\n\n## Why\n\nAfter the limit was satisfied, the handler wrote its result and returned\nwhile duckdb's scan thread was still pulling the exchange reader. The\ngRPC stream under it is freed when the handler returns, so that read\nsegfaulted. The faulthandler trace was `InstrumentedReader.__iter__` <-\n`make_filtered_reader` <- `copy_rbr_batches` on a server thread. On the\nxorq backend the server finished cleanly. The client then failed with\n`ArrowInvalid: Destination already closed`, because it was still sending\nbatches into a call the server had ended, and it put that error on the\nresult queue.\n\nThe gate sits in `do_exchange`, not in `streaming_expr_exchange`, so it\ncovers every exchanger. Draining the rest of the upload instead would\nmake a `limit` read the whole input.\n\nOn the client, waiting for the reads before the writes was rejected.\nWhen the input generator itself fails, the client never finishes\nwriting, the server keeps waiting, and the reads never end, so the\ncaller hangs. Only the one error that means the server ended the call is\ntreated as an early finish.\n\n## Verification\n\n- `pytest\npython/xorq/backends/xorq_flight/tests/test_flight_exchange.py`: 36\npassed (10 new). The limit tests also check the future: `stopped_early`\nwith one batch fewer than sent; full reads report 1000 batches and no\nearly stop.\n- `close()` sets the closed flag before taking the lock, so the reading\nthread cannot start another read while `close()` waits. A test passes a\nlock that lets the reader back in first: it fails 5 of 5 with the flag\nset after the lock, and passes with the fix.\n- `limit(3)` over 1000 batches of 1000 rows returns 3 rows on duckdb and\non the xorq backend, and the client sends fewer than 1000 batches.\n- `order_by(...).limit(5)` and `count` still read all 1000 batches and\nreturn 5 rows and 1,000,000.\n  - `CallScopedReader` ends iteration after `close`.\n- An input generator that fails after one batch raises its error to the\ncaller within 30s, as on main; an earlier version of this change hung\nthere.\n- `write_unless_closed` returns only the closed-call error and raises\nany other.\n- The duckdb limit test runs in-process, so a regression there takes\ndown the test process rather than failing one test. With the gate, 8 of\n8 runs passed.\n- Positive controls, against the commit:\n- Without the server gate, the duckdb limit test segfaults (`Fatal\nPython error: Segmentation fault`) in 4 of 6 runs, and the 200-batch\nprobe in 3 of 3. The crash depends on timing, so a single run does not\nalways catch it.\n- With `write_unless_closed` raising every error, both limit tests and\nthe unit test fail (3 failed).\n- gRPC runs `do_exchange` on native threads that coverage does not\ntrace, so `CallScopedReader` is also tested on the test thread. Every\nchanged line is covered except the four in `do_exchange`.\n`write_unless_closed` runs on the client's executor threads, which\ncoverage traces.\n- Every file under `python/xorq/backends/xorq_flight/tests`, run one by\none after rebasing on main: 213 passed (main: 203).\n\n## Not addressed\n\n- The client change covers only the early-finish case from #2247: a\nwrite-side error once reads completed. The rest of #2247 is unchanged:\nread-side errors and metadata-only chunks, where `None` is both the\nsentinel and a chunk's data.\n- An expression that reads its input more than once (a scalar subquery,\na self-join, a self-union) still gives wrong rows on duckdb and fails on\nthe xorq backend. That is a separate fix in `streaming_expr_exchange`.\n- `CallScopedReader.close` waits for a read already in progress. If the\nclient pauses its input without ending it, the handler waits until the\nclient sends again or ends. Main already holds the server lock for the\nwhole exchange, so a stalled client blocks the server there too while\nany exchange reads its input; returning without waiting is the segfault\nthis fixes.\n- The tests no longer suppress `OSError` from `server.close()`; on Linux\nit did not fire in 10 of 10 early-stopped exchanges. `close()` re-binds\nthe port without `reuse_address` on macOS and Windows, which is untested\nthere.\n\nCo-authored-by: Claude Fable 5.1 <noreply@anthropic.com>",
+          "timestamp": "2026-12-04T16:11:39+01:00",
+          "tree_id": "5a0872396cd47213dcdd1eda289f863824e6b3de",
+          "url": "https://github.com/xorq-labs/xorq/commit/3538e845935336c967428c8db8294940d351efb1"
+        },
+        "date": 1796397495205,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 6.809841949197845,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03660230709428255",
+            "extra": "mean: 146.84628622222183 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.909473038221791,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02326988087221907",
+            "extra": "mean: 343.7048519999962 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8939817172607165,
+            "unit": "iter/sec",
+            "range": "stddev: 0.18383582032255397",
+            "extra": "mean: 1.1185911083999998 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.0098831892326796,
+            "unit": "iter/sec",
+            "range": "stddev: 0.027700267772468274",
+            "extra": "mean: 332.23880699999313 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.1324568330690057,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010078687918491144",
+            "extra": "mean: 319.23823799999695 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.79602519116694,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06452654863354153",
+            "extra": "mean: 357.65056880000543 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 203.10574414502742,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006294118535592835",
+            "extra": "mean: 4.923543665441343 msec\nrounds: 272"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 3.3120282479444296,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11943972834431721",
+            "extra": "mean: 301.9297920000042 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 11.805766895180534,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03741696080648579",
+            "extra": "mean: 84.70436599999529 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 12.625306152289763,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013031845275553731",
+            "extra": "mean: 79.20600007142298 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 18.165341587894563,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010065594303737144",
+            "extra": "mean: 55.0498869047639 msec\nrounds: 21"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 13.402420472892913,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006154705522790887",
+            "extra": "mean: 74.61338808333551 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.690291937140275,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006228070207815675",
+            "extra": "mean: 93.54281490908534 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.268128925776637,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010079125835439138",
+            "extra": "mean: 137.58699250001882 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.916113701309365,
+            "unit": "iter/sec",
+            "range": "stddev: 0.020724679931809948",
+            "extra": "mean: 203.41270783335594 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.832190728681326,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007964766477657072",
+            "extra": "mean: 206.94547383333392 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.2982488361073994,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04460700183980732",
+            "extra": "mean: 435.1138937999963 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.3881765775438435,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014765101876798161",
+            "extra": "mean: 295.14400359998945 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.8021363003793718,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10036731181713884",
+            "extra": "mean: 554.8969852000027 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.8180038025549001,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09351954808891218",
+            "extra": "mean: 550.0538550000101 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.5724458111539508,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0821381799359113",
+            "extra": "mean: 635.9519628000044 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.5307502329718832,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10854459564609462",
+            "extra": "mean: 653.2744392000154 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.2696514583186946,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12471115480640704",
+            "extra": "mean: 787.6177303999839 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.133554745155747,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1638578196365926",
+            "extra": "mean: 882.180595400007 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.0221528563671896,
+            "unit": "iter/sec",
+            "range": "stddev: 0.16011079713729498",
+            "extra": "mean: 978.3272568000029 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.6042495833403644,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14473328505860866",
+            "extra": "mean: 1.6549452868000003 sec\nrounds: 5"
           }
         ]
       }
