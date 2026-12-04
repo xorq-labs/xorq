@@ -54,7 +54,11 @@ def _to_pyarrow_table(
         case pd.DataFrame():
             return pa.Table.from_pandas(obj, preserve_index=False)
         case ir.Table():
-            return obj.to_pyarrow()
+            # drop the source table's field ids: pyiceberg maps columns by them
+            table = obj.to_pyarrow()
+            return table.cast(
+                pa.schema(field.remove_metadata() for field in table.schema)
+            )
         case pa.Table():
             return obj
         case _:
