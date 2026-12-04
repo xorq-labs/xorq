@@ -59,6 +59,13 @@ def test_insert_append_accumulates(fresh_con: Backend) -> None:
     assert sorted(fresh_con.table("t").execute()["a"].tolist()) == [1, 2, 3, 4]
 
 
+def test_insert_unknown_mode_raises_and_leaves_rows(fresh_con: Backend) -> None:
+    fresh_con.create_table("t", pd.DataFrame({"a": [1, 2, 3]}))
+    with pytest.raises(ValueError, match="upsert"):
+        fresh_con.insert("t", pd.DataFrame({"a": [4]}), mode="upsert")
+    assert sorted(fresh_con.table("t").execute()["a"].tolist()) == [1, 2, 3]
+
+
 def test_list_tables_like_filters(fresh_con: Backend) -> None:
     fresh_con.create_table("cats", pd.DataFrame({"a": [1]}))
     fresh_con.create_table("dogs", pd.DataFrame({"a": [1]}))
