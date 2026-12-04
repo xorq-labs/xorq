@@ -210,3 +210,15 @@ def test_cache_over_view_without_id_column_sees_base_table_insert(tmp_path):
     con.raw_sql("INSERT INTO t VALUES (4)")
 
     assert expr.execute()["a"].tolist() == [2, 3, 4]
+
+
+def test_cache_over_non_key_id_column_id_stamp_sees_replaced_row(tmp_path):
+    con = xo.sqlite.connect(str(tmp_path / "lite.db"))
+    con.raw_sql("CREATE TABLE t (id INTEGER, v INTEGER)")
+    con.raw_sql("INSERT INTO t VALUES (1, 1), (2, 2)")
+    cache = ParquetCache.from_kwargs(source=xo.connect(), relative_path=tmp_path)
+    expr = con.table("t").order_by("id").cache(cache=cache)
+    assert expr.execute()["v"].tolist() == [1, 2]
+    con.raw_sql("DELETE FROM t WHERE id = 1")
+    con.raw_sql("INSERT INTO t VALUES (1, 7)")
+    assert expr.execute()["v"].tolist() == [7, 2]
