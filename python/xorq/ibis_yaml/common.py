@@ -196,7 +196,9 @@ def _refuse_session_table_collision(
     strategies tokenize the expression and never reach the registry. The check
     reads the profile, not the table: a file ATTACHed
     into two in-memory duckdb sessions is refused, and two TEMP tables of one
-    name on a duckdb file are not.
+    name are not, whether on a duckdb file or on a named in-memory duckdb
+    (``":memory:<name>"``), whose profile is config-identified because its
+    persistent tables are shared.
     """
     if node_dict.get(NodeKey.op) != "DatabaseTable":
         return
