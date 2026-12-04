@@ -12,7 +12,7 @@ import pytest
 from attrs import evolve as attr_evolve
 
 import xorq.api as xo
-import xorq.common.utils.lineage_utils as lineage_utils
+import xorq.common.utils.session_utils as session_utils
 import xorq.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching import ParquetCache, SourceCache
@@ -26,7 +26,6 @@ from xorq.common.utils.lineage_utils import (
     TextTree,
     _boundary_kind,
     _build_column_tree,
-    _is_in_memory_sqlite,
     _mermaid_id,
     _mermaid_text,
     _redact,
@@ -42,6 +41,7 @@ from xorq.common.utils.lineage_utils import (
     node_columns,
     schema_diff,
 )
+from xorq.common.utils.session_utils import is_in_memory_sqlite
 from xorq.expr.udf import make_pandas_expr_udf
 from xorq.flight.exchanger import UnboundExprExchanger
 from xorq.ibis_yaml.compiler import (
@@ -1714,7 +1714,7 @@ def test_in_memory_sqlite_is_read_from_the_profile_as_the_backend_reports_it(
     # a relative file must land in tmp_path, not the checkout
     monkeypatch.chdir(tmp_path)
     con = xo.sqlite.connect(*(() if database is None else (database,)), **kwargs)
-    assert _is_in_memory_sqlite(con._profile) == con.is_in_memory()
+    assert is_in_memory_sqlite(con._profile) == con.is_in_memory()
 
 
 @pytest.mark.parametrize("reads_uris", [True, False])
@@ -1725,19 +1725,19 @@ def test_in_memory_sqlite_follows_whether_the_library_reads_uris_unasked(
     # reads no URI opens "file::memory:" as a file, so in tmp_path
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
-        lineage_utils, "_sqlite_reads_uris_by_default", lambda: reads_uris
+        session_utils, "_sqlite_reads_uris_by_default", lambda: reads_uris
     )
     unasked, asked = (
         xo.sqlite.connect("file::memory:", **kwargs)._profile
         for kwargs in ({}, {"uri": True})
     )
-    assert _is_in_memory_sqlite(unasked) is reads_uris
-    assert _is_in_memory_sqlite(asked)
+    assert is_in_memory_sqlite(unasked) is reads_uris
+    assert is_in_memory_sqlite(asked)
 
 
 def test_in_memory_sqlite_check_leaves_a_lazy_backend_unconnected() -> None:
     lazy = xo.sqlite.connect()._profile.get_con(lazy=True)
-    assert _is_in_memory_sqlite(lazy._profile)
+    assert is_in_memory_sqlite(lazy._profile)
     assert not lazy.is_connected
 
 

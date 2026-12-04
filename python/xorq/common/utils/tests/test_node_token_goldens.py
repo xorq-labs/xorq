@@ -630,6 +630,13 @@ UNCOVERED = frozenset(
             "_random_state_to_yaml",
             "case bit_generator, key, pos, has_gauss, cached_gaussian:",
         ),
+        # refuses or passes, computing no token: a ref met a second time
+        # raises a session-table collision or falls through to setdefault.
+        # test_session_table_collision.py takes both paths
+        (
+            "register_node",
+            "if (existing := self.nodes.get(node_ref)) is not None:",
+        ),
     )
 )
 

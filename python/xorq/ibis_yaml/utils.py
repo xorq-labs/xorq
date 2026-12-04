@@ -15,6 +15,7 @@ from xorq.caching import (
 from xorq.common.constants import NAME_ONLY_BACKEND_NAMES
 from xorq.common.utils.defer_utils import freeze  # noqa: F401
 from xorq.common.utils.name_utils import get_uid_prefix
+from xorq.common.utils.session_utils import is_session_held
 
 
 class ProfileName(str):
@@ -25,22 +26,28 @@ class ProfileName(str):
     ``content_hash`` for ``node_hash``, for every backend, so a hash
     copied from expr.yaml finds its node after load. The ref keeps the idx
     (``ref_token``) where config does not identify the data, so two
-    same-config sqlite sessions stay two definitions. A plain string that
-    happens to spell a profile name is user data and stays as written.
+    same-config sqlite sessions stay two definitions. ``session_held`` says
+    whether the profile's tables live in its session (``is_session_held``),
+    so that only the idx tells two same-config connections' data apart. A
+    plain string that happens to spell a profile name is user data and stays
+    as written.
     """
 
-    def __new__(cls, hash_name: str, content_hash: str, keeps_idx: bool) -> ProfileName:
+    def __new__(
+        cls, hash_name: str, content_hash: str, keeps_idx: bool, session_held: bool
+    ) -> ProfileName:
         name = super().__new__(cls, hash_name)
         name.content_hash = content_hash
         name.keeps_idx = keeps_idx
+        name.session_held = session_held
         return name
 
     @property
     def ref_token(self) -> str:
         return str(self) if self.keeps_idx else self.content_hash
 
-    def __getnewargs__(self) -> tuple[str, str, bool]:
-        return (str(self), self.content_hash, self.keeps_idx)
+    def __getnewargs__(self) -> tuple[str, str, bool, bool]:
+        return (str(self), self.content_hash, self.keeps_idx, self.session_held)
 
 
 class GeneratedName(str):
@@ -94,6 +101,7 @@ def to_profile_name(backend: Any) -> ProfileName:
         profile.hash_name,
         profile.content_hash,
         keeps_idx=profile.con_name not in NAME_ONLY_BACKEND_NAMES,
+        session_held=is_session_held(profile),
     )
 
 
