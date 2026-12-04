@@ -47,6 +47,26 @@ def parse_url(url: str) -> Dict[str, Any]:
     }
 
 
+def _to_pyarrow_table(
+    obj: Union[pd.DataFrame, pa.Table, ir.Table], label: str
+) -> pa.Table:
+    match obj:
+        case pd.DataFrame():
+            return pa.Table.from_pandas(obj, preserve_index=False)
+        case ir.Table():
+            # drop the source table's field ids: pyiceberg maps columns by them
+            table = obj.to_pyarrow()
+            return table.cast(
+                pa.schema(field.remove_metadata() for field in table.schema)
+            )
+        case pa.Table():
+            return obj
+        case _:
+            raise TypeError(
+                f"{label} must be a DataFrame, pyarrow Table or ibis Table, got {type(obj).__name__}"
+            )
+
+
 def _overwrite_table_data(iceberg_table: IcebergTable, data: pa.Table):
     with iceberg_table.transaction() as tx:
         tx.delete(delete_filter=ALWAYS_TRUE)
@@ -205,14 +225,7 @@ class Backend(SQLBackend):
 
         full_table_name = f"{database or self.namespace}.{name}"
 
-        if isinstance(obj, pd.DataFrame):
-            obj = pa.Table.from_pandas(obj, preserve_index=False)
-        elif isinstance(obj, ir.Table):
-            obj = obj.to_pyarrow()
-        elif not isinstance(obj, pa.Table):
-            raise TypeError(
-                f"create_table obj must be a DataFrame, pyarrow Table or ibis Table, got {type(obj).__name__}"
-            )
+        obj = _to_pyarrow_table(obj, "create_table obj")
 
         # NEEDS this to reset the field_id
         obj = obj.cast(
@@ -258,10 +271,7 @@ class Backend(SQLBackend):
         if not self.catalog.table_exists(full_table_name):
             raise ValueError(f"Table {full_table_name} does not exist")
 
-        if isinstance(data, pd.DataFrame):
-            data = pa.Table.from_pandas(data, preserve_index=False)
-        elif isinstance(data, ir.Table):
-            data = data.to_pyarrow()
+        data = _to_pyarrow_table(data, "insert data")
 
         iceberg_table = self.catalog.load_table(full_table_name)
         iceberg_table.refresh()
@@ -287,10 +297,7 @@ class Backend(SQLBackend):
         """Wrapper around upsert"""
         full_table_name = f"{database or self.namespace}.{table_name}"
 
-        if isinstance(data, pd.DataFrame):
-            data = pa.Table.from_pandas(data, preserve_index=False)
-        elif isinstance(data, ir.Table):
-            data = data.to_pyarrow()
+        data = _to_pyarrow_table(data, "upsert data")
 
         iceberg_table = self.catalog.load_table(full_table_name)
         iceberg_table.upsert(
