@@ -172,6 +172,29 @@ def test_range_start_stop_step(con, start, stop, step):
     assert list(result) == list(range(start, stop, step))
 
 
+@pytest.mark.parametrize(
+    ("start", "stop"),
+    [param(1, 5, id="up"), param(5, 1, id="down"), param(3, 3, id="equal")],
+)
+def test_range_zero_step(con: xo.Backend, start: int, stop: int) -> None:
+    # Python's range rejects a zero step; ibis.range documents an empty array
+    assert list(con.execute(xo.range(start, stop, 0))) == []
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [param((None, 5), id="null-start"), param((1, None), id="null-stop")],
+)
+@pytest.mark.parametrize(
+    "step", [param(1, id="nonzero-step"), param(0, id="zero-step")]
+)
+def test_range_null_bound(
+    con: xo.Backend, bounds: tuple[int | None, int | None], step: int
+) -> None:
+    start, stop = (xo.literal(b, type="int64") for b in bounds)
+    assert con.execute(xo.range(start, stop, step)) is None
+
+
 @pytest.mark.parametrize("n", [-2, 0, 2])
 def test_range_single_argument(con, n):
     expr = xo.range(n)
