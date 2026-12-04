@@ -100,8 +100,16 @@ def directory_remote(tmp_path: Path) -> DirectoryRemoteConfig:
 
 
 @pytest.fixture
-def annexed(tmp_path: Path, directory_remote: DirectoryRemoteConfig) -> SimpleNamespace:
+def annexed(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    directory_remote: DirectoryRemoteConfig,
+) -> SimpleNamespace:
     """A git-annex catalog at ``tmp_path/repo`` initialised with `directory_remote`."""
+    # CI routes tests to its git-annex shard by this mark; unmarked, a test
+    # would run where git-annex is missing and fail in setup
+    if request.node.get_closest_marker(requires_annex.name) is None:
+        pytest.fail("a test using `annexed` must be marked @requires_annex")
     repo_path = tmp_path / "repo"
     Catalog.init_repo_path(repo_path, annex=directory_remote)
     annex = Annex(repo_path=repo_path)
@@ -111,6 +119,7 @@ def annexed(tmp_path: Path, directory_remote: DirectoryRemoteConfig) -> SimpleNa
         annex=annex,
         repo_path=repo_path,
         remote_dir=Path(directory_remote.directory),
+        remote_name=directory_remote.name,
     )
 
 
@@ -687,7 +696,7 @@ def test_remote_log_available_after_init(
     remote_log = annex.remote_log
     assert remote_log
     config = next(iter(remote_log.values()))
-    assert config["name"] == "mydir"
+    assert config["name"] == directory_remote.name
     assert config["type"] == "directory"
 
 
@@ -2093,7 +2102,7 @@ def test_directory_remote(annexed: SimpleNamespace) -> None:
     assert entry.catalog_path.is_symlink()
 
     # copy content to directory remote
-    annex.copy(to="mydir")
+    annex.copy(to=annexed.remote_name)
     # content is in the remote directory
     assert any(remote_dir.rglob("*"))
 
@@ -2118,7 +2127,7 @@ def test_annex_is_content_local_after_drop(annexed: SimpleNamespace) -> None:
     assert entry.is_content_local
     assert entry.is_available
 
-    annex.copy(to="mydir")
+    annex.copy(to=annexed.remote_name)
     annex.drop()
 
     assert entry.exists(), "entry should still be registered"
@@ -2134,7 +2143,7 @@ def test_annex_auto_fetch_after_drop(tmp_path: Path, annexed: SimpleNamespace) -
     with build_expr_context_zip(xo.memtable({"x": [1]})) as zp:
         entry = catalog.add(zp, sync=False)
 
-    annex.copy(to="mydir")
+    annex.copy(to=annexed.remote_name)
     annex.drop()
 
     # metadata reads from sidecar — works without content
@@ -2160,7 +2169,7 @@ def test_annex_fetch_restores_content(annexed: SimpleNamespace) -> None:
     with build_expr_context_zip(xo.memtable({"x": [1]})) as zp:
         entry = catalog.add(zp, sync=False)
 
-    annex.copy(to="mydir")
+    annex.copy(to=annexed.remote_name)
     annex.drop()
     assert not entry.is_content_local
 
@@ -2181,7 +2190,7 @@ def test_fetch_entries_bulk(annexed: SimpleNamespace) -> None:
     with build_expr_context_zip(xo.memtable({"b": [2]})) as zp:
         entry_b = catalog.add(zp, sync=False)
 
-    annex.copy(to="mydir")
+    annex.copy(to=annexed.remote_name)
     annex.drop()
     assert not entry_a.is_content_local
     assert not entry_b.is_content_local
@@ -2228,7 +2237,7 @@ def test_metadata_from_sidecar_after_drop(annexed: SimpleNamespace) -> None:
     with build_expr_context_zip(xo.memtable({"x": [1]})) as zp:
         entry = catalog.add(zp, sync=False)
 
-    annex.copy(to="mydir")
+    annex.copy(to=annexed.remote_name)
     annex.drop()
     assert not entry.is_content_local
 
@@ -2379,7 +2388,7 @@ def test_from_repo_path_enables_special_remote_on_clone(
     entry_name = entry.name
 
     # copy content to directory remote
-    annex.copy(to="mydir")
+    annex.copy(to=annexed.remote_name)
 
     # create a bare clone (intermediary, like GitHub)
     bare_path = tmp_path / "bare"
