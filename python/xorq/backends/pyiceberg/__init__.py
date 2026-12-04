@@ -261,11 +261,16 @@ class Backend(SQLBackend):
         iceberg_table = self.catalog.load_table(full_table_name)
         iceberg_table.refresh()
 
-        if mode == "overwrite":
-            _overwrite_table_data(iceberg_table, data)
-        else:
-            with iceberg_table.transaction() as transaction:
-                transaction.append(data)
+        match mode:
+            case WriteMode.APPEND:
+                with iceberg_table.transaction() as transaction:
+                    transaction.append(data)
+            case "overwrite":
+                _overwrite_table_data(iceberg_table, data)
+            case _:
+                raise ValueError(
+                    f"Unsupported insert mode: {mode!r}; expected 'append' or 'overwrite'"
+                )
 
         return True
 
