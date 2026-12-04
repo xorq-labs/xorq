@@ -195,6 +195,16 @@ def test_range_null_bound(
     assert con.execute(xo.range(start, stop, step)) is None
 
 
+def test_range_zero_step_columns(con: xo.Backend) -> None:
+    # column inputs reach DataFusion unfolded, so the guard must hold per row
+    t = xo.memtable(
+        {"start": [1, 5, None, 1], "stop": [5, 1, 3, 5], "step": [0, 0, 0, None]},
+        schema={"start": "int64", "stop": "int64", "step": "int64"},
+    )
+    result = con.execute(xo.range(t.start, t.stop, t.step).name("r"))
+    assert [None if r is None else list(r) for r in result] == [[], [], None, None]
+
+
 @pytest.mark.parametrize("n", [-2, 0, 2])
 def test_range_single_argument(con, n):
     expr = xo.range(n)
