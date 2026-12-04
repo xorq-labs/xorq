@@ -192,6 +192,24 @@ def test_create_table_overwrite_bad_obj_keeps_table(
     assert fresh_con.table("w").execute()["a"].tolist() == [1]
 
 
+@pytest.mark.parametrize(
+    "method,kwargs",
+    [
+        pytest.param("insert", {}, id="insert"),
+        pytest.param("upsert", {"join_cols": ["k"]}, id="upsert"),
+    ],
+)
+def test_write_bad_data_raises_type_error_and_keeps_table(
+    fresh_con: pyiceberg_backend.Backend, method: str, kwargs: dict
+) -> None:
+    fresh_con.create_table("d", pa.table({"k": [1]}))
+
+    with pytest.raises(TypeError, match="dict"):
+        getattr(fresh_con, method)("d", {"k": [2]}, **kwargs)
+
+    assert fresh_con.table("d").execute()["k"].tolist() == [1]
+
+
 def test_create_table_overwrite_unsupported_type_keeps_table(
     fresh_con: pyiceberg_backend.Backend,
 ) -> None:
