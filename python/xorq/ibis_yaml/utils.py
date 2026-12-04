@@ -13,19 +13,9 @@ from xorq.caching import (
     SourceSnapshotCache,
 )
 from xorq.common.constants import NAME_ONLY_BACKEND_NAMES
+from xorq.common.utils.defer_utils import freeze  # noqa: F401
 from xorq.common.utils.name_utils import get_uid_prefix
 from xorq.common.utils.session_utils import is_session_held
-from xorq.vendor.ibis.common.collections import FrozenOrderedDict
-
-
-def freeze(obj):
-    if isinstance(obj, dict):
-        return FrozenOrderedDict({k: freeze(v) for k, v in obj.items()})
-    elif isinstance(obj, list):
-        return tuple(freeze(x) for x in obj)
-    elif isinstance(obj, tuple):
-        return tuple(freeze(x) for x in obj)
-    return obj
 
 
 class ProfileName(str):

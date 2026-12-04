@@ -172,6 +172,39 @@ def test_range_start_stop_step(con, start, stop, step):
     assert list(result) == list(range(start, stop, step))
 
 
+@pytest.mark.parametrize(
+    ("start", "stop"),
+    [param(1, 5, id="up"), param(5, 1, id="down"), param(3, 3, id="equal")],
+)
+def test_range_zero_step(con: xo.Backend, start: int, stop: int) -> None:
+    # Python's range rejects a zero step; ibis.range documents an empty array
+    assert list(con.execute(xo.range(start, stop, 0))) == []
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [param((None, 5), id="null-start"), param((1, None), id="null-stop")],
+)
+@pytest.mark.parametrize(
+    "step", [param(1, id="nonzero-step"), param(0, id="zero-step")]
+)
+def test_range_null_bound(
+    con: xo.Backend, bounds: tuple[int | None, int | None], step: int
+) -> None:
+    start, stop = (xo.literal(b, type="int64") for b in bounds)
+    assert con.execute(xo.range(start, stop, step)) is None
+
+
+def test_range_zero_step_columns(con: xo.Backend) -> None:
+    # column inputs reach DataFusion unfolded, so the guard must hold per row
+    t = xo.memtable(
+        {"start": [1, 5, None, 1], "stop": [5, 1, 3, 5], "step": [0, 0, 0, None]},
+        schema={"start": "int64", "stop": "int64", "step": "int64"},
+    )
+    result = con.execute(xo.range(t.start, t.stop, t.step).name("r"))
+    assert [None if r is None else list(r) for r in result] == [[], [], None, None]
+
+
 @pytest.mark.parametrize("n", [-2, 0, 2])
 def test_range_single_argument(con, n):
     expr = xo.range(n)

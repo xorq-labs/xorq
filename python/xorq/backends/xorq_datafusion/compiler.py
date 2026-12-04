@@ -274,7 +274,6 @@ class DataFusionCompiler(SQLGlotCompiler):
         ops.ArrayMean: "array_avg",
         ops.ArrayMin: "array_min",
         ops.ArrayMax: "array_max",
-        ops.IntegerRange: "range",
         ops.ArrayDistinct: "array_distinct",
         ops.Unnest: "unnest",
         ops.StringToDate: "to_date",
@@ -820,15 +819,21 @@ class DataFusionCompiler(SQLGlotCompiler):
         unit = unit.name.lower()
         return sg.cast(self.f.concat(self.cast(arg, dt.string), f" {unit}"), "interval")
 
-    def visit_TimestampRange(self, op, *, start, stop, step):
+    def _zero_step_range(self, op, start, stop, step, zero):
         # DataFusion's range() raises on a zero step between non-NULL bounds;
         # ibis returns an empty array there, and NULL for a NULL bound
-        zero = sge.Interval(this=sge.convert("0"), unit=sge.var("seconds"))
         return self.if_(
             sg.and_(step.eq(zero), ~start.is_(NULL), ~stop.is_(NULL)),
             self.cast(self.f.make_array(), op.dtype),
             self.f.range(start, stop, step),
         )
+
+    def visit_IntegerRange(self, op, *, start, stop, step):
+        return self._zero_step_range(op, start, stop, step, sge.convert(0))
+
+    def visit_TimestampRange(self, op, *, start, stop, step):
+        zero = sge.Interval(this=sge.convert("0"), unit=sge.var("seconds"))
+        return self._zero_step_range(op, start, stop, step, zero)
 
     def visit_DateDiff(self, op, *, left, right):
         # DataFusion yields date - date as an int64 day count, which pyarrow

@@ -1,6 +1,6 @@
 import functools
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, Union
 
 import pandas as pd
 import pyarrow as pa
@@ -45,6 +45,26 @@ def parse_url(url: str) -> Dict[str, Any]:
         },
         **params,
     }
+
+
+def _to_pyarrow_table(
+    obj: Union[pd.DataFrame, pa.Table, ir.Table], label: str
+) -> pa.Table:
+    match obj:
+        case pd.DataFrame():
+            return pa.Table.from_pandas(obj, preserve_index=False)
+        case ir.Table():
+            # drop the source table's field ids: pyiceberg maps columns by them
+            table = obj.to_pyarrow()
+            return table.cast(
+                pa.schema(field.remove_metadata() for field in table.schema)
+            )
+        case pa.Table():
+            return obj
+        case _:
+            raise TypeError(
+                f"{label} must be a DataFrame, pyarrow Table or ibis Table, got {type(obj).__name__}"
+            )
 
 
 def _overwrite_table_data(iceberg_table: IcebergTable, data: pa.Table):
@@ -205,14 +225,7 @@ class Backend(SQLBackend):
 
         full_table_name = f"{database or self.namespace}.{name}"
 
-        if isinstance(obj, pd.DataFrame):
-            obj = pa.Table.from_pandas(obj, preserve_index=False)
-        elif isinstance(obj, ir.Table):
-            obj = obj.to_pyarrow()
-        elif not isinstance(obj, pa.Table):
-            raise TypeError(
-                f"create_table obj must be a DataFrame, pyarrow Table or ibis Table, got {type(obj).__name__}"
-            )
+        obj = _to_pyarrow_table(obj, "create_table obj")
 
         # NEEDS this to reset the field_id
         obj = obj.cast(
@@ -245,18 +258,20 @@ class Backend(SQLBackend):
         table_name: str,
         data: Union[pd.DataFrame, pa.Table, ir.Table],
         database: Optional[str] = None,
-        mode: str = "append",
+        mode: Literal["append", "overwrite"] = "append",
     ) -> bool:
+        if mode not in (WriteMode.APPEND, "overwrite"):
+            raise ValueError(
+                f"Unsupported insert mode: {mode!r}; expected 'append' or 'overwrite'"
+            )
+
         database = database or self.namespace
         full_table_name = f"{database}.{table_name}"
 
         if not self.catalog.table_exists(full_table_name):
             raise ValueError(f"Table {full_table_name} does not exist")
 
-        if isinstance(data, pd.DataFrame):
-            data = pa.Table.from_pandas(data, preserve_index=False)
-        elif isinstance(data, ir.Table):
-            data = data.to_pyarrow()
+        data = _to_pyarrow_table(data, "insert data")
 
         iceberg_table = self.catalog.load_table(full_table_name)
         iceberg_table.refresh()
@@ -282,10 +297,7 @@ class Backend(SQLBackend):
         """Wrapper around upsert"""
         full_table_name = f"{database or self.namespace}.{table_name}"
 
-        if isinstance(data, pd.DataFrame):
-            data = pa.Table.from_pandas(data, preserve_index=False)
-        elif isinstance(data, ir.Table):
-            data = data.to_pyarrow()
+        data = _to_pyarrow_table(data, "upsert data")
 
         iceberg_table = self.catalog.load_table(full_table_name)
         iceberg_table.upsert(
