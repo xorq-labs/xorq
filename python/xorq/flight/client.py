@@ -363,7 +363,7 @@ class FlightClient:
 
     def do_exchange_batches(
         self, command: str, reader: pa.RecordBatchReader
-    ) -> tuple[Future[dict[str, int]], pa.RecordBatchReader]:
+    ) -> tuple[Future[dict[str, int | bool]], pa.RecordBatchReader]:
         """Stream ``reader`` through the exchanger ``command`` on the server.
 
         Parameters
@@ -377,8 +377,8 @@ class FlightClient:
         -------
         tuple[concurrent.futures.Future, pyarrow.RecordBatchReader]
             A future for the write and read threads (``{"n_writes",
-            "n_reads"}`` on success) and the result stream with the
-            exchanger's output schema.
+            "n_reads", "stopped_early"}`` on success) and the result stream
+            with the exchanger's output schema.
 
         Raises
         ------
@@ -395,9 +395,9 @@ class FlightClient:
         Silences
             - When the server ends the call before all input is sent (an
               early-stopping exchanger such as ``limit``), the stream ends
-              normally with the full result and the "Destination already
-              closed" error is set on the future only. Callers that drop the
-              future never see it.
+              normally with the full result, the "Destination already closed"
+              error is dropped, and the future reports ``stopped_early`` with
+              ``n_writes`` counting only the batches the server took.
             - The result queue is unbounded: if the caller stops reading the
               returned stream, the read thread keeps buffering the server's
               output in memory until the exchange ends.
@@ -412,7 +412,8 @@ class FlightClient:
                 if (
                     closed := write_unless_closed(writer.write_batch, batch)
                 ) is not None:
-                    return i, closed
+                    # the refused batch never reached the server
+                    return i - 1, closed
             return i, write_unless_closed(writer.done_writing)
 
         def do_reads(_reader, queue):
@@ -441,11 +442,13 @@ class FlightClient:
                 queue.put(e)
                 raise
             queue.put(None)
-            # the caller has the whole result; the server just stopped reading
-            # early (a limit), so the write-side error belongs on `fut` only
-            if write_error is not None:
-                raise write_error
-            return {"n_writes": n_writes, "n_reads": n_reads}
+            # the caller has the whole result; a refused write only means the
+            # server stopped reading early (a limit), which is a success
+            return {
+                "n_writes": n_writes,
+                "n_reads": n_reads,
+                "stopped_early": write_error is not None,
+            }
 
         def queue_to_rbr(schema, queue):
             def queue_to_gen(queue):

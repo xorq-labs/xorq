@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import functools
 import operator
 import subprocess
@@ -655,26 +654,26 @@ def exchange_limit(expr: xo.Table, backend: str, n: int = 1_000) -> tuple:
     server = FlightServer(exchangers=[exchanger])
     server.serve()
     try:
-        _, result = server.client.do_exchange_batches(
+        fut, result = server.client.do_exchange_batches(
             exchanger.command, pa.RecordBatchReader.from_batches(schema, batches())
         )
         table = result.read_all()
+        counts = fut.result()
     finally:
-        # close() re-binds the port and can fail with EADDRINUSE after an
-        # exchange the server ended early; that is not what these tests check
-        with contextlib.suppress(OSError):
-            server.close()
-    return table, len(sent)
+        server.close()
+    return table, len(sent), counts
 
 
 # a regression of the duckdb case segfaults: the server's scan thread reads the
 # exchange stream after the call ended, which takes down this test process
 @pytest.mark.parametrize("backend", tuple(EXCHANGE_CONNECTS))
 def test_exchange_limit_returns_rows_without_reading_all_input(backend: str) -> None:
-    table, sent = exchange_limit(EXCHANGE_IN.limit(3), backend)
+    table, sent, counts = exchange_limit(EXCHANGE_IN.limit(3), backend)
 
     assert table.num_rows == 3
     assert sent < 1_000
+    # the last batch pulled was refused, so the server took one fewer
+    assert (counts["stopped_early"], counts["n_writes"]) == (True, sent - 1)
 
 
 @pytest.mark.parametrize("backend", tuple(EXCHANGE_CONNECTS))
@@ -688,9 +687,10 @@ def test_exchange_limit_returns_rows_without_reading_all_input(backend: str) -> 
 def test_exchange_reading_all_input_is_unchanged(
     backend: str, expr: xo.Table, rows: int
 ) -> None:
-    table, sent = exchange_limit(expr, backend)
+    table, sent, counts = exchange_limit(expr, backend)
 
     assert (table.num_rows, sent) == (rows, 1_000)
+    assert (counts["stopped_early"], counts["n_writes"]) == (False, 1_000)
     if rows == 1:
         assert table.column(0)[0].as_py() == 1_000_000
 
@@ -759,10 +759,11 @@ def test_exchange_input_failure_reaches_the_caller() -> None:
     outcome = []
 
     def run():
-        _, result = server.client.do_exchange_batches(
-            EchoExchanger.command, pa.RecordBatchReader.from_batches(schema, batches())
-        )
         try:
+            _, result = server.client.do_exchange_batches(
+                EchoExchanger.command,
+                pa.RecordBatchReader.from_batches(schema, batches()),
+            )
             result.read_all()
         except Exception as e:
             outcome.append(e)
@@ -770,10 +771,10 @@ def test_exchange_input_failure_reaches_the_caller() -> None:
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     thread.join(timeout=30)
-    with contextlib.suppress(OSError):
-        server.close()
+    server.close()
 
     assert not thread.is_alive(), "the exchange hung instead of raising"
+    assert outcome, "the exchange ended without raising"
     assert "input failed" in str(outcome[0])
 
 
