@@ -1,6 +1,6 @@
 import functools
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, Union
 
 import pandas as pd
 import pyarrow as pa
@@ -245,8 +245,13 @@ class Backend(SQLBackend):
         table_name: str,
         data: Union[pd.DataFrame, pa.Table, ir.Table],
         database: Optional[str] = None,
-        mode: str = "append",
+        mode: Literal["append", "overwrite"] = "append",
     ) -> bool:
+        if mode not in (WriteMode.APPEND, "overwrite"):
+            raise ValueError(
+                f"Unsupported insert mode: {mode!r}; expected 'append' or 'overwrite'"
+            )
+
         database = database or self.namespace
         full_table_name = f"{database}.{table_name}"
 
@@ -261,16 +266,11 @@ class Backend(SQLBackend):
         iceberg_table = self.catalog.load_table(full_table_name)
         iceberg_table.refresh()
 
-        match mode:
-            case WriteMode.APPEND:
-                with iceberg_table.transaction() as transaction:
-                    transaction.append(data)
-            case "overwrite":
-                _overwrite_table_data(iceberg_table, data)
-            case _:
-                raise ValueError(
-                    f"Unsupported insert mode: {mode!r}; expected 'append' or 'overwrite'"
-                )
+        if mode == "overwrite":
+            _overwrite_table_data(iceberg_table, data)
+        else:
+            with iceberg_table.transaction() as transaction:
+                transaction.append(data)
 
         return True
 
