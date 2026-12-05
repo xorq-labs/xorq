@@ -45,10 +45,12 @@ def test_to_envrc_writes_dotenv(tmp_path, encrypted) -> None:
         ["SNOWFLAKE_PRIVATE_KEY_PWD"] if encrypted else []
     )
     assert [line.partition("=")[0] for line in lines] == expected_names
-    for line in lines:
+    # PEMs double-quoted with \n escapes, the passphrase single-quoted
+    for line in lines[:2]:
         value = line.partition("=")[2]
-        assert value.startswith('"') and value.endswith('"')
-    assert "\\n" in lines[0]
+        assert value.startswith('"') and value.endswith('"') and "\\n" in value
+    if encrypted:
+        assert lines[2] == f"SNOWFLAKE_PRIVATE_KEY_PWD='{kp.private_key_pwd}'"
     assert parse_dotenv_file(path)["SNOWFLAKE_PUBLIC_KEY"] == kp.public_str
 
 
@@ -71,13 +73,14 @@ def test_from_envrc_reads_export_format(tmp_path) -> None:
     assert SnowflakeKeypair.from_envrc(path=path).public_str == kp.public_str
 
 
-def test_dotenv_quote_roundtrip_escapes(tmp_path) -> None:
-    value = 'a\\b"c\nd'
+@pytest.mark.parametrize("value", ('a\\b"c\nd', 'p w$d"x\\'))
+def test_dotenv_quote_roundtrip(tmp_path, value) -> None:
     path = tmp_path / "x.env"
     path.write_text(f"X={dotenv_quote(value)}\n")
     assert parse_dotenv_file(path) == {"X": value}
 
 
-def test_dotenv_quote_refuses_dollar() -> None:
+@pytest.mark.parametrize("value", ("a$b\nc", "a'b"))
+def test_dotenv_quote_refuses_unloadable(value) -> None:
     with pytest.raises(ValueError):
-        dotenv_quote("a$b")
+        dotenv_quote(value)
