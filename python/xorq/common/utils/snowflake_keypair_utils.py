@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import string
 import warnings
 from pathlib import Path
@@ -50,6 +51,37 @@ def encode_utf8(string):
 def filter_none_one(el):
     # for use with *args
     return filter(None, (el,))
+
+
+# direnv's dotenv parser (and so sops' dotenv round-trip through it) reads a
+# double-quoted value with backslash escapes; an unquoted value may not hold
+# the spaces of a PEM header. `$` cannot be escaped: direnv expands it inside
+# double quotes even after a backslash.
+dotenv_escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n"}
+dotenv_unescapes = {v[1]: k for k, v in dotenv_escapes.items()}
+compiled_dotenv_line_re = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"$')
+compiled_dotenv_escape_re = re.compile(r"\\(.)")
+
+
+def dotenv_quote(value):
+    if "$" in value:
+        raise ValueError("dotenv values cannot contain '$': direnv expands it")
+    return '"' + "".join(dotenv_escapes.get(c, c) for c in value) + '"'
+
+
+def dotenv_unquote(quoted):
+    return compiled_dotenv_escape_re.sub(
+        lambda match: dotenv_unescapes.get(match.group(1), match.group(1)),
+        quoted,
+    )
+
+
+def parse_dotenv_file(path, compiled_re=compiled_dotenv_line_re):
+    matches = map(compiled_re.match, Path(path).read_text().splitlines())
+    return {
+        name: dotenv_unquote(quoted)
+        for name, quoted in (match.groups() for match in filter(None, matches))
+    }
 
 
 @frozen
@@ -125,8 +157,8 @@ class SnowflakeKeypair:
                 ("public_key", "public_str"),
             )
         )
-        text = "\n".join(
-            f"export {name}='{value}'"
+        text = "".join(
+            f"{name}={dotenv_quote(value)}\n"
             for name, value in (
                 (
                     make_env_name(name, prefix=prefix),
@@ -187,7 +219,13 @@ class SnowflakeKeypair:
 
     @classmethod
     def from_envrc(cls, path=default_path, prefix=prefix):
-        ctx = parse_env_file(path)
+        # files written before to_envrc emitted dotenv are `export NAME='...'`
+        text = Path(path).read_text()
+        ctx = (
+            parse_env_file(path)
+            if text.lstrip().startswith("export ")
+            else parse_dotenv_file(path)
+        )
         return cls.from_environment(ctx=ctx, prefix=prefix)
 
 
