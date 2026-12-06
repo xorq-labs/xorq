@@ -176,7 +176,8 @@ jobs:
           key: gizmosql-${{ steps.gizmosql.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
 
       # test_snowflake_keypair_utils.py loads keypair dotenv files through
-      # direnv and skips those tests where direnv is not on PATH. Pinned by
+      # direnv; without it on PATH those tests skip, or fail where
+      # XORQ_TEST_REQUIRE_DIRENV is set, as the pytest step sets it. Pinned by
       # version and digest: direnv's dotenv grammar differs between releases
       # (2.25.2 keeps the blanks after a bare value, 2.37.1 drops them).
       - name: install direnv
@@ -205,6 +206,10 @@ jobs:
       # the last two on every pull request.
       - name: pytest
         timeout-minutes: 20
+        # an entry that runs the direnv-oracle tests without the install
+        # step above fails them rather than skipping them
+        env:
+          XORQ_TEST_REQUIRE_DIRENV: "1"
         run: >
           uv run --no-sync pytest
           --import-mode=importlib

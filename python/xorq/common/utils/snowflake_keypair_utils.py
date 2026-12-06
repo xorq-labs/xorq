@@ -59,12 +59,13 @@ def filter_none_one(el):
 # single-quoted, which direnv reads literally. An unquoted value may not hold
 # the spaces of a PEM header; a single-quoted one cannot hold `'`; and a
 # double-quoted one cannot hold `$` (direnv expands it even after a
-# backslash) or a backslash (direnv reads a written `\\n` as a newline). No
-# value may hold `\r`, which ends a line for direnv. dotenv_quote writes no
-# value unquoted and refuses the rest. It refuses every `$` in a multi-line
-# value, though direnv leaves a lone `$` intact: the simpler rule, accepted
-# as a limit.
-dotenv_escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n"}
+# backslash) or a backslash followed by `n` or `r` (direnv reads a written
+# `\\n` as a newline and `\\r` as a carriage return). No value may hold
+# `\r`, which ends a line for direnv. dotenv_quote writes no value unquoted
+# and refuses the rest. It refuses every `$` and every backslash in a
+# multi-line value, though direnv leaves a lone `$`, and a backslash before
+# any other character, intact: the simpler rule, accepted as a limit.
+dotenv_escapes = {'"': '\\"', "\n": "\\n"}
 dotenv_unescapes = {v[1]: k for k, v in dotenv_escapes.items()}
 # The lines parse_dotenv_file reads, each a line direnv's dotenv parser also
 # accepts: an optional `export`, then a double-quoted or single-quoted value
@@ -121,8 +122,10 @@ def parse_dotenv_file(
 
     return dict(
         parse_line(lineno, line)
-        # "\n" only: str.splitlines() also splits on \v, \f, \x85, U+2028 and
-        # others, which a single-quoted value may hold and direnv reads as text
+        # read_text() turns \r\n and \r into \n, as direnv ends a line at
+        # each; then "\n" only: str.splitlines() also splits on \v, \f,
+        # \x1c-\x1e, \x85, U+2028 and U+2029, which a single-quoted value may
+        # hold and direnv reads as text
         for lineno, line in enumerate(Path(path).read_text().split("\n"), start=1)
         if not compiled_skip_re.match(line)
     )

@@ -14,6 +14,7 @@ import subprocess
 
 import pytest
 
+from xorq.common.utils.env_utils import EnvConfigable
 from xorq.common.utils.snowflake_keypair_utils import (
     SnowflakeKeypair,
     decrypt_private_key_bytes_snowflake,
@@ -106,6 +107,7 @@ def test_dotenv_quote_roundtrip(tmp_path, value) -> None:
         ("a\rb", "cannot contain a carriage return"),
         ("a\r\nb", "cannot contain a carriage return"),
         ("a\\nb\nc", "multi-line dotenv value cannot contain a backslash"),
+        ("a\\rb\nc", "multi-line dotenv value cannot contain a backslash"),
     ),
 )
 def test_dotenv_quote_refuses_unloadable(value, match) -> None:
@@ -204,8 +206,13 @@ def direnv_dotenv(path):
     return json.loads(completed.stdout)
 
 
+# ci-test.yml sets XORQ_TEST_REQUIRE_DIRENV on its pytest step, so a CI job
+# that loses direnv fails these tests rather than skipping them
+DirenvTestEnv = EnvConfigable.subclass_from_kwargs("XORQ_TEST_REQUIRE_DIRENV")
 requires_direnv = pytest.mark.skipif(
-    shutil.which("direnv") is None, reason="direnv is not on PATH"
+    shutil.which("direnv") is None
+    and not DirenvTestEnv.from_env().XORQ_TEST_REQUIRE_DIRENV,
+    reason="direnv is not on PATH",
 )
 
 
@@ -258,3 +265,27 @@ def test_direnv_refuses_a_carriage_return(tmp_path) -> None:
     path.write_text("X='a\rb'\n")
     with pytest.raises(subprocess.CalledProcessError):
         direnv_dotenv(path)
+
+
+# line endings direnv ends a line at, which parse_dotenv_file must read the
+# same way: CRLF after a quoted and a bare value, and a lone CR between lines
+crlf_contents_values = (
+    (b"X='abc'\r\n", {"X": "abc"}),
+    (b"X=abc\r\n", {"X": "abc"}),
+    (b"X='a'\rY=b\r\n", {"X": "a", "Y": "b"}),
+)
+
+
+@pytest.mark.parametrize("content,values", crlf_contents_values)
+def test_parse_dotenv_file_reads_cr_line_endings(tmp_path, content, values) -> None:
+    path = tmp_path / "x.env"
+    path.write_bytes(content)
+    assert parse_dotenv_file(path) == values
+
+
+@requires_direnv
+@pytest.mark.parametrize("content,values", crlf_contents_values)
+def test_direnv_reads_cr_line_endings(tmp_path, content, values) -> None:
+    path = tmp_path / "x.env"
+    path.write_bytes(content)
+    assert direnv_dotenv(path) == values
