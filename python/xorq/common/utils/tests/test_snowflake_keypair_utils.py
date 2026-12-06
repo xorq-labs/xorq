@@ -278,8 +278,9 @@ def is_direnv_required(value: str) -> bool:
     return bool(value) and parse_bool_env(value)
 
 
-# fail rather than skip without direnv when XORQ_TEST_REQUIRE_DIRENV is set
-# (ci-test.yml sets it)
+# fail rather than skip without direnv when XORQ_TEST_REQUIRE_DIRENV is true:
+# ci-test.yml sets it for the core job, which installs direnv;
+# ci-test-lowest-direct.yml sets neither, so these skip there
 DirenvTestEnv = EnvConfigable.subclass_from_kwargs("XORQ_TEST_REQUIRE_DIRENV")
 requires_direnv = pytest.mark.skipif(
     shutil.which("direnv") is None

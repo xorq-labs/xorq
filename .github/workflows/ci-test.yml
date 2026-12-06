@@ -177,7 +177,8 @@ jobs:
 
       # test_snowflake_keypair_utils.py checks its dotenv reader against
       # direnv. Pinned by version and digest: direnv's dotenv grammar changes
-      # between releases.
+      # between releases. The download is not retried: a failed one fails the
+      # job, and a rerun clears it.
       - name: install direnv
         if: matrix.backend.name == 'core'
         run: |

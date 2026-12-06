@@ -60,8 +60,9 @@ dotenv_unescapes = {v[1]: k for k, v in dotenv_escapes.items()}
 # `\s`); a no-break space or vertical tab is text. Refused because direnv
 # versions or quoting disagree on them: blanks after a bare value (kept by
 # direnv 2.25.2, dropped by 2.37.1); a quote in a comment after a quoted
-# value (direnv may extend the value to it); and, in a double-quoted value,
-# `$` (expanded) and the escapes `\r` and `\\`.
+# value (direnv may extend the value to a quote of its kind; one of the
+# other kind is refused too, the simpler rule); and, in a double-quoted
+# value, `$` (expanded) and the escapes `\r` and `\\`.
 compiled_dotenv_line_re = re.compile(
     r"""^[ \t\f]*(?:export[ \t\f]+)?([A-Za-z_][A-Za-z0-9_]*)=[ \t\f]*"""
     r"""(?:(?:"((?:[^"\\]|\\.)*)"|'([^']*)')[ \t\f]*(?:#[^'"]*)?"""
@@ -220,7 +221,8 @@ class SnowflakeKeypair:
         encrypted=True,
     ):
         # writes dotenv for direnv's `dotenv` and sops' dotenv bundles, not
-        # shell: sourcing the file exports nothing, and a PEM stays on one line
+        # shell: sourcing the file exports nothing, and a PEM stays on one line.
+        # No test pins the final newline; direnv loads the file without it.
         names_fields = (
             (
                 ("private_key", "private_str"),
