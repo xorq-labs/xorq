@@ -117,8 +117,8 @@ def parse_dotenv_file(
 
 def read_envrc(path, prefix=snowflake_env_var_prefix):
     # files written before to_envrc emitted dotenv hold `[export ]NAME='<PEM>'`
-    # with the PEM's newlines literal, which no dotenv line matches: read those
-    # with the shell-style reader, and otherwise report the dotenv error
+    # with the PEM's newlines literal, which the dotenv reader refuses: read
+    # those with the shell-style reader, and otherwise report the dotenv error
     try:
         return parse_dotenv_file(path)
     except ValueError as dotenv_error:
