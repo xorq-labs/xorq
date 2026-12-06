@@ -77,17 +77,47 @@ def test_from_envrc_reads_export_format(tmp_path) -> None:
     assert SnowflakeKeypair.from_envrc(path=path).public_str == kp.public_str
 
 
-@pytest.mark.parametrize("value", ('a\\b"c\nd', 'p w$d"x\\'))
+# values dotenv_quote writes and both readers read back intact; the last four
+# are characters str.splitlines() splits on and direnv reads as text
+quotable_values = (
+    'a b"c\nd',
+    'p w$d"x\\',
+    "",
+    "$HOME ${HOME}",
+    "a\x0bb",
+    "a\x0cb",
+    "a\x85b",
+    "a\u2028b",
+)
+
+
+@pytest.mark.parametrize("value", quotable_values)
 def test_dotenv_quote_roundtrip(tmp_path, value) -> None:
     path = tmp_path / "x.env"
     path.write_text(f"X={dotenv_quote(value)}\n")
     assert parse_dotenv_file(path) == {"X": value}
 
 
-@pytest.mark.parametrize("value", ("a$b\nc", "a'b"))
-def test_dotenv_quote_refuses_unloadable(value) -> None:
-    with pytest.raises(ValueError):
+@pytest.mark.parametrize(
+    "value,match",
+    (
+        ("a$b\nc", "multi-line dotenv value cannot contain '\\$'"),
+        ("a'b", "single-line dotenv value cannot contain"),
+        ("a\rb", "cannot contain a carriage return"),
+        ("a\r\nb", "cannot contain a carriage return"),
+        ("a\\nb\nc", "multi-line dotenv value cannot contain a backslash"),
+    ),
+)
+def test_dotenv_quote_refuses_unloadable(value, match) -> None:
+    with pytest.raises(ValueError, match=match):
         dotenv_quote(value)
+
+
+def test_from_envrc_reads_back_a_form_feed_passphrase(tmp_path) -> None:
+    kp = SnowflakeKeypair.generate(password="a\x0cb")
+    path = kp.to_envrc(path=tmp_path / "keypair.env")
+    loaded = SnowflakeKeypair.from_envrc(path=path)
+    assert (loaded.private_key_pwd, loaded.public_str) == ("a\x0cb", kp.public_str)
 
 
 @pytest.mark.parametrize(
@@ -141,6 +171,8 @@ direnv_lines_values = (
     ("X=abc#note", "abc"),
     ("export X='abc'", "abc"),
     ("X=", ""),
+    # hand-written escapes the reader undoes as direnv does
+    ('X="a\\\\b\\"c\\nd"', 'a\\b"c\nd'),
 )
 
 
@@ -178,7 +210,7 @@ requires_direnv = pytest.mark.skipif(
 
 
 @requires_direnv
-@pytest.mark.parametrize("value", ('a\\b"c\nd', 'p w$d"x\\', "", "$HOME ${HOME}"))
+@pytest.mark.parametrize("value", quotable_values)
 def test_dotenv_quote_loads_under_direnv(tmp_path, value) -> None:
     path = tmp_path / "x.env"
     path.write_text(f"X={dotenv_quote(value)}\n")
@@ -209,3 +241,20 @@ def test_from_envrc_reports_dotenv_error_when_shell_reader_fails(tmp_path) -> No
     path.write_text("SNOWFLAKE_PRIVATE_KEY='abc\n")
     with pytest.raises(ValueError, match=r":1: not a dotenv line"):
         SnowflakeKeypair.from_envrc(path=path)
+
+
+# the premises of dotenv_quote's \r and backslash refusals, read from direnv
+@requires_direnv
+def test_direnv_reads_written_backslash_n_as_newline(tmp_path) -> None:
+    # what dotenv_quote wrote for "a\\nb\nc" before it refused a backslash
+    path = tmp_path / "x.env"
+    path.write_text('X="a\\\\nb\\nc"\n')
+    assert direnv_dotenv(path) == {"X": "a\nb\nc"}
+
+
+@requires_direnv
+def test_direnv_refuses_a_carriage_return(tmp_path) -> None:
+    path = tmp_path / "x.env"
+    path.write_text("X='a\rb'\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        direnv_dotenv(path)

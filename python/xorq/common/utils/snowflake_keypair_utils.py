@@ -57,8 +57,12 @@ def filter_none_one(el):
 # dotenv parser (and so sops' dotenv round-trip through it) loads: a value
 # with newlines double-quoted, its newlines written as \n; any other value
 # single-quoted, which direnv reads literally. An unquoted value may not hold
-# the spaces of a PEM header, a double-quoted one cannot hold `$` (direnv
-# expands it even after a backslash), and a single-quoted one cannot hold `'`.
+# the spaces of a PEM header; a single-quoted one cannot hold `'`; and a
+# double-quoted one cannot hold `$` (direnv expands it even after a
+# backslash) or a backslash (direnv reads a written `\\n` as a newline). No
+# value may hold `\r`, which ends a line for direnv. dotenv_quote refuses
+# each of these. It refuses every `$` in a multi-line value, though direnv
+# leaves a lone `$` intact: the simpler rule, accepted as a limit.
 dotenv_escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n"}
 dotenv_unescapes = {v[1]: k for k, v in dotenv_escapes.items()}
 # The lines parse_dotenv_file reads, each a line direnv's dotenv parser also
@@ -76,9 +80,13 @@ compiled_dotenv_escape_re = re.compile(r"\\(.)")
 
 
 def dotenv_quote(value):
+    if "\r" in value:
+        raise ValueError("a dotenv value cannot contain a carriage return")
     if "\n" in value:
         if "$" in value:
             raise ValueError("a multi-line dotenv value cannot contain '$'")
+        if "\\" in value:
+            raise ValueError("a multi-line dotenv value cannot contain a backslash")
         return '"' + "".join(dotenv_escapes.get(c, c) for c in value) + '"'
     if "'" in value:
         raise ValueError('a single-line dotenv value cannot contain "\'"')
@@ -112,7 +120,9 @@ def parse_dotenv_file(
 
     return dict(
         parse_line(lineno, line)
-        for lineno, line in enumerate(Path(path).read_text().splitlines(), start=1)
+        # "\n" only: str.splitlines() also splits on \v, \f, \x85, U+2028 and
+        # others, which a single-quoted value may hold and direnv reads as text
+        for lineno, line in enumerate(Path(path).read_text().split("\n"), start=1)
         if not compiled_skip_re.match(line)
     )
 
@@ -195,7 +205,9 @@ class SnowflakeKeypair:
         encrypted=True,
     ):
         # writes dotenv for direnv's `dotenv` and sops' dotenv bundles, not
-        # shell: sourcing the file exports nothing, and a PEM stays on one line
+        # shell: sourcing the file exports nothing, and a PEM stays on one line.
+        # Each line ends in a newline, the last included; no test pins that
+        # final one, since direnv loads the file either way (accepted).
         names_fields = (
             (
                 ("private_key", "private_str"),
