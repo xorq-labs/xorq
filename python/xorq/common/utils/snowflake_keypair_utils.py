@@ -60,9 +60,10 @@ def filter_none_one(el):
 # the spaces of a PEM header; a single-quoted one cannot hold `'`; and a
 # double-quoted one cannot hold `$` (direnv expands it even after a
 # backslash) or a backslash (direnv reads a written `\\n` as a newline). No
-# value may hold `\r`, which ends a line for direnv. dotenv_quote refuses
-# each of these. It refuses every `$` in a multi-line value, though direnv
-# leaves a lone `$` intact: the simpler rule, accepted as a limit.
+# value may hold `\r`, which ends a line for direnv. dotenv_quote writes no
+# value unquoted and refuses the rest. It refuses every `$` in a multi-line
+# value, though direnv leaves a lone `$` intact: the simpler rule, accepted
+# as a limit.
 dotenv_escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n"}
 dotenv_unescapes = {v[1]: k for k, v in dotenv_escapes.items()}
 # The lines parse_dotenv_file reads, each a line direnv's dotenv parser also
