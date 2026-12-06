@@ -14,7 +14,7 @@ import subprocess
 
 import pytest
 
-from xorq.common.utils.env_utils import EnvConfigable
+from xorq.common.utils.env_utils import EnvConfigable, parse_bool_env
 from xorq.common.utils.snowflake_keypair_utils import (
     SnowflakeKeypair,
     decrypt_private_key_bytes_snowflake,
@@ -112,6 +112,7 @@ def test_dotenv_quote_roundtrip(tmp_path, value) -> None:
         ("a\r\nb", "cannot contain a carriage return"),
         ("a\\nb\nc", "multi-line dotenv value cannot contain a backslash"),
         ("a\\rb\nc", "multi-line dotenv value cannot contain a backslash"),
+        ("a\\tb\nc", "multi-line dotenv value cannot contain a backslash"),
     ),
 )
 def test_dotenv_quote_refuses_unloadable(value, match) -> None:
@@ -179,6 +180,12 @@ direnv_lines_values = (
     ("X=", ""),
     # hand-written escapes the reader undoes as direnv does
     ('X="a\\"c\\nd\\tb"', 'a"c\ndtb'),
+    # a comment after a bare value may hold a quote
+    ('X=abc#"hi"', "abc"),
+    # a form feed is a blank; a no-break space and a vertical tab are text
+    ("X=\x0cabc", "abc"),
+    ("X=\xa0abc", "\xa0abc"),
+    ("X=\x0babc", "\x0babc"),
 )
 
 
@@ -189,8 +196,10 @@ def test_parse_dotenv_file_reads_direnv_lines(tmp_path, line, value) -> None:
     assert parse_dotenv_file(path) == {"X": value}
 
 
-# the double-quoted ones load under direnv as "a", "a<LF>b", "a<CR>b" and
-# "a<CR>b"; the last two as "abc " under direnv 2.25.2 and "abc" under 2.37.1
+# direnv loads the double-quoted ones, the quoted ones followed by a comment
+# holding a quote, and "X='a'<NBSP>" differently from this reader
+# (direnv_divergent_lines_values); "X=abc " and "X=abc # note" as "abc " under
+# direnv 2.25.2 and "abc" under 2.37.1; and refuses the last two
 @pytest.mark.parametrize(
     "line",
     (
@@ -203,6 +212,12 @@ def test_parse_dotenv_file_reads_direnv_lines(tmp_path, line, value) -> None:
         'X="a\\rb"',
         "X=abc ",
         "X=abc # note",
+        'X="a\\$b"',
+        'X="a" # say "hi"',
+        "X='a'#'b'",
+        "X='a'\xa0",
+        "\xa0X=abc",
+        "\xa0",
     ),
 )
 def test_parse_dotenv_file_refuses_unreadable_line(tmp_path, line) -> None:
@@ -224,14 +239,28 @@ def direnv_dotenv(path):
     return json.loads(completed.stdout)
 
 
-# ci-test.yml sets XORQ_TEST_REQUIRE_DIRENV on its pytest step, so a CI job
-# that loses direnv fails these tests rather than skipping them
+def is_direnv_required(value):
+    # unset (empty) reads false; parse_bool_env refuses an empty string
+    return bool(value) and parse_bool_env(value)
+
+
+# ci-test.yml's pytest step sets XORQ_TEST_REQUIRE_DIRENV, so its core job,
+# which installs direnv, fails these tests if direnv goes missing rather
+# than skipping them; ci-test-lowest-direct.yml sets no flag and installs no
+# direnv, so they skip there
 DirenvTestEnv = EnvConfigable.subclass_from_kwargs("XORQ_TEST_REQUIRE_DIRENV")
 requires_direnv = pytest.mark.skipif(
     shutil.which("direnv") is None
-    and not DirenvTestEnv.from_env().XORQ_TEST_REQUIRE_DIRENV,
+    and not is_direnv_required(DirenvTestEnv.from_env().XORQ_TEST_REQUIRE_DIRENV),
     reason="direnv is not on PATH",
 )
+
+
+@pytest.mark.parametrize(
+    "value,required", (("", False), ("0", False), ("false", False), ("1", True))
+)
+def test_is_direnv_required(value, required) -> None:
+    assert is_direnv_required(value) is required
 
 
 @requires_direnv
@@ -278,9 +307,19 @@ def test_direnv_reads_written_backslash_n_as_newline(tmp_path) -> None:
 
 
 @requires_direnv
-def test_direnv_refuses_a_carriage_return(tmp_path) -> None:
+def test_direnv_reads_written_backslash_as_escape(tmp_path) -> None:
+    # what dotenv_quote would write for "a\\tb\nc": the backslash is lost
     path = tmp_path / "x.env"
-    path.write_text("X='a\rb'\n")
+    path.write_text('X="a\\tb\\nc"\n')
+    assert direnv_dotenv(path) == {"X": "atb\nc"}
+
+
+# a carriage return in a value, and lines a non-ASCII blank starts
+@requires_direnv
+@pytest.mark.parametrize("line", ("X='a\rb'", "\xa0X=abc", "\xa0"))
+def test_direnv_refuses_line(tmp_path, line) -> None:
+    path = tmp_path / "x.env"
+    path.write_text(f"{line}\n")
     with pytest.raises(subprocess.CalledProcessError):
         direnv_dotenv(path)
 
@@ -316,6 +355,10 @@ direnv_divergent_lines_values = (
     ('X="a\\\\nb"', "a\nb"),
     ('X="a\\\\rb"', "a\rb"),
     ('X="a\\rb"', "a\rb"),
+    ('X="a\\$b"', "a\\"),
+    ('X="a" # say "hi"', 'a" # say "hi'),
+    ("X='a'#'b'", "a'#'b"),
+    ("X='a'\xa0", "'a'\xa0"),
 )
 
 

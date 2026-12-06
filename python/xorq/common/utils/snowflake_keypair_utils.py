@@ -59,29 +59,37 @@ def filter_none_one(el):
 # single-quoted, which direnv reads literally. An unquoted value may not hold
 # the spaces of a PEM header; a single-quoted one cannot hold `'`; and a
 # double-quoted one cannot hold `$` (direnv expands it even after a
-# backslash) or a backslash followed by `n` or `r` (direnv reads a written
-# `\\n` as a newline and `\\r` as a carriage return). No value may hold
-# `\r`, which ends a line for direnv. dotenv_quote writes no value unquoted
-# and refuses the rest. It refuses every `$` and every backslash in a
-# multi-line value, though direnv leaves a lone `$`, and a backslash before
-# any other character, intact: the simpler rule, accepted as a limit.
+# backslash) or a backslash: dotenv_quote does not escape one, and direnv
+# reads a backslash and the character after it as an escape, so `\t` loads
+# as `t` and `\n` and `\r` as a newline and a carriage return. No value may
+# hold `\r`, which ends a line for direnv. dotenv_quote writes no value
+# unquoted and refuses the rest. It refuses every `$` in a multi-line value,
+# though direnv leaves a lone `$` intact: the simpler rule, accepted as a
+# limit.
 dotenv_escapes = {'"': '\\"', "\n": "\\n"}
 dotenv_unescapes = {v[1]: k for k, v in dotenv_escapes.items()}
 # The lines parse_dotenv_file reads, each a line direnv's dotenv parser also
 # accepts: an optional `export`, then a double-quoted or single-quoted value
 # and optional blanks, or a bare value (holding no blank, quote, `#`, `$` or
-# backslash), then an optional `# comment`. A bare value followed by blanks is
-# refused: direnv 2.25.2 keeps those blanks in the value, 2.37.1 drops them.
+# backslash), then an optional `# comment`. A blank is a space, tab or form
+# feed, as for direnv (Go's `\s`); any other character, a no-break space or
+# vertical tab included, is text. A bare value followed by blanks is refused:
+# direnv 2.25.2 keeps those blanks in the value, 2.37.1 drops them. So is a
+# comment holding a quote after a quoted value: direnv can extend the value
+# to a later quote of its kind (`X="a" # "b"` loads `a" # "b`); a quote of
+# the other kind, which direnv leaves in the comment, is refused too, the
+# simpler rule.
 # So is a double-quoted value holding a `$`, which direnv expands; the escape
 # `\r`, a carriage return to direnv and `r` to this reader; or the escape
 # `\\`, after which direnv reads a following `n` or `r` as a newline or
 # carriage return. dotenv_quote writes none of the three.
 # Blank and comment-only lines are skipped.
 compiled_dotenv_line_re = re.compile(
-    r"""^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=\s*"""
-    r"""(?:(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*|([^\s'"#$\\]*))(?:#.*)?$"""
+    r"""^[ \t\f]*(?:export[ \t\f]+)?([A-Za-z_][A-Za-z0-9_]*)=[ \t\f]*"""
+    r"""(?:(?:"((?:[^"\\]|\\.)*)"|'([^']*)')[ \t\f]*(?:#[^'"]*)?"""
+    r"""|([^ \t\f'"#$\\]*)(?:#.*)?)$"""
 )
-compiled_dotenv_skip_re = re.compile(r"^\s*(?:#.*)?$")
+compiled_dotenv_skip_re = re.compile(r"^[ \t\f]*(?:#.*)?$")
 compiled_dotenv_escape_re = re.compile(r"\\(.)")
 dotenv_divergent_escapes = frozenset(("\\", "r"))
 
