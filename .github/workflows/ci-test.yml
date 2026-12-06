@@ -175,13 +175,9 @@ jobs:
           path: ~/.cache/gizmosql/v${{ steps.gizmosql.outputs.version }}
           key: gizmosql-${{ steps.gizmosql.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
 
-      # test_snowflake_keypair_utils.py loads keypair dotenv files through
-      # direnv; without it on PATH those tests skip, or fail where
-      # XORQ_TEST_REQUIRE_DIRENV is set, as the pytest step sets it. Pinned by
-      # version and digest: direnv's dotenv grammar differs between releases
-      # (2.25.2 keeps the blanks after a bare value, 2.37.1 drops them). The
-      # download is not retried: a failed one fails the job, and a rerun
-      # clears it.
+      # test_snowflake_keypair_utils.py checks its dotenv reader against
+      # direnv. Pinned by version and digest: direnv's dotenv grammar changes
+      # between releases.
       - name: install direnv
         if: matrix.backend.name == 'core'
         run: |

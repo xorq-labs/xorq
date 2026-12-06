@@ -78,13 +78,13 @@ def test_from_envrc_reads_export_format(tmp_path) -> None:
     assert SnowflakeKeypair.from_envrc(path=path).public_str == kp.public_str
 
 
-# values dotenv_quote writes and both readers read back intact; the last eight
-# are characters str.splitlines() splits on and direnv reads as text
+# values dotenv_quote writes and both readers read back intact
 quotable_values = (
     'a b"c\nd',
     'p w$d"x\\',
     "",
     "$HOME ${HOME}",
+    # characters str.splitlines() splits on and direnv reads as text
     "a\x0bb",
     "a\x0cb",
     "a\x85b",
@@ -196,26 +196,25 @@ def test_parse_dotenv_file_reads_direnv_lines(tmp_path, line, value) -> None:
     assert parse_dotenv_file(path) == {"X": value}
 
 
-# direnv loads the double-quoted ones, the quoted ones followed by a comment
-# holding a quote, and "X='a'<NBSP>" differently from this reader
-# (direnv_divergent_lines_values); "X=abc " and "X=abc # note" as "abc " under
-# direnv 2.25.2 and "abc" under 2.37.1; and refuses the last two
 @pytest.mark.parametrize(
     "line",
     (
         "X=a$b",
         "X='a'b",
         "X=a b",
+        # direnv reads these differently (direnv_divergent_lines_values)
         'X="a$b"',
         'X="a\\\\nb"',
         'X="a\\\\rb"',
         'X="a\\rb"',
-        "X=abc ",
-        "X=abc # note",
         'X="a\\$b"',
         'X="a" # say "hi"',
         "X='a'#'b'",
         "X='a'\xa0",
+        # "abc " under direnv 2.25.2, "abc" under 2.37.1
+        "X=abc ",
+        "X=abc # note",
+        # direnv refuses these too
         "\xa0X=abc",
         "\xa0",
     ),
@@ -244,10 +243,8 @@ def is_direnv_required(value):
     return bool(value) and parse_bool_env(value)
 
 
-# ci-test.yml's pytest step sets XORQ_TEST_REQUIRE_DIRENV, so its core job,
-# which installs direnv, fails these tests if direnv goes missing rather
-# than skipping them; ci-test-lowest-direct.yml sets no flag and installs no
-# direnv, so they skip there
+# fail rather than skip without direnv when XORQ_TEST_REQUIRE_DIRENV is set
+# (ci-test.yml sets it)
 DirenvTestEnv = EnvConfigable.subclass_from_kwargs("XORQ_TEST_REQUIRE_DIRENV")
 requires_direnv = pytest.mark.skipif(
     shutil.which("direnv") is None
