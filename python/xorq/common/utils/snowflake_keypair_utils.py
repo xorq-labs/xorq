@@ -62,12 +62,14 @@ def filter_none_one(el):
 dotenv_escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n"}
 dotenv_unescapes = {v[1]: k for k, v in dotenv_escapes.items()}
 # The lines parse_dotenv_file reads, each a line direnv's dotenv parser also
-# accepts: an optional `export`, then a double-quoted, single-quoted or bare
-# value (a bare one holding no blank, quote, `#`, `$` or backslash), then
-# optional blanks and a `# comment`. Blank and comment-only lines are skipped.
+# accepts: an optional `export`, then a double-quoted or single-quoted value
+# and optional blanks, or a bare value (holding no blank, quote, `#`, `$` or
+# backslash), then an optional `# comment`. A bare value followed by blanks is
+# refused: direnv 2.25.2 keeps those blanks in the value, 2.37.1 drops them.
+# Blank and comment-only lines are skipped.
 compiled_dotenv_line_re = re.compile(
     r"""^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=\s*"""
-    r"""(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s'"#$\\]*))\s*(?:#.*)?$"""
+    r"""(?:(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*|([^\s'"#$\\]*))(?:#.*)?$"""
 )
 compiled_dotenv_skip_re = re.compile(r"^\s*(?:#.*)?$")
 compiled_dotenv_escape_re = re.compile(r"\\(.)")

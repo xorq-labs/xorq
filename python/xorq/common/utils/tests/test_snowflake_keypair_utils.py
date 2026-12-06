@@ -132,13 +132,13 @@ def test_from_envrc_refuses_unreadable_dotenv_line(tmp_path) -> None:
 
 
 # lines direnv's dotenv parser loads, each with the value it loads (probed
-# against direnv 2.37.1); test_parse_dotenv_file_agrees_with_direnv checks them
-# against the installed direnv where there is one
+# against direnv 2.37.1 and 2.25.2); test_parse_dotenv_file_agrees_with_direnv
+# checks them against the installed direnv where there is one
 direnv_lines_values = (
     ("X=abc", "abc"),
     ("X='abc' ", "abc"),
     ('X="a b"  # note', "a b"),
-    ("X=abc # note", "abc"),
+    ("X=abc#note", "abc"),
     ("export X='abc'", "abc"),
     ("X=", ""),
 )
@@ -151,7 +151,8 @@ def test_parse_dotenv_file_reads_direnv_lines(tmp_path, line, value) -> None:
     assert parse_dotenv_file(path) == {"X": value}
 
 
-@pytest.mark.parametrize("line", ("X=a$b", "X='a'b", "X=a b"))
+# the last two load as "abc " under direnv 2.25.2 and "abc" under 2.37.1
+@pytest.mark.parametrize("line", ("X=a$b", "X='a'b", "X=a b", "X=abc ", "X=abc # note"))
 def test_parse_dotenv_file_refuses_unreadable_line(tmp_path, line) -> None:
     path = tmp_path / "x.env"
     path.write_text(f"Y='ok'\n{line}\n")
