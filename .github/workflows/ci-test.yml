@@ -175,6 +175,24 @@ jobs:
           path: ~/.cache/gizmosql/v${{ steps.gizmosql.outputs.version }}
           key: gizmosql-${{ steps.gizmosql.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
 
+      # test_snowflake_keypair_utils.py loads keypair dotenv files through
+      # direnv; without it on PATH those tests skip, or fail where
+      # XORQ_TEST_REQUIRE_DIRENV is set, as the pytest step sets it. Pinned by
+      # version and digest: direnv's dotenv grammar differs between releases
+      # (2.25.2 keeps the blanks after a bare value, 2.37.1 drops them). The
+      # download is not retried: a failed one fails the job, and a rerun
+      # clears it.
+      - name: install direnv
+        if: matrix.backend.name == 'core'
+        run: |
+          mkdir -p "$RUNNER_TEMP/direnv-bin"
+          curl -fsSL -o "$RUNNER_TEMP/direnv-bin/direnv" \
+            https://github.com/direnv/direnv/releases/download/v2.37.1/direnv.linux-amd64
+          echo "1f1b93dd6f38523fde26dfac96151ef9d31a374e3005cd3345fb93555ae0c9b5  $RUNNER_TEMP/direnv-bin/direnv" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/direnv-bin/direnv"
+          "$RUNNER_TEMP/direnv-bin/direnv" version
+          echo "$RUNNER_TEMP/direnv-bin" >> "$GITHUB_PATH"
+
       # The action also exports POSTGRES_* and XORQ_EXAMPLES_POSTGRES_*, so
       # any entry that names postgres among its services goes through it;
       # up-ci then starts the rest (a running postgres is left alone).
@@ -190,6 +208,10 @@ jobs:
       # the last two on every pull request.
       - name: pytest
         timeout-minutes: 20
+        # an entry that runs the direnv-oracle tests without the install
+        # step above fails them rather than skipping them
+        env:
+          XORQ_TEST_REQUIRE_DIRENV: "1"
         run: >
           uv run --no-sync pytest
           --import-mode=importlib

@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import string
 import warnings
 from pathlib import Path
@@ -50,6 +51,122 @@ def encode_utf8(string):
 def filter_none_one(el):
     # for use with *args
     return filter(None, (el,))
+
+
+# The form .envrcs/README.md gives for the keypair bundle, which direnv's
+# dotenv parser (and so sops' dotenv round-trip through it) loads: a value
+# with newlines double-quoted, its newlines written as \n; any other value
+# single-quoted, which direnv reads literally. An unquoted value may not hold
+# the spaces of a PEM header; a single-quoted one cannot hold `'`; and a
+# double-quoted one cannot hold `$` (direnv expands it even after a
+# backslash) or a backslash: dotenv_quote does not escape one, and direnv
+# reads a backslash and the character after it as an escape, so `\t` loads
+# as `t` and `\n` and `\r` as a newline and a carriage return. No value may
+# hold `\r`, which ends a line for direnv. dotenv_quote writes no value
+# unquoted and refuses the rest. It refuses every `$` in a multi-line value,
+# though direnv leaves a lone `$` intact: the simpler rule, accepted as a
+# limit.
+dotenv_escapes = {'"': '\\"', "\n": "\\n"}
+dotenv_unescapes = {v[1]: k for k, v in dotenv_escapes.items()}
+# The lines parse_dotenv_file reads, each a line direnv's dotenv parser also
+# accepts: an optional `export`, then a double-quoted or single-quoted value
+# and optional blanks, or a bare value (holding no blank, quote, `#`, `$` or
+# backslash), then an optional `# comment`. A blank is a space, tab or form
+# feed, as for direnv (Go's `\s`); any other character, a no-break space or
+# vertical tab included, is text. A bare value followed by blanks is refused:
+# direnv 2.25.2 keeps those blanks in the value, 2.37.1 drops them. So is a
+# comment holding a quote after a quoted value: direnv can extend the value
+# to a later quote of its kind (`X="a" # "b"` loads `a" # "b`); a quote of
+# the other kind, which direnv leaves in the comment, is refused too, the
+# simpler rule.
+# So is a double-quoted value holding a `$`, which direnv expands; the escape
+# `\r`, a carriage return to direnv and `r` to this reader; or the escape
+# `\\`, after which direnv reads a following `n` or `r` as a newline or
+# carriage return. dotenv_quote writes none of the three.
+# Blank and comment-only lines are skipped.
+compiled_dotenv_line_re = re.compile(
+    r"""^[ \t\f]*(?:export[ \t\f]+)?([A-Za-z_][A-Za-z0-9_]*)=[ \t\f]*"""
+    r"""(?:(?:"((?:[^"\\]|\\.)*)"|'([^']*)')[ \t\f]*(?:#[^'"]*)?"""
+    r"""|([^ \t\f'"#$\\]*)(?:#.*)?)$"""
+)
+compiled_dotenv_skip_re = re.compile(r"^[ \t\f]*(?:#.*)?$")
+compiled_dotenv_escape_re = re.compile(r"\\(.)")
+dotenv_divergent_escapes = frozenset(("\\", "r"))
+
+
+def dotenv_quote(value):
+    if "\r" in value:
+        raise ValueError("a dotenv value cannot contain a carriage return")
+    if "\n" in value:
+        if "$" in value:
+            raise ValueError("a multi-line dotenv value cannot contain '$'")
+        if "\\" in value:
+            raise ValueError("a multi-line dotenv value cannot contain a backslash")
+        return '"' + "".join(dotenv_escapes.get(c, c) for c in value) + '"'
+    if "'" in value:
+        raise ValueError('a single-line dotenv value cannot contain "\'"')
+    return f"'{value}'"
+
+
+def dotenv_unescape(escaped):
+    return compiled_dotenv_escape_re.sub(
+        lambda match: dotenv_unescapes.get(match.group(1), match.group(1)),
+        escaped,
+    )
+
+
+def is_divergent_dotenv_double(double, compiled_re=compiled_dotenv_escape_re):
+    return "$" in double or bool(
+        dotenv_divergent_escapes.intersection(compiled_re.findall(double))
+    )
+
+
+def parse_dotenv_file(
+    path, compiled_re=compiled_dotenv_line_re, compiled_skip_re=compiled_dotenv_skip_re
+):
+    # a line this cannot read is refused, never dropped: a dropped line reads
+    # as an absent variable. The error names the line, not its text (a secret).
+    def parse_line(lineno, line):
+        match = compiled_re.match(line)
+        if match is None or (
+            match.group(2) is not None and is_divergent_dotenv_double(match.group(2))
+        ):
+            raise ValueError(f"{path}:{lineno}: not a dotenv line this reader reads")
+        (name, double, single, bare) = match.groups()
+        return (
+            name,
+            dotenv_unescape(double)
+            if double is not None
+            else single
+            if single is not None
+            else bare,
+        )
+
+    return dict(
+        parse_line(lineno, line)
+        # read_text() turns \r\n and \r into \n, as direnv ends a line at
+        # each; then "\n" only: str.splitlines() also splits on \v, \f,
+        # \x1c-\x1e, \x85, U+2028 and U+2029, which a single-quoted value may
+        # hold and direnv reads as text
+        for lineno, line in enumerate(Path(path).read_text().split("\n"), start=1)
+        if not compiled_skip_re.match(line)
+    )
+
+
+def read_envrc(path, prefix=snowflake_env_var_prefix):
+    # files written before to_envrc emitted dotenv hold `[export ]NAME='<PEM>'`
+    # with the PEM's newlines literal, which the dotenv reader refuses: read
+    # those with the shell-style reader, and otherwise report the dotenv error
+    try:
+        return parse_dotenv_file(path)
+    except ValueError as dotenv_error:
+        try:
+            ctx = parse_env_file(path)
+        except ValueError:
+            raise dotenv_error from None
+        if "\n" not in ctx.get(make_env_name("private_key", prefix=prefix), ""):
+            raise dotenv_error from None
+        return ctx
 
 
 @frozen
@@ -113,6 +230,10 @@ class SnowflakeKeypair:
         prefix=prefix,
         encrypted=True,
     ):
+        # writes dotenv for direnv's `dotenv` and sops' dotenv bundles, not
+        # shell: sourcing the file exports nothing, and a PEM stays on one line.
+        # Each line ends in a newline, the last included; no test pins that
+        # final one, since direnv loads the file either way (accepted).
         names_fields = (
             (
                 ("private_key", "private_str"),
@@ -125,8 +246,8 @@ class SnowflakeKeypair:
                 ("public_key", "public_str"),
             )
         )
-        text = "\n".join(
-            f"export {name}='{value}'"
+        text = "".join(
+            f"{name}={dotenv_quote(value)}\n"
             for name, value in (
                 (
                     make_env_name(name, prefix=prefix),
@@ -187,8 +308,7 @@ class SnowflakeKeypair:
 
     @classmethod
     def from_envrc(cls, path=default_path, prefix=prefix):
-        ctx = parse_env_file(path)
-        return cls.from_environment(ctx=ctx, prefix=prefix)
+        return cls.from_environment(ctx=read_envrc(path, prefix=prefix), prefix=prefix)
 
 
 def assign_public_key(con, user, public_key_str, do_assert=True):
