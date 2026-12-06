@@ -61,9 +61,15 @@ def filter_none_one(el):
 # expands it even after a backslash), and a single-quoted one cannot hold `'`.
 dotenv_escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n"}
 dotenv_unescapes = {v[1]: k for k, v in dotenv_escapes.items()}
+# The lines parse_dotenv_file reads, each a line direnv's dotenv parser also
+# accepts: an optional `export`, then a double-quoted, single-quoted or bare
+# value (a bare one holding no blank, quote, `#`, `$` or backslash), then
+# optional blanks and a `# comment`. Blank and comment-only lines are skipped.
 compiled_dotenv_line_re = re.compile(
-    r"""^([A-Za-z_][A-Za-z0-9_]*)=(?:"((?:[^"\\]|\\.)*)"|'([^']*)')$"""
+    r"""^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=\s*"""
+    r"""(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s'"#$\\]*))\s*(?:#.*)?$"""
 )
+compiled_dotenv_skip_re = re.compile(r"^\s*(?:#.*)?$")
 compiled_dotenv_escape_re = re.compile(r"\\(.)")
 
 
@@ -84,12 +90,45 @@ def dotenv_unescape(escaped):
     )
 
 
-def parse_dotenv_file(path, compiled_re=compiled_dotenv_line_re):
-    matches = map(compiled_re.match, Path(path).read_text().splitlines())
-    return {
-        name: dotenv_unescape(double) if double is not None else single
-        for name, double, single in (match.groups() for match in filter(None, matches))
-    }
+def parse_dotenv_file(
+    path, compiled_re=compiled_dotenv_line_re, compiled_skip_re=compiled_dotenv_skip_re
+):
+    # a line this cannot read is refused, never dropped: a dropped line reads
+    # as an absent variable. The error names the line, not its text (a secret).
+    def parse_line(lineno, line):
+        if (match := compiled_re.match(line)) is None:
+            raise ValueError(f"{path}:{lineno}: not a dotenv line this reader reads")
+        (name, double, single, bare) = match.groups()
+        return (
+            name,
+            dotenv_unescape(double)
+            if double is not None
+            else single
+            if single is not None
+            else bare,
+        )
+
+    return dict(
+        parse_line(lineno, line)
+        for lineno, line in enumerate(Path(path).read_text().splitlines(), start=1)
+        if not compiled_skip_re.match(line)
+    )
+
+
+def read_envrc(path, prefix=snowflake_env_var_prefix):
+    # files written before to_envrc emitted dotenv hold `[export ]NAME='<PEM>'`
+    # with the PEM's newlines literal, which no dotenv line matches: read those
+    # with the shell-style reader, and otherwise report the dotenv error
+    try:
+        return parse_dotenv_file(path)
+    except ValueError as dotenv_error:
+        try:
+            ctx = parse_env_file(path)
+        except ValueError:
+            raise dotenv_error from None
+        if "\n" not in ctx.get(make_env_name("private_key", prefix=prefix), ""):
+            raise dotenv_error from None
+        return ctx
 
 
 @frozen
@@ -153,6 +192,8 @@ class SnowflakeKeypair:
         prefix=prefix,
         encrypted=True,
     ):
+        # writes dotenv for direnv's `dotenv` and sops' dotenv bundles, not
+        # shell: sourcing the file exports nothing, and a PEM stays on one line
         names_fields = (
             (
                 ("private_key", "private_str"),
@@ -227,14 +268,7 @@ class SnowflakeKeypair:
 
     @classmethod
     def from_envrc(cls, path=default_path, prefix=prefix):
-        # files written before to_envrc emitted dotenv are `export NAME='...'`
-        text = Path(path).read_text()
-        ctx = (
-            parse_env_file(path)
-            if text.lstrip().startswith("export ")
-            else parse_dotenv_file(path)
-        )
-        return cls.from_environment(ctx=ctx, prefix=prefix)
+        return cls.from_environment(ctx=read_envrc(path, prefix=prefix), prefix=prefix)
 
 
 def assign_public_key(con, user, public_key_str, do_assert=True):

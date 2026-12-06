@@ -8,6 +8,10 @@ Snowflake connection or creds, so this runs in normal CI (unlike the
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+
 import pytest
 
 from xorq.common.utils.snowflake_keypair_utils import (
@@ -84,3 +88,123 @@ def test_dotenv_quote_roundtrip(tmp_path, value) -> None:
 def test_dotenv_quote_refuses_unloadable(value) -> None:
     with pytest.raises(ValueError):
         dotenv_quote(value)
+
+
+@pytest.mark.parametrize(
+    "make_text",
+    (
+        # a leading comment, as a hand-kept file has
+        lambda kp: (
+            "# snowflake keypair\n"
+            f"export SNOWFLAKE_PRIVATE_KEY='{kp.private_str}'\n"
+            f"export SNOWFLAKE_PRIVATE_KEY_PWD='{kp.private_key_pwd}'\n"
+        ),
+        # no `export`, which the old reader's `(?:export )?` also read
+        lambda kp: (
+            f"SNOWFLAKE_PRIVATE_KEY='{kp.private_str}'\n"
+            f"SNOWFLAKE_PRIVATE_KEY_PWD='{kp.private_key_pwd}'\n"
+        ),
+    ),
+    ids=("leading-comment", "no-export"),
+)
+def test_from_envrc_reads_old_format_variants(tmp_path, make_text) -> None:
+    kp = SnowflakeKeypair.generate()
+    path = tmp_path / "keypair.envrc"
+    path.write_text(make_text(kp))
+    assert SnowflakeKeypair.from_envrc(path=path).public_str == kp.public_str
+
+
+def test_from_envrc_reads_export_prefixed_dotenv(tmp_path) -> None:
+    kp = SnowflakeKeypair.generate()
+    path = kp.to_envrc(path=tmp_path / "keypair.env")
+    path.write_text(
+        "".join(f"export {line}\n" for line in path.read_text().splitlines())
+    )
+    assert SnowflakeKeypair.from_envrc(path=path).public_str == kp.public_str
+
+
+def test_from_envrc_refuses_unreadable_dotenv_line(tmp_path) -> None:
+    kp = SnowflakeKeypair.generate()
+    path = kp.to_envrc(path=tmp_path / "keypair.env")
+    path.write_text(path.read_text() + "SNOWFLAKE_ROLE=a$b\n")
+    with pytest.raises(ValueError, match=r":4: not a dotenv line"):
+        SnowflakeKeypair.from_envrc(path=path)
+
+
+# lines direnv's dotenv parser loads, each with the value it loads (probed
+# against direnv 2.37.1); test_parse_dotenv_file_agrees_with_direnv checks them
+# against the installed direnv where there is one
+direnv_lines_values = (
+    ("X=abc", "abc"),
+    ("X='abc' ", "abc"),
+    ('X="a b"  # note', "a b"),
+    ("X=abc # note", "abc"),
+    ("export X='abc'", "abc"),
+    ("X=", ""),
+)
+
+
+@pytest.mark.parametrize("line,value", direnv_lines_values)
+def test_parse_dotenv_file_reads_direnv_lines(tmp_path, line, value) -> None:
+    path = tmp_path / "x.env"
+    path.write_text(f"# comment\n\n{line}\n")
+    assert parse_dotenv_file(path) == {"X": value}
+
+
+@pytest.mark.parametrize("line", ("X=a$b", "X='a'b", "X=a b"))
+def test_parse_dotenv_file_refuses_unreadable_line(tmp_path, line) -> None:
+    path = tmp_path / "x.env"
+    path.write_text(f"Y='ok'\n{line}\n")
+    with pytest.raises(ValueError, match=r"x\.env:2: not a dotenv line") as info:
+        parse_dotenv_file(path)
+    # the line may hold a secret: the error names it, never quotes it
+    assert line not in str(info.value)
+
+
+def direnv_dotenv(path):
+    completed = subprocess.run(
+        ["direnv", "dotenv", "json", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(completed.stdout)
+
+
+requires_direnv = pytest.mark.skipif(
+    shutil.which("direnv") is None, reason="direnv is not on PATH"
+)
+
+
+@requires_direnv
+@pytest.mark.parametrize("value", ('a\\b"c\nd', 'p w$d"x\\', "", "$HOME ${HOME}"))
+def test_dotenv_quote_loads_under_direnv(tmp_path, value) -> None:
+    path = tmp_path / "x.env"
+    path.write_text(f"X={dotenv_quote(value)}\n")
+    assert direnv_dotenv(path) == {"X": value}
+
+
+@requires_direnv
+@pytest.mark.parametrize("encrypted", (True, False))
+def test_to_envrc_loads_under_direnv(tmp_path, encrypted) -> None:
+    kp = SnowflakeKeypair.generate()
+    path = kp.to_envrc(path=tmp_path / "keypair.env", encrypted=encrypted)
+    loaded = direnv_dotenv(path)
+    assert loaded == parse_dotenv_file(path)
+    assert SnowflakeKeypair.from_environment(ctx=loaded).public_str == kp.public_str
+
+
+@requires_direnv
+@pytest.mark.parametrize("line,value", direnv_lines_values)
+def test_parse_dotenv_file_agrees_with_direnv(tmp_path, line, value) -> None:
+    path = tmp_path / "x.env"
+    path.write_text(f"# comment\n\n{line}\n")
+    assert direnv_dotenv(path) == parse_dotenv_file(path) == {"X": value}
+
+
+def test_from_envrc_reports_dotenv_error_when_shell_reader_fails(tmp_path) -> None:
+    # an unclosed quote fails both readers: the dotenv error is the one shown
+    path = tmp_path / "keypair.env"
+    path.write_text("SNOWFLAKE_PRIVATE_KEY='abc\n")
+    with pytest.raises(ValueError, match=r":1: not a dotenv line"):
+        SnowflakeKeypair.from_envrc(path=path)
