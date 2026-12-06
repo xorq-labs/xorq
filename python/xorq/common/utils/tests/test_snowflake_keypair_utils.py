@@ -78,7 +78,7 @@ def test_from_envrc_reads_export_format(tmp_path) -> None:
     assert SnowflakeKeypair.from_envrc(path=path).public_str == kp.public_str
 
 
-# values dotenv_quote writes and both readers read back intact; the last four
+# values dotenv_quote writes and both readers read back intact; the last eight
 # are characters str.splitlines() splits on and direnv reads as text
 quotable_values = (
     'a b"c\nd',
@@ -89,6 +89,10 @@ quotable_values = (
     "a\x0cb",
     "a\x85b",
     "a\u2028b",
+    "a\x1cb",
+    "a\x1db",
+    "a\x1eb",
+    "a\u2029b",
 )
 
 
@@ -174,7 +178,7 @@ direnv_lines_values = (
     ("export X='abc'", "abc"),
     ("X=", ""),
     # hand-written escapes the reader undoes as direnv does
-    ('X="a\\\\b\\"c\\nd"', 'a\\b"c\nd'),
+    ('X="a\\"c\\nd\\tb"', 'a"c\ndtb'),
 )
 
 
@@ -185,8 +189,22 @@ def test_parse_dotenv_file_reads_direnv_lines(tmp_path, line, value) -> None:
     assert parse_dotenv_file(path) == {"X": value}
 
 
-# the last two load as "abc " under direnv 2.25.2 and "abc" under 2.37.1
-@pytest.mark.parametrize("line", ("X=a$b", "X='a'b", "X=a b", "X=abc ", "X=abc # note"))
+# the double-quoted ones load under direnv as "a", "a<LF>b", "a<CR>b" and
+# "a<CR>b"; the last two as "abc " under direnv 2.25.2 and "abc" under 2.37.1
+@pytest.mark.parametrize(
+    "line",
+    (
+        "X=a$b",
+        "X='a'b",
+        "X=a b",
+        'X="a$b"',
+        'X="a\\\\nb"',
+        'X="a\\\\rb"',
+        'X="a\\rb"',
+        "X=abc ",
+        "X=abc # note",
+    ),
+)
 def test_parse_dotenv_file_refuses_unreadable_line(tmp_path, line) -> None:
     path = tmp_path / "x.env"
     path.write_text(f"Y='ok'\n{line}\n")
@@ -289,3 +307,21 @@ def test_direnv_reads_cr_line_endings(tmp_path, content, values) -> None:
     path = tmp_path / "x.env"
     path.write_bytes(content)
     assert direnv_dotenv(path) == values
+
+
+# the premises of parse_dotenv_file's double-quoted refusals: what direnv
+# makes of one line per refused form
+direnv_divergent_lines_values = (
+    ('X="a$b"', "a"),
+    ('X="a\\\\nb"', "a\nb"),
+    ('X="a\\\\rb"', "a\rb"),
+    ('X="a\\rb"', "a\rb"),
+)
+
+
+@requires_direnv
+@pytest.mark.parametrize("line,value", direnv_divergent_lines_values)
+def test_direnv_reads_refused_double_quoted_lines(tmp_path, line, value) -> None:
+    path = tmp_path / "x.env"
+    path.write_text(f"{line}\n")
+    assert direnv_dotenv(path) == {"X": value}

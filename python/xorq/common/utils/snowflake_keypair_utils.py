@@ -72,6 +72,10 @@ dotenv_unescapes = {v[1]: k for k, v in dotenv_escapes.items()}
 # and optional blanks, or a bare value (holding no blank, quote, `#`, `$` or
 # backslash), then an optional `# comment`. A bare value followed by blanks is
 # refused: direnv 2.25.2 keeps those blanks in the value, 2.37.1 drops them.
+# So is a double-quoted value holding a `$`, which direnv expands; the escape
+# `\r`, a carriage return to direnv and `r` to this reader; or the escape
+# `\\`, after which direnv reads a following `n` or `r` as a newline or
+# carriage return. dotenv_quote writes none of the three.
 # Blank and comment-only lines are skipped.
 compiled_dotenv_line_re = re.compile(
     r"""^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=\s*"""
@@ -79,6 +83,7 @@ compiled_dotenv_line_re = re.compile(
 )
 compiled_dotenv_skip_re = re.compile(r"^\s*(?:#.*)?$")
 compiled_dotenv_escape_re = re.compile(r"\\(.)")
+dotenv_divergent_escapes = frozenset(("\\", "r"))
 
 
 def dotenv_quote(value):
@@ -102,13 +107,22 @@ def dotenv_unescape(escaped):
     )
 
 
+def is_divergent_dotenv_double(double, compiled_re=compiled_dotenv_escape_re):
+    return "$" in double or bool(
+        dotenv_divergent_escapes.intersection(compiled_re.findall(double))
+    )
+
+
 def parse_dotenv_file(
     path, compiled_re=compiled_dotenv_line_re, compiled_skip_re=compiled_dotenv_skip_re
 ):
     # a line this cannot read is refused, never dropped: a dropped line reads
     # as an absent variable. The error names the line, not its text (a secret).
     def parse_line(lineno, line):
-        if (match := compiled_re.match(line)) is None:
+        match = compiled_re.match(line)
+        if match is None or (
+            match.group(2) is not None and is_divergent_dotenv_double(match.group(2))
+        ):
             raise ValueError(f"{path}:{lineno}: not a dotenv line this reader reads")
         (name, double, single, bare) = match.groups()
         return (
