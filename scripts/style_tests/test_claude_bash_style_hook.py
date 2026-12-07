@@ -7,7 +7,12 @@ or exit 0 with one line on stderr saying why nothing was reported.
 
 from __future__ import annotations
 
+import ast
+import concurrent.futures
 import json
+import os
+import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -56,14 +61,23 @@ def _hook(
     *,
     cwd: Path | None = None,
     path: str | None = None,
+    command: str = ":",
+    file_path: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the hook as Claude Code would after one tool call."""
+    """Run the hook as Claude Code would after one tool call.
+
+    `absorb` follows an Edit or Write naming `file_path`; `check` follows a Bash
+    call running `command`.
+    """
+    tool_input = (
+        {"file_path": str(file_path)} if mode == "absorb" else {"command": command}
+    )
     payload = {
         "session_id": "test-session",
         "cwd": str(cwd or repo),
         "hook_event_name": "PostToolUse",
-        "tool_name": "Bash",
-        "tool_input": {"command": ":"},
+        "tool_name": "Write" if mode == "absorb" else "Bash",
+        "tool_input": tool_input,
     }
     # tempfile.gettempdir() ignores a TMPDIR that does not exist, which would
     # put every test's snapshots in one shared directory.
@@ -103,7 +117,7 @@ def seeded(repo: Path) -> Path:
     """The repository after the session's first tool call has seeded a snapshot."""
     first = _hook(repo, "check")
     assert first.returncode == 0, first.stderr
-    assert "seeded" in first.stderr
+    assert "snapshot seeded, nothing checked" in first.stderr
     return repo
 
 
@@ -121,7 +135,7 @@ def test_first_call_seeds_and_checks_nothing(repo: Path) -> None:
     proc = _hook(repo, "check")
 
     assert proc.returncode == 0, proc.stderr
-    assert "seeded" in proc.stderr
+    assert "snapshot seeded, nothing checked" in proc.stderr
 
 
 def test_reports_an_untracked_new_file(seeded: Path) -> None:
@@ -165,9 +179,10 @@ def test_findings_are_reported_once(seeded: Path) -> None:
 
 def test_absorb_moves_the_snapshot_without_checking(seeded: Path) -> None:
     """Lines an Edit or Write call wrote are the Edit|Write hook's to report."""
-    (seeded / "python" / "pkg" / "edited.py").write_text(UNTYPED)
+    edited = seeded / "python" / "pkg" / "edited.py"
+    edited.write_text(UNTYPED)
 
-    absorbed = _hook(seeded, "absorb")
+    absorbed = _hook(seeded, "absorb", file_path=edited)
     proc = _hook(seeded, "check")
 
     assert absorbed.returncode == 0, absorbed.stderr
@@ -222,7 +237,7 @@ def test_lines_git_brings_in_are_not_reported(repo: Path, operation: str) -> Non
         # An Edit fixed legacy.py and absorb took the fix into the snapshot.
         assert _hook(repo, "check").returncode == 0
         (repo / LEGACY).write_text(TYPED)
-        assert _hook(repo, "absorb").returncode == 0
+        assert _hook(repo, "absorb", file_path=repo / LEGACY).returncode == 0
     elif operation in ("fast-forward", "cherry-pick", "merge"):
         _branch_with_theirs(repo)
         assert _hook(repo, "check").returncode == 0
@@ -363,3 +378,204 @@ def test_settings_wire_the_hook(event: str, matcher: str, mode: str) -> None:
         for hook in entry["hooks"]
     ]
     assert any(f'claude_bash_style_hook.py" {mode}' in c for c in commands), commands
+
+
+def _hook_base(repo: Path) -> Path:
+    """The hook's per-user directory under the test's TMPDIR."""
+    return repo.parent / "state" / f"xorq-style-hook-{os.getuid()}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            "git checkout other -- python/pkg/theirs.py", id="checkout-ref-path"
+        ),
+        pytest.param("git merge --squash other", id="merge-squash"),
+        pytest.param("git cherry-pick -n other", id="cherry-pick-no-commit"),
+    ],
+)
+def test_a_call_running_a_tree_writing_git_command_is_not_checked(
+    repo: Path, command: str
+) -> None:
+    """These leave another branch's lines uncommitted, with no marker behind."""
+    _branch_with_theirs(repo)
+    assert _hook(repo, "check").returncode == 0
+    _git(repo, *command.split()[1:])
+
+    proc = _hook(repo, "check", command=command)
+
+    assert proc.returncode == 0, proc.stderr
+    assert f"command runs `git {command.split()[1]}`" in proc.stderr
+
+
+def test_lines_a_git_command_brings_in_would_otherwise_be_reported(repo: Path) -> None:
+    """Why the command is read: by content alone, the call wrote theirs.py."""
+    _branch_with_theirs(repo)
+    assert _hook(repo, "check").returncode == 0
+    _git(repo, "checkout", "other", "--", "python/pkg/theirs.py")
+
+    proc = _hook(repo, "check", command=":")
+
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/theirs.py:1:" in proc.stderr
+
+
+def test_a_call_adding_many_files_is_not_checked(seeded: Path) -> None:
+    """An unpacked dependency is not code to fix line by line."""
+    deps = seeded / "deps"
+    deps.mkdir()
+    for i in range(51):
+        (deps / f"mod{i}.py").write_text(UNTYPED)
+
+    proc = _hook(seeded, "check")
+
+    assert proc.returncode == 0, proc.stderr
+    assert "51 files changed in one call, not checked" in proc.stderr
+
+
+def test_snapshots_are_private_to_the_user(repo: Path) -> None:
+    """Private under the usual umask 022, not only under a strict one."""
+    state = repo.parent / "state"
+    state.mkdir()
+    proc = subprocess.run(
+        ["sh", "-c", 'umask 022 && exec "$@"', "sh", "env", f"TMPDIR={state}"]
+        + [sys.executable, str(HOOK), "check"],
+        input=json.dumps({"session_id": "test-session", "cwd": str(repo)}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert "snapshot seeded, nothing checked" in proc.stderr, proc.stderr
+    assert stat.S_IMODE(_hook_base(repo).stat().st_mode) == 0o700
+
+
+def test_refuses_a_base_directory_others_can_write(repo: Path) -> None:
+    """A directory another user made or can write could plant or read snapshots."""
+    base = _hook_base(repo)
+    base.parent.mkdir()
+    base.mkdir()
+    base.chmod(0o777)
+
+    proc = _hook(repo, "check")
+
+    assert proc.returncode == 0, proc.stderr
+    assert "is not a private directory of this user, skipped" in proc.stderr
+
+
+def test_absorb_leaves_other_files_for_the_next_check(seeded: Path) -> None:
+    """A background write followed by an Edit is still checked at the next Bash call."""
+    background = seeded / "python" / "pkg" / "background.py"
+    background.write_text(UNTYPED)
+    edited = seeded / "python" / "pkg" / "edited.py"
+    edited.write_text(UNTYPED)
+    assert _hook(seeded, "absorb", file_path=edited).returncode == 0
+
+    proc = _hook(seeded, "check")
+
+    assert proc.returncode == 2, proc.stderr
+    assert _reported_lines(proc, "python/pkg/background.py") == {1}
+    assert not _reported_lines(proc, "python/pkg/edited.py")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("café.py", id="non-ascii"),
+        pytest.param('café"x.py', id="non-ascii-and-quote"),
+    ],
+)
+def test_reports_a_non_ascii_file_name(seeded: Path, name: str) -> None:
+    """git quotes these as octal bytes, which must decode back to the name."""
+    (seeded / "python" / "pkg" / name).write_text(UNTYPED)
+
+    proc = _hook(seeded, "check")
+
+    assert proc.returncode == 2, proc.stderr
+    assert f"python/pkg/{name}:1: [type-annotations]" in proc.stderr
+
+
+def test_lines_survive_a_checker_failure(seeded: Path, tmp_path: Path) -> None:
+    """A failed check leaves the snapshot where it was, so nothing is lost."""
+    fake = tmp_path / "fake-bin"
+    fake.mkdir()
+    checker = fake / "xorq-check-style"
+    checker.write_text("#!/bin/sh\necho boom >&2\nexit 3\n")
+    checker.chmod(0o755)
+    tools = {Path(shutil.which(tool) or tool).parent for tool in ("git", "env")}
+    (seeded / "python" / "pkg" / "new.py").write_text(UNTYPED)
+
+    failed = _hook(seeded, "check", path=":".join(map(str, [fake, *tools])))
+    proc = _hook(seeded, "check")
+
+    assert failed.returncode == 0, failed.stderr
+    assert "checker failed: boom" in failed.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/new.py:1: [type-annotations]" in proc.stderr
+
+
+def test_a_corrupt_private_index_is_rebuilt(seeded: Path) -> None:
+    """Rebuilt from HEAD once, rather than skipping every later call."""
+    (index,) = _hook_base(seeded).glob("*/*/index")
+    index.write_bytes(b"not an index")
+    (seeded / "python" / "pkg" / "new.py").write_text(UNTYPED)
+
+    proc = _hook(seeded, "check")
+
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/new.py:1: [type-annotations]" in proc.stderr
+
+
+def test_a_repository_recreated_at_the_same_path_reseeds(seeded: Path) -> None:
+    """The old snapshot names blobs the new repository does not have."""
+    shutil.rmtree(seeded / ".git")
+    (seeded / LEGACY).write_text(TYPED)
+    _git(seeded, "init", "-q", "-b", "main")
+    _commit(seeded, "again")
+
+    proc = _hook(seeded, "check")
+    after = _hook(seeded, "check")
+
+    assert proc.returncode == 0, proc.stderr
+    assert "previous snapshot unreadable: reseeded" in proc.stderr
+    assert after.returncode == 0, after.stderr
+    assert "no new uncommitted Python lines" in after.stderr
+
+
+def test_parallel_calls_report_a_finding_once(seeded: Path) -> None:
+    """Claude Code runs the hooks of parallel tool calls concurrently."""
+    (seeded / "python" / "pkg" / "new.py").write_text(UNTYPED)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: _hook(seeded, "check"), range(8)))
+
+    assert sorted(r.returncode for r in results) == [0] * 7 + [2], [
+        r.stderr for r in results
+    ]
+    assert not [r.stderr for r in results if "skipped" in r.stderr]
+
+
+def test_a_system_without_fcntl_skips_quietly(seeded: Path) -> None:
+    """Windows has no fcntl; an ImportError there would fail every tool call."""
+    (seeded / "python" / "pkg" / "new.py").write_text(UNTYPED)
+    without_fcntl = (
+        "import runpy, sys; sys.modules['fcntl'] = None; "
+        f"sys.argv = ['hook', 'check']; runpy.run_path({str(HOOK)!r}, run_name='__main__')"
+    )
+
+    proc = subprocess.run(
+        [sys.executable, "-c", without_fcntl],
+        input=json.dumps({"session_id": "test-session", "cwd": str(seeded)}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert "not a POSIX system, skipped" in proc.stderr
+
+
+def test_hook_parses_on_python_3_7() -> None:
+    """A syntax error is a loud failure on every tool call, before any guard runs."""
+    ast.parse(HOOK.read_text(), feature_version=(3, 7))

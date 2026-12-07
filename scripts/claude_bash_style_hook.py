@@ -11,49 +11,63 @@ write. A file written by a heredoc, sed or a generator script never reaches it,
 and the changed-lines gate (check-style-diff.sh) ratchets away the rules that
 only that hook enforces on new code. This hook covers the Bash path.
 
-After every tool call it snapshots the work tree's .py files as a git tree, built
-in a private index and object store under the temp directory so the repository's
-own index and objects are never written. `check` reports a line only if it is
-both new since the previous snapshot and uncommitted relative to HEAD (renames
-detected). The first excludes lines an earlier call already answered for; the
-second excludes lines that came from git rather than from the call: a stash, a
-restore, a move, a pull or a cherry-pick. `absorb` moves the snapshot forward
-unchecked, because the Edit|Write hook has checked those lines.
+It keeps a snapshot of the work tree's .py files as a git tree, built in a
+private index and object store under the temp directory so the repository's own
+index and objects are never written. `check` reports a line only if it is both
+new since the previous snapshot and uncommitted relative to HEAD (renames
+detected): the first excludes lines an earlier call answered for, the second
+lines that arrived by commit (a pull, a cherry-pick, a stash or restore back to
+HEAD, a move). `absorb` moves the snapshot forward for the one file the Edit or
+Write named, since the Edit|Write hook has checked it.
 
 Wire `check` to both PostToolUse and PostToolUseFailure: a Bash call that exits
 non-zero fires only the latter. Claude Code records an exit-0 hook's stderr in
 the transcript without showing it to the model; exit 2 blocks and is shown.
 
-It never fails loudly. Findings exit 2 and are reported once; every other
-outcome, an internal error included, exits 0 with one line on stderr.
+It never fails loudly. Findings exit 2 and are reported once. Every other
+`check` outcome, an internal error included, exits 0 with one line on stderr;
+`absorb` exits 0 silently.
 
 Limits:
 - The first call of a session in a work tree seeds the snapshot and checks
   nothing.
-- Lines a call writes and commits in the same call are committed, so they are
-  not checked here.
+- A call whose command runs a git subcommand that writes the work tree
+  (checkout, merge, stash, ...) is not checked: its lines may be another
+  branch's. Neither is anything else that call wrote, nor git run from inside
+  a script or alias, which the command text does not show.
+- A call that adds more than MAX_FILES .py files is not checked: that is
+  generated or third-party code, not something to fix line by line.
+- Lines a call writes and commits in the same call are not checked.
 - A run_in_background call fires the hook at launch; its writes are checked at
-  the next call.
-- Changes made between two calls by anything else (another session, a person,
-  a stash pop of uncommitted work) count as the second call's.
+  the next Bash call.
+- Changes made between two calls by anything else (another session, a person)
+  count as the next Bash call's.
 - Only the work tree containing the hook input's cwd is snapshotted.
 - A merge, rebase, cherry-pick or revert in progress is not checked.
+- A file name containing a tab cannot be passed to the checker.
+- Needs Python 3.7 or later and a POSIX system; elsewhere it skips.
 """
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import NoReturn
+
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 
 PATHSPEC = ":(glob)**/*.py"
@@ -65,9 +79,18 @@ IN_PROGRESS = (
     "rebase-merge",
     "rebase-apply",
 )
+# A git subcommand that can write another branch's lines into the work tree
+# without committing them. Matched loosely: a false match only skips a check.
+GIT_TREE_WRITER_RE = re.compile(
+    r"\bgit\b[^;&|\n]*?\b(checkout|switch|restore|merge|cherry-pick|revert|rebase"
+    r"|pull|stash|apply|am|reset|read-tree|checkout-index)\b"
+)
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+# git's C-style escapes, by the character after the backslash.
+ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13}
 MAX_SHOWN = 30
+MAX_FILES = 50
 STALE_SECONDS = 7 * 24 * 3600
 LOCK_SECONDS = 10
 
@@ -78,7 +101,7 @@ def _note(mode: str, message: str) -> NoReturn:
 
 
 def _git(
-    args: list[str], *, cwd: Path, private: Path | None = None, stdin: str | None = None
+    args: list[str], *, cwd: Path, private: Path | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Run git; with `private`, against the snapshot's own index and object store.
 
@@ -92,17 +115,8 @@ def _git(
             f"GIT_OBJECT_DIRECTORY={private / 'objects'}",
         ]
     return subprocess.run(
-        [
-            *prefix,
-            "git",
-            "-c",
-            "core.splitIndex=false",
-            "-c",
-            "core.quotepath=false",
-            *args,
-        ],
+        [*prefix, "git", "-c", "core.splitIndex=false", *args],
         cwd=cwd,
-        input=stdin,
         capture_output=True,
         text=True,
         check=False,
@@ -110,11 +124,24 @@ def _git(
 
 
 def _unquote(path: str) -> str:
-    """Undo git's C-style quoting of a path with unusual characters."""
-    if not (path.startswith('"') and path.endswith('"')):
+    """Undo git's C-style quoting, which it applies to any non-ASCII name."""
+    if len(path) < 2 or path[0] != '"' or path[-1] != '"':
         return path
-    raw = path[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape")
-    return raw.encode("latin-1").decode("utf-8", "replace")
+    body = path[1:-1]
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        if body[i] != "\\":
+            out += body[i].encode()
+            i += 1
+        elif body[i + 1 : i + 2].isdigit():
+            out.append(int(body[i + 1 : i + 4], 8))
+            i += 4
+        else:
+            escaped = body[i + 1 : i + 2]
+            out.append(ESCAPES.get(escaped, ord(escaped or "\\")))
+            i += 2
+    return out.decode("utf-8", "replace")
 
 
 def _added_lines(diff: str) -> dict[str, set[int]]:
@@ -138,8 +165,10 @@ def _added_lines(diff: str) -> dict[str, set[int]]:
             continue
         if raw.startswith("+++ "):
             target = _unquote(raw[4:])
-            path = None if target == "/dev/null" else target.removeprefix("b/")
-        elif match := HUNK_RE.match(raw):
+            path = None if target == "/dev/null" else target[2:]
+            continue
+        match = HUNK_RE.match(raw)
+        if match:
             old_left = int(match.group(1) or "1")
             line = int(match.group(2))
             new_left = int(match.group(3) or "1")
@@ -170,30 +199,61 @@ def _diff(
     return _added_lines(proc.stdout)
 
 
-def _snapshot(top: Path, state: Path) -> str | None:
-    """Write the work tree's .py files as a tree; None if git cannot.
+def _snapshot(top: Path, state: Path, paths: list[str]) -> str | None:
+    """Write the named paths' current state into the snapshot tree; None if git cannot.
 
     The private index starts from HEAD, never from a copy of the real index, so
     no conflict stage or split-index state can carry over into it.
     """
-    index = state / "index"
-    if not index.exists():
+    if not (state / "index").exists():
         head = _git(["rev-parse", "-q", "--verify", "HEAD"], cwd=top)
-        seed = (
-            ["read-tree", "HEAD"] if head.returncode == 0 else ["read-tree", "--empty"]
-        )
+        seed = ["read-tree", "HEAD" if head.returncode == 0 else "--empty"]
         if _git(seed, cwd=top, private=state).returncode != 0:
             return None
-    if _git(["add", "-A", "--", PATHSPEC], cwd=top, private=state).returncode != 0:
+    if _git(["add", "-A", "--", *paths], cwd=top, private=state).returncode != 0:
         return None
     tree = _git(["write-tree"], cwd=top, private=state)
     return tree.stdout.strip() if tree.returncode == 0 else None
 
 
+def _snapshot_or_rebuild(top: Path, state: Path, paths: list[str]) -> str | None:
+    tree = _snapshot(top, state, paths)
+    if tree is None:
+        # A stale private index (conflict stages, blobs pruned by gc) is the
+        # usual cause: rebuild it from HEAD once rather than stay dead.
+        try:
+            (state / "index").unlink()
+        except FileNotFoundError:
+            pass
+        tree = _snapshot(top, state, [PATHSPEC])
+    return tree
+
+
+def _private_base(mode: str) -> Path:
+    """The per-user directory holding every snapshot, private to its owner.
+
+    Snapshots are copies of uncommitted source, so a directory another user can
+    read, or one they created first, is refused rather than used.
+    """
+    base = Path(tempfile.gettempdir()) / f"xorq-style-hook-{os.getuid()}"
+    try:
+        base.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    info = base.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        _note(mode, f"{base} is not a private directory of this user, skipped")
+    return base
+
+
 def _prune_stale(base: Path, keep: Path) -> None:
     """Drop session directories untouched for a week; they are only caches."""
     now = time.time()
-    for session in base.iterdir() if base.is_dir() else ():
+    for session in base.iterdir():
         if session != keep and now - session.stat().st_mtime > STALE_SECONDS:
             shutil.rmtree(session, ignore_errors=True)
 
@@ -212,17 +272,41 @@ def _lock(state: Path, mode: str) -> int:
             time.sleep(0.05)
 
 
+def _save(state: Path, tree: str) -> None:
+    tmp = state / "last.tmp"
+    tmp.write_text(tree + "\n")
+    tmp.replace(state / "last")
+
+
 def _synthetic_diff(lines: dict[str, set[int]]) -> str:
     """A diff the checker reads as 'these lines changed', with plain paths.
 
     The checker takes only paths and new-side line numbers from a diff, and
-    cannot read the quoted path git writes for an unusual filename.
+    cannot read the quoted path git writes for an unusual file name.
     """
     parts = []
     for path, numbers in sorted(lines.items()):
         parts.append(f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n")
         parts.extend(f"@@ -0,0 +{n},1 @@\n+\n" for n in sorted(numbers))
     return "".join(parts)
+
+
+def _absorbed_paths(payload: dict[str, object], top: Path) -> list[str]:
+    """The .py file an Edit or Write named, relative to the work tree, if any."""
+    tool_input = payload.get("tool_input")
+    file_path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
+    if not isinstance(file_path, str) or not file_path.endswith(".py"):
+        return []
+    try:
+        return [str(Path(file_path).resolve().relative_to(top.resolve()))]
+    except ValueError:
+        return []
+
+
+def _command(payload: dict[str, object]) -> str:
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    return command if isinstance(command, str) else ""
 
 
 def _check(mode: str, payload: dict[str, object]) -> int:
@@ -242,7 +326,7 @@ def _check(mode: str, payload: dict[str, object]) -> int:
         ["rev-parse", "--path-format=absolute", "--git-path", "objects"], cwd=top
     )
 
-    base = Path(tempfile.gettempdir()) / f"xorq-style-hook-{os.getuid()}"
+    base = _private_base(mode)
     key = hashlib.sha1(str(top).encode()).hexdigest()[:16]
     state = base / session / key
     # The private store reaches the repository's objects through its own
@@ -253,40 +337,45 @@ def _check(mode: str, payload: dict[str, object]) -> int:
     )
     _lock(state, mode)
 
-    tree = _snapshot(top, state)
-    if tree is None:
-        # A stale private index (conflict stages, blobs pruned by gc) is the
-        # usual cause: rebuild it from HEAD once rather than stay dead.
-        (state / "index").unlink(missing_ok=True)
-        tree = _snapshot(top, state)
-        if tree is None:
-            _note(mode, "snapshot failed twice, skipped")
     last = state / "last"
     previous = last.read_text().strip() if last.exists() else ""
-    if (
-        previous
-        and _git(
-            ["cat-file", "-e", f"{previous}^{{tree}}"], cwd=top, private=state
-        ).returncode
-    ):
-        # A snapshot this store can no longer read (a recreated repository at the
-        # same path): start over rather than diff against nothing.
-        previous = ""
-    last.with_suffix(".tmp").write_text(tree + "\n")
-    last.with_suffix(".tmp").replace(last)
 
-    if mode == "absorb":
+    if mode == "absorb" and previous:
+        paths = _absorbed_paths(payload, top)
+        if paths:
+            tree = _snapshot_or_rebuild(top, state, paths)
+            if tree is not None:
+                _save(state, tree)
         return 0
+
+    tree = _snapshot_or_rebuild(top, state, [PATHSPEC])
+    if tree is None:
+        _note(mode, "snapshot failed twice, skipped")
     if not previous:
+        _save(state, tree)
         _prune_stale(base, base / session)
+        if mode == "absorb":
+            return 0
         _note(mode, "first call in this work tree: snapshot seeded, nothing checked")
+
     for marker in IN_PROGRESS:
         if (git_dir / marker).exists():
+            _save(state, tree)
             _note(mode, f"{marker} present, not checked")
+    writer = GIT_TREE_WRITER_RE.search(_command(payload))
+    if writer:
+        _save(state, tree)
+        _note(mode, f"command runs `git {writer.group(1)}`, not checked")
 
     head = _git(["rev-parse", "-q", "--verify", "HEAD"], cwd=top)
     committed = head.stdout.strip() if head.returncode == 0 else EMPTY_TREE
-    new = _diff(previous, tree, cwd=top, private=state, renames=False)
+    try:
+        new = _diff(previous, tree, cwd=top, private=state, renames=False)
+    except RuntimeError:
+        # The previous snapshot names blobs this repository no longer has (it
+        # was recreated at the same path): start over rather than stay broken.
+        _save(state, tree)
+        _note(mode, "previous snapshot unreadable: reseeded, nothing checked")
     uncommitted = _diff(committed, tree, cwd=top, private=state, renames=True)
     lines = {
         path: numbers & uncommitted[path]
@@ -294,7 +383,11 @@ def _check(mode: str, payload: dict[str, object]) -> int:
         if numbers & uncommitted.get(path, set())
     }
     if not lines:
+        _save(state, tree)
         _note(mode, "clean (no new uncommitted Python lines)")
+    if len(lines) > MAX_FILES:
+        _save(state, tree)
+        _note(mode, f"{len(lines)} files changed in one call, not checked")
 
     checked = subprocess.run(
         ["xorq-check-style", "--diff", "--json"],
@@ -305,11 +398,14 @@ def _check(mode: str, payload: dict[str, object]) -> int:
         check=False,
     )
     if checked.returncode == 0:
+        _save(state, tree)
         _note(mode, f"clean ({sum(map(len, lines.values()))} new lines)")
     try:
         findings = json.loads(checked.stdout)
     except ValueError:
+        # The snapshot stays put, so these lines are checked again next call.
         _note(mode, f"checker failed: {checked.stderr.strip()[:200]}, skipped")
+    _save(state, tree)
     shown = "".join(
         f"{v['filepath']}:{v['line']}: [{v['rule']}] {v['message']}\n"
         for v in findings[:MAX_SHOWN]
@@ -331,6 +427,8 @@ def main(argv: list[str]) -> int:
     mode = argv[1] if len(argv) > 1 else ""
     if mode not in ("check", "absorb"):
         _note(mode or "?", "unknown mode, skipped")
+    if fcntl is None or not hasattr(os, "getuid"):
+        _note(mode, "not a POSIX system, skipped")
     if shutil.which("xorq-check-style") is None:
         _note(mode, "xorq-check-style not on PATH, skipped")
     try:
