@@ -1,15 +1,11 @@
 from __future__ import annotations
 
-import os
-import sqlite3
 import warnings
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from contextlib import closing
-from functools import cache, singledispatch
+from functools import singledispatch
 from itertools import count
 from typing import Any, Callable, Tuple
-from urllib.parse import parse_qsl, urlsplit
 
 from attrs import evolve, field, frozen
 from attrs.validators import instance_of
@@ -18,7 +14,6 @@ import xorq.expr.relations as rel
 import xorq.expr.udf as udf
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching.strategy import SnapshotStrategy
-from xorq.common.enums import BackendName
 from xorq.common.exceptions import LocalReadPathWarning
 from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.dasher import tokenize
@@ -30,10 +25,10 @@ from xorq.common.utils.graph_utils import (
     postorder,
     to_node,
 )
+from xorq.common.utils.session_utils import is_in_memory_sqlite
 from xorq.ibis_yaml.common import TranslationContext, tuplify
 from xorq.ibis_yaml.utils import to_profile_name
 from xorq.vendor.ibis.backends import BaseBackend
-from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.expr.operations.core import Node
 
 
@@ -1001,49 +996,9 @@ def _arg_token(value: Any, node_hash: Callable[[Node], str]) -> Any:
         # unless only the idx tells two sessions' data apart
         profile = value._profile  # xorq-style: disable=protected-access
         return tuplify(
-            to_profile_name(value), snapshot=not _is_in_memory_sqlite(profile)
+            to_profile_name(value), snapshot=not is_in_memory_sqlite(profile)
         )
     return str(value)
-
-
-@cache
-def _sqlite_reads_uris_by_default() -> bool:
-    """Whether this process's sqlite reads a "file:" name as a URI unasked.
-
-    A build or config option (SQLITE_USE_URI, SQLITE_CONFIG_URI) decides it,
-    so ask the library: as a URI the probe opens an in-memory database. As a
-    plain path it is relative to the cwd, and fails unless the cwd holds a
-    ``file:`` directory tree that spells it, in which case it creates a file
-    there and this reads True.
-    """
-    try:
-        with closing(sqlite3.connect(f"file:{os.devnull}/x?mode=memory")):
-            return True
-    except sqlite3.OperationalError:
-        return False
-
-
-def _is_in_memory_sqlite(profile: Profile) -> bool:
-    """Whether *profile* opens a sqlite database private to its connection.
-
-    Such a database holds per-session data under one config, so only the idx
-    identifies it. Read from the profile, as ``Backend.is_in_memory`` is not:
-    asking the backend would connect a lazy one. The database is read by its
-    spelling, so ``Path(":memory:")`` reads as a file.
-    """
-    if profile.con_name != BackendName.SQLITE:
-        return False
-    kwargs = dict(profile.kwargs_tuple)
-    database = kwargs.get("database")
-    if database in (None, "", ":memory:"):
-        return True
-    reads_uri = kwargs.get("uri") or _sqlite_reads_uris_by_default()
-    if not (reads_uri and str(database).startswith("file:")):
-        return False
-    parts = urlsplit(str(database))
-    return parts.path in ("", ":memory:") or ("mode", "memory") in parse_qsl(
-        parts.query
-    )
 
 
 def _arg_nodes(value: Any) -> tuple[Node, ...]:
