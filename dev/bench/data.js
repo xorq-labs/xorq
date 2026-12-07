@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796650601634,
+  "lastUpdate": 1796651447324,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -109056,6 +109056,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.15644563546468726",
             "extra": "mean: 1.7569119728000033 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "be543ab201b1acc04a23182881fedd25332df122",
+          "message": "fix(ibis_yaml): refuse two sessions' same-named tables on one ref (#2782)\n\n## What\n\nTwo same-config connections of a name-only backend whose session holds\nits tables (in-memory duckdb, datafusion, pandas) give same-named tables\none `expr.yaml` ref, because a name-only backend's ref drops the profile\nidx. `Registry.register_node` kept the first definition, so a raw\n`to_yaml`/`from_yaml` round trip of a union across the two returned the\nfirst table twice: direct execution `[1, 2, 10, 20]`, round trip `[1, 1,\n2, 2]`, silently.\n\n`register_node` now raises `SessionTableCollisionError` when a\n`DatabaseTable` meets an existing ref under a different profile and\neither profile is session-held. No ref, `node_hash` or build id moves\nfor the expressions measured (\"Which hashes move\"): this turns the wrong\nanswer into an error.\n\n- Connections whose config identifies the data still share one\ndefinition. Two connections to one duckdb file serialize and round-trip\nas before, and so do two connections to one named in-memory duckdb\ndatabase (`:memory:<name>`), which share its tables.\n- Only `DatabaseTable` is checked. A `Read`, `RemoteTable` or\n`CachedNode` definition says how its data is made, so one definition\nserves either connection: one parquet file read with\n`deferred_read_parquet` into two in-memory duckdb sessions still\nserializes, as one `Read`. An eager `read_parquet` makes a\n`DatabaseTable` instead, and is refused (\"Not covered\").\n- \"Session-held\" is read from the profile alone, so a lazy backend stays\nunconnected (`common/utils/session_utils.py`). pandas and datafusion\nalways count. sqlite counts when its database is in memory (`None`,\n`\"\"`, `:memory:`, and the URI forms lineage already recognised). duckdb\ncounts when its database is missing or exactly `:memory:`. `ProfileName`\ncarries it as `session_held`. The in-memory sqlite check moved there\nfrom `lineage_utils` unchanged, to avoid an import cycle.\n- `register_node` also backs `content_hash`, and `compute_expr_hash`\nunder `SnapshotStrategy`, which hashes through `content_hash`, so they\nrefuse such an expression too, where they used to hash the one kept\ndefinition. `compute_expr_hash` with no strategy tokenizes the\nexpression and does not reach the registry\n(`common/utils/node_utils.py`); on the two-session union it returns a\ntoken for duckdb, datafusion and pandas. The error text says neither\n`expr.yaml` nor the content hash can keep the tables apart; it does not\nsay which caller raised. `extract_lineage_dag` catches the error and\nfalls back to its structural token for such an expression\n(`common/utils/lineage_utils.py`, the `except Exception` around\n`content_hash`), so that expression's lineage hashes do move: a\nreviewer's probe of `make_node_hasher()` on the duckdb two-session union\ngave different hashes on origin/main and this branch for three of its\nfive relation nodes (the `Union`, and one `RemoteTable` and its\n`DatabaseTable`).\n\n## Which hashes move\n\nNone, for the expressions measured, except the lineage hashes of an\nexpression the new raise refuses (above). Build id\n(`build_expr(expr).name`) and the sha256 of the build's `expr.yaml`,\norigin/main `3538e845` vs this branch's final head, a fresh process per\nrun, run in the order main, branch, main, branch, by a reviewer who did\nnot write the change:\n\n| expression | build id | expr.yaml sha256 (16 hex) |\n|---|---|---|\n| one duckdb file opened by two connections, each table moved\n`into_backend` one xorq backend, union | `e0b423e171ce` all four runs |\n`12e4fa0862b5d0d0` all four runs |\n| the same file and connections, the second table moved `into_backend`\nthe first, union | `a0339ddf23a4` all four runs | `22e038e5c2e4858f` all\nfour runs |\n| `deferred_read_parquet` on in-memory duckdb, filter + select |\n`ba6c53489ddf` all four runs | `24724fe7bd85cab4` all four runs |\n\nA fourth case, an in-memory sqlite table moved with `into_backend`, gave\na different build id on every run of either tree, so it says nothing\nabout this change. Reasoned rather than measured: `tuplify` does not\nread `session_held`, so no ref or `node_hash` can change; a probe that\nflipped `is_session_held` on one expression left its refs, `node_hash`\nand content hash equal. The new raise fires only where two tables shared\none ref, in `to_yaml`, `content_hash`, and `compute_expr_hash` under\n`SnapshotStrategy`.\n\n## Tests\n\n`ibis_yaml/tests/test_session_table_collision.py`. Each clause below was\nbroken on its own in this PR's code and the test file run:\n\n| clause broken | test that fails |\n|---|---|\n| raise removed |\n`test_to_yaml_refuses_same_named_tables_of_two_sessions`,\n`test_content_hash_refuses_same_named_tables_of_two_sessions` and\n`test_snapshot_expr_hash_refuses_same_named_tables_of_two_sessions`\n(duckdb, datafusion, pandas),\n`test_registering_another_sessions_table_on_one_ref_raises`,\n`test_another_session_on_a_plain_string_profile_raises` |\n| session-held condition dropped |\n`test_two_connections_to_one_duckdb_file_serialize`,\n`test_two_connections_to_one_named_memory_duckdb_serialize` |\n| `compute_expr_hash`'s `SnapshotStrategy` arm tokenizes instead of\ncalling `content_hash` |\n`test_snapshot_expr_hash_refuses_same_named_tables_of_two_sessions` |\n| profiles compared by identity, not value |\n`test_registering_one_table_again_keeps_one_definition` |\n| every op checked, not only `DatabaseTable` |\n`test_one_file_read_into_two_sessions_serializes` |\n| `any` over both profiles made `all`, or old profile only |\n`test_another_session_on_a_plain_string_profile_raises` |\n| duckdb `:memory:<name>` read as in memory |\n`test_two_connections_to_one_named_memory_duckdb_serialize`,\n`test_session_held_is_read_from_the_profile[duckdb-named-memory]` |\n| duckdb's missing-database default dropped |\n`test_a_duckdb_profile_with_no_database_is_in_memory` |\n| duckdb check's backend gate dropped |\n`test_an_in_memory_sqlite_profile_is_not_in_memory_duckdb` |\n\nOne variant survives: reading only the new definition's profile, in\nplace of `any` over both. Reasoned, not measured: `to_profile_name` is\nthe only constructor of `ProfileName`, a `DatabaseTable` definition's\nprofile comes from it (`_database_table_to_yaml`) and carries\n`session_held`, so no input that reaches the check tells the two apart.\n\nA reviewer who did not write the change reproduced the first four rows\nas monkeypatched mutants, with the tests those rows named before review,\nand found the duckdb rows unpinned. A second reviewer, on the head\nbefore the `compute_expr_hash` row was added, broke each clause on a\nscratch copy and reproduced every row but that one, the `session-held`\nrow failing the named in-memory test as well. A third reviewer\nreproduced the `compute_expr_hash` row and the raise-removed row's\n`test_snapshot_expr_hash_…` as monkeypatched mutants of the call that\ntest makes, for duckdb only. A fourth reviewer, on the final head, broke\neach clause in the table on a scratch copy of the tree and ran the test\nfile: every row's named tests failed under its mutant, the datafusion\nand pandas cases of `test_snapshot_expr_hash_…` included (raise removed:\n11 failed, 17 passed; `SnapshotStrategy` arm tokenizing: 3 failed, 25\npassed), and the new-profile-only variant passed all 28.\n\nThe control registers two equal definitions directly: through `to_yaml`\nit cannot fail, because one op reaches `register_node` once\n(`translate_to_yaml` is cached).\n\n`test_a_build_of_two_sessions_tables_keeps_both` is a control, not a pin\nof the raise. It passes on origin/main, and it also passes with the\nraise removed or made unconditional. `build_expr` of the duckdb and\ndatafusion repro bundles both tables and loads `[1, 2, 10, 20]`. For\npandas, `build_expr` refuses to transfer the tables (\"Expression\ncontains DatabaseTable nodes … transfer_tables=True\"); origin/main does\nthe same.\n\nLocally, `python -m pytest -n 8 python/xorq/ibis_yaml/tests\npython/xorq/common/utils/tests` on this branch before its last merge of\norigin/main gave `5 failed, 1922 passed, 11 skipped, 6 xfailed`. None is\nin code this PR touches: four `test_packager` cases hit a GLIBC mismatch\nin a subprocess, and `test_snowflake_backend` has no credentials here.\nAfter merging origin/main with #2786, the collision, lineage,\nnode-token-golden and snowflake keypair test files gave `328 passed`. PR\nCI at the final head: 45 checks successful, `autolabel` skipped.\n\n## Not covered\n\nThe check reads the profile, not the table, so it misreads per-table\ncases both ways:\n\n- Two connections to one duckdb **file**, each holding a TEMP table of\nthe same name, still collapse silently: `[1, 1, 2, 2]`, measured on both\norigin/main and this branch. duckdb has no `is_session_local`; sqlite\nand postgres do.\n- Two connections to one named in-memory duckdb (`:memory:<name>`), each\nholding a TEMP table of the same name, collapse the same way: `[1, 1, 2,\n2]`, measured on this branch. Its profile counts as config-identified,\nwhich is right for the named database's persistent tables because every\nconnection to that name shares them.\n- Two in-memory duckdb sessions that `ATTACH` one file and read its\ntable are refused, though one definition would round-trip correctly\n(measured by the reviewer).\n- One parquet file read eagerly (`read_parquet`, a `DatabaseTable`) into\ntwo in-memory sessions under one name is refused, for duckdb and\ndatafusion alike, though origin/main serializes it and one definition\nwould round-trip correctly (measured by a reviewer, and the refusal\nre-run by the round's author). Read with `deferred_read_parquet`, the\nsame file serializes as one `Read`.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T08:45:21-05:00",
+          "tree_id": "1152f9e0375432768f5b007f7127bd26ecfe30dc",
+          "url": "https://github.com/xorq-labs/xorq/commit/be543ab201b1acc04a23182881fedd25332df122"
+        },
+        "date": 1796651441455,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 7.718391814380098,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01886496301739835",
+            "extra": "mean: 129.56066808333114 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.5743241799554317,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03717494627171968",
+            "extra": "mean: 279.77316820000055 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.169549941568995,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12717105287766858",
+            "extra": "mean: 855.0297549999982 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.331198093096409,
+            "unit": "iter/sec",
+            "range": "stddev: 0.057895608280893844",
+            "extra": "mean: 300.1922948000015 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.647601546558782,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04238752940777718",
+            "extra": "mean: 274.15275140000404 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.879916274697016,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015105016667037402",
+            "extra": "mean: 257.73752039999636 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 250.49587888215814,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004567938521719404",
+            "extra": "mean: 3.992081644067423 msec\nrounds: 354"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.17114512779358,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09223713527849701",
+            "extra": "mean: 193.38076485714086 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 19.833409503541354,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007389993935406775",
+            "extra": "mean: 50.41997442857443 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 19.415238245369267,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0034207003579279915",
+            "extra": "mean: 51.50593504761706 msec\nrounds: 21"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 25.57374683384609,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006196040621849265",
+            "extra": "mean: 39.102600275862976 msec\nrounds: 29"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 14.002106782041867,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009876161017352681",
+            "extra": "mean: 71.41782415789964 msec\nrounds: 19"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.204734478806374,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014336888400813307",
+            "extra": "mean: 97.99373046666157 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.950929863156206,
+            "unit": "iter/sec",
+            "range": "stddev: 0.021957484281718214",
+            "extra": "mean: 125.7714527999923 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 5.573306541312928,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04133012088661792",
+            "extra": "mean: 179.4266998571418 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 6.224352400325544,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006883808231314797",
+            "extra": "mean: 160.6592840000027 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.235129196469649,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06089051102931844",
+            "extra": "mean: 309.1066660000024 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.465157480807512,
+            "unit": "iter/sec",
+            "range": "stddev: 0.029147644259602975",
+            "extra": "mean: 288.58717260000617 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.2167948758406975,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06361195366487422",
+            "extra": "mean: 451.10172839999905 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.57452826152737,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0437372603953679",
+            "extra": "mean: 388.42067300000735 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 2.1473738212773332,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04870599245167777",
+            "extra": "mean: 465.6851034000056 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 2.1280396586509753,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04297099927484574",
+            "extra": "mean: 469.9160544000051 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.6473655275626247,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08472198992683413",
+            "extra": "mean: 607.029820199989 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.5387603946115134,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07596774769101261",
+            "extra": "mean: 649.8737578000032 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.2720797661321626,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0988984278643804",
+            "extra": "mean: 786.1142254000015 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.8067709754059602,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12818803508570906",
+            "extra": "mean: 1.239509142599991 sec\nrounds: 5"
           }
         ]
       }
