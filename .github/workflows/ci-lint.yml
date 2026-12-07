@@ -97,7 +97,7 @@ jobs:
       # zero that test fails and asks for it to come off, tightening the gate.
       # It lives here rather than in [tool.xorq-style] disable because that
       # would apply to every invocation, including the Claude Code hooks in
-      # .claude/settings.json (Edit|Write, and scripts/claude-bash-style-hook.sh
+      # .claude/settings.json (Edit|Write, and scripts/claude_bash_style_hook.py
       # for Bash) -- the rules would then go unreported on new code as well as
       # old, and their counts could never fall. Those hooks are best effort:
       # they run only in Claude Code sessions with xorq-check-style on PATH, so

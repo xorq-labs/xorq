@@ -1,4 +1,4 @@
-"""Tests for scripts/claude-bash-style-hook.sh, the Bash-side Claude Code style hook.
+"""Tests for scripts/claude_bash_style_hook.py, the Bash-side Claude Code style hook.
 
 Each test drives the hook the way Claude Code does, with hook JSON on stdin,
 against a throwaway git repository, and reads its verdict: exit 2 with findings,
@@ -8,25 +8,29 @@ or exit 0 with one line on stderr saying why nothing was reported.
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-HOOK = REPO_ROOT / "scripts" / "claude-bash-style-hook.sh"
+HOOK = REPO_ROOT / "scripts" / "claude_bash_style_hook.py"
 SETTINGS = REPO_ROOT / ".claude" / "settings.json"
 
 UNTYPED = "def f(a, b):\n    return a + b\n"
 # Clean under every rule, so a clean verdict means nothing was flagged rather
 # than that the checker was not asked.
 TYPED = "from __future__ import annotations\n\n\ndef g(a: int) -> int:\n    return a\n"
+LEGACY = "python/pkg/legacy.py"
 
 
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(
+def _git(
+    repo: Path, *args: str, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """Git with an identity and no hooks, as on a bare CI runner."""
+    return subprocess.run(
         [
             "git",
             "-c",
@@ -41,7 +45,8 @@ def _git(repo: Path, *args: str) -> None:
         ],
         cwd=repo,
         capture_output=True,
-        check=True,
+        text=True,
+        check=check,
     )
 
 
@@ -60,11 +65,15 @@ def _hook(
         "tool_name": "Bash",
         "tool_input": {"command": ":"},
     }
-    env = ["env", f"TMPDIR={repo.parent / 'state'}"]
+    # tempfile.gettempdir() ignores a TMPDIR that does not exist, which would
+    # put every test's snapshots in one shared directory.
+    state = repo.parent / "state"
+    state.mkdir(exist_ok=True)
+    env = ["env", f"TMPDIR={state}"]
     if path is not None:
         env.append(f"PATH={path}")
     return subprocess.run(
-        [*env, shutil.which("bash") or "bash", str(HOOK), mode],
+        [*env, sys.executable, str(HOOK), mode],
         input=json.dumps(payload),
         capture_output=True,
         text=True,
@@ -72,15 +81,20 @@ def _hook(
     )
 
 
+def _commit(repo: Path, message: str) -> None:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", message)
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    """A repository with one committed, clean module."""
+    """A repository with a clean module and an untyped one, both committed."""
     root = tmp_path / "repo"
     (root / "python" / "pkg").mkdir(parents=True)
     (root / "python" / "pkg" / "base.py").write_text(TYPED)
+    (root / LEGACY).write_text(UNTYPED)
     _git(root, "init", "-q", "-b", "main")
-    _git(root, "add", "-A")
-    _git(root, "commit", "-qm", "base")
+    _commit(root, "base")
     return root
 
 
@@ -120,17 +134,14 @@ def test_reports_an_untracked_new_file(seeded: Path) -> None:
 
 
 def test_reports_only_the_lines_the_call_changed(seeded: Path) -> None:
-    """Old findings in a touched file stay out of the report."""
-    legacy = seeded / "python" / "pkg" / "legacy.py"
-    legacy.write_text(UNTYPED)
-    assert _hook(seeded, "check").returncode == 2
-    with legacy.open("a") as f:
+    """The committed untyped function at line 1 stays out of the report."""
+    with (seeded / LEGACY).open("a") as f:
         f.write("\n\ndef h(c):\n    return c\n")
 
     proc = _hook(seeded, "check")
 
     assert proc.returncode == 2, proc.stderr
-    assert _reported_lines(proc, "python/pkg/legacy.py") == {5}
+    assert _reported_lines(proc, LEGACY) == {5}
 
 
 def test_clean_change_passes(seeded: Path) -> None:
@@ -149,7 +160,7 @@ def test_findings_are_reported_once(seeded: Path) -> None:
     proc = _hook(seeded, "check")
 
     assert proc.returncode == 0, proc.stderr
-    assert "no Python changes" in proc.stderr
+    assert "no new uncommitted Python lines" in proc.stderr
 
 
 def test_absorb_moves_the_snapshot_without_checking(seeded: Path) -> None:
@@ -161,6 +172,7 @@ def test_absorb_moves_the_snapshot_without_checking(seeded: Path) -> None:
 
     assert absorbed.returncode == 0, absorbed.stderr
     assert proc.returncode == 0, proc.stderr
+    assert "no new uncommitted Python lines" in proc.stderr
 
 
 def test_checks_from_a_subdirectory(seeded: Path) -> None:
@@ -172,60 +184,140 @@ def test_checks_from_a_subdirectory(seeded: Path) -> None:
     assert "python/pkg/new.py:1: [type-annotations]" in proc.stderr
 
 
-@pytest.mark.parametrize(
-    ("move", "expected"),
-    [
-        pytest.param("commit", 2, id="one-commit-still-checks"),
-        pytest.param("branch", 0, id="checkout-reseeds"),
-    ],
-)
-def test_head_moves(seeded: Path, move: str, expected: int) -> None:
-    """A commit keeps the check; any other HEAD move reseeds instead.
-
-    A checkout brings in lines nobody wrote in this session, so reporting them
-    would blame the call for someone else's code.
-    """
-    if move == "commit":
-        (seeded / "python" / "pkg" / "new.py").write_text(UNTYPED)
-        _git(seeded, "add", "-A")
-        _git(seeded, "commit", "-qm", "add new")
-    else:
-        _git(seeded, "checkout", "-q", "-b", "other")
-        (seeded / "python" / "pkg" / "theirs.py").write_text(UNTYPED)
-        _git(seeded, "add", "-A")
-        _git(seeded, "commit", "-qm", "theirs")
-        _git(seeded, "checkout", "-q", "main")
-        _git(seeded, "merge", "-q", "--no-ff", "-m", "merge theirs", "other")
+def test_reports_a_file_whose_name_git_quotes(seeded: Path) -> None:
+    (seeded / "python" / "pkg" / 'odd"name.py').write_text(UNTYPED)
 
     proc = _hook(seeded, "check")
 
-    assert proc.returncode == expected, proc.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert 'python/pkg/odd"name.py:1: [type-annotations]' in proc.stderr
 
 
-def test_merge_in_progress_is_not_checked(seeded: Path) -> None:
-    notes = seeded / "notes.txt"
-    notes.write_text("main\n")
-    _git(seeded, "add", "-A")
-    _git(seeded, "commit", "-qm", "notes on main")
-    _git(seeded, "checkout", "-q", "-b", "other", "HEAD~1")
-    notes.write_text("other\n")
-    (seeded / "python" / "pkg" / "theirs.py").write_text(UNTYPED)
-    _git(seeded, "add", "-A")
-    _git(seeded, "commit", "-qm", "notes on other")
-    _git(seeded, "checkout", "-q", "main")
-    assert _hook(seeded, "check").returncode == 0
-    merge = subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "merge", "other"],
-        cwd=seeded,
-        capture_output=True,
-        check=False,
-    )
-    assert merge.returncode != 0, "the merge was meant to conflict"
+def _branch_with_theirs(repo: Path) -> None:
+    """One commit on `other` adding someone else's untyped module."""
+    _git(repo, "checkout", "-q", "-b", "other")
+    (repo / "python" / "pkg" / "theirs.py").write_text(UNTYPED)
+    _commit(repo, "theirs")
+    _git(repo, "checkout", "-q", "main")
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param("stash", id="stash"),
+        pytest.param("restore", id="restore"),
+        pytest.param("mv", id="git-mv"),
+        pytest.param("fast-forward", id="fast-forward"),
+        pytest.param("cherry-pick", id="cherry-pick"),
+        pytest.param("merge", id="merge-commit"),
+    ],
+)
+def test_lines_git_brings_in_are_not_reported(repo: Path, operation: str) -> None:
+    """A call that only moves existing code around answers for none of it.
+
+    Each operation puts the committed untyped function in legacy.py, or someone
+    else's in theirs.py, onto the new side of the snapshot diff.
+    """
+    if operation in ("stash", "restore"):
+        # An Edit fixed legacy.py and absorb took the fix into the snapshot.
+        assert _hook(repo, "check").returncode == 0
+        (repo / LEGACY).write_text(TYPED)
+        assert _hook(repo, "absorb").returncode == 0
+    elif operation in ("fast-forward", "cherry-pick", "merge"):
+        _branch_with_theirs(repo)
+        assert _hook(repo, "check").returncode == 0
+    else:
+        assert _hook(repo, "check").returncode == 0
+
+    if operation == "stash":
+        _git(repo, "stash", "-q")
+    elif operation == "restore":
+        _git(repo, "checkout", "--", LEGACY)
+    elif operation == "mv":
+        _git(repo, "mv", LEGACY, "python/pkg/moved.py")
+    elif operation == "fast-forward":
+        _git(repo, "merge", "-q", "--ff-only", "other")
+    elif operation == "cherry-pick":
+        _git(repo, "cherry-pick", "other")
+    else:
+        _git(repo, "merge", "-q", "--no-ff", "-m", "merge theirs", "other")
+
+    proc = _hook(repo, "check")
+
+    assert proc.returncode == 0, proc.stderr
+    assert "no new uncommitted Python lines" in proc.stderr
+
+
+def test_lines_written_and_committed_in_one_call_are_not_checked(seeded: Path) -> None:
+    """The accepted cost of not blaming a call for commits it did not write.
+
+    A line committed in the call that wrote it looks like a line a pull brought
+    in. The pre-commit gate still sees it, with the ratchet applied.
+    """
+    (seeded / "python" / "pkg" / "new.py").write_text(UNTYPED)
+    _commit(seeded, "write and commit")
 
     proc = _hook(seeded, "check")
 
     assert proc.returncode == 0, proc.stderr
+    assert "no new uncommitted Python lines" in proc.stderr
+
+
+def test_merge_in_progress_is_not_checked(repo: Path) -> None:
+    notes = repo / "notes.txt"
+    notes.write_text("main\n")
+    _commit(repo, "notes on main")
+    _git(repo, "checkout", "-q", "-b", "other", "HEAD~1")
+    notes.write_text("other\n")
+    (repo / "python" / "pkg" / "theirs.py").write_text(UNTYPED)
+    _commit(repo, "notes on other")
+    _git(repo, "checkout", "-q", "main")
+    assert _hook(repo, "check").returncode == 0
+    _git(repo, "merge", "other", check=False)
+    assert (repo / ".git" / "MERGE_HEAD").exists(), "the merge was meant to conflict"
+
+    proc = _hook(repo, "check")
+
+    assert proc.returncode == 0, proc.stderr
     assert "MERGE_HEAD present" in proc.stderr
+
+
+def test_a_conflict_at_seed_time_does_not_disable_the_hook(repo: Path) -> None:
+    """A stash pop conflict leaves unmerged entries and no MERGE_HEAD."""
+    notes = repo / "notes.txt"
+    notes.write_text("base\n")
+    _commit(repo, "notes")
+    notes.write_text("stashed\n")
+    _git(repo, "stash", "-q")
+    notes.write_text("committed\n")
+    _commit(repo, "notes again")
+    _git(repo, "stash", "pop", check=False)
+    assert "UU notes.txt" in _git(repo, "status", "--short").stdout
+
+    seeded = _hook(repo, "check")
+    notes.write_text("resolved\n")
+    _git(repo, "add", "notes.txt")
+    (repo / "python" / "pkg" / "new.py").write_text(UNTYPED)
+    proc = _hook(repo, "check")
+
+    assert seeded.returncode == 0, seeded.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/new.py:1: [type-annotations]" in proc.stderr
+
+
+def test_split_index_writes_nothing_into_the_repository(repo: Path) -> None:
+    _git(repo, "config", "core.splitIndex", "true")
+    _git(repo, "update-index", "--split-index")
+    before = sorted(p.name for p in (repo / ".git").iterdir())
+
+    # Enough calls for git to want a new shared index were the private index split.
+    for i in range(25):
+        (repo / "python" / "pkg" / f"new{i}.py").write_text(TYPED)
+        proc = _hook(repo, "check")
+        assert proc.returncode == 0, proc.stderr
+        assert "skipped" not in proc.stderr, proc.stderr
+
+    assert sorted(p.name for p in (repo / ".git").iterdir()) == before
 
 
 def test_missing_checker_skips_quietly(seeded: Path, tmp_path: Path) -> None:
@@ -270,4 +362,4 @@ def test_settings_wire_the_hook(event: str, matcher: str, mode: str) -> None:
         if entry.get("matcher") == matcher
         for hook in entry["hooks"]
     ]
-    assert any(f'claude-bash-style-hook.sh" {mode}' in c for c in commands), commands
+    assert any(f'claude_bash_style_hook.py" {mode}' in c for c in commands), commands

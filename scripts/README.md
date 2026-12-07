@@ -12,7 +12,7 @@ of them breaks:
 | --- | --- | --- |
 | `adr_check.py` | guard | `ci-adr.yml` on every pull request, and by hand |
 | `check-style-diff.sh` | guard | `ci-lint.yml` on every pull request, and the pre-commit hook |
-| `claude-bash-style-hook.sh` | hook | Claude Code, after each Bash, Edit and Write call (`.claude/settings.json`); tested in `scripts/style_tests/` |
+| `claude_bash_style_hook.py` | hook | Claude Code, after each Bash, Edit and Write call (`.claude/settings.json`); tested in `scripts/style_tests/` |
 | `adr_index.py` | workflow | by hand, to read the ADRs as a list |
 | `adr_new.py` | workflow | by hand, when starting an ADR |
 | `adr_rename.py` | workflow | by hand, once the pull request exists |

@@ -10,7 +10,7 @@
           },
           {
             "type": "command",
-            "command": "{ [ -x \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" ] || exit 0; } && \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" absorb"
+            "command": "{ [ -f \"$CLAUDE_PROJECT_DIR/scripts/claude_bash_style_hook.py\" ] && command -v python3 >/dev/null 2>&1 || exit 0; } && python3 \"$CLAUDE_PROJECT_DIR/scripts/claude_bash_style_hook.py\" absorb"
           }
         ]
       },
@@ -19,7 +19,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "{ [ -x \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" ] || exit 0; } && \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" check"
+            "command": "{ [ -f \"$CLAUDE_PROJECT_DIR/scripts/claude_bash_style_hook.py\" ] && command -v python3 >/dev/null 2>&1 || exit 0; } && python3 \"$CLAUDE_PROJECT_DIR/scripts/claude_bash_style_hook.py\" check"
           }
         ]
       }
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "{ [ -x \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" ] || exit 0; } && \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" check"
+            "command": "{ [ -f \"$CLAUDE_PROJECT_DIR/scripts/claude_bash_style_hook.py\" ] && command -v python3 >/dev/null 2>&1 || exit 0; } && python3 \"$CLAUDE_PROJECT_DIR/scripts/claude_bash_style_hook.py\" check"
           }
         ]
       }
