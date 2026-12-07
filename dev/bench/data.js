@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796397501616,
+  "lastUpdate": 1796650601634,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -108850,6 +108850,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.14473328505860866",
             "extra": "mean: 1.6549452868000003 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d144c102277a38dd56ad880021a94a6a9b2b988c",
+          "message": "fix(snowflake): write keypair env files in a form direnv can load (#2786)\n\n## Problem\n\n`SnowflakeKeypair.to_envrc` wrote `export NAME='<multi-line PEM>'`.\n`direnv dotenv` rejects that as an invalid line, so the file could not\nbe loaded with `dotenv`. It also could not be fed through a sops dotenv\nbundle and loaded by `use_sops`, which runs the decrypted bundle through\n`direnv dotenv`.\n\n## Change\n\n`to_envrc` now writes the format `.envrcs/README.md` specifies for the\nkeypair bundle, one line per variable with no `export` prefix:\n\n- **PEM values** (the private and public keys) are double-quoted, with\nnewlines written as `\\n`. An unquoted value cannot hold the spaces in a\nPEM header.\n- **The passphrase** is single-quoted, which direnv reads literally, so\na `$`, `\"` or space survives.\n\n**The file is now dotenv, not shell.** Sourcing it (`. ./file`, `eval\n\"$(cat file)\"`) exports nothing and leaves each PEM on one line with\nliteral `\\n`. No tracked code sources it.\n\n`to_envrc` raises on these values. Each of the four refusals covers a\nvalue direnv would not load intact; the first covers more than that (see\nbelow):\n- a `$` in a multi-line value (direnv expands it inside double quotes\neven after a backslash);\n- a backslash in a multi-line value (`to_envrc` does not escape one, and\ndirenv reads a backslash and the character after it as an escape: `\\t`\nloads as `t`, a written `\\\\n` as a newline and `\\\\r` as a carriage\nreturn);\n- a carriage return in any value (direnv rejects the line);\n- a `'` in a single-line value.\n\nEvery `$` in a multi-line value is refused, though direnv leaves a lone\n`$` intact: that is the simpler rule, accepted as a limit. The reader\nreads the file with Python's newline translation, so `\\r\\n` and a lone\n`\\r` end a line, as they do for direnv. It then splits on `\\n` only, so\na passphrase holding `\\v`, `\\f`, `\\x1c`, `\\x1d`, `\\x1e`, `\\x85`, U+2028\nor U+2029 reads back.\n\n`from_envrc` reads the new format and the old `export NAME='...'`\nformat. An old file may have a leading comment or no `export`; tracked\ncode has no other caller of either method. A new-format file may have\n`export ` lines. It tries the dotenv reader first and falls back to the\nshell-style reader only when that yields a private key spanning lines.\n\nThe dotenv reader (`parse_dotenv_file`) reads these line shapes. Each\ntest case of each shape loads the same under direnv 2.37.1 and 2.25.2:\n- an optional `export`\n- a quoted value with optional trailing blanks\n- a bare value\n- an optional `# comment`\n\nA blank is a space, tab or form feed, as for direnv (Go's `\\s`); a\nno-break space or a vertical tab is text, as direnv reads it.\n\nIt refuses any other line by file and line number, without quoting the\nline. Before, it dropped the line, which read as an absent variable. A\nbare value followed by blanks is refused, because direnv 2.25.2 keeps\nthe blanks and 2.37.1 drops them. A double-quoted value is refused where\ndirenv would read it differently: one holding a `$` (direnv expands it),\nthe escape `\\r` (a carriage return to direnv) or the escape `\\\\` (after\nwhich direnv reads a following `n` or `r` as a newline or carriage\nreturn). A quoted value followed by a comment holding a quote is\nrefused: direnv can extend the value to a later quote of its kind\n(`X=\"a\" # \"b\"` loads `a\" # \"b`). A quote of the other kind, which direnv\nleaves in the comment, is refused too: the simpler rule. A line a\nno-break space starts is refused, as direnv refuses it. `to_envrc`\nwrites none of these; they come only from a hand-written file.\n\n## Evidence\n\n- `python/xorq/common/utils/tests/test_snowflake_keypair_utils.py`, run\nlocally on this branch's head:\n  - 106 passed with direnv 2.37.1 on PATH.\n  - 106 passed with direnv 2.25.2 (`/usr/bin/direnv`) first on PATH.\n- 65 passed and 41 skipped (\"direnv is not on PATH\") with no direnv on\nPATH, both with `XORQ_TEST_REQUIRE_DIRENV` unset and with it set to `0`.\n- 41 failed and 65 passed with no direnv on PATH and\n`XORQ_TEST_REQUIRE_DIRENV=1`.\n- The 41 tests that skip without direnv do three things:\n- They load `dotenv_quote` output, `to_envrc` output and the reader's\naccepted lines through `direnv dotenv json`, and compare.\n- They pin the premises of the newer refusals: direnv rejects a `\\r`\nline and a line a no-break space starts, reads a written `\\\\n` as a\nnewline and `\\t` in double quotes as `t`, and reads each other refused\nform differently from the reader.\n- They check that direnv reads CRLF and lone-CR line endings as the\nreader does.\n- `ci-test.yml`'s core job now installs direnv 2.37.1, pinned by its\nrelease digest, so these tests run on PR CI. Its pytest step sets\n`XORQ_TEST_REQUIRE_DIRENV`, read as a boolean, so an entry that runs\nthem without that install fails them instead of skipping them. In the\ncore job's log at the head ending at \"docs(snowflake): dotenv_quote\navoids bare values rather than refusing them\" (before the second\nreview's fixes), the step prints `2.37.1`, and all 57 tests the file\nthen held show PASSED, with none skipped. At the head ending at\n\"fix(snowflake): refuse double-quoted dotenv values direnv reads\ndifferently\", 45 checks passed, 1 was skipped and none failed; the core\njob's log printed `2.37.1` and showed the file's 80 tests PASSED, none\nskipped, and the `lowest-direct` job, which installs no direnv and sets\nno flag, showed 50 PASSED and 30 SKIPPED. At this head the core job's\nlog prints `2.37.1` and shows all 106 of the file's tests PASSED, none\nskipped, and 44 other checks passed. `lowest-direct` shows the file's 65\nother tests PASSED and those 41 SKIPPED, then failed, as on both\nattempts at the head ending at \"fix(snowflake): read dotenv blanks and\ncomment quotes as direnv does\": pytest timed out in\n`test_flight_exchange.py::test_exchange_input_failure_reaches_the_caller`\n(a thread waiting in `queue_to_gen`). The latest `lowest-direct` run on\n`main` hangs at the same line. This PR touches no flight code.\n- Open PR #1782 adds a `core-coverage` matrix entry. If both merge, that\nentry needs the direnv install step, or its direnv-oracle tests fail.\n- The install step was run as printed, outside CI. It verified the\ndigest, printed `2.37.1` and wrote the directory to `GITHUB_PATH`. With\none digest character changed, `sha256sum -c` failed and the step exited\n1.\n- Revert probes:\n- Each edit was seen matching once in the source, with the test file\nkept.\n- Test ids are given as they read at this head; most probes ran before\nthe parameters were named.\n- Each ran on the tree of the branch's first review-fix commit, except\nwhere marked.\n- The first probe is the author's, rerun by the reviewer before the\nreview fixes.\n- The old `to_envrc` body (`export {name}='{value}'`) fails both\n`test_to_envrc_writes_dotenv` cases.\n- The `return f\"'{value}'\"` branch of `dotenv_quote` replaced by\ndouble-quoting fails 3 tests: `test_to_envrc_writes_dotenv[encrypted]`,\nand `test_dotenv_quote_loads_under_direnv` for `p w$d\"x\\` and `$HOME\n${HOME}`.\n- `from_envrc`'s former first-token sniff restored fails 3 tests:\n`test_from_envrc_reads_old_format_variants[leading-comment]`,\n`[no-export]` and `test_from_envrc_reads_export_prefixed_dotenv`.\n  - In the fallback:\n- the multi-line-key guard deleted fails\n`test_from_envrc_refuses_unreadable_dotenv_line`\n    - the guard made always-refuse fails the three export-format tests\n- the inner `except ValueError` deleted fails\n`test_from_envrc_reports_dotenv_error_when_shell_reader_fails`\n  - In `parse_dotenv_file`:\n    - the refusal replaced by dropping the line fails 8 tests\n    - the `export` prefix clause deleted fails 3\n    - the bare-value clause deleted fails 4\n    - the trailing-comment clause deleted fails 4\n- blanks re-allowed after a bare value (run on a later head) fail 2\n(`X=abc ` and `X=abc # note`)\n- Run on the head ending at \"docs(snowflake): dotenv_quote avoids bare\nvalues rather than refusing them\", for the newer refusals:\n- `splitlines()` restored in the reader fails 5 tests: four\n`test_dotenv_quote_roundtrip` cases and\n`test_from_envrc_reads_back_a_form_feed_passphrase`.\n- The `\\r` refusal deleted fails its 2 cases. Made always-refuse, it\nfails 28 tests.\n- The multi-line backslash refusal deleted fails its 1 case. Made\nalways-refuse, it fails 11 tests.\n- Run on the head ending at \"fix(snowflake): pin the dotenv reader's\nline endings; fail CI without direnv\", for the second review's fixes:\n- `Path(path).read_text().split(\"\\n\")` replaced by `open(path,\nnewline=\"\").read().split(\"\\n\")` fails 2 tests:\n`test_parse_dotenv_file_reads_cr_line_endings` for `X=abc\\r\\n` and\n`X='a'\\rY=b\\r\\n`.\n- `if \"\\\\\" in value:` narrowed to `if \"\\\\n\" in value:` fails 1 test:\n`test_dotenv_quote_refuses_unloadable[backslash-r]`.\n- Run on the head ending at \"fix(snowflake): refuse double-quoted dotenv\nvalues direnv reads differently\", for the double-quoted refusals and the\nsplit:\n- `\"$\" in double or ` deleted fails 1 test:\n`test_parse_dotenv_file_refuses_unreadable_line[double-dollar]`.\n- `\"\\\\\"` dropped from `dotenv_divergent_escapes` fails 2 tests (the\n`\\\\n` and `\\\\r` lines); `\"r\"` dropped fails 1 (the `\\r` line).\n- The refusal deleted fails those 4; made to refuse every double-quoted\nvalue, it fails 14 tests, among them both `test_to_envrc_writes_dotenv`\ncases.\n- The reader made to split on `\\x1c`, `\\x1d`, `\\x1e` and U+2029 as well\nfails 4 tests: the `test_dotenv_quote_roundtrip` case for each.\n- End to end, outside CI, at an earlier head of this branch:\n  - A keypair with the passphrase `p w$d\"x` was written by `to_envrc`.\n- It was encrypted and decrypted with sops 3.13.3 using a throwaway age\nkey.\n- It was loaded through this branch's `.envrcs/.envrc.sops` `use_sops`,\nwith direnv 2.37.1.\n- The passphrase loaded byte for byte, and the loaded private key\ndecrypts with it to the loaded public key.\n  - The old `to_envrc` output fails `direnv dotenv` with `invalid line`.\n- An independent reviewer reran the unit tests, the first revert probe\nand the direnv checks. It did not rerun the sops leg.\n- A second independent reviewer reran, at the head ending at\n\"docs(snowflake): dotenv_quote avoids bare values rather than refusing\nthem\", the unit tests under both direnvs and without one, the revert\nprobes for the newer refusals, the release digest, and the CI log count.\n- A third independent reviewer reran, at the head ending at\n\"fix(snowflake): refuse double-quoted dotenv values direnv reads\ndifferently\", the unit tests under both direnvs and without one, the\nprobes listed under \"for the double-quoted refusals and the split\", the\ntwo probes under \"for the second review's fixes\", and the core job's log\ncount. It did not rerun the sops leg, the release digest, or the probes\nrun at earlier heads.\n- Run on this head, for the third review's findings (each a mutant\napplied to a copy and restored; 106 passed restored). Not independently\nre-run: no review round read the last four commits.\n- `if \"\\\\\" in value:` narrowed to `\\\\n` or `\\\\r` (it survived the third\nreview) fails 1 test:\n`test_dotenv_quote_refuses_unloadable[backslash-t]`. Made to refuse\nevery multi-line value, it fails 11.\n- `\"$\" in double` narrowed to an unescaped `$` (it survived the third\nreview) fails 1 test:\n`test_parse_dotenv_file_refuses_unreadable_line[double-escaped-dollar]`.\n- The reader's blanks put back to `\\s` fail 7 tests (the no-break space\nand vertical tab cases); narrowed to `[ \\t]` they fail 2 (`X=<FF>abc`,\nwhich direnv reads as `abc`).\n- The comment-quote refusal deleted fails 2 tests (`X=\"a\" # say \"hi\"`,\n`X='a'#'b'`). With no comment allowed after a quoted value, 2 fail\n(`X=\"a b\" # note`); with a quote refused after a bare value too, 2 fail\n(`X=abc#\"hi\"`).\n- `XORQ_TEST_REQUIRE_DIRENV` read by truthiness again fails 2 tests\n(`test_is_direnv_required` for `0` and `false`); made always required,\n3.\n- The direnv install step does not retry its download: a failed download\nfails the job, and a rerun clears it. That is accepted as a limit.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T08:30:43-05:00",
+          "tree_id": "d2067d6812c715888dd556a421193b1110eb656a",
+          "url": "https://github.com/xorq-labs/xorq/commit/d144c102277a38dd56ad880021a94a6a9b2b988c"
+        },
+        "date": 1796650594317,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 6.190992924157332,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01152169256141881",
+            "extra": "mean: 161.52497866666712 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.562954685044639,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09524065939431851",
+            "extra": "mean: 390.1746705999926 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8192055856430654,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14754334643984862",
+            "extra": "mean: 1.2206948017999821 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.3128822528543633,
+            "unit": "iter/sec",
+            "range": "stddev: 0.040798608843888536",
+            "extra": "mean: 432.360963799988 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.5954271847396044,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06413874466766456",
+            "extra": "mean: 385.29302839999673 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.9079752414429536,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04088287682120977",
+            "extra": "mean: 343.8818824000009 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 133.83806888090785,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0160012275814452",
+            "extra": "mean: 7.4717156961508655 msec\nrounds: 260"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 4.128460340766469,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10773410025724309",
+            "extra": "mean: 242.22105033334174 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 17.528561929844766,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004731680183182569",
+            "extra": "mean: 57.049745666663256 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 14.308696914699718,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011536964535109703",
+            "extra": "mean: 69.8875659999949 msec\nrounds: 16"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 20.262114287120323,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009927228572196934",
+            "extra": "mean: 49.3531911739168 msec\nrounds: 23"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 13.252554961451665,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005890864172794184",
+            "extra": "mean: 75.45714791666569 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.290399954062579,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004841743942376473",
+            "extra": "mean: 97.17795270000238 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.40219024776682,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007257520214033337",
+            "extra": "mean: 135.09514974999348 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.870156608554561,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006671566293481665",
+            "extra": "mean: 205.33220600000277 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.757178545795333,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006470788891122932",
+            "extra": "mean: 210.2086331999999 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.382970195007531,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06524769574751003",
+            "extra": "mean: 419.64435899998307 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.1563866193024923,
+            "unit": "iter/sec",
+            "range": "stddev: 0.025198054644778808",
+            "extra": "mean: 316.81796959999247 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.7076906045835918,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09216749714864932",
+            "extra": "mean: 585.586169599992 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.8667698346224577,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09824111678203162",
+            "extra": "mean: 535.684679200017 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.5528212153831356,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10424387771513585",
+            "extra": "mean: 643.9891405999788 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.4805906107689994,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09597532423970005",
+            "extra": "mean: 675.4061472000103 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.240330685238681,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12115016703133609",
+            "extra": "mean: 806.2366044000328 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1258176708479628,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13615242434225922",
+            "extra": "mean: 888.2432971999833 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 0.9365965689010015,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12758349529082116",
+            "extra": "mean: 1.0676955619999717 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.5691804800022466,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15644563546468726",
+            "extra": "mean: 1.7569119728000033 sec\nrounds: 5"
           }
         ]
       }
