@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pandas as pd
+import pyarrow as pa
 
 import xorq.api as xo
 from xorq.common.utils.defer_utils import infer_csv_schema_pandas
@@ -159,3 +160,27 @@ def test_read_csv_ingest_destination(con: Backend, tmp_path: Path) -> None:
         assert sorted(t.execute()["a"]) == [1, 2]
     finally:
         con.drop_table(table_name, force=True)
+
+
+def test_to_pyarrow_table_matches_schema(con, functional_alltypes):
+    expr = (
+        functional_alltypes.select("id", "int_col", "string_col", "timestamp_col")
+        .order_by("id")
+        .limit(5)
+    )
+    result = con.to_pyarrow(expr)
+    assert isinstance(result, pa.Table)
+    assert result.num_rows == 5
+    assert result.column_names == list(expr.columns)
+    assert result.schema.equals(expr.schema().to_pyarrow())
+    assert result["id"].to_pylist() == expr.execute()["id"].tolist()
+
+
+def test_to_pyarrow_empty_result_keeps_schema(con, functional_alltypes):
+    expr = functional_alltypes.select("id", "string_col").filter(
+        functional_alltypes.id < 0
+    )
+    result = con.to_pyarrow(expr)
+    assert isinstance(result, pa.Table)
+    assert result.num_rows == 0
+    assert result.schema.equals(expr.schema().to_pyarrow())
