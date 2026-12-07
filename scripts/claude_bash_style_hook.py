@@ -443,9 +443,17 @@ def _check(mode: str, payload: dict[str, object]) -> int:
 
 
 def _syntax_error(top: Path, path: str) -> dict[str, object] | None:
-    """A finding for a file that does not parse, None if it does."""
+    """A finding for a file the checker cannot read, None if it can.
+
+    The checker decodes every file as UTF-8 and passes one it cannot decode, so
+    a coding declaration that makes the file valid Python does not make it
+    checkable: decode as UTF-8 first, then parse.
+    """
     try:
-        ast.parse((top / path).read_bytes(), filename=path)
+        ast.parse((top / path).read_bytes().decode("utf-8"), filename=path)
+    except UnicodeDecodeError as e:
+        message = f"not UTF-8, which the style checker requires ({e.reason})"
+        return {"filepath": path, "line": 1, "rule": "syntax", "message": message}
     except (SyntaxError, ValueError) as e:
         line = getattr(e, "lineno", None) or 1
         return {"filepath": path, "line": line, "rule": "syntax", "message": str(e)}
@@ -494,7 +502,8 @@ def _checker(
     try:
         found = json.loads(proc.stdout)
     except ValueError:
-        return [], (proc.stderr.strip().splitlines() or ["no output"])[-1][:300]
+        error = (proc.stderr.strip().splitlines() or ["no output"])[-1]
+        return [], error if len(error) <= 300 else f"{error[:300]}..."
     return found, None
 
 

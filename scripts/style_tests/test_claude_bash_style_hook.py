@@ -623,6 +623,18 @@ def test_a_non_utf8_file_does_not_disable_the_hook(seeded: Path) -> None:
     assert "python/pkg/later.py:1: [type-annotations]" in proc.stderr
 
 
+def test_a_declared_non_utf8_file_is_a_finding(seeded: Path) -> None:
+    """Valid Python by its coding line, but the checker reads UTF-8 only."""
+    (seeded / "python" / "pkg" / "latin.py").write_bytes(
+        b'# -*- coding: latin-1 -*-\nX = "\xe9t\xe9"\n\n\ndef h(z):\n    return z\n'
+    )
+
+    proc = _hook(seeded, "check")
+
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/latin.py:1: [syntax] not UTF-8" in proc.stderr
+
+
 def test_a_file_that_does_not_parse_is_a_finding(seeded: Path) -> None:
     """The checker passes it, which would otherwise record it as clean."""
     (seeded / "python" / "pkg" / "broken.py").write_text("def f(x:\n")
