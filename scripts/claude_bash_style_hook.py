@@ -17,16 +17,16 @@ index and objects are never written. `check` reports a line only if it is both
 new since the previous snapshot and uncommitted relative to HEAD (renames
 detected): the first excludes lines an earlier call answered for, the second
 lines that arrived by commit (a pull, a cherry-pick, a stash or restore back to
-HEAD, a move). `absorb` moves the snapshot forward for the one file the Edit or
-Write named, since the Edit|Write hook has checked it.
+HEAD, a move). `absorb` moves the snapshot of the edited file's own work tree
+forward for that one file, since the Edit|Write hook has checked it.
 
 Wire `check` to both PostToolUse and PostToolUseFailure: a Bash call that exits
 non-zero fires only the latter. Claude Code records an exit-0 hook's stderr in
 the transcript without showing it to the model; exit 2 blocks and is shown.
 
-It never fails loudly. Findings exit 2 and are reported once. Every other
-`check` outcome, an internal error included, exits 0 with one line on stderr;
-`absorb` exits 0 silently.
+It never fails loudly. Findings exit 2 and are reported once; a file that does
+not parse is a finding. Every other outcome, an internal error included, exits
+0, with one line on stderr for every `check` and for an `absorb` that skipped.
 
 Limits:
 - The first call of a session in a work tree seeds the snapshot and checks
@@ -38,6 +38,9 @@ Limits:
 - A call that adds more than MAX_FILES .py files is not checked: that is
   generated or third-party code, not something to fix line by line.
 - Lines a call writes and commits in the same call are not checked.
+- An Edit or Write to a file absorbs the whole file, so lines a Bash call wrote
+  to that same file and that are still waiting to be checked are absorbed too.
+- A plain `mv` of an uncommitted file reports its lines again.
 - A run_in_background call fires the hook at launch; its writes are checked at
   the next Bash call.
 - Changes made between two calls by anything else (another session, a person)
@@ -45,11 +48,12 @@ Limits:
 - Only the work tree containing the hook input's cwd is snapshotted.
 - A merge, rebase, cherry-pick or revert in progress is not checked.
 - A file name containing a tab cannot be passed to the checker.
-- Needs Python 3.7 or later and a POSIX system; elsewhere it skips.
+- Needs Python 3.7 or later; on a system without fcntl it skips.
 """
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -79,11 +83,15 @@ IN_PROGRESS = (
     "rebase-merge",
     "rebase-apply",
 )
-# A git subcommand that can write another branch's lines into the work tree
-# without committing them. Matched loosely: a false match only skips a check.
+# A git subcommand, run as a command of its own, that can write another branch's
+# lines into the work tree without committing them. A false match only skips a
+# check; a git call made from inside a script is not seen.
 GIT_TREE_WRITER_RE = re.compile(
-    r"\bgit\b[^;&|\n]*?\b(checkout|switch|restore|merge|cherry-pick|revert|rebase"
-    r"|pull|stash|apply|am|reset|read-tree|checkout-index)\b"
+    r"(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*git"
+    r"(?:\s+(?:-[Cc]\s+\S+|--?[\w-]+(?:=\S+)?))*"
+    r"\s+(checkout|switch|restore|merge|cherry-pick|revert|rebase|pull|stash"
+    r"|apply|am|reset|read-tree|checkout-index)\b",
+    re.MULTILINE,
 )
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -118,7 +126,8 @@ def _git(
         [*prefix, "git", "-c", "core.splitIndex=false", *args],
         cwd=cwd,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
         check=False,
     )
 
@@ -141,7 +150,7 @@ def _unquote(path: str) -> str:
             escaped = body[i + 1 : i + 2]
             out.append(ESCAPES.get(escaped, ord(escaped or "\\")))
             i += 2
-    return out.decode("utf-8", "replace")
+    return out.decode("utf-8", "surrogateescape")
 
 
 def _added_lines(diff: str) -> dict[str, set[int]]:
@@ -149,7 +158,9 @@ def _added_lines(diff: str) -> dict[str, set[int]]:
     added: dict[str, set[int]] = {}
     path: str | None = None
     old_left = new_left = line = 0
-    for raw in diff.splitlines():
+    # Not splitlines(): it also splits on form feeds and other separators that
+    # can sit inside a line of source, which would shift every later number.
+    for raw in diff.split("\n"):
         if old_left > 0 or new_left > 0:
             if raw.startswith("+"):
                 if path is not None:
@@ -210,7 +221,9 @@ def _snapshot(top: Path, state: Path, paths: list[str]) -> str | None:
         seed = ["read-tree", "HEAD" if head.returncode == 0 else "--empty"]
         if _git(seed, cwd=top, private=state).returncode != 0:
             return None
-    if _git(["add", "-A", "--", *paths], cwd=top, private=state).returncode != 0:
+    added = _git(["add", "-A", "--", *paths], cwd=top, private=state)
+    # A tree with no .py file at all matches nothing, which git calls an error.
+    if added.returncode != 0 and "did not match any files" not in added.stderr:
         return None
     tree = _git(["write-tree"], cwd=top, private=state)
     return tree.stdout.strip() if tree.returncode == 0 else None
@@ -291,22 +304,21 @@ def _synthetic_diff(lines: dict[str, set[int]]) -> str:
     return "".join(parts)
 
 
-def _absorbed_paths(payload: dict[str, object], top: Path) -> list[str]:
-    """The .py file an Edit or Write named, relative to the work tree, if any."""
+def _edited_file(payload: dict[str, object]) -> Path | None:
+    """The .py file an Edit or Write named, if it still exists."""
     tool_input = payload.get("tool_input")
     file_path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
     if not isinstance(file_path, str) or not file_path.endswith(".py"):
-        return []
-    try:
-        return [str(Path(file_path).resolve().relative_to(top.resolve()))]
-    except ValueError:
-        return []
+        return None
+    path = Path(file_path).resolve()
+    return path if path.parent.is_dir() else None
 
 
 def _command(payload: dict[str, object]) -> str:
     tool_input = payload.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
-    return command if isinstance(command, str) else ""
+    # A backslash-newline continues one shell command onto the next line.
+    return command.replace("\\\n", " ") if isinstance(command, str) else ""
 
 
 def _check(mode: str, payload: dict[str, object]) -> int:
@@ -316,15 +328,21 @@ def _check(mode: str, payload: dict[str, object]) -> int:
     cwd = payload.get("cwd")
     if not isinstance(cwd, str) or not Path(cwd).is_dir():
         _note(mode, "no usable cwd in hook input, skipped")
+    edited = _edited_file(payload) if mode == "absorb" else None
+    if mode == "absorb" and edited is None:
+        return 0
 
-    found = _git(["rev-parse", "--show-toplevel"], cwd=Path(cwd))
+    # An edit is absorbed into its own file's work tree, which need not be the
+    # session's: a session in one checkout often edits files in another.
+    anchor = edited.parent if edited is not None else Path(cwd)
+    found = _git(["rev-parse", "--show-toplevel"], cwd=anchor)
     if found.returncode != 0:
         _note(mode, "not in a git work tree, skipped")
     top = Path(found.stdout.strip())
     git_dir = Path(_git(["rev-parse", "--absolute-git-dir"], cwd=top).stdout.strip())
-    objects = _git(
-        ["rev-parse", "--path-format=absolute", "--git-path", "objects"], cwd=top
-    )
+    # Not --path-format=absolute, which needs git 2.31.
+    common = _git(["rev-parse", "--git-common-dir"], cwd=top).stdout.strip()
+    objects = (top / common).resolve() / "objects"
 
     base = _private_base(mode)
     key = hashlib.sha1(str(top).encode()).hexdigest()[:16]
@@ -332,20 +350,22 @@ def _check(mode: str, payload: dict[str, object]) -> int:
     # The private store reaches the repository's objects through its own
     # alternates file, so HEAD and every committed blob resolve from it.
     (state / "objects" / "info").mkdir(parents=True, exist_ok=True)
-    (state / "objects" / "info" / "alternates").write_text(
-        objects.stdout.strip() + "\n"
-    )
+    (state / "objects" / "info" / "alternates").write_text(f"{objects}\n")
+    # Pruning goes by the session directory's age: keep an active one young.
+    os.utime(base / session)
     _lock(state, mode)
 
     last = state / "last"
     previous = last.read_text().strip() if last.exists() else ""
 
-    if mode == "absorb" and previous:
-        paths = _absorbed_paths(payload, top)
-        if paths:
-            tree = _snapshot_or_rebuild(top, state, paths)
-            if tree is not None:
-                _save(state, tree)
+    if edited is not None and previous:
+        # No rebuild fallback here: rebuilding snapshots the whole tree, which
+        # would absorb every pending change unchecked. A gitignored file fails
+        # to add and is simply not absorbed.
+        relative = str(edited.relative_to(top.resolve()))
+        tree = _snapshot(top, state, [relative])
+        if tree is not None:
+            _save(state, tree)
         return 0
 
     tree = _snapshot_or_rebuild(top, state, [PATHSPEC])
@@ -389,23 +409,22 @@ def _check(mode: str, payload: dict[str, object]) -> int:
         _save(state, tree)
         _note(mode, f"{len(lines)} files changed in one call, not checked")
 
-    checked = subprocess.run(
-        ["xorq-check-style", "--diff", "--json"],
-        cwd=top,
-        input=_synthetic_diff(lines),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if checked.returncode == 0:
-        _save(state, tree)
-        _note(mode, f"clean ({sum(map(len, lines.values()))} new lines)")
-    try:
-        findings = json.loads(checked.stdout)
-    except ValueError:
-        # The snapshot stays put, so these lines are checked again next call.
-        _note(mode, f"checker failed: {checked.stderr.strip()[:200]}, skipped")
+    # The checker passes a file it cannot parse, so parse first: an unparsed
+    # file would otherwise read as clean.
+    findings = [_syntax_error(top, path) for path in sorted(lines)]
+    findings = [f for f in findings if f is not None]
+    unparsed = {f["filepath"] for f in findings}
+    parsed = {p: n for p, n in lines.items() if p not in unparsed}
+    checked, failed = _run_checker(top, parsed)
+    if parsed and len(failed) == len(parsed):
+        # The checker itself is broken: keep the snapshot so these lines are
+        # checked again at the next call.
+        _note(mode, f"checker failed: {failed[sorted(failed)[0]]}, skipped")
     _save(state, tree)
+    findings += checked
+    unchecked = f" (could not check: {', '.join(sorted(failed))})" if failed else ""
+    if not findings:
+        _note(mode, f"clean ({sum(map(len, lines.values()))} new lines){unchecked}")
     shown = "".join(
         f"{v['filepath']}:{v['line']}: [{v['rule']}] {v['message']}\n"
         for v in findings[:MAX_SHOWN]
@@ -418,9 +437,65 @@ def _check(mode: str, payload: dict[str, object]) -> int:
     sys.stderr.write(
         f"xorq-check-style: {len(findings)} finding(s) in Python lines this Bash call wrote.\n"
         "Files written through Bash bypass the Edit|Write style hook; "
-        "fix these now, they are reported once.\n" + shown + more
+        "fix these now, they are reported once.\n" + shown + more + unchecked.strip()
     )
     return 2
+
+
+def _syntax_error(top: Path, path: str) -> dict[str, object] | None:
+    """A finding for a file that does not parse, None if it does."""
+    try:
+        ast.parse((top / path).read_bytes(), filename=path)
+    except (SyntaxError, ValueError) as e:
+        line = getattr(e, "lineno", None) or 1
+        return {"filepath": path, "line": line, "rule": "syntax", "message": str(e)}
+    except OSError:
+        return None
+    return None
+
+
+def _run_checker(
+    top: Path, lines: dict[str, set[int]]
+) -> tuple[list[dict[str, object]], dict[str, str]]:
+    """Findings for `lines`, and the files the checker failed on with its error.
+
+    One call for all files; if that fails, one call per file, so a file the
+    checker chokes on costs only its own lines.
+    """
+    if not lines:
+        return [], {}
+    findings, error = _checker(top, lines)
+    if error is None:
+        return findings, {}
+    findings, failed = [], {}
+    for path, numbers in lines.items():
+        found, error = _checker(top, {path: numbers})
+        if error is None:
+            findings += found
+        else:
+            failed[path] = error
+    return findings, failed
+
+
+def _checker(
+    top: Path, lines: dict[str, set[int]]
+) -> tuple[list[dict[str, object]], str | None]:
+    proc = subprocess.run(
+        ["xorq-check-style", "--diff", "--json"],
+        cwd=top,
+        input=_synthetic_diff(lines),
+        capture_output=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+        check=False,
+    )
+    if proc.returncode == 0:
+        return [], None
+    try:
+        found = json.loads(proc.stdout)
+    except ValueError:
+        return [], (proc.stderr.strip().splitlines() or ["no output"])[-1][:300]
+    return found, None
 
 
 def main(argv: list[str]) -> int:

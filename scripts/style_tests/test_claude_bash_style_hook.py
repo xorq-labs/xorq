@@ -63,6 +63,7 @@ def _hook(
     path: str | None = None,
     command: str = ":",
     file_path: Path | None = None,
+    session: str = "test-session",
 ) -> subprocess.CompletedProcess[str]:
     """Run the hook as Claude Code would after one tool call.
 
@@ -73,7 +74,7 @@ def _hook(
         {"file_path": str(file_path)} if mode == "absorb" else {"command": command}
     )
     payload = {
-        "session_id": "test-session",
+        "session_id": session,
         "cwd": str(cwd or repo),
         "hook_event_name": "PostToolUse",
         "tool_name": "Write" if mode == "absorb" else "Bash",
@@ -579,3 +580,179 @@ def test_a_system_without_fcntl_skips_quietly(seeded: Path) -> None:
 def test_hook_parses_on_python_3_7() -> None:
     """A syntax error is a loud failure on every tool call, before any guard runs."""
     ast.parse(HOOK.read_text(), feature_version=(3, 7))
+
+
+def test_hook_uses_no_git_2_31_flags() -> None:
+    """`--path-format` needs git 2.31; older git would leave the hook dead."""
+    assert '"--path-format' not in HOOK.read_text()
+
+
+def test_an_edit_in_another_work_tree_is_absorbed_there(
+    seeded: Path, tmp_path: Path
+) -> None:
+    """A session in one checkout edits a file in another: no later Bash call there
+    should answer for it."""
+    other = tmp_path / "other"
+    (other / "pkg").mkdir(parents=True)
+    (other / "pkg" / "base.py").write_text(TYPED)
+    _git(other, "init", "-q", "-b", "main")
+    _commit(other, "base")
+    assert _hook(other, "check").returncode == 0
+    edited = other / "pkg" / "edited.py"
+    edited.write_text(UNTYPED)
+
+    absorbed = _hook(seeded, "absorb", file_path=edited)
+    proc = _hook(other, "check", command="ls")
+
+    assert absorbed.returncode == 0, absorbed.stderr
+    assert proc.returncode == 0, proc.stderr
+    assert "no new uncommitted Python lines" in proc.stderr
+
+
+def test_a_non_utf8_file_does_not_disable_the_hook(seeded: Path) -> None:
+    """It is reported as not parsing, and the next file is still checked."""
+    (seeded / "python" / "pkg" / "latin.py").write_bytes(b'X = "\xe9"\n')
+
+    first = _hook(seeded, "check")
+    (seeded / "python" / "pkg" / "later.py").write_text(UNTYPED)
+    proc = _hook(seeded, "check")
+
+    assert first.returncode == 2, first.stderr
+    assert "python/pkg/latin.py:1: [syntax]" in first.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/later.py:1: [type-annotations]" in proc.stderr
+
+
+def test_a_file_that_does_not_parse_is_a_finding(seeded: Path) -> None:
+    """The checker passes it, which would otherwise record it as clean."""
+    (seeded / "python" / "pkg" / "broken.py").write_text("def f(x:\n")
+
+    proc = _hook(seeded, "check")
+
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/broken.py:1: [syntax]" in proc.stderr
+
+
+def test_absorbing_a_gitignored_file_keeps_pending_lines(seeded: Path) -> None:
+    """Adding an ignored path fails; that must not fall back to absorbing all."""
+    (seeded / ".gitignore").write_text("ignored/\n")
+    (seeded / "ignored").mkdir()
+    ignored = seeded / "ignored" / "x.py"
+    ignored.write_text(UNTYPED)
+    (seeded / "python" / "pkg" / "pending.py").write_text(UNTYPED)
+
+    absorbed = _hook(seeded, "absorb", file_path=ignored)
+    proc = _hook(seeded, "check")
+
+    assert absorbed.returncode == 0, absorbed.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/pending.py:1: [type-annotations]" in proc.stderr
+
+
+def test_an_active_session_is_not_pruned(seeded: Path) -> None:
+    """Age is the session directory's, which every call refreshes."""
+    session = next(p for p in _hook_base(seeded).iterdir() if p.is_dir())
+    week_ago = session.stat().st_mtime - 8 * 24 * 3600
+    os.utime(session, (week_ago, week_ago))
+    assert _hook(seeded, "check").returncode == 0
+
+    proc = _hook(seeded, "check", session="another-session")
+
+    assert "snapshot seeded, nothing checked" in proc.stderr, proc.stderr
+    assert session.is_dir()
+
+
+def test_a_session_idle_for_a_week_is_pruned(seeded: Path) -> None:
+    session = next(p for p in _hook_base(seeded).iterdir() if p.is_dir())
+    week_ago = session.stat().st_mtime - 8 * 24 * 3600
+    os.utime(session, (week_ago, week_ago))
+
+    _hook(seeded, "check", session="another-session")
+
+    assert not session.exists()
+
+
+def test_form_feeds_do_not_shift_line_numbers(seeded: Path) -> None:
+    """splitlines() would split there; a diff line ends only at a newline."""
+    (seeded / "python" / "pkg" / "ff.py").write_text(
+        "import os  # \x0c tail\ndef h(z):\n    return z\n"
+    )
+
+    proc = _hook(seeded, "check")
+
+    assert proc.returncode == 2, proc.stderr
+    assert _reported_lines(proc, "python/pkg/ff.py") == {1, 2}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            "cat > python/pkg/new.py <<'EOF'\nimport subprocess\n"
+            'subprocess.run(["git", "stash"])\nEOF',
+            id="git-in-written-source",
+        ),
+        pytest.param("git commit -qam wip", id="git-commit"),
+        pytest.param("git log -- scripts/apply.sh", id="git-log-path"),
+    ],
+)
+def test_a_command_merely_mentioning_git_words_is_checked(
+    seeded: Path, command: str
+) -> None:
+    (seeded / "python" / "pkg" / "new.py").write_text(UNTYPED)
+
+    proc = _hook(seeded, "check", command=command)
+
+    assert proc.returncode == 2, proc.stderr
+
+
+def test_a_continued_git_command_is_recognized(seeded: Path) -> None:
+    (seeded / "python" / "pkg" / "new.py").write_text(UNTYPED)
+
+    proc = _hook(seeded, "check", command="git -C . \\\n  checkout other -- x.py")
+
+    assert proc.returncode == 0, proc.stderr
+    assert "command runs `git checkout`" in proc.stderr
+
+
+def test_a_repository_without_python_files_checks_the_first_one(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "README").write_text("no python here\n")
+    _git(root, "init", "-q", "-b", "main")
+    _commit(root, "base")
+    seed = _hook(root, "check")
+    (root / "first.py").write_text(UNTYPED)
+
+    proc = _hook(root, "check")
+
+    assert "snapshot seeded, nothing checked" in seed.stderr, seed.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert "first.py:1: [type-annotations]" in proc.stderr
+
+
+def test_a_file_the_checker_fails_on_costs_only_its_own_lines(
+    seeded: Path, tmp_path: Path
+) -> None:
+    fake = tmp_path / "fake-bin"
+    fake.mkdir()
+    real = shutil.which("xorq-check-style")
+    assert real is not None
+    checker = fake / "xorq-check-style"
+    checker.write_text(
+        "#!/bin/sh\ninput=$(cat)\n"
+        'case "$input" in *bad.py*) echo choked >&2; exit 3;; esac\n'
+        f'printf "%s\\n" "$input" | exec {real} "$@"\n'
+    )
+    checker.chmod(0o755)
+    tools = {Path(shutil.which(tool) or tool).parent for tool in ("git", "env")}
+    (seeded / "python" / "pkg" / "bad.py").write_text(UNTYPED)
+    (seeded / "python" / "pkg" / "good.py").write_text(UNTYPED)
+
+    proc = _hook(seeded, "check", path=":".join(map(str, [fake, *tools])))
+
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/good.py:1: [type-annotations]" in proc.stderr
+    assert "could not check: python/pkg/bad.py" in proc.stderr
