@@ -6,7 +6,31 @@
         "hooks": [
           {
             "type": "command",
-            "command": "{ command -v xorq-check-style >/dev/null 2>&1 || exit 0; } && xorq-check-style --hook"
+            "command": "{ command -v xorq-check-style >/dev/null 2>&1 || { echo 'xorq style hook (edit): xorq-check-style not on PATH, skipped' >&2; exit 0; }; } && xorq-check-style --hook && echo 'xorq style hook (edit): clean' >&2"
+          },
+          {
+            "type": "command",
+            "command": "{ [ -x \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" ] || exit 0; } && \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" absorb"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{ [ -x \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" ] || exit 0; } && \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" check"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{ [ -x \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" ] || exit 0; } && \"$CLAUDE_PROJECT_DIR/scripts/claude-bash-style-hook.sh\" check"
           }
         ]
       }

@@ -99,7 +99,10 @@ It runs as two gates, both in `.github/workflows/ci-lint.yml`:
 - **Changed lines**, on pull requests and as the pre-commit hook. Every rule
   applies except those in `disable=` in `scripts/check-style-diff.sh`, which CI
   and the hook both run so they cannot drift. Pre-existing violations in a file
-  you edit do not block you.
+  you edit do not block you. The disabled rules still apply to new code, but
+  only the Claude Code hooks in `.claude/settings.json` check them, and only
+  where `xorq-check-style` is on `PATH`; in any other editor, check a new file
+  directly with the command at the end of this section.
 - **Whole repo**, on every build. Only the rules already at zero everywhere —
   whatever is left after the `--disable` list. Drive a rule's count to zero,
   move it off that list, and it can never come back.
