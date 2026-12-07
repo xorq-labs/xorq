@@ -18,23 +18,28 @@ new since the previous snapshot and uncommitted relative to HEAD (renames
 detected): the first excludes lines an earlier call answered for, the second
 lines that arrived by commit (a pull, a cherry-pick, a stash or restore back to
 HEAD, a move). `absorb` moves the snapshot of the edited file's own work tree
-forward for that one file, since the Edit|Write hook has checked it.
+forward for that one file, since the Edit|Write hook has checked it; it never
+seeds a work tree that has no snapshot yet.
 
 Wire `check` to both PostToolUse and PostToolUseFailure: a Bash call that exits
 non-zero fires only the latter. Claude Code records an exit-0 hook's stderr in
 the transcript without showing it to the model; exit 2 blocks and is shown.
 
-It never fails loudly. Findings exit 2 and are reported once; a file that does
-not parse is a finding. Every other outcome, an internal error included, exits
-0, with one line on stderr for every `check` and for an `absorb` that skipped.
+It never fails loudly. Findings exit 2 and are reported once. A file that does
+not parse, or is not UTF-8 (the checker reads UTF-8 only), is held rather than
+reported: it may be half-written, and its parse error may sit on a line the
+call did not write. Its uncommitted lines are checked at the first call after
+it parses. Every other outcome, an internal error included, exits 0, with one
+line on stderr for every `check` and for an `absorb` that skipped.
 
 Limits:
 - The first call of a session in a work tree seeds the snapshot and checks
   nothing.
-- A call whose command runs a git subcommand that writes the work tree
-  (checkout, merge, stash, ...) is not checked: its lines may be another
-  branch's. Neither is anything else that call wrote, nor git run from inside
-  a script or alias, which the command text does not show.
+- A call whose command text names a git subcommand that writes the work tree
+  (`git checkout`, `git stash`, ..., anywhere: in a loop, after `timeout`,
+  inside `bash -c`, even in a heredoc) is not checked: its lines may be another
+  branch's. Neither is anything else that call wrote. git run from inside a
+  script or alias, which the command text does not show, is not recognized.
 - A call that adds more than MAX_FILES .py files is not checked: that is
   generated or third-party code, not something to fix line by line.
 - Lines a call writes and commits in the same call are not checked.
@@ -45,7 +50,10 @@ Limits:
   the next Bash call.
 - Changes made between two calls by anything else (another session, a person)
   count as the next Bash call's.
-- Only the work tree containing the hook input's cwd is snapshotted.
+- A Bash call is checked in the work tree containing the hook input's cwd only.
+  An Edit or Write is absorbed into its own file's work tree, and only if that
+  tree already has a snapshot.
+- A file that never parses is never checked.
 - A merge, rebase, cherry-pick or revert in progress is not checked.
 - A file name containing a tab cannot be passed to the checker.
 - Needs Python 3.7 or later; on a system without fcntl it skips.
@@ -83,15 +91,17 @@ IN_PROGRESS = (
     "rebase-merge",
     "rebase-apply",
 )
-# A git subcommand, run as a command of its own, that can write another branch's
-# lines into the work tree without committing them. A false match only skips a
-# check; a git call made from inside a script is not seen.
+# A git subcommand that can write another branch's lines into the work tree
+# without committing them, found anywhere in the command text: after `if`, `do`,
+# `timeout`, a quote or a path, with quoted option values. Matched loosely on
+# purpose: a false match only skips a check, a miss blames the call for lines
+# git wrote. A git call made from inside a script is not seen.
+_ARG = r"(?:\"[^\"]*\"|'[^']*'|\S+)"
 GIT_TREE_WRITER_RE = re.compile(
-    r"(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*git"
-    r"(?:\s+(?:-[Cc]\s+\S+|--?[\w-]+(?:=\S+)?))*"
+    r"(?<![\w.-])git\b"
+    rf"(?:\s+(?:-[Cc]\s+{_ARG}|--[\w-]+(?:={_ARG}|\s+(?!-){_ARG})?|-\w+))*"
     r"\s+(checkout|switch|restore|merge|cherry-pick|revert|rebase|pull|stash"
-    r"|apply|am|reset|read-tree|checkout-index)\b",
-    re.MULTILINE,
+    r"|apply|am|reset|read-tree|checkout-index)\b"
 )
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -358,7 +368,11 @@ def _check(mode: str, payload: dict[str, object]) -> int:
     last = state / "last"
     previous = last.read_text().strip() if last.exists() else ""
 
-    if edited is not None and previous:
+    if edited is not None:
+        # Absorbing never seeds: a seed made here would make the next Bash call
+        # in that tree answer for everything written there since this edit.
+        if not previous:
+            return 0
         # No rebuild fallback here: rebuilding snapshots the whole tree, which
         # would absorb every pending change unchecked. A gitignored file fails
         # to add and is simply not absorbed.
@@ -374,8 +388,6 @@ def _check(mode: str, payload: dict[str, object]) -> int:
     if not previous:
         _save(state, tree)
         _prune_stale(base, base / session)
-        if mode == "absorb":
-            return 0
         _note(mode, "first call in this work tree: snapshot seeded, nothing checked")
 
     for marker in IN_PROGRESS:
@@ -397,6 +409,10 @@ def _check(mode: str, payload: dict[str, object]) -> int:
         _save(state, tree)
         _note(mode, "previous snapshot unreadable: reseeded, nothing checked")
     uncommitted = _diff(committed, tree, cwd=top, private=state, renames=True)
+    # A held file's lines were never checked: all its uncommitted lines count.
+    held = _load_held(state) & set(uncommitted)
+    for path in held:
+        new[path] = new.get(path, set()) | uncommitted[path]
     lines = {
         path: numbers & uncommitted[path]
         for path, numbers in new.items()
@@ -409,22 +425,23 @@ def _check(mode: str, payload: dict[str, object]) -> int:
         _save(state, tree)
         _note(mode, f"{len(lines)} files changed in one call, not checked")
 
-    # The checker passes a file it cannot parse, so parse first: an unparsed
-    # file would otherwise read as clean.
-    findings = [_syntax_error(top, path) for path in sorted(lines)]
-    findings = [f for f in findings if f is not None]
-    unparsed = {f["filepath"] for f in findings}
+    # The checker passes a file it cannot parse, so it would read as clean. Hold
+    # such a file instead of reporting it: it may be half-written, and the parse
+    # error may sit on a line this call did not write.
+    unparsed = {path for path in lines if not _checkable(top / path)}
     parsed = {p: n for p, n in lines.items() if p not in unparsed}
-    checked, failed = _run_checker(top, parsed)
+    findings, failed = _run_checker(top, parsed)
     if parsed and len(failed) == len(parsed):
         # The checker itself is broken: keep the snapshot so these lines are
         # checked again at the next call.
         _note(mode, f"checker failed: {failed[sorted(failed)[0]]}, skipped")
     _save(state, tree)
-    findings += checked
+    _save_held(state, (held - set(parsed)) | unparsed)
     unchecked = f" (could not check: {', '.join(sorted(failed))})" if failed else ""
+    if unparsed:
+        unchecked += f" (held until they parse: {', '.join(sorted(unparsed))})"
     if not findings:
-        _note(mode, f"clean ({sum(map(len, lines.values()))} new lines){unchecked}")
+        _note(mode, f"clean ({sum(map(len, parsed.values()))} new lines){unchecked}")
     shown = "".join(
         f"{v['filepath']}:{v['line']}: [{v['rule']}] {v['message']}\n"
         for v in findings[:MAX_SHOWN]
@@ -442,24 +459,33 @@ def _check(mode: str, payload: dict[str, object]) -> int:
     return 2
 
 
-def _syntax_error(top: Path, path: str) -> dict[str, object] | None:
-    """A finding for a file the checker cannot read, None if it can.
+def _checkable(path: Path) -> bool:
+    """Whether the checker can read the file: UTF-8 and parseable.
 
     The checker decodes every file as UTF-8 and passes one it cannot decode, so
     a coding declaration that makes the file valid Python does not make it
     checkable: decode as UTF-8 first, then parse.
     """
     try:
-        ast.parse((top / path).read_bytes().decode("utf-8"), filename=path)
-    except UnicodeDecodeError as e:
-        message = f"not UTF-8, which the style checker requires ({e.reason})"
-        return {"filepath": path, "line": 1, "rule": "syntax", "message": message}
-    except (SyntaxError, ValueError) as e:
-        line = getattr(e, "lineno", None) or 1
-        return {"filepath": path, "line": line, "rule": "syntax", "message": str(e)}
+        ast.parse(path.read_bytes().decode("utf-8"), filename=str(path))
+    except (UnicodeDecodeError, SyntaxError, ValueError):
+        return False
     except OSError:
-        return None
-    return None
+        return True
+    return True
+
+
+def _load_held(state: Path) -> set[str]:
+    try:
+        return set(json.loads((state / "held").read_text()))
+    except (OSError, ValueError):
+        return set()
+
+
+def _save_held(state: Path, held: set[str]) -> None:
+    tmp = state / "held.tmp"
+    tmp.write_text(json.dumps(sorted(held)))
+    tmp.replace(state / "held")
 
 
 def _run_checker(

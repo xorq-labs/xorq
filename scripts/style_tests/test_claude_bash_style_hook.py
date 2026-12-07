@@ -610,20 +610,20 @@ def test_an_edit_in_another_work_tree_is_absorbed_there(
 
 
 def test_a_non_utf8_file_does_not_disable_the_hook(seeded: Path) -> None:
-    """It is reported as not parsing, and the next file is still checked."""
+    """It is held, not reported, and the next file is still checked."""
     (seeded / "python" / "pkg" / "latin.py").write_bytes(b'X = "\xe9"\n')
 
     first = _hook(seeded, "check")
     (seeded / "python" / "pkg" / "later.py").write_text(UNTYPED)
     proc = _hook(seeded, "check")
 
-    assert first.returncode == 2, first.stderr
-    assert "python/pkg/latin.py:1: [syntax]" in first.stderr
+    assert first.returncode == 0, first.stderr
+    assert "held until they parse: python/pkg/latin.py" in first.stderr
     assert proc.returncode == 2, proc.stderr
     assert "python/pkg/later.py:1: [type-annotations]" in proc.stderr
 
 
-def test_a_declared_non_utf8_file_is_a_finding(seeded: Path) -> None:
+def test_a_declared_non_utf8_file_is_held(seeded: Path) -> None:
     """Valid Python by its coding line, but the checker reads UTF-8 only."""
     (seeded / "python" / "pkg" / "latin.py").write_bytes(
         b'# -*- coding: latin-1 -*-\nX = "\xe9t\xe9"\n\n\ndef h(z):\n    return z\n'
@@ -631,18 +631,44 @@ def test_a_declared_non_utf8_file_is_a_finding(seeded: Path) -> None:
 
     proc = _hook(seeded, "check")
 
-    assert proc.returncode == 2, proc.stderr
-    assert "python/pkg/latin.py:1: [syntax] not UTF-8" in proc.stderr
+    assert proc.returncode == 0, proc.stderr
+    assert "held until they parse: python/pkg/latin.py" in proc.stderr
 
 
-def test_a_file_that_does_not_parse_is_a_finding(seeded: Path) -> None:
-    """The checker passes it, which would otherwise record it as clean."""
-    (seeded / "python" / "pkg" / "broken.py").write_text("def f(x:\n")
+def test_a_file_written_across_two_calls_is_checked_once_it_parses(
+    seeded: Path,
+) -> None:
+    """The first call leaves it half-written; its lines wait, not block.
+
+    The checker passes a file it cannot parse, so recording it as clean would
+    lose the lines; reporting it would blame a write still in progress.
+    """
+    module = seeded / "python" / "pkg" / "partial.py"
+    module.write_text("def f(a):\n")
+
+    first = _hook(seeded, "check")
+    with module.open("a") as f:
+        f.write("    return a\n")
+    second = _hook(seeded, "check")
+
+    assert first.returncode == 0, first.stderr
+    assert "held until they parse: python/pkg/partial.py" in first.stderr
+    assert second.returncode == 2, second.stderr
+    assert _reported_lines(second, "python/pkg/partial.py") == {1}
+
+
+def test_a_parse_error_the_call_did_not_write_is_not_blamed(seeded: Path) -> None:
+    """An Edit left the file broken; a Bash call adds one valid line to it."""
+    base = seeded / "python" / "pkg" / "base.py"
+    base.write_text(TYPED + "VALUES = [\n    1,\n")
+    assert _hook(seeded, "absorb", file_path=base).returncode == 0
+    with base.open("a") as f:
+        f.write("    2,\n")
 
     proc = _hook(seeded, "check")
 
-    assert proc.returncode == 2, proc.stderr
-    assert "python/pkg/broken.py:1: [syntax]" in proc.stderr
+    assert proc.returncode == 0, proc.stderr
+    assert "held until they parse: python/pkg/base.py" in proc.stderr
 
 
 def test_absorbing_a_gitignored_file_keeps_pending_lines(seeded: Path) -> None:
@@ -716,6 +742,51 @@ def test_a_command_merely_mentioning_git_words_is_checked(
     proc = _hook(seeded, "check", command=command)
 
     assert proc.returncode == 2, proc.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            'for f in a.py; do git checkout main -- "$f"; done', id="for-loop"
+        ),
+        pytest.param("if git stash pop; then echo ok; fi", id="if-condition"),
+        pytest.param("timeout 60 git checkout x -- y.py", id="after-timeout"),
+        pytest.param("bash -c 'git stash pop'", id="inside-bash-c"),
+        pytest.param('git -C "/a b" stash pop', id="quoted-path-option"),
+        pytest.param("git --git-dir .git checkout x", id="long-option-value"),
+        pytest.param("/usr/bin/git restore y.py", id="absolute-path"),
+    ],
+)
+def test_a_tree_writing_git_command_in_any_shell_form_is_not_checked(
+    seeded: Path, command: str
+) -> None:
+    (seeded / "python" / "pkg" / "new.py").write_text(UNTYPED)
+
+    proc = _hook(seeded, "check", command=command)
+
+    assert proc.returncode == 0, proc.stderr
+    assert "command runs `git " in proc.stderr
+
+
+def test_absorbing_into_a_tree_without_a_snapshot_does_not_seed_it(
+    seeded: Path, tmp_path: Path
+) -> None:
+    """Else the next Bash call there answers for everything since the edit."""
+    other = tmp_path / "other"
+    (other / "pkg").mkdir(parents=True)
+    (other / "pkg" / "base.py").write_text(TYPED)
+    _git(other, "init", "-q", "-b", "main")
+    _commit(other, "base")
+    edited = other / "pkg" / "edited.py"
+    edited.write_text(TYPED)
+    assert _hook(seeded, "absorb", file_path=edited).returncode == 0
+    (other / "pkg" / "theirs.py").write_text(UNTYPED)
+
+    proc = _hook(other, "check", command="ls")
+
+    assert proc.returncode == 0, proc.stderr
+    assert "snapshot seeded, nothing checked" in proc.stderr
 
 
 def test_a_continued_git_command_is_recognized(seeded: Path) -> None:
