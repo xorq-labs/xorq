@@ -28,9 +28,13 @@ the transcript without showing it to the model; exit 2 blocks and is shown.
 It never fails loudly. Findings exit 2 and are reported once. A file that does
 not parse, or is not UTF-8 (the checker reads UTF-8 only), is held rather than
 reported: it may be half-written, and its parse error may sit on a line the
-call did not write. Its uncommitted lines are checked at the first call after
-it parses. Every other outcome, an internal error included, exits 0, with one
-line on stderr for every `check` and for an `absorb` that skipped.
+call did not write. Holding it leaves its entry in the snapshot where it was,
+so the lines written to it since are checked at the first call after it
+parses, and anything else that moves the snapshot (an absorb, a skipped git
+call, its deletion) answers for them as for any other file. Every other
+outcome, an internal error included, exits 0. Every `check` writes one line on
+stderr; an `absorb` writes one only when it skips for a reason other than
+having nothing to absorb (not a .py file, no snapshot in that tree yet).
 
 Limits:
 - The first call of a session in a work tree seeds the snapshot and checks
@@ -119,7 +123,11 @@ def _note(mode: str, message: str) -> NoReturn:
 
 
 def _git(
-    args: list[str], *, cwd: Path, private: Path | None = None
+    args: list[str],
+    *,
+    cwd: Path,
+    private: Path | None = None,
+    stdin: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run git; with `private`, against the snapshot's own index and object store.
 
@@ -135,6 +143,7 @@ def _git(
     return subprocess.run(
         [*prefix, "git", "-c", "core.splitIndex=false", *args],
         cwd=cwd,
+        input=stdin,
         capture_output=True,
         encoding="utf-8",
         errors="surrogateescape",
@@ -295,6 +304,34 @@ def _lock(state: Path, mode: str) -> int:
             time.sleep(0.05)
 
 
+def _hold_back(top: Path, state: Path, previous: str, paths: set[str]) -> str | None:
+    """The snapshot with `paths` put back as `previous` had them; None if git cannot.
+
+    A path `previous` lacks is removed, so all of that file's lines stay new.
+    """
+    listed = _git(
+        ["--literal-pathspecs", "ls-tree", "-r", "-z", previous, "--", *sorted(paths)],
+        cwd=top,
+        private=state,
+    )
+    if listed.returncode != 0:
+        return None
+    entries = {}
+    for record in filter(None, listed.stdout.split("\0")):
+        meta, path = record.split("\t", 1)
+        mode, _, sha = meta.split()
+        entries[path] = f"{mode} {sha}"
+    removed = "0 " + "0" * 40
+    info = "".join(f"{entries.get(path, removed)}\t{path}\0" for path in sorted(paths))
+    put = _git(
+        ["update-index", "-z", "--index-info"], cwd=top, private=state, stdin=info
+    )
+    if put.returncode != 0:
+        return None
+    tree = _git(["write-tree"], cwd=top, private=state)
+    return tree.stdout.strip() if tree.returncode == 0 else None
+
+
 def _save(state: Path, tree: str) -> None:
     tmp = state / "last.tmp"
     tmp.write_text(tree + "\n")
@@ -409,10 +446,6 @@ def _check(mode: str, payload: dict[str, object]) -> int:
         _save(state, tree)
         _note(mode, "previous snapshot unreadable: reseeded, nothing checked")
     uncommitted = _diff(committed, tree, cwd=top, private=state, renames=True)
-    # A held file's lines were never checked: all its uncommitted lines count.
-    held = _load_held(state) & set(uncommitted)
-    for path in held:
-        new[path] = new.get(path, set()) | uncommitted[path]
     lines = {
         path: numbers & uncommitted[path]
         for path, numbers in new.items()
@@ -435,11 +468,12 @@ def _check(mode: str, payload: dict[str, object]) -> int:
         # The checker itself is broken: keep the snapshot so these lines are
         # checked again at the next call.
         _note(mode, f"checker failed: {failed[sorted(failed)[0]]}, skipped")
-    _save(state, tree)
-    _save_held(state, (held - set(parsed)) | unparsed)
+    held = _hold_back(top, state, previous, unparsed) if unparsed else tree
+    _save(state, held or tree)
     unchecked = f" (could not check: {', '.join(sorted(failed))})" if failed else ""
     if unparsed:
-        unchecked += f" (held until they parse: {', '.join(sorted(unparsed))})"
+        verdict = "held until they parse" if held else "could not hold, not checked"
+        unchecked += f" ({verdict}: {', '.join(sorted(unparsed))})"
     if not findings:
         _note(mode, f"clean ({sum(map(len, parsed.values()))} new lines){unchecked}")
     shown = "".join(
@@ -468,24 +502,12 @@ def _checkable(path: Path) -> bool:
     """
     try:
         ast.parse(path.read_bytes().decode("utf-8"), filename=str(path))
-    except (UnicodeDecodeError, SyntaxError, ValueError):
+    # MemoryError and RecursionError: the parser's own stack overflowed.
+    except (UnicodeDecodeError, SyntaxError, ValueError, MemoryError, RecursionError):
         return False
     except OSError:
         return True
     return True
-
-
-def _load_held(state: Path) -> set[str]:
-    try:
-        return set(json.loads((state / "held").read_text()))
-    except (OSError, ValueError):
-        return set()
-
-
-def _save_held(state: Path, held: set[str]) -> None:
-    tmp = state / "held.tmp"
-    tmp.write_text(json.dumps(sorted(held)))
-    tmp.replace(state / "held")
 
 
 def _run_checker(

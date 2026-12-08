@@ -732,6 +732,9 @@ def test_form_feeds_do_not_shift_line_numbers(seeded: Path) -> None:
         ),
         pytest.param("git commit -qam wip", id="git-commit"),
         pytest.param("git log -- scripts/apply.sh", id="git-log-path"),
+        pytest.param("legit checkout x", id="word-ending-in-git"),
+        pytest.param("./my-git stash", id="hyphenated-name-ending-in-git"),
+        pytest.param("tool.git checkout x", id="dotted-name-ending-in-git"),
     ],
 )
 def test_a_command_merely_mentioning_git_words_is_checked(
@@ -756,6 +759,7 @@ def test_a_command_merely_mentioning_git_words_is_checked(
         pytest.param('git -C "/a b" stash pop', id="quoted-path-option"),
         pytest.param("git --git-dir .git checkout x", id="long-option-value"),
         pytest.param("/usr/bin/git restore y.py", id="absolute-path"),
+        pytest.param("git -P stash pop", id="short-option"),
     ],
 )
 def test_a_tree_writing_git_command_in_any_shell_form_is_not_checked(
@@ -839,3 +843,128 @@ def test_a_file_the_checker_fails_on_costs_only_its_own_lines(
     assert proc.returncode == 2, proc.stderr
     assert "python/pkg/good.py:1: [type-annotations]" in proc.stderr
     assert "could not check: python/pkg/bad.py" in proc.stderr
+
+
+def test_a_held_file_releases_only_lines_written_since_it_was_held(
+    repo: Path,
+) -> None:
+    """Uncommitted work already there at the seed is not this session's."""
+    base = repo / "python" / "pkg" / "base.py"
+    with base.open("a") as f:
+        f.write("\n\ndef old_wip(p, q):\n    return p\n")
+    assert "snapshot seeded" in _hook(repo, "check").stderr
+    with base.open("a") as f:
+        f.write("\n\ndef k(a: int) -> int:\n")
+    held = _hook(repo, "check")
+    with base.open("a") as f:
+        f.write("    return a\n")
+
+    proc = _hook(repo, "check")
+
+    assert "held until they parse: python/pkg/base.py" in held.stderr
+    assert proc.returncode == 0, proc.stderr
+    assert "clean (" in proc.stderr
+
+
+def test_a_held_file_does_not_report_its_findings_again(seeded: Path) -> None:
+    module = seeded / "python" / "pkg" / "n.py"
+    module.write_text(UNTYPED)
+    assert _hook(seeded, "check").returncode == 2
+    with module.open("a") as f:
+        f.write("\n\nVALUES = [\n")
+    held = _hook(seeded, "check")
+    with module.open("a") as f:
+        f.write("]\n")
+
+    proc = _hook(seeded, "check")
+
+    assert "held until they parse: python/pkg/n.py" in held.stderr
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_an_edit_to_a_held_file_answers_for_its_lines(seeded: Path) -> None:
+    """The Edit|Write hook checked the file; a later Bash call did not write it."""
+    module = seeded / "python" / "pkg" / "e.py"
+    module.write_text(UNTYPED + "VALUES = [\n    1,\n")
+    assert _hook(seeded, "absorb", file_path=module).returncode == 0
+    with module.open("a") as f:
+        f.write("    2,\n")
+    assert "held until they parse" in _hook(seeded, "check").stderr
+    with module.open("a") as f:
+        f.write("]\n")
+    assert _hook(seeded, "absorb", file_path=module).returncode == 0
+
+    proc = _hook(seeded, "check", command="ls")
+
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_a_skipped_git_call_answers_for_a_held_file(repo: Path) -> None:
+    """The lines git checks out into a held file are another branch's."""
+    _git(repo, "checkout", "-qb", "other")
+    (repo / "python" / "pkg" / "x.py").write_text(UNTYPED)
+    _commit(repo, "theirs")
+    _git(repo, "checkout", "-q", "main")
+    assert _hook(repo, "check").returncode == 0
+    (repo / "python" / "pkg" / "x.py").write_text("def broken(:\n")
+    assert "held until they parse" in _hook(repo, "check").stderr
+    command = "git checkout other -- python/pkg/x.py"
+    _git(repo, *command.split()[1:])
+    assert "not checked" in _hook(repo, "check", command=command).stderr
+
+    proc = _hook(repo, "check", command="ls")
+
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_a_held_file_deleted_then_written_by_an_edit_is_not_blamed(
+    seeded: Path,
+) -> None:
+    module = seeded / "python" / "pkg" / "d.py"
+    module.write_text("def broken(:\n")
+    assert "held until they parse" in _hook(seeded, "check").stderr
+    module.unlink()
+    assert _hook(seeded, "check").returncode == 0
+    module.write_text(UNTYPED)
+    assert _hook(seeded, "absorb", file_path=module).returncode == 0
+
+    proc = _hook(seeded, "check", command="ls")
+
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_a_file_the_parser_overflows_on_is_held(seeded: Path) -> None:
+    """Not an internal error that skips every other file in the call."""
+    (seeded / "python" / "pkg" / "deep.py").write_text("x = " + "-" * 200000 + "1\n")
+    (seeded / "python" / "pkg" / "other.py").write_text(UNTYPED)
+
+    proc = _hook(seeded, "check")
+
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/other.py:1: [type-annotations]" in proc.stderr
+    assert "held until they parse: python/pkg/deep.py" in proc.stderr
+
+
+def test_the_clean_count_leaves_out_held_lines(seeded: Path) -> None:
+    (seeded / "python" / "pkg" / "partial.py").write_text("def f(a):\n")
+    (seeded / "python" / "pkg" / "ok.py").write_text(TYPED)
+
+    proc = _hook(seeded, "check")
+
+    assert proc.returncode == 0, proc.stderr
+    assert f"clean ({len(TYPED.splitlines())} new lines)" in proc.stderr
+
+
+def test_a_long_checker_error_is_marked_as_cut(seeded: Path, tmp_path: Path) -> None:
+    fake = tmp_path / "fake-bin"
+    fake.mkdir()
+    checker = fake / "xorq-check-style"
+    checker.write_text(f"#!/bin/sh\necho {'E' * 400} >&2\nexit 3\n")
+    checker.chmod(0o755)
+    tools = {Path(shutil.which(tool) or tool).parent for tool in ("git", "env")}
+    (seeded / "python" / "pkg" / "new.py").write_text(UNTYPED)
+
+    proc = _hook(seeded, "check", path=":".join(map(str, [fake, *tools])))
+
+    assert proc.returncode == 0, proc.stderr
+    assert f"checker failed: {'E' * 300}..., skipped" in proc.stderr
