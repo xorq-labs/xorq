@@ -29,17 +29,19 @@ It never fails loudly. Findings exit 2 and are reported once. A file that does
 not parse, or is not UTF-8 (the checker reads UTF-8 only), is held rather than
 reported: it may be half-written, and its parse error may sit on a line the
 call did not write. Holding it leaves its entry in the snapshot where it was,
-so the lines written to it since are checked at the first call after it
-parses, and anything else that moves the snapshot (an absorb, a skipped git
-call, its deletion) answers for them as for any other file. A hold that git
-refuses is reported as "could not hold, not checked", and the snapshot moves
-past that file's lines. Every other outcome, an internal error included, exits
-0. Every `check` that exits 0 writes one line on stderr. An `absorb` writes one
-only when it cannot run (hook input that is not a JSON object or lacks a usable
-session_id or cwd, no checker, a non-POSIX system, no git work tree, an unsafe
-private directory, a busy lock, an internal error); it skips silently an input
-naming no .py file, a file whose directory is gone, a tree with no snapshot
-yet, and a file git will not add.
+so the lines written to it since are checked at the first call after it parses,
+and anything else that moves the snapshot answers for them as for any other
+file: an Edit or Write to it, a skipped git call, a merge, rebase, cherry-pick
+or revert in progress, a call adding more than MAX_FILES files, a reseed, its
+deletion. A hold that git refuses is reported as "could not hold, not checked",
+and the snapshot moves past that file's lines. Every other outcome, an internal
+error included, exits 0. Every `check` that exits 0 writes one line on stderr.
+An `absorb` writes one only when it cannot run (hook input that is not a JSON
+object or lacks a usable session_id or cwd, no checker, a non-POSIX system, no
+git work tree, an unsafe private directory, a busy lock, an internal error); it
+skips silently an input naming no .py file, a file whose directory is gone, a
+tree with no snapshot yet, a saved snapshot git cannot read back, and a file
+git will not add.
 
 Limits:
 - The first call of a session in a work tree seeds the snapshot and checks
@@ -333,7 +335,8 @@ def _hold_back(top: Path, state: Path, previous: str, paths: set[str]) -> str | 
         meta, path = record.split("\t", 1)
         mode, _, sha = meta.split()
         entries[path] = f"{mode} {sha}"
-    removed = "0 " + "0" * 40
+    # The null id is as long as the repository's hash (40 hex, or 64 for SHA-256).
+    removed = "0 " + "0" * len(previous)
     info = "".join(f"{entries.get(path, removed)}\t{path}\0" for path in sorted(paths))
     put = _git(
         ["update-index", "-z", "--index-info"], cwd=top, private=state, stdin=info
@@ -425,6 +428,11 @@ def _check(mode: str, payload: dict[str, object]) -> int:
         # No rebuild fallback here: rebuilding snapshots the whole tree, which
         # would absorb every pending change unchecked. A gitignored file fails
         # to add and is simply not absorbed.
+        # The private index can run ahead of `last` (a check that exited without
+        # saving): start from the saved snapshot so only this file moves. `-m`
+        # keeps the cached stat info of entries that match it.
+        if _git(["read-tree", "-m", previous], cwd=top, private=state).returncode:
+            return 0
         relative = str(edited.relative_to(top.resolve()))
         tree = _snapshot(top, state, [relative])
         if tree is not None:

@@ -1004,3 +1004,52 @@ def test_a_long_checker_error_is_marked_as_cut(seeded: Path, tmp_path: Path) -> 
 
     assert proc.returncode == 0, proc.stderr
     assert f"checker failed: {'E' * 300}..., skipped" in proc.stderr
+
+
+def test_an_absorb_after_a_checker_failure_keeps_a_held_files_lines(
+    seeded: Path, tmp_path: Path
+) -> None:
+    """A check that exits without saving must not let an absorb save its index."""
+    fake = tmp_path / "fake-bin"
+    fake.mkdir()
+    checker = fake / "xorq-check-style"
+    checker.write_text("#!/bin/sh\necho boom >&2\nexit 3\n")
+    checker.chmod(0o755)
+    tools = {Path(shutil.which(tool) or tool).parent for tool in ("git", "env")}
+    module = seeded / "python" / "pkg" / "h.py"
+    module.write_text("def f(a):\n")
+    assert "held until they parse: python/pkg/h.py" in _hook(seeded, "check").stderr
+    (seeded / "python" / "pkg" / "new.py").write_text(TYPED)
+    failed = _hook(seeded, "check", path=":".join(map(str, [fake, *tools])))
+    other = seeded / "python" / "pkg" / "o.py"
+    other.write_text(TYPED)
+    assert _hook(seeded, "absorb", file_path=other).returncode == 0
+    with module.open("a") as f:
+        f.write("    return a\n")
+
+    proc = _hook(seeded, "check")
+
+    assert "checker failed: boom" in failed.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/h.py:1: [type-annotations]" in proc.stderr
+
+
+def test_a_new_unparsed_file_is_held_in_a_sha256_repository(tmp_path: Path) -> None:
+    """The null id that removes a held file's entry is 64 hex digits there."""
+    root = tmp_path / "repo"
+    (root / "python" / "pkg").mkdir(parents=True)
+    (root / "python" / "pkg" / "base.py").write_text(TYPED)
+    _git(root, "init", "-q", "--object-format=sha256", "-b", "main")
+    _commit(root, "base")
+    assert "snapshot seeded" in _hook(root, "check").stderr
+    module = root / "python" / "pkg" / "a.py"
+    module.write_text("def f(a):\n")
+    held = _hook(root, "check")
+    with module.open("a") as f:
+        f.write("    return a\n")
+
+    proc = _hook(root, "check")
+
+    assert "held until they parse: python/pkg/a.py" in held.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/a.py:1: [type-annotations]" in proc.stderr
