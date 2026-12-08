@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796651447324,
+  "lastUpdate": 1796754813757,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -109262,6 +109262,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.12818803508570906",
             "extra": "mean: 1.239509142599991 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "621ecc69b69101da76a75dc4b096f7f668f49ce1",
+          "message": "chore(claude): style-check Python written through Bash (#2787)\n\n## Why\n\nThe Claude Code style hook in `.claude/settings.json` runs only on\n`Edit|Write`, and in hook mode it checks only the lines those tools\nwrote. A file written through Bash (a heredoc, `sed`, a generator\nscript) never reaches it. Downstream, `scripts/check-style-diff.sh`\ndisables `type-annotations` and `pytest-param-id` (the ratchet), and the\n`ci-lint.yml` comment explains that the editor hook is what keeps those\nrules on new code. So any code written through Bash reached review\nwithout either rule ever being applied.\n\n## What changes\n\n- **`scripts/claude_bash_style_hook.py`** (new, stdlib Python):\n  - **`check` mode**, after each Bash call:\n- It takes a snapshot of the work tree's `.py` files as a git tree,\nbuilt in a private index and object store under the temp directory.\n- It reports a line only if it is new since the previous snapshot\n**and** uncommitted relative to HEAD, with renames detected. The first\ncondition keeps a line from being reported twice. The second keeps out\nlines that arrived by commit: a pull or cherry-pick, a stash or restore\nback to HEAD, a `git mv`.\n- A call whose command text names a git subcommand that writes the work\ntree (`git checkout`, `git stash`, `git restore`, `git reset`, ...)\nanywhere (in a loop, after `if` or `timeout`, inside `bash -c`, with\nquoted option values) is not checked: `git checkout <ref> -- path`,\n`merge --squash` and `cherry-pick -n` leave another branch's lines\nuncommitted with no marker behind. Matching is loose on purpose: a false\nmatch only skips a check, a miss blames the call.\n- A call that adds more than 50 `.py` files, such as an unpacked\ndependency, is not checked.\n- A file that doesn't parse, or isn't UTF-8 (the checker reads UTF-8\nonly), is held rather than reported: it may be half-written across two\ncalls, and its parse error may sit on a line the call didn't write.\nHolding leaves the file's entry in the snapshot where it was, so the\nlines written to it since are checked at the first call after it parses.\nAnything else that moves the snapshot answers for them as for any other\nfile: an Edit or Write to it, a skipped git call, a merge, rebase,\ncherry-pick or revert in progress, a call adding more than 50 files, a\nreseed, its deletion. A file the parser overflows or recurses too deep\non is held the same way. A hold git refuses is reported as \"could not\nhold, not checked\", and the snapshot moves past that file's lines.\n    - Findings exit 2 and are reported once.\n- If the checker fails on every file, the snapshot stays put and those\nlines are checked at the next call. If it fails on some, the rest are\nreported and the failed files are named.\n- **`absorb` mode**, after Edit|Write: moves the snapshot of the edited\nfile's own work tree forward for that one file, because the existing\nhook has already checked it. It starts from the last saved snapshot\n(`read-tree -m`), so a check that exited without saving cannot make it\nsave other files' lines. That work tree need not be the session's (a\nsession in the main checkout often edits worktree files), but absorb\nnever seeds a tree that has no snapshot yet. Pending changes to other\nfiles, such as a background write, stay for the next check.\n- **Skips with a note when it can't check:** checker missing, outside a\ngit work tree, first call of a session, or a merge, rebase, cherry-pick\nor revert in progress. An internal error also exits 0 with a note, so it\nnever fails loudly.\n- **The private index is seeded with `read-tree HEAD`,** never copied\nfrom the real index. A conflict at seed time or a split index can't\ncarry over, and a failed snapshot is rebuilt once instead of leaving the\nhook dead for the session.\n- **Snapshots are copies of uncommitted source,** so the per-user\ndirectory holding them is created `0700`. If it is anything else (not\nowned by the user, or readable or writable by others), the hook skips.\n- **Portability:** it runs on Python 3.7+ with no walrus or\n`str.removeprefix`, and avoids git 2.31's `--path-format`. On a system\nwithout `fcntl` it skips quietly.\n- **`.claude/settings.json`**:\n- Wires `check` to `PostToolUse` and `PostToolUseFailure` for Bash. A\nBash call that exits non-zero fires only the latter, so `python write.py\n&& pytest` with failing tests would otherwise go unchecked.\n  - Wires `absorb` to `Edit|Write`.\n- Both style hooks now print one stderr line when they exit 0 (`clean`,\nor `... skipped`). Claude Code records that line in the transcript but\ndoesn't show it to the model, so a transcript can tell a clean pass from\na hook that never checked.\n- **Docs**:\n- The `ci-lint.yml` ratchet comment names both hooks and says they are\nbest effort.\n- `CONTRIBUTING.md` says the ratcheted rules reach new code only through\nthese hooks.\n  - `scripts/README.md` lists the script and defines the \"hook\" kind.\n\n## Limits\n\n- Lines a Bash call writes **and commits in the same call** are\ncommitted, so this hook doesn't check them; the pre-commit gate still\ndoes, with the ratchet. This is the price of not blaming a call for\ncommits it didn't write, and a test pins it.\n- A call whose command text names a work-tree-writing git subcommand,\neven in a heredoc, a grep pattern or a commit message, is not checked at\nall, including whatever else it wrote. Not recognized: git run from\ninside a script or alias, a quoted `\"git\"`, a `-c` value with a quoted\nspace, a `-C` path with an escaped space, and `git show` or `git\narchive` output redirected or piped into the tree. The match backtracks\nquadratically on text like `git --a git --a ...` repeated thousands of\ntimes (about 3 s at 4000 repeats).\n- A file name containing a tab or a newline can't be passed to the\nchecker.\n- An Edit or Write absorbs the whole file it named, so lines a Bash call\nwrote to that same file and that are still waiting to be checked are\nabsorbed with it.\n- A plain `mv` of an uncommitted file reports its lines again.\n- The first tool call of a session seeds the snapshot and checks\nnothing.\n- A `run_in_background` Bash call fires its hook at launch, so what it\nwrites is checked at the next call.\n- Changes made between two calls by anything else (another session, a\nperson) count as the next Bash call's.\n- A Bash call is checked only in the work tree containing the hook\ninput's `cwd`.\n- A file that never parses is never checked.\n- The hooks run only in Claude Code sessions with `xorq-check-style` and\n`python3` on `PATH`. Nothing holds other contributors' new code to the\nratcheted rules; this PR doesn't change that.\n\n## Testing\n\n- `scripts/style_tests/test_claude_bash_style_hook.py`: 80 tests drive\nthe hook with hook JSON on stdin against a throwaway git repository.\nThey cover:\n  - an untracked new file;\n  - only the changed lines of a touched file being reported;\n  - a finding reported once;\n  - absorb;\n  - a subdirectory `cwd`;\n  - file names git quotes, non-ASCII ones included;\n- stash, restore, `git mv`, fast-forward, cherry-pick and merge commit,\nnone of which are reported;\n  - write-and-commit in one call, not checked (the limit above);\n- `checkout <ref> -- path`, `merge --squash` and `cherry-pick -n`\nskipped by command, with a control showing the lines would otherwise be\nreported;\n  - more than 50 new files, not checked;\n  - a background write followed by an Edit, still checked;\n- a checker failure, after which the lines are reported at the next\ncall, and a held file's lines surviving a checker failure followed by an\nEdit of another file;\n  - a corrupt private index, rebuilt;\n  - a repository recreated at the same path, reseeded;\n  - 8 parallel calls reporting a finding once;\n- the private directory's `0700` mode under `umask 022`, and refusal of\na world-writable one;\n  - no `fcntl`, a Python 3.7 parse, and no git-2.31-only flag;\n  - an Edit in another work tree, absorbed there;\n- a non-UTF-8 file (with and without a coding declaration) and a file\nthat does not parse, held and not reported, with the next file still\nchecked;\n- a file written across two calls, held after the first and checked\nafter the second;\n  - a parse error left by an Edit, not blamed on a later Bash call;\n- a held file that already existed, reporting the lines written to it\nwhile held once it parses;\n- a held file, once it parses: not blamed for uncommitted work that\npredates the session, not reported a second time, and not blamed for\nlines an Edit, a skipped `git checkout`, or a delete-then-Write already\nanswered for;\n- a file the parser overflows on, and one it recurses too deep on, each\nheld while the other files in the call are still checked;\n  - a file with a space in its name, held and then checked;\n- a new unparsed file held in a SHA-256 repository, and a SHA-256\nrepository with no commit yet, checked;\n- the clean count leaving out held lines, and a long checker error\nmarked as cut;\n- eight shell forms of a tree-writing git command (loop, `if`,\n`timeout`, `bash -c`, quoted and long option values, a short option,\nabsolute path), skipped;\n  - an absorb into a tree with no snapshot, which leaves it unseeded;\n  - absorbing a gitignored file, which keeps other pending lines;\n- session pruning: an active session is kept, one idle for a week is\nremoved;\n  - form feeds not shifting line numbers;\n- commands that only mention git words, or run a program whose name ends\nin `git` (`legit`, `my-git`, `tool.git`), still checked; a\nbackslash-continued git command, recognized;\n  - a repository with no `.py` files;\n- a checker that fails on one file, after which the others are reported;\n  - a merge in progress;\n  - a stash-pop conflict at seed time;\n  - `core.splitIndex` leaving `.git/` unchanged;\n  - checker missing;\n  - not a git repository;\n  - the settings wiring for all three events.\n\nEvery exit-0 test asserts its reason line, because an internal error\nalso exits 0.\n- Clause probes by a fresh reviewer, at the head before this round's\nlast fix commit: 33 mutants, each applied alone to a copy and the hook's\ntest file run (no mechanical generator is used for Python in this repo).\n22 caught. 11 survived:\n- H2 (always call the hold, equivalent: an empty set rewrites the same\ntree), B8 (`--literal-pathspecs` dropped) and B12 (`-r` dropped),\nprobably equivalent (reasoned, not verified);\n- M12 (`(?!-)` on a long option's value), unpinned as accepted\n(reasoned, not verified: backtracking reaches the same match without\nit);\n- H4, H5, B1, B3, B10: the failure returns of the hold and the \"could\nnot hold\" verdict, unpinned, as decided;\n- B13 (an existing held file advances) and P2 (`RecursionError` dropped\nfrom the parse guard), now pinned: on the head, B13 fails\n`test_a_held_file_releases_only_lines_written_since_it_was_held` (`clean\n(1 new lines)`) and P2 fails\n`test_a_file_the_parser_recurses_too_deep_on_is_held` (`internal error\n(RecursionError: maximum recursion depth exceeded during ast\nconstruction), skipped`).\n- Three fixes after that list, each reverted alone on the commit that\nadded it: removing absorb's `read-tree -m` guard fails\n`test_an_absorb_after_a_checker_failure_keeps_a_held_files_lines`\n(`assert 0 == 2`, the held file's line not reported); restoring the\n40-digit null id fails\n`test_a_new_unparsed_file_is_held_in_a_sha256_repository` (`clean (0 new\nlines) (could not hold, not checked: python/pkg/a.py)`). Restoring the\nSHA-1 empty-tree literal fails\n`test_an_unborn_sha256_repository_is_checked` (`internal error\n(RuntimeError: git diff failed: fatal: bad revision '4b825dc6…')`).\nUnpinned: `-m` itself (git-read-tree(1), *Single Tree Merge*: \"the stat\ninfo from the index is used\" for entries whose contents match, so\ndropping it should cost only speed; reasoned, not verified) and the\nguard's failure return.\n- The space-in-name fix, reverted alone on its head, fails\n`test_a_held_file_with_a_space_in_its_name_is_checked_once_it_parses`\n(`clean (1 new lines)`, not held).\n- An earlier reviewer's 19 mutants and the author's own probes, at\nearlier heads, are superseded by the list above where they overlap; the\nearlier claim that all 41 of the author's probes failed their test did\nnot hold.\n- The tests pass on this host and under a CI-like git identity\n(`GIT_CONFIG_GLOBAL=/dev/null`, `user.useConfigOnly=true`). Under that\nidentity the first version's merge test fails, which is what reddened\nCI.\n- `uv run --no-sync --with pytest pytest scripts/style_tests -q`: `113\npassed` on this PR's head, on the host. The previous head passed (`110\npassed`) on the host and again under `umask 022` with\n`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and\n`user.useConfigOnly=true`; that run was not repeated on this head. The\nlast fix commit's diff passes `xorq-check-style --diff` with no rule\ndisabled, and the pre-commit hooks (ruff check, ruff format, the\nchanged-lines style gate) passed on it.\n- Live check, at an earlier head and not re-run since: a headless Claude\nCode session in this branch's worktree.\n  - The first Bash call recorded \"seeded\".\n- A heredoc-written untyped function was blocked with\n`future-annotations` and `type-annotations`.\n- A failing `false` call fired `PostToolUseFailure` and recorded clean.\n  - A Write of a clean file recorded `xorq style hook (edit): clean`.\n  - The cleanup `rm` recorded clean.\n- The hook behaviour this relies on (`PostToolUseFailure` on a failing\nBash call, exit-0 stderr recorded but not shown to the model, background\ncalls firing once at launch) was measured in a throwaway session on\nClaude Code 2.1.331.\n\nThree independent review rounds found the defects the early commits fix;\na fresh agent then re-ran round 3's reproductions, and a narrow round\nlooked for false blocks in its new logic. Two further rounds by fresh\nreviewers followed. The first found that releasing a held file checked\nevery uncommitted line in it; the fix keeps the held file's snapshot\nentry instead of a held-path list. The second re-ran that fix: its\nclaims held on the ordinary paths, and its findings are fixed here: two\nunpinned clauses, a path with a space never held, docstring\noverstatements, and, by decision, an absorb after a failed check, a hold\nin a SHA-256 repository, and naming every mover of a held entry. A\nfurther SHA-256 defect found while fixing the second (an unborn\nrepository) is fixed here too, by decision. The three git-match\nquestions (mentions, missed forms, backtracking) are decided as the\nlimits above. The last three fix commits have not been independently\nre-run.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-08T13:26:23-05:00",
+          "tree_id": "46be6cdb4bbde323e35c74f9040db3910a53733b",
+          "url": "https://github.com/xorq-labs/xorq/commit/621ecc69b69101da76a75dc4b096f7f668f49ce1"
+        },
+        "date": 1796754806755,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 6.38761583803822,
+            "unit": "iter/sec",
+            "range": "stddev: 0.032704815545952816",
+            "extra": "mean: 156.5529338888862 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.5714979019507753,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04591739911461445",
+            "extra": "mean: 388.87840400001323 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8208360602642616,
+            "unit": "iter/sec",
+            "range": "stddev: 0.17497003517048026",
+            "extra": "mean: 1.2182700644000193 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.748947929795532,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03298987722910222",
+            "extra": "mean: 363.7755336000055 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.846882351522292,
+            "unit": "iter/sec",
+            "range": "stddev: 0.019096489628932796",
+            "extra": "mean: 351.261441999975 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.529216867032975,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07484297855751382",
+            "extra": "mean: 395.3793022000127 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 190.42790593622993,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006239592287124",
+            "extra": "mean: 5.251331180078606 msec\nrounds: 261"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 4.3449193132667565,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02660102151926034",
+            "extra": "mean: 230.1538712000024 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 11.401635495441807,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02914308024942229",
+            "extra": "mean: 87.70671544444515 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 9.686948309913966,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08112471660099786",
+            "extra": "mean: 103.2316853571485 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 17.216948213459037,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011046905989413451",
+            "extra": "mean: 58.08230283333652 msec\nrounds: 18"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 12.857310222586484,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0029900947796332126",
+            "extra": "mean: 77.77676533333515 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 9.63150005980683,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011137637183304558",
+            "extra": "mean: 103.82598699999966 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 6.9066900306176535,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01431364411815483",
+            "extra": "mean: 144.78715500000104 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.599148926264372,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014624189712709802",
+            "extra": "mean: 217.43153266668477 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.562943578118329,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009623304996721715",
+            "extra": "mean: 219.15677520000827 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.1201253256963755,
+            "unit": "iter/sec",
+            "range": "stddev: 0.045895841185863644",
+            "extra": "mean: 471.6702299999838 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.1587116042676873,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012496645229510729",
+            "extra": "mean: 316.58477419999826 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.7281210396769002,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12574120818256038",
+            "extra": "mean: 578.663170599998 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.7561215626514477,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08804301220831495",
+            "extra": "mean: 569.4366615999911 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.396517870892994,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12372081630895272",
+            "extra": "mean: 716.0667406000016 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.5221720605235252,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09337109638296202",
+            "extra": "mean: 656.9559552000101 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.1727207537474558,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1303520569995015",
+            "extra": "mean: 852.717918399992 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 0.9902074232999349,
+            "unit": "iter/sec",
+            "range": "stddev: 0.134235771880538",
+            "extra": "mean: 1.0098894196000174 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 0.9394963767778256,
+            "unit": "iter/sec",
+            "range": "stddev: 0.16380889189563833",
+            "extra": "mean: 1.0644000602000006 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.5466390596405424,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15789776540164763",
+            "extra": "mean: 1.8293606765999813 sec\nrounds: 5"
           }
         ]
       }
