@@ -98,7 +98,6 @@ except ImportError:  # Windows
 
 
 PATHSPEC = ":(glob)**/*.py"
-EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 IN_PROGRESS = (
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
@@ -457,7 +456,11 @@ def _check(mode: str, payload: dict[str, object]) -> int:
         _note(mode, f"command runs `git {writer.group(1)}`, not checked")
 
     head = _git(["rev-parse", "-q", "--verify", "HEAD"], cwd=top)
-    committed = head.stdout.strip() if head.returncode == 0 else EMPTY_TREE
+    if head.returncode != 0:
+        # An unborn branch compares with the empty tree, whose id depends on the
+        # repository's hash (SHA-1 or SHA-256).
+        head = _git(["hash-object", "-t", "tree", os.devnull], cwd=top)
+    committed = head.stdout.strip()
     try:
         new = _diff(previous, tree, cwd=top, private=state, renames=False)
     except RuntimeError:

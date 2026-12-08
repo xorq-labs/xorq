@@ -1053,3 +1053,18 @@ def test_a_new_unparsed_file_is_held_in_a_sha256_repository(tmp_path: Path) -> N
     assert "held until they parse: python/pkg/a.py" in held.stderr
     assert proc.returncode == 2, proc.stderr
     assert "python/pkg/a.py:1: [type-annotations]" in proc.stderr
+
+
+def test_an_unborn_sha256_repository_is_checked(tmp_path: Path) -> None:
+    """Before the first commit, lines compare with SHA-256's own empty tree."""
+    root = tmp_path / "repo"
+    (root / "python").mkdir(parents=True)
+    _git(root, "init", "-q", "--object-format=sha256", "-b", "main")
+    (root / "python" / "a.py").write_text(TYPED)
+    assert "snapshot seeded" in _hook(root, "check").stderr
+    (root / "python" / "b.py").write_text(UNTYPED)
+
+    proc = _hook(root, "check")
+
+    assert proc.returncode == 2, proc.stderr
+    assert "python/b.py:1: [type-annotations]" in proc.stderr
