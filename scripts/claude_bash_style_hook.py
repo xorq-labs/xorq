@@ -31,12 +31,15 @@ reported: it may be half-written, and its parse error may sit on a line the
 call did not write. Holding it leaves its entry in the snapshot where it was,
 so the lines written to it since are checked at the first call after it
 parses, and anything else that moves the snapshot (an absorb, a skipped git
-call, its deletion) answers for them as for any other file. Every other
-outcome, an internal error included, exits 0. Every `check` writes one line on
-stderr. An `absorb` writes one only when it cannot run (unusable hook input, no
-checker, a non-POSIX system, no git work tree, an unsafe private directory, a
-busy lock, an internal error); it skips silently a file that is not .py, a tree
-with no snapshot yet, and a file git will not add.
+call, its deletion) answers for them as for any other file. A hold that git
+refuses is reported as "could not hold, not checked", and the snapshot moves
+past that file's lines. Every other outcome, an internal error included, exits
+0. Every `check` that exits 0 writes one line on stderr. An `absorb` writes one
+only when it cannot run (hook input that is not a JSON object or lacks a usable
+session_id or cwd, no checker, a non-POSIX system, no git work tree, an unsafe
+private directory, a busy lock, an internal error); it skips silently an input
+naming no .py file, a file whose directory is gone, a tree with no snapshot
+yet, and a file git will not add.
 
 Limits:
 - The first call of a session in a work tree seeds the snapshot and checks
@@ -65,7 +68,7 @@ Limits:
   tree already has a snapshot.
 - A file that never parses is never checked.
 - A merge, rebase, cherry-pick or revert in progress is not checked.
-- A file name containing a tab cannot be passed to the checker.
+- A file name containing a tab or a newline cannot be passed to the checker.
 - Needs Python 3.7 or later; on a system without fcntl it skips.
 """
 
@@ -202,7 +205,8 @@ def _added_lines(diff: str) -> dict[str, set[int]]:
                 new_left -= 1
             continue
         if raw.startswith("+++ "):
-            target = _unquote(raw[4:])
+            # git ends the header with a tab when the path has a space in it.
+            target = _unquote(raw[4:].rstrip("\t"))
             path = None if target == "/dev/null" else target[2:]
             continue
         match = HUNK_RE.match(raw)

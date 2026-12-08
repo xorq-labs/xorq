@@ -854,7 +854,7 @@ def test_a_held_file_releases_only_lines_written_since_it_was_held(
         f.write("\n\ndef old_wip(p, q):\n    return p\n")
     assert "snapshot seeded" in _hook(repo, "check").stderr
     with base.open("a") as f:
-        f.write("\n\ndef k(a: int) -> int:\n")
+        f.write("\n\ndef k(a):\n")
     held = _hook(repo, "check")
     with base.open("a") as f:
         f.write("    return a\n")
@@ -862,8 +862,9 @@ def test_a_held_file_releases_only_lines_written_since_it_was_held(
     proc = _hook(repo, "check")
 
     assert "held until they parse: python/pkg/base.py" in held.stderr
-    assert proc.returncode == 0, proc.stderr
-    assert "clean (" in proc.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert "missing type annotations: a, return" in proc.stderr
+    assert "p, q" not in proc.stderr
 
 
 def test_a_held_file_does_not_report_its_findings_again(seeded: Path) -> None:
@@ -947,6 +948,37 @@ def test_a_file_the_parser_overflows_on_is_held(seeded: Path) -> None:
     assert proc.returncode == 2, proc.stderr
     assert "python/pkg/other.py:1: [type-annotations]" in proc.stderr
     assert "held until they parse: python/pkg/deep.py" in proc.stderr
+
+
+def test_a_file_the_parser_recurses_too_deep_on_is_held(seeded: Path) -> None:
+    """A long operator chain raises RecursionError, not the parser's MemoryError."""
+    (seeded / "python" / "pkg" / "chain.py").write_text(
+        "x = 1" + " + 1" * 200000 + "\n"
+    )
+    (seeded / "python" / "pkg" / "other.py").write_text(UNTYPED)
+
+    proc = _hook(seeded, "check")
+
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/other.py:1: [type-annotations]" in proc.stderr
+    assert "held until they parse: python/pkg/chain.py" in proc.stderr
+
+
+def test_a_held_file_with_a_space_in_its_name_is_checked_once_it_parses(
+    seeded: Path,
+) -> None:
+    """git ends a `+++` header for such a path with a tab."""
+    module = seeded / "python" / "pkg" / "sp ace.py"
+    module.write_text("def f(a):\n")
+    held = _hook(seeded, "check")
+    with module.open("a") as f:
+        f.write("    return a\n")
+
+    proc = _hook(seeded, "check")
+
+    assert "held until they parse: python/pkg/sp ace.py" in held.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert "python/pkg/sp ace.py:1: [type-annotations]" in proc.stderr
 
 
 def test_the_clean_count_leaves_out_held_lines(seeded: Path) -> None:
