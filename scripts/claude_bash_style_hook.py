@@ -33,8 +33,10 @@ so the lines written to it since are checked at the first call after it
 parses, and anything else that moves the snapshot (an absorb, a skipped git
 call, its deletion) answers for them as for any other file. Every other
 outcome, an internal error included, exits 0. Every `check` writes one line on
-stderr; an `absorb` writes one only when it skips for a reason other than
-having nothing to absorb (not a .py file, no snapshot in that tree yet).
+stderr. An `absorb` writes one only when it cannot run (unusable hook input, no
+checker, a non-POSIX system, no git work tree, an unsafe private directory, a
+busy lock, an internal error); it skips silently a file that is not .py, a tree
+with no snapshot yet, and a file git will not add.
 
 Limits:
 - The first call of a session in a work tree seeds the snapshot and checks
