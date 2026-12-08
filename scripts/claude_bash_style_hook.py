@@ -44,8 +44,12 @@ Limits:
 - A call whose command text names a git subcommand that writes the work tree
   (`git checkout`, `git stash`, ..., anywhere: in a loop, after `timeout`,
   inside `bash -c`, even in a heredoc) is not checked: its lines may be another
-  branch's. Neither is anything else that call wrote. git run from inside a
-  script or alias, which the command text does not show, is not recognized.
+  branch's. Neither is anything else that call wrote. That holds when the text
+  only mentions the subcommand, in a grep pattern or a commit message. Not
+  recognized: git run from inside a script or alias, which the command text
+  does not show; a quoted `"git"`; a `-c` value with a quoted space
+  (`-c user.name='A B'`); a `-C` path with an escaped space; and `git show` or
+  `git archive` output redirected or piped into the tree.
 - A call that adds more than MAX_FILES .py files is not checked: that is
   generated or third-party code, not something to fix line by line.
 - Lines a call writes and commits in the same call are not checked.
@@ -101,7 +105,9 @@ IN_PROGRESS = (
 # without committing them, found anywhere in the command text: after `if`, `do`,
 # `timeout`, a quote or a path, with quoted option values. Matched loosely on
 # purpose: a false match only skips a check, a miss blames the call for lines
-# git wrote. A git call made from inside a script is not seen.
+# git wrote. A git call made from inside a script is not seen. Backtracking is
+# quadratic on text like `git --a git --a ...` repeated thousands of times
+# (about 3 s at 4000 repeats); accepted, since no real command looks like that.
 _ARG = r"(?:\"[^\"]*\"|'[^']*'|\S+)"
 GIT_TREE_WRITER_RE = re.compile(
     r"(?<![\w.-])git\b"
