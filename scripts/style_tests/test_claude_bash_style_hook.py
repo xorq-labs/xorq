@@ -880,6 +880,7 @@ def test_a_held_file_does_not_report_its_findings_again(seeded: Path) -> None:
 
     assert "held until they parse: python/pkg/n.py" in held.stderr
     assert proc.returncode == 0, proc.stderr
+    assert "clean (" in proc.stderr
 
 
 def test_an_edit_to_a_held_file_answers_for_its_lines(seeded: Path) -> None:
@@ -897,6 +898,7 @@ def test_an_edit_to_a_held_file_answers_for_its_lines(seeded: Path) -> None:
     proc = _hook(seeded, "check", command="ls")
 
     assert proc.returncode == 0, proc.stderr
+    assert "clean (" in proc.stderr
 
 
 def test_a_skipped_git_call_answers_for_a_held_file(repo: Path) -> None:
@@ -915,6 +917,7 @@ def test_a_skipped_git_call_answers_for_a_held_file(repo: Path) -> None:
     proc = _hook(repo, "check", command="ls")
 
     assert proc.returncode == 0, proc.stderr
+    assert "clean (" in proc.stderr
 
 
 def test_a_held_file_deleted_then_written_by_an_edit_is_not_blamed(
@@ -931,6 +934,7 @@ def test_a_held_file_deleted_then_written_by_an_edit_is_not_blamed(
     proc = _hook(seeded, "check", command="ls")
 
     assert proc.returncode == 0, proc.stderr
+    assert "clean (" in proc.stderr
 
 
 def test_a_file_the_parser_overflows_on_is_held(seeded: Path) -> None:
