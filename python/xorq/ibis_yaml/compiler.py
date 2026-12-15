@@ -73,6 +73,7 @@ from xorq.expr.relations import (
     CachedNode,
     CacheTag,
     Read,
+    RemoteTable,
     relocate_cache,
     relocate_cache_tag,
 )
@@ -591,13 +592,57 @@ def make_read_op(parquet_path, read_kwargs, con=None):
     return op
 
 
+def _stub_catalog_sources(expr: ir.Expr) -> tuple[ir.Expr, frozenset[str]]:
+    """Replace each catalog source's RemoteTable with a table of the same name.
+
+    For SQL extraction only, so an entry records its own queries and not its
+    upstream entries': the stand-in keeps the RemoteTable's
+    name, schema and connection, so the entry's queries still read from the
+    same placeholder name, but there is no upstream expression behind it to
+    generate queries for. Returns the stubbed expression and the stubbed names.
+    """
+    from xorq.common.utils.lineage_utils import (  # noqa: PLC0415
+        catalog_source_remote_tables,
+    )
+
+    sources = catalog_source_remote_tables(expr)
+
+    def replacer(node, kwargs):
+        match node:
+            case RemoteTable() if node in sources:
+                return DatabaseTable(
+                    name=node.name,
+                    schema=node.schema,
+                    source=node.source,
+                    namespace=node.namespace,
+                )
+            case _ if kwargs:
+                return node.__recreate__(kwargs)
+            case _:
+                return node
+
+    if not sources:
+        return expr, frozenset()
+    stubbed = replace_nodes(replacer, expr, stop=sources.__contains__).to_expr()
+    return stubbed, frozenset(source.name for source in sources)
+
+
 def _extract_sql_queries(expr: ir.Expr, kind: ExprKind) -> SqlQueries:
-    """Extract (name, engine, sql, relations) tuples from an expression for caching."""
+    """Extract (name, engine, sql, relations) tuples from an expression for caching.
+
+    Only this entry's own queries: a catalog source is a leaf whose name the
+    queries still read from, and no relation names it (``_stub_catalog_sources``).
+    """
     from xorq.expr.api import _remove_tag_nodes, bind_params  # noqa: PLC0415
     from xorq.expr.api import to_sql as xorq_to_sql  # noqa: PLC0415
     from xorq.expr.operations import NamedScalarParameter  # noqa: PLC0415
 
-    clean = _remove_tag_nodes(expr)
+    stubbed, source_names = _stub_catalog_sources(expr)
+
+    def own(relations):
+        return tuple(r for r in relations if r not in source_names)
+
+    clean = _remove_tag_nodes(stubbed)
     # Bind named params to their defaults so SQL generation doesn't see them.
     # bind_params walks across RemoteTable, so params behind into_backend bind
     # too; a param without a default raises ValueError, which the caller treats
@@ -608,7 +653,7 @@ def _extract_sql_queries(expr: ir.Expr, kind: ExprKind) -> SqlQueries:
         case ExprKind.UnboundExpr:
             sql = str(xorq_to_sql(clean)).strip()
             return (
-                (("main", "xorq_datafusion", sql, tuple(find_relations(clean))),)
+                (("main", "xorq_datafusion", sql, own(find_relations(clean))),)
                 if sql
                 else ()
             )
@@ -619,7 +664,7 @@ def _extract_sql_queries(expr: ir.Expr, kind: ExprKind) -> SqlQueries:
                     name,
                     info.get("engine", "?"),
                     info.get("sql", "").strip(),
-                    tuple(info.get("relations", ())),
+                    own(info.get("relations", ())),
                 )
                 for mapping in (
                     sql_plans.get("queries", {}),

@@ -16,8 +16,10 @@ class QueryInfo(TypedDict):
     engine: str
     profile_name: str
     sql: str
-    # every query's referenced relation names; _extract_sql_queries records
-    # them into expr_metadata and the TUI SQL DAG orders queries from them
+    # every relation name the query references, as sql.yaml keeps them;
+    # _extract_sql_queries records them into expr_metadata without the
+    # catalog sources' names (an entry's own queries only), and the TUI SQL
+    # DAG orders queries from them
     relations: List[str]
     options: Dict[str, Any]
 

@@ -14,6 +14,7 @@ import xorq.expr.relations as rel
 import xorq.expr.udf as udf
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching.strategy import SnapshotStrategy
+from xorq.catalog.enums import CatalogTag
 from xorq.common.exceptions import LocalReadPathWarning
 from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.dasher import tokenize
@@ -24,6 +25,7 @@ from xorq.common.utils.graph_utils import (
     gen_children_of,
     postorder,
     to_node,
+    walk_nodes,
 )
 from xorq.common.utils.session_utils import is_in_memory_sqlite
 from xorq.ibis_yaml.common import TranslationContext, tuplify
@@ -40,11 +42,13 @@ __all__ = [
     "base_kind",
     "build_column_trees",
     "build_tree",
+    "catalog_source_remote_tables",
     "compact_lineage_rows",
     "compact_node_label",
     "extract_lineage_dag",
     "format_compact_lineage",
     "format_mermaid_lineage",
+    "is_catalog_source_tag",
     "node_columns",
     "schema_diff",
 ]
@@ -717,7 +721,9 @@ def _(node: ops.Literal) -> str:
     return f"Literal: {node.value}"
 
 
-LINEAGE_VERSION = 3
+# 4: an entry's lineage stops at its catalog sources: the
+# RemoteTable under each catalog-source tag is written with no children.
+LINEAGE_VERSION = 4
 ROOT_SCOPE = "root"
 
 
@@ -1101,6 +1107,36 @@ def _node_dict(node: Node, label: str, node_hash: str) -> dict:
     return d
 
 
+def is_catalog_source_tag(node: Node) -> bool:
+    """A ``catalog-source`` tag over a RemoteTable: one upstream catalog entry
+    as ``catalog.load`` wraps it. Every reader that stops at a source uses this."""
+    return (
+        isinstance(node, rel.HashingTag)
+        and node.metadata.get("tag") == CatalogTag.SOURCE
+        and isinstance(node.parent, rel.RemoteTable)
+    )
+
+
+def catalog_source_remote_tables(expr: Any) -> frozenset[rel.RemoteTable]:
+    """The RemoteTables directly under this expression's catalog-source tags.
+
+    Each one wraps a whole upstream catalog entry (``catalog.load``). An
+    entry's written metadata stops there: the upstream's lineage and SQL are
+    the upstream's own sidecar's. Sources inside a bound transform count, since
+    a transform is this entry's own work; the walk never descends below a
+    source, so sources of sources are not included.
+    """
+
+    def children(node: Node) -> tuple[Node, ...]:
+        return () if is_catalog_source_tag(node) else tuple(gen_children_of(node))
+
+    return frozenset(
+        tag.parent
+        for tag in walk_nodes(rel.HashingTag, expr, gen_children=children)
+        if is_catalog_source_tag(tag)
+    )
+
+
 def extract_lineage_dag(expr: Any) -> LineageDAG:
     """Extract a compact, self-contained lineage DAG from an expression.
 
@@ -1111,8 +1147,17 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
     label).  Nodes are deduped across scopes by ``content_hash`` (the durable
     ``node_hash``, shared with expr.yaml); the ``@op_N`` label is a readable
     within-doc handle.  BFS dedup guards nested-of-nested recursion.
+
+    The walk stops at catalog sources (``catalog_source_remote_tables``): the
+    RemoteTable under each catalog-source tag is a leaf, so an upstream
+    entry's graph is not copied into this one. Only the written graph is cut;
+    the expression, and every hash computed from it, are unchanged.
     """
     root = to_node(expr)
+    sources = catalog_source_remote_tables(expr)
+
+    def stop_at_sources(node: Node) -> tuple[Node, ...]:
+        return () if node in sources else gen_children_flight_leaf(node)
 
     hash_to_label: dict[str, str] = {}
     nodes: dict[str, dict] = {}
@@ -1138,7 +1183,7 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
             edges.append({"from": frm, "to": to, "scope": scope})
 
     def walk(subroot: Node, scope: str) -> str:
-        graph = bfs(subroot, children=gen_children_flight_leaf)
+        graph = bfs(subroot, children=stop_at_sources)
         labels = {node: register(node) for node in graph}
         for node, children in graph.items():
             for child in children:
