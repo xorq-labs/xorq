@@ -1461,9 +1461,11 @@ class CatalogAddition:
         profiles_data = self.build_zip.read_dump_file(
             DumpFiles.profiles, yaml12.parse_yaml
         )
-        backends = [
-            v["con_name"] for v in profiles_data.values() if isinstance(v, dict)
-        ]
+        # One item per backend, not per profile: a build holds a profile for
+        # every connection, so the same backend would otherwise repeat.
+        backends = sorted(
+            {v["con_name"] for v in profiles_data.values() if isinstance(v, dict)}
+        )
         # Lifted from the archive, so a catalog copy, which re-adds from the
         # archive, keeps it.
         rebased_from = self.build_zip.read_dump_file(

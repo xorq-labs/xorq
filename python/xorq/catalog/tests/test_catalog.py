@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 from attr import evolve
 from git import PushInfo
@@ -2707,3 +2708,18 @@ def test_catalog_entry_get_overwrites_a_previous_get(catalog, tmp_path):
     second = entry.get(dir_path=tmp_path)
     assert second == first
     assert second.read_bytes() == entry.catalog_path.read_bytes()
+
+
+def test_sidecar_backends_distinct_sorted(catalog):
+    """A build with several connections on two backends lists each backend once, sorted."""
+    tbl = pa.table({"x": [1, 2]})
+    first, second, duck = xo.connect(), xo.connect(), xo.duckdb.connect()
+    expr = (
+        first.create_table("a", tbl)
+        .union(second.create_table("b", tbl).into_backend(first))
+        .union(duck.create_table("c", tbl).into_backend(first))
+    )
+    entry = catalog.add(expr)
+    backends = entry.sidecar_metadata["backends"]
+    assert backends == ["duckdb", "xorq_datafusion"]
+    assert entry.backends == tuple(backends)
