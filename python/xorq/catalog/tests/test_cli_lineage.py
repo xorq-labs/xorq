@@ -8,14 +8,17 @@ assert on what the sidecar carries.
 from __future__ import annotations
 
 import json
+import shutil
 
 import pytest
 import yaml12
 from click.testing import CliRunner
 
 import xorq.api as xo
+import xorq.common.utils.lineage_utils as lineage_utils
 from xorq.catalog.catalog import Catalog
 from xorq.catalog.cli import cli
+from xorq.catalog.tests.sidecar_fixture import build_composed_catalog
 from xorq.common.utils.lineage_utils import LineageDAG, _mermaid_id
 
 
@@ -585,3 +588,245 @@ def test_lineage_of_a_sidecar_without_lineage_explains_itself(
 
     assert result.exit_code != 0
     assert "no lineage in its metadata sidecar" in result.output
+
+
+# ── --upstreams: joining an entry's lineage to its catalog sources' ─────────
+#
+# From lineage version 4 an entry's lineage stops at its catalog sources;
+# `--upstreams` joins each upstream's own lineage back in. The fixture is the composed catalog of test_sidecar_size:
+# `composed` reads `accounts`, `event-totals` and `customers`, and
+# `event-totals` reads `events`, so the join is two entries deep.
+
+
+@pytest.fixture(scope="module")
+def composed_catalog(tmp_path_factory):
+    path = tmp_path_factory.mktemp("upstreams") / "catalog"
+    return build_composed_catalog(path)
+
+
+def _raw(runner, path, *args):
+    result = runner.invoke(
+        cli, ["--path", str(path), "lineage", "composed", "--level", "raw", *args]
+    )
+    assert result.exit_code == 0, result.output
+    return LineageDAG.from_dict(json.loads(result.stdout)), result.stderr
+
+
+def _stored(composed, alias):
+    return composed.catalog.get_catalog_entry(alias, maybe_alias=True).metadata.lineage
+
+
+def _source_leaf(dag, alias):
+    """The RemoteTable id under the catalog-source tag for *alias*."""
+    by_id = dag.by_id
+    (tag,) = (n for n in dag.nodes if n.get("tag_metadata", {}).get("alias") == alias)
+    (leaf,) = (
+        e["to"]
+        for e in dag.edges
+        if e["from"] == tag["id"] and by_id[e["to"]]["type"] == "RemoteTable"
+    )
+    return leaf
+
+
+def test_upstreams_off_prints_the_stored_lineage(runner, composed_catalog):
+    path = composed_catalog.catalog.repo_path
+    dag, stderr = _raw(runner, path)
+
+    assert dag.to_dict() == _stored(composed_catalog, "composed").to_dict()
+    assert "InMemoryTable" not in {n["type"] for n in dag.nodes}
+    assert stderr == ""
+
+
+def test_upstreams_splices_each_source_under_its_remote_table(runner, composed_catalog):
+    composed = composed_catalog
+    own = _stored(composed, "composed")
+    dag, stderr = _raw(runner, composed.catalog.repo_path, "--upstreams")
+
+    # the entry's own nodes are all there, unchanged
+    assert set(own.by_id) <= set(dag.by_id)
+    for alias in ("accounts", "event-totals", "customers"):
+        upstream = _stored(composed, alias)
+        prefix = f"{composed.entry_name(alias)}:"
+        # each upstream's own nodes, under its prefix, keeping their hashes
+        spliced = {i for i in dag.by_id if i.startswith(prefix)}
+        assert {f"{prefix}{i}" for i in upstream.by_id} <= spliced
+        assert {
+            dag.by_id[f"{prefix}{n['id']}"]["node_hash"] for n in upstream.nodes
+        } == {n["node_hash"] for n in upstream.nodes}
+        # hung under the source's RemoteTable
+        leaf = _source_leaf(own, alias)
+        assert {"from": leaf, "to": f"{prefix}{upstream.root}", "scope": "root"} in (
+            dag.edges
+        )
+    # two entries deep: events, under event-totals' own source
+    events = f"{composed.entry_name('event-totals')}:{composed.entry_name('events')}:"
+    assert any(i.startswith(events) for i in dag.by_id)
+    assert stderr == ""
+
+
+def test_upstreams_compact_tree_reaches_the_upstream_tables(runner, composed_catalog):
+    path = str(composed_catalog.catalog.repo_path)
+    plain = runner.invoke(cli, ["--path", path, "lineage", "composed"])
+    joined = runner.invoke(cli, ["--path", path, "lineage", "composed", "-u"])
+
+    assert plain.exit_code == joined.exit_code == 0, joined.output
+    assert "InMemoryTable" not in plain.stdout
+    assert joined.stdout.count("InMemoryTable") == 3
+
+
+def test_upstreams_stops_at_the_depth_bound(runner, composed_catalog):
+    composed = composed_catalog
+    dag, stderr = _raw(
+        runner, composed.catalog.repo_path, "--upstreams", "--upstream-depth", "1"
+    )
+
+    totals = f"{composed.entry_name('event-totals')}:"
+    assert any(i.startswith(totals) for i in dag.by_id)
+    assert not any(
+        i.startswith(f"{totals}{composed.entry_name('events')}:") for i in dag.by_id
+    )
+    assert stderr == (
+        f"# upstreams: events ({composed.entry_name('events')}): "
+        "not expanded, the depth bound was reached\n"
+    )
+
+
+def test_upstreams_names_an_absent_upstream_and_prints_the_rest(
+    runner, composed_catalog, tmp_path
+):
+    path = tmp_path / "catalog"
+    shutil.copytree(composed_catalog.catalog.repo_path, path, symlinks=True)
+    catalog = Catalog.from_kwargs(path=str(path), init=False)
+    accounts = composed_catalog.entry_name("accounts")
+    catalog.remove(accounts)
+
+    result = runner.invoke(cli, ["--path", str(path), "lineage", "composed", "-u"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr == (
+        f"# upstreams: accounts ({accounts}): not in this catalog, not expanded\n"
+    )
+    # the other two upstreams still joined
+    assert result.stdout.count("InMemoryTable") == 2
+
+
+def _lineage(runner, path, name, *args):
+    result = runner.invoke(cli, ["--path", str(path), "lineage", name, *args])
+    assert result.exit_code == 0, result.output
+    return result
+
+
+def test_upstreams_every_level_and_format_reads_the_joined_graph(
+    runner, composed_catalog
+):
+    composed = composed_catalog
+    path = composed.catalog.repo_path
+    events = composed.entry_name("events")
+    totals = composed.entry_name("event-totals")
+    # event-totals' own source tag, over events, as spliced under event-totals
+    spliced_tag = f"{totals}:@hashing_tag_2"
+    assert spliced_tag in _raw(runner, path, "-u")[0].by_id
+
+    # boundaries lists the spliced boundaries under their prefixed ids
+    listing = _lineage(runner, path, "composed", "-u", "--level", "boundaries")
+    assert f"{spliced_tag}\ttag:catalog-source" in listing.stdout
+    # --node resolves a prefixed id and prints what feeds it
+    feeding = _lineage(runner, path, "composed", "-u", "--node", spliced_tag)
+    assert "InMemoryTable" in feeding.stdout
+    assert _lineage(runner, path, "composed", "--node", "catalog-source").stdout
+    # --expand lists a spliced node's columns
+    expanded = _lineage(runner, path, "composed", "-u", "--expand", spliced_tag)
+    assert "event_total" not in _lineage(runner, path, "composed", "-u").stdout
+    assert "amount" in expanded.stdout
+    # mermaid draws the spliced nodes, ids made safe
+    mermaid = _lineage(runner, path, "composed", "-u", "-f", "mermaid")
+    assert _mermaid_id(spliced_tag) in mermaid.stdout
+    assert ":" not in _mermaid_id(spliced_tag)
+    # and the depth-2 join reaches events
+    joined = _raw(runner, path, "-u")[0]
+    assert any(i.startswith(f"{totals}:{events}:") for i in joined.by_id)
+
+
+def test_upstreams_names_an_upstream_with_no_lineage(
+    runner, composed_catalog, tmp_path
+):
+    path = tmp_path / "catalog"
+    shutil.copytree(composed_catalog.catalog.repo_path, path, symlinks=True)
+    accounts = composed_catalog.entry_name("accounts")
+    sidecar = path / "metadata" / f"{accounts}.zip.metadata.yaml"
+    data = yaml12.parse_yaml(sidecar.read_text())
+    data["expr_metadata"]["lineage"] = None
+    sidecar.write_text(yaml12.format_yaml(data))
+
+    result = _lineage(runner, path, "composed", "-u")
+
+    assert result.stderr == (
+        f"# upstreams: accounts ({accounts}): has no lineage, not expanded\n"
+    )
+
+
+def test_upstreams_names_an_unreadable_upstream_and_prints_the_rest(
+    runner, composed_catalog, tmp_path
+):
+    path = tmp_path / "catalog"
+    shutil.copytree(composed_catalog.catalog.repo_path, path, symlinks=True)
+    accounts = composed_catalog.entry_name("accounts")
+    sidecar = path / "metadata" / f"{accounts}.zip.metadata.yaml"
+    sidecar.write_text("expr_metadata: {lineage: {nodes: []}}\n")  # no root
+
+    result = _lineage(runner, path, "composed", "-u")
+
+    assert result.stderr.startswith(
+        f"# upstreams: accounts ({accounts}): its sidecar could not be read ("
+    )
+    assert result.stderr.endswith("), not expanded\n")
+    assert result.stdout.count("InMemoryTable") == 2
+
+
+@pytest.fixture
+def version_3_catalog(tmp_path, monkeypatch) -> Catalog:
+    """`old` is a version 3 entry over `base`, written uncut as xorq 0.5.2 wrote
+    it; `top` (version 4) reads `old`."""
+    catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
+    catalog.add(xo.memtable({"k": [1, 2]}, name="base_data"), aliases=("base",))
+    with monkeypatch.context() as patched:
+        patched.setattr(lineage_utils, "LINEAGE_VERSION", 3)
+        patched.setattr(
+            lineage_utils, "catalog_source_remote_tables", lambda expr: frozenset()
+        )
+        base = catalog.load("base")
+        catalog.add(base.filter(base.k > 1), aliases=("old",))
+    old = catalog.load("old")
+    catalog.add(old.filter(old.k > 0), aliases=("top",))
+    return catalog
+
+
+def test_upstreams_splices_a_version_3_upstream_as_written(runner, version_3_catalog):
+    catalog = version_3_catalog
+    old = catalog.get_catalog_entry("old", maybe_alias=True)
+    base = catalog.get_catalog_entry("base", maybe_alias=True)
+    assert old.metadata.lineage.version == 3
+
+    result = _lineage(runner, catalog.repo_path, "top", "-u", "--level", "raw")
+    dag = LineageDAG.from_dict(json.loads(result.stdout))
+
+    # old's own stored graph, base inline in it, under old's prefix
+    assert {f"{old.name}:{i}" for i in old.metadata.lineage.by_id} <= set(dag.by_id)
+    # and not descended into: base is not spliced a second time under it
+    assert not any(i.startswith(f"{old.name}:{base.name}:") for i in dag.by_id)
+    assert result.stderr == ""
+    compact = _lineage(runner, catalog.repo_path, "top", "-u")
+    assert compact.stdout.count("InMemoryTable") == 1
+
+
+def test_upstreams_on_a_version_3_entry_prints_it_as_today(runner, version_3_catalog):
+    path = version_3_catalog.repo_path
+
+    plain = _lineage(runner, path, "old")
+    joined = _lineage(runner, path, "old", "-u")
+
+    assert "InMemoryTable" in plain.stdout  # its upstream, inline as written
+    assert joined.stdout == plain.stdout
+    assert joined.stderr == (
+        "# upstreams: lineage version 3 holds its upstreams inline; nothing to join\n"
+    )
