@@ -1228,8 +1228,11 @@ def join_upstream_lineage(
 
     An upstream with lineage version 3 or lower is spliced as written and not
     descended into: such a sidecar already holds its own upstreams. An entry of
-    that version has nothing to join. Nothing raises; whatever is not expanded
-    is named in ``notes``. The overlays are the root entry's own.
+    that version has nothing to join. A sidecar *lineage_of* cannot read does
+    not raise here: it is named in ``notes``, as is whatever else is not
+    expanded. Any other exception from *lineage_of* propagates, and a value
+    that is neither a DAG nor ``None`` raises TypeError. The overlays are the
+    root entry's own.
     """
     if dag.version < 4:
         return JoinedLineage(
