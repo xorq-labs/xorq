@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Details
 
+## [0.5.3] - 2026-12-16
+### Details
+#### Changed
+- Record an integer build format version and refuse newer ones by @dlovell in [#2778](https://github.com/xorq-labs/xorq/pull/2778)
+- Style-check Python written through Bash by @dlovell in [#2787](https://github.com/xorq-labs/xorq/pull/2787)
+- Stop an entry's lineage and SQL at its catalog sources by @hussainsultan in [#2790](https://github.com/xorq-labs/xorq/pull/2790)
+- Join an entry's lineage to its upstreams with --upstreams by @hussainsultan in [#2791](https://github.com/xorq-labs/xorq/pull/2791)
+- Open a catalog source's upstream lineage with `u` by @hussainsultan in [#2792](https://github.com/xorq-labs/xorq/pull/2792)
+- Move the docs onto xorq.dev's light retheme by @hussainsultan in [#2794](https://github.com/xorq-labs/xorq/pull/2794)
+
+#### Fixed
+- Run-unbound accepts the hash serve-unbound accepts by @dlovell in [#2773](https://github.com/xorq-labs/xorq/pull/2773)
+- Build literals holding nested temporals or binary values by @dlovell in [#2774](https://github.com/xorq-labs/xorq/pull/2774)
+- Pin a golden node_token per op type by @dlovell in [#2779](https://github.com/xorq-labs/xorq/pull/2779)
+- Return an empty array for a zero integer range step by @mesejo in [#2784](https://github.com/xorq-labs/xorq/pull/2784)
+- Reject unknown insert modes instead of appending by @mesejo in [#2785](https://github.com/xorq-labs/xorq/pull/2785)
+- Raise TypeError for non-table data in insert and upsert by @mesejo in [#2783](https://github.com/xorq-labs/xorq/pull/2783)
+- Deferred reads record dict and list reader kwargs by @mesejo in [#2470](https://github.com/xorq-labs/xorq/pull/2470)
+- Stop reading an exchange's input once the call has ended by @mesejo in [#2517](https://github.com/xorq-labs/xorq/pull/2517)
+- Write keypair env files in a form direnv can load by @dlovell in [#2786](https://github.com/xorq-labs/xorq/pull/2786)
+- Refuse two sessions' same-named tables on one ref by @dlovell in [#2782](https://github.com/xorq-labs/xorq/pull/2782)
+- List each backend once in the sidecar by @hussainsultan in [#2788](https://github.com/xorq-labs/xorq/pull/2788)
+- A composed-entry fixture and a sidecar size probe by @hussainsultan in [#2789](https://github.com/xorq-labs/xorq/pull/2789)
+
 ## [0.5.2] - 2026-12-03
 ### Details
 #### Changed
