@@ -48,8 +48,7 @@ website:
   # Quarto's schema (the field must be a string), so the key is omitted instead.
 
   navbar:
-    logo: "images/Xorq_BrandMark_RGB_BlueSky.svg"
-    logo-href: "https://www.xorq.dev"
+    logo: "images/Xorq_BrandMark_RGB_Midnight.svg"
     background: transparent
     align: center
     title: false
@@ -59,6 +58,10 @@ website:
     right:
       - icon: github
         href: https://github.com/xorq-labs/xorq
+        aria-label: GitHub
+      # Styled as xorq.dev's solid header button (theme/xorq.scss matches on this href).
+      - href: https://xorq.dev/demo/
+        text: "Book a demo"
 
     left:
       - href: getting_started/quickstart.qmd
@@ -266,19 +269,18 @@ website:
 
 format:
   html:
-    # Single dark theme, no light/dark toggle (xorq.scss hides it).
+    # Single light theme matching xorq.dev, no light/dark toggle (xorq.scss hides it).
     theme:
       - theme/xorq.scss
-      - theme/homepage.scss
     toc: true
     toc-title: "On this page"
     smooth-scroll: true
-    highlight-style: github-dark
+    highlight-style: github
     code-copy: true
     code-overflow: scroll
     code-annotations: hover
     mermaid:
-      theme: dark
+      theme: neutral
     execute:
       eval: false  # Don't execute code blocks by default
     include-in-header:
