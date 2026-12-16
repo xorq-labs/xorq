@@ -3226,7 +3226,7 @@ def test_lineage_upstream_key_opens_one_entry_level(composed_catalog) -> None:
                 for n in nodes
                 if n.get("tag_metadata", {}).get("tag") == "catalog-source"
             } == {"accounts", "event-totals", "customers"}
-            assert "InMemoryTable" not in {n["type"] for n in nodes}
+            assert "Read" not in {n["type"] for n in nodes}
 
             await _press_upstream_on(pilot, _source_row_id(screen, "event-totals"))
 
@@ -3243,7 +3243,7 @@ def test_lineage_upstream_key_opens_one_entry_level(composed_catalog) -> None:
             assert any(
                 i.startswith(events) for i in (n["id"] for n in _row_nodes(screen))
             )
-            assert "InMemoryTable" in _lineage_body(screen)
+            assert "Read[" in _lineage_body(screen)
 
             # `u` again on event-totals closes it, and with it what was under it
             await _press_upstream_on(pilot, _source_row_id(screen, "event-totals"))
@@ -3370,7 +3370,7 @@ def test_lineage_cursor_reads_no_upstream_until_u(composed_catalog) -> None:
             screen._close_upstreams()
             await settle(pilot)
             assert screen._lineage_upstreams == {}
-            assert "InMemoryTable" not in _lineage_body(screen)
+            assert "Read[" not in _lineage_body(screen)
             assert read == [composed.entry_name("customers")]
 
     with patch.object(CatalogRowData, "upstream_lineage", recording):
@@ -3466,7 +3466,7 @@ def test_lineage_upstream_key_on_version_3(version_3_catalog) -> None:
             screen = await _select_lineage_entry(pilot, catalog, old, top)
             await _focus_lineage_panel(pilot)
             before = screen._lineage_rows
-            assert "InMemoryTable" in _lineage_body(screen)
+            assert "Read[" in _lineage_body(screen)
             await _press_upstream_on(pilot, _source_row_id(screen, "base"))
             assert screen._lineage_rows == before
             assert old.name not in screen._lineage_upstreams
@@ -3474,10 +3474,10 @@ def test_lineage_upstream_key_on_version_3(version_3_catalog) -> None:
             # a version 3 upstream of a version 4 entry opens as written
             screen = await _select_lineage_entry(pilot, catalog, top, old)
             await _focus_lineage_panel(pilot)
-            assert "InMemoryTable" not in _lineage_body(screen)
+            assert "Read[" not in _lineage_body(screen)
             await _press_upstream_on(pilot, _source_row_id(screen, "old"))
             opened = screen._lineage_rows
-            assert _lineage_body(screen).count("InMemoryTable") == 1
+            assert _lineage_body(screen).count("Read[") == 1
             assert "upstream" not in _lineage_body(screen)
             # and its own source, already inline, does not open a second time
             await _press_upstream_on(pilot, _source_row_id(screen, "base"))

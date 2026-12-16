@@ -1082,6 +1082,13 @@ def test_build_lineage_hashes_relations_as_expr_yaml_does(tmp_path: Path) -> Non
     assert [(n["type"], n.get("boundary_kind")) for n in leaves] == [
         ("Read", "ingestion")
     ]
+    # the bundled parquet is named by its build-relative path, as in expr.yaml,
+    # never by the build's temporary dir: two builds write the same sidecar
+    [read] = leaves
+    relative = read["read_kwargs"]["read_path"]
+    assert not Path(relative).is_absolute()
+    assert read["path_or_uri"] == read["read_kwargs"]["hash_path"] == relative
+    assert str(tmp_path) not in (build_dir / DumpFiles.expr_metadata).read_text()
 
 
 def test_build_expr_kind_partial(tmp_path):

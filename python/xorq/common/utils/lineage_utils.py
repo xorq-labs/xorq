@@ -410,6 +410,11 @@ def _(node: rel.RemoteTable) -> dict[str, Any]:
 @_boundary_extras.register
 def _(node: rel.Read) -> dict[str, Any]:
     kwargs = dict(getattr(node, "read_kwargs", None) or ())
+    if (read_path := kwargs.get("read_path")) is not None:
+        # a table bundled into a build: its hash_path is absolute under the
+        # build's temporary dir; record the build-relative path, as expr.yaml
+        # does, so the sidecar is the same on every build
+        kwargs["hash_path"] = read_path
     method_name = getattr(node, "method_name", None)
     extras: dict[str, Any] = {
         "backend": _backend_label(node),
