@@ -329,16 +329,47 @@ h4 {
 }
 
 // search: the detached button in the bar, the overlay under <body>
-#quarto-search .aa-DetachedSearchButton,
+// In the bar the search is a quiet icon, the size of the GitHub one, a
+// step away from the Book a demo button: no box of its own.
+.navbar #quarto-search {
+  margin-left:8px;
+}
+#quarto-search .aa-DetachedSearchButton {
+  width:44px;
+  height:44px;
+  padding:0;
+  justify-content:center;
+  background:transparent;
+  border:0;
+  box-shadow:none;
+  color:$xq-ink-2;
+}
+#quarto-search .aa-DetachedSearchButton:hover,
+#quarto-search .aa-DetachedSearchButton:focus-visible {
+  color:$xq-ink;
+  background:rgba(5,24,26,.06);
+}
+#quarto-search .aa-DetachedSearchButtonIcon {
+  width:auto;
+  color:inherit;
+  cursor:pointer;
+}
+// Quarto sizes this icon at 26px with a rule that outranks a plain one;
+// match the GitHub icon (19px).
+#quarto-search .aa-DetachedSearchButton .aa-DetachedSearchButtonIcon svg {
+  width:19px !important;
+  height:19px !important;
+  color:inherit;
+}
+#quarto-search .aa-DetachedSearchButtonPlaceholder {
+  display:none;
+}
 .aa-DetachedOverlay .aa-Form {
   font-family:$font-family-monospace;
   background:$xq-white;
   border:1px solid $xq-rule;
   color:$xq-ink;
   box-shadow:none;
-}
-#quarto-search .aa-DetachedSearchButton:hover {
-  border-color:$xq-ink;
 }
 .aa-DetachedOverlay .aa-Input {
   background:transparent;

@@ -49,7 +49,6 @@ website:
 
   navbar:
     logo: "images/Xorq_BrandMark_RGB_Midnight.svg"
-    logo-href: "https://www.xorq.dev"
     background: transparent
     align: center
     title: false
