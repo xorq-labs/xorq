@@ -35,7 +35,10 @@ from xorq.catalog.bind import _eval_code
 from xorq.catalog.catalog import Catalog, CatalogAlias, CatalogEntry
 from xorq.catalog.exceptions import CatalogPushError
 from xorq.catalog.tests.conftest import every_storage_backend
-from xorq.catalog.tests.sidecar_fixture import build_composed_catalog
+from xorq.catalog.tests.sidecar_fixture import (
+    ComposedCatalog,
+    build_composed_catalog,
+)
 from xorq.catalog.tests.testing import (
     Assert,
     Press,
@@ -3277,6 +3280,46 @@ def test_lineage_upstream_key_names_an_absent_upstream(
             )
 
     _run(_test())
+
+
+def test_lineage_upstream_reopened_shows_the_new_join(
+    composed_catalog: ComposedCatalog,
+) -> None:
+    """Reopening a source whose upstream reads differently now (absent at first,
+    present later) shows the new join's rows, not the first join's."""
+    composed = composed_catalog
+    real = CatalogRowData.upstream_lineage
+    absent = {"yes": True}
+
+    def flaky(self: CatalogRowData, entry_name: str) -> "LineageDAG | None":
+        return None if absent["yes"] else real(self, entry_name)
+
+    async def _test():
+        app = _make_tui(composed.catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(
+                pilot, composed.catalog, composed.entry
+            )
+            await _focus_lineage_panel(pilot)
+            own_rows = screen._lineage_rows
+            leaf = _source_row_id(screen, "customers")
+
+            await _press_upstream_on(pilot, leaf)
+            assert screen._lineage_rows == own_rows
+            assert "not in this catalog" in _lineage_body(screen)
+
+            # close it, the upstream becomes readable, open it again
+            await _press_upstream_on(pilot, leaf)
+            absent["yes"] = False
+            await _press_upstream_on(pilot, leaf)
+
+            customers = f"{composed.entry_name('customers')}:"
+            assert screen._lineage_rows != own_rows
+            assert any(n["id"].startswith(customers) for n in _row_nodes(screen))
+            assert "not in this catalog" not in _lineage_body(screen)
+
+    with patch.object(CatalogRowData, "upstream_lineage", flaky):
+        _run(_test())
 
 
 def test_lineage_cursor_reads_no_upstream_until_u(composed_catalog) -> None:

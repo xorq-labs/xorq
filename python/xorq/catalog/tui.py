@@ -429,16 +429,27 @@ class CatalogRowData:
             compact_lineage_rows,
         )
 
-        key = (expand_columns, frozenset() if joined is None else joined.expanded)
-        if key in self._lineage_line_cache:
-            return self._lineage_line_cache[key]
+        # Rows over a joined graph are keyed by that join, not by the leaves it
+        # was asked to open: the same leaves joined again can read a different
+        # graph (an upstream added, removed or made readable since). Only the
+        # current join's rows are kept, so a stale one is never served.
+        cache = self._lineage_line_cache
+        key = (expand_columns, None if joined is None else id(joined))
+        match cache.get(key):
+            case (cached_joined, rows) if cached_joined is joined:
+                return rows
+        if joined is not None:
+            for stale in tuple(
+                k for k, (j, _) in cache.items() if j is not None and j is not joined
+            ):
+                del cache[stale]
         dag = self.lineage_dag(joined)
         rows = (
             ()
             if dag is None
             else compact_lineage_rows(dag, expand_columns=expand_columns)
         )
-        self._lineage_line_cache[key] = rows
+        cache[key] = (joined, rows)
         return rows
 
     def lineage_expandable_in(
