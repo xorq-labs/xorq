@@ -49,10 +49,13 @@ __all__ = [
     "extract_lineage_dag",
     "format_compact_lineage",
     "format_mermaid_lineage",
+    "expand_upstream_leaves",
     "is_catalog_source_tag",
     "join_upstream_lineage",
     "node_columns",
     "schema_diff",
+    "source_leaf_of",
+    "upstream_prefix",
 ]
 
 
@@ -1161,6 +1164,8 @@ class JoinedLineage:
 
     dag: LineageDAG
     notes: tuple[str, ...] = ()
+    # the source leaves expand_upstream_leaves was asked to open
+    expanded: frozenset[str] = frozenset()
 
 
 def _source_leaves(dag: LineageDAG) -> tuple[tuple[dict, str, str], ...]:
@@ -1213,6 +1218,98 @@ def _prefixed(dag: LineageDAG, prefix: str, scope: str) -> tuple[tuple, tuple]:
     return nodes, edges
 
 
+def _source_name(tag: dict) -> str:
+    meta = tag["tag_metadata"]
+    entry_name = meta.get("entry_name")
+    return f"{meta['alias']} ({entry_name})" if meta.get("alias") else f"{entry_name}"
+
+
+def _read_upstream(
+    lineage_of: Callable[[str], LineageDAG | None], entry_name: str
+) -> LineageDAG | None | Exception:
+    try:
+        return lineage_of(entry_name)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        # What an unreadable sidecar raises: bad YAML (ValueError), a lineage
+        # without its keys (KeyError), a document of the wrong shape
+        # (TypeError). One upstream's broken sidecar is a note, not the end of
+        # the join; anything else is a bug and propagates.
+        return error
+
+
+def _splice_upstream(
+    tag: dict,
+    leaf: str,
+    scope: str,
+    lineage_of: Callable[[str], LineageDAG | None],
+    inner: Callable[[LineageDAG], JoinedLineage],
+) -> tuple[tuple, tuple, tuple]:
+    """(nodes, edges, notes) that hang one source's upstream under its leaf.
+
+    *inner* is what is done to a version 4 upstream's own lineage before it is
+    spliced: join its upstreams in turn, or leave it as it is. A version 3
+    upstream already holds its own upstreams, so it is spliced as written.
+    """
+    entry_name = tag["tag_metadata"].get("entry_name")
+
+    def hang(joined: JoinedLineage) -> tuple[tuple, tuple, tuple]:
+        # A leaf already inside a spliced upstream carries that upstream's
+        # prefix; keep it, so an id names the whole path of entries.
+        prefix = f"{leaf.rpartition('@')[0]}{entry_name}:"
+        nodes, edges = _prefixed(joined.dag, prefix, scope)
+        link = {"from": leaf, "to": f"{prefix}{joined.dag.root}", "scope": scope}
+        return nodes, (link, *edges), joined.notes
+
+    def note(text: str) -> tuple[tuple, tuple, tuple]:
+        return (), (), (f"{_source_name(tag)}: {text}",)
+
+    if entry_name is None:
+        return (), (), (f"{leaf}: its source tag names no entry, not expanded",)
+    match _read_upstream(lineage_of, entry_name):
+        case None:
+            return note("not in this catalog, not expanded")
+        case Exception() as error:
+            return note(
+                f"its sidecar could not be read ({type(error).__name__}), not expanded"
+            )
+        case LineageDAG(nodes=()):
+            return note("has no lineage, not expanded")
+        case LineageDAG(version=version) as upstream if version < 4:
+            return hang(JoinedLineage(dag=upstream))
+        case LineageDAG() as upstream:
+            return hang(inner(upstream))
+        case _:
+            raise TypeError(f"lineage_of({entry_name!r}) returned a non-DAG")
+
+
+def _merged(dag: LineageDAG, splices: tuple[tuple, ...], notes=()) -> JoinedLineage:
+    """*dag* with every splice added, each node, edge and note kept once.
+
+    The same upstream loaded twice is spliced twice under the same prefix.
+    """
+    nodes = {
+        node["id"]: node
+        for node in (*dag.nodes, *(n for ns, _, _ in splices for n in ns))
+    }
+    edges = dict.fromkeys(
+        (e["from"], e["to"], e["scope"])
+        for e in (
+            *map(_norm_edge, dag.edges),
+            *(e for _, es, _ in splices for e in es),
+        )
+    )
+    return JoinedLineage(
+        dag=evolve(
+            dag,
+            nodes=tuple(nodes.values()),
+            edges=tuple({"from": f, "to": t, "scope": sc} for f, t, sc in edges),
+        ),
+        notes=tuple(
+            dict.fromkeys((*notes, *(note for _, _, ns in splices for note in ns)))
+        ),
+    )
+
+
 def join_upstream_lineage(
     dag: LineageDAG,
     lineage_of: Callable[[str], LineageDAG | None],
@@ -1243,73 +1340,85 @@ def join_upstream_lineage(
             ),
         )
 
-    def read(entry_name: str) -> LineageDAG | None | Exception:
-        try:
-            return lineage_of(entry_name)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            # What an unreadable sidecar raises: bad YAML (ValueError), a lineage
-            # without its keys (KeyError), a document of the wrong shape
-            # (TypeError). One upstream's broken sidecar is a note, not the end
-            # of the join; anything else is a bug and propagates.
-            return error
-
     def splice(tag: dict, leaf: str, scope: str) -> tuple[tuple, tuple, tuple]:
-        meta = tag["tag_metadata"]
-        entry_name = meta.get("entry_name")
-        shown = f"{meta['alias']} ({entry_name})" if meta.get("alias") else entry_name
-
-        def hang(joined: JoinedLineage) -> tuple[tuple, tuple, tuple]:
-            prefix = f"{entry_name}:"
-            nodes, edges = _prefixed(joined.dag, prefix, scope)
-            link = {"from": leaf, "to": f"{prefix}{joined.dag.root}", "scope": scope}
-            return nodes, (link, *edges), joined.notes
-
-        if entry_name is None:
-            return (), (), (f"{leaf}: its source tag names no entry, not expanded",)
         if depth < 1:
-            return (), (), (f"{shown}: not expanded, the depth bound was reached",)
-        match read(entry_name):
-            case None:
-                return (), (), (f"{shown}: not in this catalog, not expanded",)
-            case Exception() as error:
-                return (
-                    (),
-                    (),
-                    (
-                        f"{shown}: its sidecar could not be read "
-                        f"({type(error).__name__}), not expanded",
-                    ),
-                )
-            case LineageDAG(nodes=()):
-                return (), (), (f"{shown}: has no lineage, not expanded",)
-            case LineageDAG(version=version) as upstream if version < 4:
-                return hang(JoinedLineage(dag=upstream))
-            case LineageDAG() as upstream:
-                return hang(join_upstream_lineage(upstream, lineage_of, depth - 1))
-            case _:
-                raise TypeError(f"lineage_of({entry_name!r}) returned a non-DAG")
-
-    splices = tuple(splice(*source) for source in _source_leaves(dag))
-    # The same upstream loaded twice is spliced twice under the same prefix:
-    # keep one copy of each node, edge and note.
-    nodes = {
-        node["id"]: node
-        for node in (*dag.nodes, *(n for ns, _, _ in splices for n in ns))
-    }
-    edges = dict.fromkeys(
-        (e["from"], e["to"], e["scope"])
-        for e in (
-            *map(_norm_edge, dag.edges),
-            *(e for _, es, _ in splices for e in es),
+            return (
+                (),
+                (),
+                (f"{_source_name(tag)}: not expanded, the depth bound was reached",),
+            )
+        return _splice_upstream(
+            tag,
+            leaf,
+            scope,
+            lineage_of,
+            inner=lambda up: join_upstream_lineage(up, lineage_of, depth - 1),
         )
+
+    return _merged(dag, tuple(splice(*source) for source in _source_leaves(dag)))
+
+
+def source_leaf_of(dag: LineageDAG, node_id: str) -> str | None:
+    """The source leaf a node stands for: a catalog-source tag or the
+    RemoteTable directly under one. ``None`` for any other node."""
+    return next(
+        (leaf for tag, leaf, _ in _source_leaves(dag) if node_id in (tag["id"], leaf)),
+        None,
     )
-    return JoinedLineage(
-        dag=evolve(
-            dag,
-            nodes=tuple(nodes.values()),
-            edges=tuple({"from": f, "to": t, "scope": sc} for f, t, sc in edges),
+
+
+def upstream_prefix(dag: LineageDAG, leaf: str) -> str | None:
+    """The id prefix the upstream under *leaf* is spliced with, so every id
+    starting with it is inside that upstream; ``None`` if *leaf* is no source."""
+    return next(
+        (
+            f"{leaf.rpartition('@')[0]}{tag['tag_metadata'].get('entry_name')}:"
+            for tag, source_leaf, _ in _source_leaves(dag)
+            if source_leaf == leaf
         ),
-        notes=tuple(dict.fromkeys(note for _, _, ns in splices for note in ns)),
+        None,
+    )
+
+
+def expand_upstream_leaves(
+    dag: LineageDAG,
+    leaves: frozenset[str],
+    lineage_of: Callable[[str], LineageDAG | None],
+    _tried: frozenset[str] = frozenset(),
+    _notes: tuple[str, ...] = (),
+) -> JoinedLineage:
+    """Splice one entry level under each source leaf in *leaves*, and no other.
+
+    The TUI expands one source at a time, so this is the join with the choice of
+    sources handed in. A leaf inside a spliced upstream is in the graph only
+    once its parent is spliced, so the splice repeats until no chosen leaf is
+    left untried. A version 3 entry is returned as it is.
+    """
+    if dag.version < 4:
+        return JoinedLineage(dag=dag, expanded=leaves)
+    has_children = frozenset(_norm_edge(e)["from"] for e in dag.edges)
+    todo = tuple(
+        source
+        for source in _source_leaves(dag)
+        # a leaf with children already has its upstream inline
+        if source[1] in leaves and source[1] not in _tried | has_children
+    )
+    if not todo:
+        return JoinedLineage(dag=dag, notes=_notes, expanded=leaves)
+    merged = _merged(
+        dag,
+        tuple(
+            _splice_upstream(*source, lineage_of, inner=JoinedLineage)
+            for source in todo
+        ),
+        _notes,
+    )
+    return expand_upstream_leaves(
+        merged.dag,
+        leaves,
+        lineage_of,
+        _tried | {leaf for _, leaf, _ in todo},
+        merged.notes,
     )
 
 
