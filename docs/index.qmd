@@ -102,8 +102,8 @@ anchor-sections: false
 .xq-install-copy[data-done]{color:#0f5c33;background:transparent}
 .xq-install-copy[data-done] .i-copy{display:none}
 .xq-install-copy[data-done] .i-check{display:inline}
-.xq-copied{position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);white-space:nowrap;padding:4px 8px;background:#05181a;color:#f0faff;font-family:'Geist Mono',ui-monospace,monospace;font-size:11px;letter-spacing:.08em;text-transform:uppercase;pointer-events:none}
-.xq-copied:empty{display:none}
+.xq-copied{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.xq-install-copy[data-failed] .xq-copied{width:auto;height:auto;overflow:visible;clip:auto;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);padding:4px 8px;background:#05181a;color:#f0faff;font-family:'Geist Mono',ui-monospace,monospace;font-size:11px;letter-spacing:.08em;text-transform:uppercase;pointer-events:none}
 .xqh55:hover{background:#c1f0ff !important;color:#05181a !important}
 .xqh56:hover{color:#05181a !important;border-bottom-color:#c82f14 !important}
 .xqh57:hover{border-color:#05181a !important}
@@ -243,10 +243,15 @@ document.querySelectorAll(".xq-install-copy").forEach((btn) => {
     const text = btn.dataset.copy;
     const copy = navigator.clipboard ? navigator.clipboard.writeText(text).catch(() => fallback(text)) : fallback(text);
     copy.then(() => {
-      btn.dataset.done = "1"; label.textContent = "Copied";
+      delete btn.dataset.failed; btn.dataset.done = "1"; label.textContent = "Copied";
       clearTimeout(btn._t);
       btn._t = setTimeout(() => { delete btn.dataset.done; label.textContent = ""; }, 1500);
-    }, () => { label.textContent = "Press Ctrl+C"; });
+    }, () => {
+      // No checkmark to show: say how to copy instead.
+      btn.dataset.failed = "1"; label.textContent = "Press Ctrl+C";
+      clearTimeout(btn._t);
+      btn._t = setTimeout(() => { delete btn.dataset.failed; label.textContent = ""; }, 2500);
+    });
   });
 });
 </script>
