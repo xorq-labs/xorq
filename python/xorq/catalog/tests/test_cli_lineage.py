@@ -131,7 +131,7 @@ def test_lineage_raw_is_the_stored_dag_as_json(
     assert result.exit_code == 0, result.output
     raw = json.loads(result.output)
 
-    assert raw["version"] == 3
+    assert raw["version"] == 4
     assert raw["root"].startswith("@")
     # every node, not just the boundaries the compact view keeps
     assert len(raw["nodes"]) > len([n for n in raw["nodes"] if n.get("is_boundary")])

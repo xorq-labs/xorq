@@ -726,8 +726,39 @@ def _extract_catalog_tag_nodes(expr):
     )
 
 
-def _extract_sources(catalog_tag_nodes):
+def _extract_direct_catalog_tag_nodes(expr):
+    """Catalog tags reachable without descending below a catalog source.
+
+    A source's own sources belong to that source's sidecar, so composed_from
+    lists direct sources and transforms only. A transform is
+    this entry's own work, so the sources inside it are direct. Where the walk
+    stops is the lineage cut's own test, so the two never disagree.
+    """
+    from xorq.common.utils.graph_utils import (  # noqa: PLC0415
+        gen_children_of,
+        walk_nodes,
+    )
+    from xorq.common.utils.lineage_utils import (  # noqa: PLC0415
+        is_catalog_source_tag,
+    )
+    from xorq.expr.relations import HashingTag  # noqa: PLC0415
+
+    def children(node):
+        return () if is_catalog_source_tag(node) else tuple(gen_children_of(node))
+
     return tuple(
+        ht
+        for ht in (walk_nodes(HashingTag, expr, gen_children=children) or ())
+        if ht.metadata.get("tag") in frozenset(CatalogTag)
+    )
+
+
+def _extract_sources(catalog_tag_nodes):
+    """Each source and transform entry once, in first-seen order.
+
+    One entry loaded under two aliases is one item: the first one seen.
+    """
+    items = tuple(
         {
             "entry_name": ht.metadata.get("entry_name"),
             "alias": ht.metadata.get("alias"),
@@ -735,6 +766,10 @@ def _extract_sources(catalog_tag_nodes):
         }
         for ht in catalog_tag_nodes
         if ht.metadata.get("tag") in (CatalogTag.SOURCE, CatalogTag.TRANSFORM)
+    )
+    names = dict.fromkeys(item["entry_name"] for item in items)
+    return tuple(
+        next(item for item in items if item["entry_name"] == name) for name in names
     )
 
 
@@ -968,7 +1003,6 @@ class ExprMetadata:
         validate_params(expr)
 
         unbound_node = _extract_unbound_node(expr)
-        catalog_tag_nodes = _extract_catalog_tag_nodes(expr)
         builders = _extract_builders(expr)
 
         tags = expr.ls.tags
@@ -999,7 +1033,7 @@ class ExprMetadata:
             schema_out=expr.as_table().schema(),
             root_tag=root_tag,
             projected_cache_key=projected_cache_key,
-            composed_from=_extract_sources(catalog_tag_nodes),
+            composed_from=_extract_sources(_extract_direct_catalog_tag_nodes(expr)),
             params=named_params,
             builders=builders,
         )

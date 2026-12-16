@@ -20,6 +20,7 @@ from xorq.caching.strategy import SnapshotStrategy
 from xorq.common.utils.graph_utils import gen_children_of, opaque_ops, to_node
 from xorq.common.utils.lineage_utils import (
     COLUMN_KIND,
+    LINEAGE_VERSION,
     ROOT_SCOPE,
     GenericNode,
     LineageDAG,
@@ -480,7 +481,7 @@ def test_lineage_dag_round_trip_via_expr_metadata(sample_expression):
     serialized = metadata.to_dict()
     assert "lineage" in serialized
     assert isinstance(serialized["lineage"], dict)
-    assert serialized["lineage"]["version"] == 3
+    assert serialized["lineage"]["version"] == LINEAGE_VERSION
     # Serialized edges should be JSON-safe {from, to, scope} dicts
     assert isinstance(serialized["lineage"]["edges"], list)
     assert set(serialized["lineage"]["edges"][0]) == {"from", "to", "scope"}
@@ -775,7 +776,7 @@ def test_lineage_round_trip_preserves_nested_scopes(udxf_expression):
     restored = LineageDAG.from_dict(dag.to_dict())
 
     assert restored.to_dict() == dag.to_dict()
-    assert restored.version == 3
+    assert restored.version == LINEAGE_VERSION == 4
     [udxf] = restored.boundaries(kind="flight_udxf")
     assert restored.scope(udxf["id"])["nodes"]
     assert format_compact_lineage(restored) == format_compact_lineage(dag)

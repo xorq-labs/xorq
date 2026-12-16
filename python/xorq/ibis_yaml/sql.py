@@ -16,8 +16,10 @@ class QueryInfo(TypedDict):
     engine: str
     profile_name: str
     sql: str
-    # every query's referenced relation names; _extract_sql_queries records
-    # them into expr_metadata and the TUI SQL DAG orders queries from them
+    # every relation name the query references, as sql.yaml keeps them;
+    # _extract_sql_queries records them into expr_metadata without the
+    # catalog sources' names (an entry's own queries only), and the TUI SQL
+    # DAG orders queries from them
     relations: List[str]
     options: Dict[str, Any]
 
@@ -116,9 +118,10 @@ def get_read_options(read_instance) -> Dict[str, Any]:
 def sql_query_deps(sql_queries: SqlQueries) -> Dict[str, frozenset]:
     """name → the query names it depends on, from recorded relations.
 
-    Relations list every relation a query references: plain source tables
-    (not queries here), the query's own name (deferred reads), and possibly
-    "main" (a source table named like duckdb's default schema). Only
+    Relations list every relation a query references except catalog sources,
+    whose names expr_metadata leaves out: plain source tables (not queries
+    here), the query's own name (deferred reads), and possibly "main" (a
+    source table named like duckdb's default schema). Only
     references to other recorded queries are edges; "main" is the root plan
     key and never a dependency, so a source table named "main" cannot
     introduce a cycle. These rules live here, next to the producer of
