@@ -38,6 +38,7 @@ from xorq.catalog.catalog import (
     CatalogAddition,
     CatalogAlias,
     CatalogEntry,
+    _distinct_backends,
     _format_push_failures,
 )
 from xorq.catalog.constants import CONTENT_STORE_YAML, MAIN_BRANCH
@@ -2710,8 +2711,20 @@ def test_catalog_entry_get_overwrites_a_previous_get(catalog, tmp_path):
     assert second.read_bytes() == entry.catalog_path.read_bytes()
 
 
+def test_distinct_backends_sorts_names_out_of_profile_order() -> None:
+    """Profiles in an order their names don't sort to come back distinct and sorted."""
+    profiles = {
+        "b1_0": {"con_name": "xorq_datafusion"},
+        "c2_1": {"con_name": "duckdb"},
+        "d3_2": {"con_name": "xorq_datafusion"},
+        "e4_3": {"con_name": "sqlite"},
+        "version": 1,
+    }
+    assert _distinct_backends(profiles) == ["duckdb", "sqlite", "xorq_datafusion"]
+
+
 def test_sidecar_backends_distinct_sorted(catalog):
-    """A build with several connections on two backends lists each backend once, sorted."""
+    """A build with several connections on two backends lists each backend once."""
     tbl = pa.table({"x": [1, 2]})
     first, second, duck = xo.connect(), xo.connect(), xo.duckdb.connect()
     expr = (
