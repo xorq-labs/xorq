@@ -184,7 +184,7 @@ another process can inspect and run it by name.
 | dbt | Models that build warehouse tables | Read a model's output table and save the downstream analysis as a pipeline. |
 | [Airflow](https://airflow.apache.org/docs/apache-airflow/stable/) or [Dagster](https://dagster.io/docs) | Scheduling, retries and monitoring | Run a named entry from a task. Use its hash to select a specific version. |
 | [MLflow](https://mlflow.org/docs/latest/ml/tracking/) | Experiment tracking and model metrics | Save the feature and training pipeline in Xorq ([quickstart](https://xorq.dev/opensource/getting_started/quickstart.html)). Log its entry hash with the MLflow run. |
-| A semantic layer | Governed metric definitions | Query its metrics as inputs. Use a ledger entry for logic it can't express, such as multi-step Python, ML or work across engines. |
+| A semantic layer | Governed metric definitions | Query its metrics as inputs, or build the semantic layer on Xorq: define dimensions and measures with the [Boring Semantic Layer](https://xorq.dev/opensource/tutorials/core_tutorials/build_a_semantic_catalog.html) (`xorq[bsl]`) and save the model in a ledger. |
 
 A pipeline can span engines. For example, `expr.into_backend(xo.duckdb.connect())`
 moves an intermediate result to DuckDB for the next step.
