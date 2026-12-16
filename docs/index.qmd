@@ -97,7 +97,13 @@ anchor-sections: false
 .xqh53:hover{color:#05181a !important;border-left-color:#c82f14 !important}
 .xq-install-copy{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;background:transparent;color:#486b70;cursor:pointer}
 .xq-install-copy:hover{color:#05181a;background:rgba(5,24,26,.06)}
-.xq-install-copy[data-done]{color:#0f5c33}
+.xq-install-copy{position:relative}
+.xq-install-copy .i-check{display:none}
+.xq-install-copy[data-done]{color:#0f5c33;background:transparent}
+.xq-install-copy[data-done] .i-copy{display:none}
+.xq-install-copy[data-done] .i-check{display:inline}
+.xq-copied{position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);white-space:nowrap;padding:4px 8px;background:#05181a;color:#f0faff;font-family:'Geist Mono',ui-monospace,monospace;font-size:11px;letter-spacing:.08em;text-transform:uppercase;pointer-events:none}
+.xq-copied:empty{display:none}
 .xqh55:hover{background:#c1f0ff !important;color:#05181a !important}
 .xqh56:hover{color:#05181a !important;border-bottom-color:#c82f14 !important}
 .xqh57:hover{border-color:#05181a !important}
@@ -194,7 +200,7 @@ anchor-sections: false
         <h1 style="margin:0;font-family:Archivo,'Helvetica Neue',Arial,sans-serif;font-weight:760;font-stretch:112%;letter-spacing:-.028em;font-size:clamp(36px,4vw,54px);line-height:1.06;color:#05181a;text-wrap:balance">Xorq documentation</h1>
         <p style="font-family:Archivo,'Helvetica Neue',Arial,sans-serif;margin:0;font-size:15px;line-height:1.7;color:#19393e;text-wrap:pretty;font-size:clamp(15px,1.3vw,17px);max-width:640px">Xorq is an engine for portable, multi-engine data pipelines, with built-in deferred execution, caching, lineage tracking, and a git-backed catalog to publish, discover, and reuse them.</p>
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:14px">
-          <div class="xq-install" style="display:inline-flex;align-items:center;gap:14px;border:1px solid rgba(5,24,26,.15);padding:11px 10px 11px 16px;background:#e3f2f7"><code style="font-family:'Geist Mono',ui-monospace,monospace;font-size:14px;color:#05181a;background:none;border:0;padding:0"><span style="color:#486b70;user-select:none">$ </span>pip install xorq</code><button type="button" class="xq-install-copy" aria-label="Copy install command" onclick="navigator.clipboard.writeText('pip install xorq').then(()=>{this.dataset.done=1;setTimeout(()=>delete this.dataset.done,1500)})"><svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M4 1.5H3a2 2 0 0 0-2 2V14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V3.5a2 2 0 0 0-2-2h-1v1h1a1 1 0 0 1 1 1V14a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1h1z"/><path d="M9.5 1a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5h-3a.5.5 0 0 1-.5-.5v-1a.5.5 0 0 1 .5-.5zm-3-1A1.5 1.5 0 0 0 5 1.5v1A1.5 1.5 0 0 0 6.5 4h3A1.5 1.5 0 0 0 11 2.5v-1A1.5 1.5 0 0 0 9.5 0z"/></svg></button></div>
+          <div class="xq-install" style="display:inline-flex;align-items:center;gap:14px;border:1px solid rgba(5,24,26,.15);padding:11px 10px 11px 16px;background:#e3f2f7"><code style="font-family:'Geist Mono',ui-monospace,monospace;font-size:14px;color:#05181a;background:none;border:0;padding:0"><span style="color:#486b70;user-select:none">$ </span>pip install xorq</code><button type="button" class="xq-install-copy" data-copy="pip install xorq" aria-label="Copy install command"><svg class="i-copy" viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M4 1.5H3a2 2 0 0 0-2 2V14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V3.5a2 2 0 0 0-2-2h-1v1h1a1 1 0 0 1 1 1V14a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1h1z"/><path d="M9.5 1a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5h-3a.5.5 0 0 1-.5-.5v-1a.5.5 0 0 1 .5-.5zm-3-1A1.5 1.5 0 0 0 5 1.5v1A1.5 1.5 0 0 0 6.5 4h3A1.5 1.5 0 0 0 11 2.5v-1A1.5 1.5 0 0 0 9.5 0z"/></svg><svg class="i-check" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg><span class="xq-copied" role="status" aria-live="polite"></span></button></div>
           <a class="xqh55" href="getting_started/quickstart.html" style="display:inline-flex;align-items:center;gap:12px;background:#05181a;color:#f0faff;font-size:13px;letter-spacing:.08em;text-transform:uppercase;padding:14px 20px"><span>Get started</span><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 5l7 7-7 7"></path></svg></a>
           <a class="xqh56" href="how_to/install_xorq.html" style="font-size:12px;letter-spacing:.06em;color:#486b70;border-bottom:1px dashed transparent">install guide →</a>
         </div>
@@ -223,4 +229,25 @@ anchor-sections: false
         </div>
     </div>
   </div>
+<script>
+document.querySelectorAll(".xq-install-copy").forEach((btn) => {
+  const label = btn.querySelector(".xq-copied");
+  const fallback = (text) => {
+    const ta = Object.assign(document.createElement("textarea"), { value: text });
+    ta.style.cssText = "position:fixed;opacity:0";
+    document.body.append(ta); ta.select();
+    const ok = document.execCommand("copy"); ta.remove();
+    return ok ? Promise.resolve() : Promise.reject();
+  };
+  btn.addEventListener("click", () => {
+    const text = btn.dataset.copy;
+    const copy = navigator.clipboard ? navigator.clipboard.writeText(text).catch(() => fallback(text)) : fallback(text);
+    copy.then(() => {
+      btn.dataset.done = "1"; label.textContent = "Copied";
+      clearTimeout(btn._t);
+      btn._t = setTimeout(() => { delete btn.dataset.done; label.textContent = ""; }, 1500);
+    }, () => { label.textContent = "Press Ctrl+C"; });
+  });
+});
+</script>
 ```
