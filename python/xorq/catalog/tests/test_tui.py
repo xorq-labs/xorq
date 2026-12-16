@@ -2592,7 +2592,9 @@ async def _select_lineage_entry(
     screen._render_refresh(catalog.repo.working_dir, rows)
     await settle(pilot)
     wanted = rows[0].row_key
-    for _ in range(2 * len(rows) + 2):
+    # the refresh worker may already have loaded the whole catalog, so walk
+    # far enough to pass a leaf and a group for every entry it holds
+    for _ in range(2 * max(len(rows), len(catalog.list())) + 2):
         await pilot.press("j")
         await settle(pilot)
         selected = screen._selected_row_data()
@@ -3160,7 +3162,7 @@ def test_data_view_load_error_shows_in_status(
 
 
 # ---------------------------------------------------------------------------
-# Lineage panel: an upstream entry's lineage, opened with `u` (kata xorq#f61g)
+# Lineage panel: an upstream entry's lineage, opened with `u`
 #
 # From lineage version 4 an entry's lineage stops at its catalog sources. The
 # panel shows that cut lineage; `u` on a source's row (its tag or the
@@ -3370,6 +3372,44 @@ def test_lineage_cursor_reads_no_upstream_until_u(composed_catalog) -> None:
 
     with patch.object(CatalogRowData, "upstream_lineage", recording):
         _run(_test())
+
+
+def test_lineage_refresh_closes_upstreams_when_entries_change(
+    composed_catalog: ComposedCatalog, tmp_path: Path
+) -> None:
+    """A refresh that finds the same entries keeps opened upstreams; one that
+    finds an entry added closes them, so no join stays as it was read."""
+    path = tmp_path / "catalog"
+    shutil.copytree(composed_catalog.catalog.repo_path, path, symlinks=True)
+    catalog = Catalog.from_kwargs(path=str(path), init=False)
+    composed = catalog.get_catalog_entry("composed", maybe_alias=True)
+    customers = f"{composed_catalog.entry_name('customers')}:"
+
+    def opened(screen: CatalogScreen) -> bool:
+        return any(n["id"].startswith(customers) for n in _row_nodes(screen))
+
+    async def _test():
+        app = _make_tui(catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(pilot, catalog, composed)
+            # the first refresh learns every entry, so the next ones compare
+            await asyncio.to_thread(screen._do_refresh_locked)
+            await settle(pilot)
+            await _focus_lineage_panel(pilot)
+            await _press_upstream_on(pilot, _source_row_id(screen, "customers"))
+            assert opened(screen)
+
+            await asyncio.to_thread(screen._do_refresh_locked)
+            await settle(pilot)
+            assert opened(screen)
+
+            catalog.add(xo.memtable({"x": [1]}, name="late"), aliases=("late",))
+            await asyncio.to_thread(screen._do_refresh_locked)
+            await settle(pilot)
+            assert screen._lineage_upstreams == {}
+            assert not opened(screen)
+
+    _run(_test())
 
 
 @pytest.fixture

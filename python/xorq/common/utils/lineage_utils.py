@@ -1164,8 +1164,6 @@ class JoinedLineage:
 
     dag: LineageDAG
     notes: tuple[str, ...] = ()
-    # the source leaves expand_upstream_leaves was asked to open
-    expanded: frozenset[str] = frozenset()
 
 
 def _source_leaves(dag: LineageDAG) -> tuple[tuple[dict, str, str], ...]:
@@ -1395,7 +1393,7 @@ def expand_upstream_leaves(
     left untried. A version 3 entry is returned as it is.
     """
     if dag.version < 4:
-        return JoinedLineage(dag=dag, expanded=leaves)
+        return JoinedLineage(dag=dag)
     has_children = frozenset(_norm_edge(e)["from"] for e in dag.edges)
     todo = tuple(
         source
@@ -1404,7 +1402,7 @@ def expand_upstream_leaves(
         if source[1] in leaves and source[1] not in _tried | has_children
     )
     if not todo:
-        return JoinedLineage(dag=dag, notes=_notes, expanded=leaves)
+        return JoinedLineage(dag=dag, notes=_notes)
     merged = _merged(
         dag,
         tuple(
