@@ -987,12 +987,28 @@ class ExprMetadata:
             builders=tuple(data.get("builders", ())),
         )
 
-    @classmethod
-    def from_expr(cls, expr):
+    @staticmethod
+    def projected_cache(expr):
+        """The cache whose key ``projected_cache_key`` records for *expr*."""
         from xorq.caching import (  # noqa: PLC0415
             ParquetDummySnapshotCache,
             ParquetSnapshotCache,
         )
+
+        return (
+            expr.op().cache
+            if (expr.ls.is_cached and isinstance(expr.op().cache, ParquetSnapshotCache))
+            else ParquetDummySnapshotCache.from_kwargs()
+        )
+
+    @classmethod
+    def from_expr(cls, expr, cache_key: str | None = None):
+        """Metadata for *expr*.
+
+        *cache_key*, when given, is ``projected_cache(expr).calc_key(
+        expr.as_table())`` computed already, as a build does alongside the build
+        hash; it is not computed again.
+        """
         from xorq.common.utils.caching_utils import CacheKey  # noqa: PLC0415
         from xorq.common.utils.graph_utils import (  # noqa: PLC0415
             validate_params,
@@ -1008,13 +1024,9 @@ class ExprMetadata:
         tags = expr.ls.tags
         root_tag = tags[0].tag if tags else None
 
-        cache = (
-            expr.op().cache
-            if (expr.ls.is_cached and isinstance(expr.op().cache, ParquetSnapshotCache))
-            else ParquetDummySnapshotCache.from_kwargs()
-        )
+        cache = cls.projected_cache(expr)
         projected_cache_key = CacheKey(
-            key=cache.calc_key(expr.as_table()),
+            key=cache.calc_key(expr.as_table()) if cache_key is None else cache_key,
             relative_path=str(cache.storage.relative_path),
         )
 

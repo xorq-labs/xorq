@@ -51,14 +51,17 @@ class Cache:
                 f"got {type(self.storage).__name__}"
             )
 
-    def calc_key(self, expr):
+    def keyed_expr(self, expr):
+        """The expression :meth:`calc_key` hands the strategy for *expr*."""
         # the order here matters: must check is_cached before calling maybe_prevent_cross_source_caching
         # every level of a same-cache stack keys as its innermost node: they
         # hold the same rows, so they share one artifact
         while expr.ls.is_cached and expr.ls.cache == self:
             expr = expr.ls.uncached_one
-        expr = maybe_prevent_cross_source_caching(expr, self)
-        return self.strategy.calc_key(expr)
+        return maybe_prevent_cross_source_caching(expr, self)
+
+    def calc_key(self, expr):
+        return self.strategy.calc_key(self.keyed_expr(expr))
 
     def key_exists(self, key):
         return self.storage.exists(key)

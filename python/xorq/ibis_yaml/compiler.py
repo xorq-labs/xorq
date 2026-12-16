@@ -759,8 +759,22 @@ class ExprDumper:
                 object.__setattr__(self, attrname, Path(value))
 
     @functools.cached_property
+    def _expr_hash_and_cache_key(self) -> tuple[str, str]:
+        # the build hash and expr_metadata's projected cache key both walk the
+        # whole graph; computed together they share one pass
+        from xorq.common.utils.provenance_utils import (  # noqa: PLC0415
+            get_expr_hash_and_cache_key,
+        )
+
+        return get_expr_hash_and_cache_key(
+            self.expr, ExprMetadata.projected_cache(self.expr), self.expr.as_table()
+        )
+
+    @functools.cached_property
     def artifact_store(self):
-        return ArtifactStore.from_path_and_expr(self.builds_dir, self.expr)
+        return ArtifactStore(
+            root_path=self.builds_dir.joinpath(self._expr_hash_and_cache_key[0])
+        )
 
     @functools.cached_property
     def expr_path(self):
@@ -877,7 +891,8 @@ class ExprDumper:
             extract_lineage_dag,
         )
 
-        metadata = ExprMetadata.from_expr(expr)
+        cache_key = self._expr_hash_and_cache_key[1] if expr is self.expr else None
+        metadata = ExprMetadata.from_expr(expr, cache_key=cache_key)
         try:
             sql_queries = _extract_sql_queries(expr, metadata.kind)
         except (ValueError, RuntimeError, KeyError, XorqError) as e:

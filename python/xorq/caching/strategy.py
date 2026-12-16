@@ -97,8 +97,11 @@ class SnapshotStrategy(CacheStrategy):
             # No RemoteTable rewrite needed: the snapshot key is independent of
             # RemoteTable.name, and the tokenizer recurses into remote_expr /
             # CachedNode.parent on its own.
-            tokenized = local.tokenize(expr)
-            return self.key_prefix + "-".join(("snapshot", tokenized))
+            return self.key_from_token(local.tokenize(expr))
+
+    def key_from_token(self, tokenized: str) -> str:
+        """The cache key for an expression whose snapshot token is *tokenized*."""
+        return self.key_prefix + "-".join(("snapshot", tokenized))
 
     @contextlib.contextmanager
     def normalization_context(self, expr):
