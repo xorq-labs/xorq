@@ -578,7 +578,7 @@ def _decompose_expr(
     from xorq.common.utils.graph_utils import (  # noqa: PLC0415
         exclusively_pinned_leaves,
         replace_nodes,
-        walk_nodes,
+        walk_nodes_by_type,
     )
     from xorq.expr.api import get_compiler, to_sql  # noqa: PLC0415
     from xorq.expr.relations import (  # noqa: PLC0415
@@ -607,21 +607,27 @@ def _decompose_expr(
     # walk_nodes descends through the same Any-typed boundaries, so leaves
     # reachable only through opaque sub-expressions still contribute their
     # data identity to the hash.
-    reads = tuple(walk_nodes(Read, op))
-    dts = tuple(
-        n
-        for n in walk_nodes(DatabaseTable, op)
-        if not isinstance(n, (CachedNode, Read))
+    # One walk for every leaf kind: each walk descends the whole graph,
+    # remote_expr included, so walking once per kind repeats that cost.
+    reads, all_dts, udfs, mems, hashing_tags, tee_nodes, cache_tags = (
+        walk_nodes_by_type(
+            (
+                Read,
+                DatabaseTable,
+                (AggUDF, ScalarUDF),
+                InMemoryTable,
+                HashingTag,
+                TeeNode,
+                CacheTag,
+            ),
+            op,
+        )
     )
-    udfs = tuple(walk_nodes((AggUDF, ScalarUDF), op))
-    mems = tuple(walk_nodes(InMemoryTable, op))
-    hashing_tags = tuple(walk_nodes(HashingTag, op))
-    tee_nodes = tuple(walk_nodes(TeeNode, op))
+    dts = tuple(n for n in all_dts if not isinstance(n, (CachedNode, Read)))
     # A pinned read (CacheTag) is a hash *leaf*: its identity is the cache key,
     # folded in _hash_expr_components via __dasher_tokenize__. Prune the leaves
     # that token already represents -- those exclusively under a pin -- from the
     # data/identity collections gathered above (see exclusively_pinned_leaves).
-    cache_tags = tuple(walk_nodes(CacheTag, op))
     if cache_tags:
         pinned_leaf_types = (
             Read,

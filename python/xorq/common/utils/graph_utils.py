@@ -394,6 +394,31 @@ def walk_nodes(
     return result
 
 
+def walk_nodes_by_type(
+    type_groups: Tuple[type | Tuple[type, ...], ...],
+    expr: Expr | Node,
+) -> Tuple[Tuple[Node, ...], ...]:
+    """One :func:`walk_nodes` walk, its matches split by *type_groups*.
+
+    Returns one tuple per group, each equal to ``walk_nodes(group, expr)``: the
+    walk visits the same nodes in the same order whatever it collects, so
+    splitting one walk gives the same tuples as walking once per group. A node
+    matching several groups appears in each.
+    """
+    union = tuple(
+        toolz.unique(
+            t
+            for group in type_groups
+            for t in (group if isinstance(group, tuple) else (group,))
+        )
+    )
+    matched = walk_nodes(union, expr)
+    return tuple(
+        tuple(node for node in matched if isinstance(node, group))
+        for group in type_groups
+    )
+
+
 def recreate_opaque(op: Node, kwargs: dict) -> Node:
     """*op* recreated with *kwargs*; a ``rebind`` edge goes through its spec."""
     match _opaque_lookup(op, OPAQUE_SPECS):

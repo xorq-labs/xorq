@@ -30,6 +30,7 @@ from xorq.common.utils.graph_utils import (
     opaque_ops,
     replace_nodes,
     walk_nodes,
+    walk_nodes_by_type,
 )
 from xorq.expr.relations import Tag
 from xorq.ml import deferred_fit_predict_sklearn
@@ -100,6 +101,34 @@ def test_walk_nodes():
         key=toolz.compose(operator.attrgetter("__name__"), operator.itemgetter(0)),
     )
     assert actual == expected
+
+
+def test_walk_nodes_by_type_matches_one_walk_per_group() -> None:
+    # nested into_backend puts tables inside remote_expr, which the walk must
+    # descend; DatabaseTable overlaps RemoteTable, so a node can match two groups
+    con0, con1, con2 = xo.connect(), xo.duckdb.connect(), xo.connect()
+    left = xo.memtable({"a": [1, 2], "b": [3, 4]}).into_backend(con1)
+    right = xo.memtable({"a": [1, 2], "c": [5, 6]}).into_backend(con1)
+    expr = (
+        left.join(right, "a")
+        .into_backend(con2)
+        .filter(lambda t: t.a > 1)
+        .hashing_tag("probe", k="v")
+        .into_backend(con0)
+    )
+    groups = (
+        ops.InMemoryTable,
+        ops.DatabaseTable,
+        rel.RemoteTable,
+        (rel.HashingTag, rel.Read),
+        rel.CachedNode,
+    )
+
+    actual = walk_nodes_by_type(groups, expr)
+
+    assert actual == tuple(walk_nodes(group, expr) for group in groups)
+    assert tuple(map(len, actual[:4])) == (2, 4, 4, 1)
+    assert actual[4] == ()
 
 
 def test_find_all_sources():
