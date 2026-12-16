@@ -335,12 +335,24 @@ class ArtifactStore:
 
 class YamlExpressionTranslator:
     @staticmethod
-    def to_yaml(expr: ir.Expr, profiles=(), cache_dir=None) -> Dict[str, Any]:
+    def to_yaml(
+        expr: ir.Expr,
+        profiles=(),
+        cache_dir=None,
+        context: TranslationContext | None = None,
+    ) -> Dict[str, Any]:
+        """Translate *expr* to the expr.yaml document.
+
+        Pass *context* to keep the translation for a later pass over the same
+        graph (the build's lineage); it is then used in place of a fresh one,
+        and *profiles* and *cache_dir* are ignored.
+        """
         _ensure_translate_registered()
-        context = TranslationContext(
-            profiles=freeze(dict(profiles)),
-            cache_dir=cache_dir,
-        )
+        if context is None:
+            context = TranslationContext(
+                profiles=freeze(dict(profiles)),
+                cache_dir=cache_dir,
+            )
         with SnapshotStrategy().normalization_context(expr):
             warm_translate_to_yaml(expr.op(), context)
             expr_dict = translate_to_yaml(expr, context)
@@ -770,7 +782,12 @@ class ExprDumper:
     def expr_hash(self):
         return self.expr_path.name
 
-    def _prepare_expr_file(self, expr: ir.Expr, profiles: dict) -> WritePlan:
+    def _prepare_expr_file(
+        self,
+        expr: ir.Expr,
+        profiles: dict,
+        context: TranslationContext | None = None,
+    ) -> WritePlan:
         path = self.artifact_store.get_path(DumpFiles.expr)
         # phase EXPR: translation tokenizes memtable parquets, which the DATA
         # phase must have written first
@@ -781,6 +798,7 @@ class ExprDumper:
                 expr,
                 profiles,
                 self.cache_dir,
+                context,
             ),
         )
         return WritePlan(path, writer, WritePhase.EXPR)
@@ -872,7 +890,19 @@ class ExprDumper:
             DumpFiles.build_metadata,
         )
 
-    def _make_expr_metadata(self, expr) -> Dict[str, Any]:
+    def _make_expr_metadata(
+        self,
+        expr,
+        lineage_expr: ir.Expr | None = None,
+        context: TranslationContext | None = None,
+    ) -> Dict[str, Any]:
+        """The expr_metadata.json payload for *expr*.
+
+        Lineage is extracted from *lineage_expr* when given, else *expr*. The
+        build passes the graph it serialized to expr.yaml and that
+        translation's *context*, so lineage reuses the translation and its
+        relation hashes are expr.yaml's ``node_hash`` values.
+        """
         from xorq.common.utils.lineage_utils import (  # noqa: PLC0415
             extract_lineage_dag,
         )
@@ -886,17 +916,36 @@ class ExprDumper:
                 stacklevel=2,
             )
             sql_queries = ()
-        lineage = extract_lineage_dag(expr)
+        lineage = extract_lineage_dag(
+            expr if lineage_expr is None else lineage_expr, context=context
+        )
         metadata = evolve(metadata, sql_queries=sql_queries, lineage=lineage)
         return metadata.to_dict()
 
-    def _prepare_expr_metadata_file(self, expr: ir.Expr) -> WritePlan:
-        return WritePlan.build(
-            self.artifact_store,
-            self.artifact_store.write_json,
-            self._make_expr_metadata(expr),
-            DumpFiles.expr_metadata,
-        )
+    def _prepare_expr_metadata_file(
+        self,
+        expr: ir.Expr,
+        lineage_expr: ir.Expr | None = None,
+        context: TranslationContext | None = None,
+    ) -> WritePlan:
+        if context is None:
+            return WritePlan.build(
+                self.artifact_store,
+                self.artifact_store.write_json,
+                self._make_expr_metadata(expr, lineage_expr),
+                DumpFiles.expr_metadata,
+            )
+        # lineage reads the expr YAML's translation out of *context*, so it
+        # runs after that translation (phase METADATA follows EXPR)
+        path = self.artifact_store.get_path(DumpFiles.expr_metadata)
+
+        def write() -> Path:
+            return self.artifact_store.write_json(
+                self._make_expr_metadata(expr, lineage_expr, context),
+                DumpFiles.expr_metadata,
+            )
+
+        return WritePlan(path, write, WritePhase.METADATA)
 
     def _prepare_profiles_file(self, profiles: dict) -> WritePlan:
         _refuse_bytes_profile_kwargs(profiles)
@@ -1016,13 +1065,18 @@ class ExprDumper:
         expr, data_plans = self._replace_tables(expr)
 
         profiles = dehydrate_cons(find_all_sources(expr))
+        # expr.yaml and the lineage in expr_metadata.json share one translation
+        # of the serialized graph: lineage then translates nothing again
+        context = TranslationContext(
+            profiles=freeze(dict(profiles)), cache_dir=self.cache_dir
+        )
         plans = (
             *data_plans,
-            self._prepare_expr_metadata_file(self.expr),
+            self._prepare_expr_metadata_file(self.expr, expr, context),
             self._prepare_build_metadata_file(),
             self._prepare_profiles_file(profiles),
             # phase ordering guarantees this runs after the DATA parquets exist
-            self._prepare_expr_file(expr, profiles),
+            self._prepare_expr_file(expr, profiles, context),
         )
         if self.debug:
             # write SQL plan and deferred-read artifacts if debug enabled

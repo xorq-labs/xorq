@@ -111,7 +111,7 @@ def test_lineage_boundaries_is_one_tab_separated_line_per_boundary(
     assert all(len(row) == 3 for row in rows), rows
 
     kinds = {kind for _, kind, _ in rows}
-    assert {"join", "engine_crossing", "table", "flight_udxf"} <= kinds
+    assert {"join", "engine_crossing", "ingestion", "flight_udxf"} <= kinds
     assert all(node_id.startswith("@") for node_id, _, _ in rows)
     # no tree glyphs: this level is for grep and cut
     assert "└──" not in result.output
@@ -214,11 +214,12 @@ def test_lineage_node_prints_every_match(
     """A kind handle resolves to several nodes; each gets its own subtree."""
     catalog_path, name = catalog_with_udxf
     dag = _lineage_dag(catalog_path, name)
-    tables = dag.boundaries(kind="table")
+    # each in-memory table is stored, and so shown, as a Read of its parquet
+    tables = dag.boundaries(kind="ingestion")
     assert len(tables) > 1
 
     result = runner.invoke(
-        cli, ["--path", catalog_path, "lineage", name, "--node", "table"]
+        cli, ["--path", catalog_path, "lineage", name, "--node", "ingestion"]
     )
 
     assert result.exit_code == 0, result.output
@@ -634,7 +635,7 @@ def test_upstreams_off_prints_the_stored_lineage(runner, composed_catalog):
     dag, stderr = _raw(runner, path)
 
     assert dag.to_dict() == _stored(composed_catalog, "composed").to_dict()
-    assert "InMemoryTable" not in {n["type"] for n in dag.nodes}
+    assert "Read" not in {n["type"] for n in dag.nodes}
     assert stderr == ""
 
 
@@ -671,8 +672,9 @@ def test_upstreams_compact_tree_reaches_the_upstream_tables(runner, composed_cat
     joined = runner.invoke(cli, ["--path", path, "lineage", "composed", "-u"])
 
     assert plain.exit_code == joined.exit_code == 0, joined.output
-    assert "InMemoryTable" not in plain.stdout
-    assert joined.stdout.count("InMemoryTable") == 3
+    # each upstream's table, stored as a Read of its parquet
+    assert "Read[" not in plain.stdout
+    assert joined.stdout.count("Read[") == 3
 
 
 def test_upstreams_stops_at_the_depth_bound(runner, composed_catalog):
@@ -708,7 +710,7 @@ def test_upstreams_names_an_absent_upstream_and_prints_the_rest(
         f"# upstreams: accounts ({accounts}): not in this catalog, not expanded\n"
     )
     # the other two upstreams still joined
-    assert result.stdout.count("InMemoryTable") == 2
+    assert result.stdout.count("Read[") == 2
 
 
 def _lineage(runner, path, name, *args):
@@ -733,7 +735,7 @@ def test_upstreams_every_level_and_format_reads_the_joined_graph(
     assert f"{spliced_tag}\ttag:catalog-source" in listing.stdout
     # --node resolves a prefixed id and prints what feeds it
     feeding = _lineage(runner, path, "composed", "-u", "--node", spliced_tag)
-    assert "InMemoryTable" in feeding.stdout
+    assert "Read[" in feeding.stdout
     assert _lineage(runner, path, "composed", "--node", "catalog-source").stdout
     # --expand lists a spliced node's columns
     expanded = _lineage(runner, path, "composed", "-u", "--expand", spliced_tag)
@@ -781,7 +783,7 @@ def test_upstreams_names_an_unreadable_upstream_and_prints_the_rest(
         f"# upstreams: accounts ({accounts}): its sidecar could not be read ("
     )
     assert result.stderr.endswith("), not expanded\n")
-    assert result.stdout.count("InMemoryTable") == 2
+    assert result.stdout.count("Read[") == 2
 
 
 @pytest.fixture
@@ -817,7 +819,7 @@ def test_upstreams_splices_a_version_3_upstream_as_written(runner, version_3_cat
     assert not any(i.startswith(f"{old.name}:{base.name}:") for i in dag.by_id)
     assert result.stderr == ""
     compact = _lineage(runner, catalog.repo_path, "top", "-u")
-    assert compact.stdout.count("InMemoryTable") == 1
+    assert compact.stdout.count("Read[") == 1
 
 
 def test_upstreams_on_a_version_3_entry_prints_it_as_today(runner, version_3_catalog):
@@ -826,7 +828,7 @@ def test_upstreams_on_a_version_3_entry_prints_it_as_today(runner, version_3_cat
     plain = _lineage(runner, path, "old")
     joined = _lineage(runner, path, "old", "-u")
 
-    assert "InMemoryTable" in plain.stdout  # its upstream, inline as written
+    assert "Read[" in plain.stdout  # its upstream, inline as written
     assert joined.stdout == plain.stdout
     assert joined.stderr == (
         "# upstreams: lineage version 3 holds its upstreams inline; nothing to join\n"

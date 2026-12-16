@@ -410,6 +410,8 @@ def _(node: rel.Read) -> dict[str, Any]:
     method_name = getattr(node, "method_name", None)
     extras: dict[str, Any] = {
         "backend": _backend_label(node),
+        # a build stores each in-memory table as a Read under the table's name
+        "table_name": getattr(node, "name", None),
         "read_kind": method_name,
         "format": _read_format(method_name),
         "path_or_uri": _read_path_or_uri(kwargs),
@@ -1038,7 +1040,9 @@ def _structural_token(node: Node, node_hash: Callable[[Node], str]) -> str:
     )
 
 
-def make_node_hasher() -> Callable[[Node], str]:
+def make_node_hasher(
+    context: TranslationContext | None = None, warmed: set[Node] | None = None
+) -> Callable[[Node], str]:
     """Return a memoized ``node -> hash`` function for one extraction pass.
 
     Relations hash with :func:`content_hash`, the identity ``ibis_yaml`` stores
@@ -1053,9 +1057,11 @@ def make_node_hasher() -> Callable[[Node], str]:
 
     memo: dict[Node, str] = {}
     # one translation context and one warmed set: the graph is translated
-    # once, children first
-    context = TranslationContext()
-    warmed: set[Node] = set()
+    # once, children first. A caller that already translated the graph, as
+    # the build does for expr.yaml, passes its context so nothing is
+    # translated twice.
+    context = TranslationContext() if context is None else context
+    warmed = set() if warmed is None else warmed
 
     def children(node: Node) -> tuple[Node, ...]:
         # A relation content_hash covers stops the walk; any other node needs
@@ -1313,7 +1319,11 @@ def join_upstream_lineage(
     )
 
 
-def extract_lineage_dag(expr: Any) -> LineageDAG:
+def extract_lineage_dag(
+    expr: Any,
+    context: TranslationContext | None = None,
+    warmed: set[Node] | None = None,
+) -> LineageDAG:
     """Extract a compact, self-contained lineage DAG from an expression.
 
     The outer walk treats ``FlightExpr``/``FlightUDXF`` as leaves
@@ -1328,6 +1338,11 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
     RemoteTable under each catalog-source tag is a leaf, so an upstream
     entry's graph is not copied into this one. Only the written graph is cut;
     the expression, and every hash computed from it, are unchanged.
+
+    *context* and *warmed* are a translation of *expr* already made, as the
+    build makes one for expr.yaml: hashing reads relations out of it instead
+    of translating the graph again, and each relation's ``node_hash`` is then
+    the one expr.yaml records. Without them a fresh translation is made.
     """
     root = to_node(expr)
     sources = catalog_source_remote_tables(expr)
@@ -1341,7 +1356,7 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
     edge_seen: set[tuple[str, str, str]] = set()
     expanded_flights: set[str] = set()
     counter = count(1)
-    node_hash = make_node_hasher()
+    node_hash = make_node_hasher(context, warmed)
 
     def register(node: Node) -> str:
         h = node_hash(node)
@@ -1524,7 +1539,12 @@ def _kind_label(node: dict, kind: str | None) -> str:
         return f"→ {target}"
     if kind == "ingestion":
         backend = node.get("backend")
-        return f"Read[{backend}]" if backend else "Read"
+        label = f"Read[{backend}]" if backend else "Read"
+        # a build stores each table as a Read under the table's name; keep a
+        # name someone gave, not one ibis generated (``ibis_<namespace>_...``)
+        name = node.get("table_name")
+        given = name and not name.startswith("ibis_")
+        return f"{label} {name}" if given else label
     if kind in ("table", "unbound"):
         backend = node.get("backend")
         name = node.get("table_name") or ""

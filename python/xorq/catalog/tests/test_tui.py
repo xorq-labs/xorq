@@ -292,7 +292,8 @@ def test_lineage_text_renders_compact_boundary_tree(entry_a):
     lines = row.lineage_text.splitlines()
 
     assert "→" not in lines[0], "root should not be a flattened arrow chain"
-    assert any("InMemoryTable" in line for line in lines), row.lineage_text
+    # the in-memory table, stored as a Read of its parquet
+    assert any("Read[" in line for line in lines), row.lineage_text
 
 
 def test_lineage_text_shows_cache_boundary(entry_cached: CatalogEntry) -> None:
@@ -308,7 +309,7 @@ def test_lineage_rich_styles_each_boundary_kind(entry_udxf: CatalogEntry) -> Non
 
     assert row.lineage_text == rich.plain
     assert BOUNDARY_STYLES["flight_udxf"].icon in rich.plain
-    assert BOUNDARY_STYLES["table"].icon in rich.plain
+    assert BOUNDARY_STYLES["ingestion"].icon in rich.plain
 
     styles = {str(span.style) for span in rich.spans}
     assert any(BOUNDARY_STYLES["flight_udxf"].color in s for s in styles), styles

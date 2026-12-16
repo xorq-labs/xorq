@@ -168,5 +168,6 @@ def test_version_3_sidecar_reads_and_renders_as_written(tmp_path, monkeypatch):
     lineage = catalog.get_catalog_entry(old.name).metadata.lineage
 
     assert lineage.version == 3
-    assert "InMemoryTable" in {n["type"] for n in lineage.nodes}
-    assert "InMemoryTable" in lineage_utils.format_compact_lineage(lineage)
+    # base's table, inline: stored as a Read of base's parquet
+    assert "Read" in {n["type"] for n in lineage.nodes}
+    assert "Read[" in lineage_utils.format_compact_lineage(lineage)

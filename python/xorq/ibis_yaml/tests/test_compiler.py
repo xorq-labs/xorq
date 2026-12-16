@@ -26,6 +26,7 @@ from toolz import identity
 
 import xorq.api as xo
 import xorq.expr.datatypes as dt
+import xorq.expr.relations
 import xorq.vendor.ibis as ibis
 import xorq.vendor.ibis.expr.operations.relations as rel
 from xorq import udf
@@ -1051,6 +1052,36 @@ def test_build_expr_kind_bound(tmp_path):
     assert entry["kind"] == ExprKind.Expr
     assert "schema_out" in entry
     assert "schema_in" not in entry
+
+
+def test_build_lineage_hashes_relations_as_expr_yaml_does(tmp_path: Path) -> None:
+    # Lineage hashes the graph expr.yaml stores, in the translation that wrote
+    # it: an in-memory table is stored as a Read of the bundled parquet, so
+    # lineage shows that Read, and every relation's node_hash is expr.yaml's.
+    expr = (
+        xo.memtable({"a": [1, 2, 3], "b": [4, 5, 6]})
+        .filter(xo._.a > 1)
+        .into_backend(xo.duckdb.connect())
+        .select("b")
+    )
+    build_dir = build_expr(expr, builds_dir=tmp_path)
+    doc = yaml12.parse_yaml((build_dir / DumpFiles.expr).read_text())
+    yaml_hashes = {
+        node[NodeKey.node_hash] for node in doc["definitions"]["nodes"].values()
+    }
+    lineage = json.loads((build_dir / DumpFiles.expr_metadata).read_text())["lineage"]
+
+    def is_relation(name: str) -> bool:
+        cls = getattr(rel, name, None) or getattr(xorq.expr.relations, name, None)
+        return isinstance(cls, type) and issubclass(cls, rel.Relation)
+
+    relations = [n for n in lineage["nodes"] if is_relation(n["type"])]
+    assert len(relations) >= 4
+    assert {n["node_hash"] for n in relations} <= yaml_hashes
+    leaves = [n for n in relations if n["type"] in ("Read", "InMemoryTable")]
+    assert [(n["type"], n.get("boundary_kind")) for n in leaves] == [
+        ("Read", "ingestion")
+    ]
 
 
 def test_build_expr_kind_partial(tmp_path):
@@ -2205,12 +2236,17 @@ def test_execution_handles_remote_table_in_computed_kwargs_expr(
     assert list(result["out"]) == expected_out
 
 
-def test_write_phase_expr_is_last() -> None:
-    # ExprDumper._execute_write_plans sorts plans by phase, and the expr YAML
-    # must be written last because it tokenizes the DATA parquets by content.
-    # That invariant holds only while EXPR is the highest phase value — lock it
-    # so adding a new phase can't silently reorder the expr write.
-    assert max(WritePhase) is WritePhase.EXPR
+def test_write_phases_run_data_then_expr_then_metadata() -> None:
+    # ExprDumper._execute_write_plans sorts plans by phase. The expr YAML must
+    # follow DATA because it tokenizes the DATA parquets by content, and
+    # expr_metadata.json must follow EXPR because its lineage reads the expr
+    # YAML's translation. Lock the full order so a new phase can't reorder it.
+    assert sorted(WritePhase) == [
+        WritePhase.DATA,
+        WritePhase.ARTIFACT,
+        WritePhase.EXPR,
+        WritePhase.METADATA,
+    ]
 
 
 def test_execute_write_plans_non_dedupable_collision_raises(
