@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797450939730,
+  "lastUpdate": 1797451311306,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -110086,6 +110086,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.11765224869805896",
             "extra": "mean: 1.259367172600014 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3eb817d3ab84b3d2c8da5a5d9c28dacc3371b7a8",
+          "message": "feat(catalog): join an entry's lineage to its upstreams with --upstreams (#2791)\n\nStacked on #2790 (the cut this joins back across).\n\nAfter #2790 an entry's lineage stops at its catalog sources, so `xorq\ncatalog lineage` shows one leaf where it used to show the upstream's\nwhole graph. This adds the join.\n\n## Flags\n\n- **`--upstreams` / `-u`** (new; `--expand` already means \"show a node's\ncolumns\"): joins each catalog source's own lineage, read from its\nentry's sidecar, under the source's RemoteTable.\n- **`--upstream-depth N`** (default **3**, minimum 1): how many entry\nlevels to join. With 1, the direct upstreams are joined and their own\nsources stay leaves.\n\n`--level raw` and `boundaries`, `--format mermaid`, `--node` and\n`--expand` all work on the joined graph (tested).\n\nSpliced node ids are prefixed with the path of upstream `entry_name`s\n(`<event-totals>:<events>:@remote_table_5`), since ids are per-document\nhandles and would collide. Each node keeps its `node_hash`. Mermaid\nturns `:` and `@` into `_`.\n\nAn upstream reached once at one level is spliced once. In a diamond (`a`\nread directly and also through `mid`), `a` appears under both paths, as\n`a:…` and `mid:a:…`.\n\n`--node` on a spliced upstream's root prints only that node when the\nroot isn't a boundary; this is the existing rule for non-boundary nodes.\n\n## Version-3 upstreams\n\nA version-3 sidecar (any built with xorq 0.5.2) already holds its own\nupstreams inline. It is **joined as written and never descended into**,\nso `-u` on a new entry built over 0.5.2 entries shows their whole graph.\nA version-3 entry prints as before, with one note.\n\n## What is not expanded, and how it says so\n\nEach case prints one line on stderr, so `--level raw` stays one JSON\ndocument on stdout. The rest prints and the exit code is 0.\n\n| case | line |\n|---|---|\n| not in this catalog | `# upstreams: accounts (<entry>): not in this\ncatalog, not expanded` |\n| past the depth bound | `# upstreams: events (<entry>): not expanded,\nthe depth bound was reached` |\n| its sidecar has no lineage | `# upstreams: accounts (<entry>): has no\nlineage, not expanded` |\n| its sidecar can't be read (bad YAML, lineage without `root`, wrong\nshape) | `# upstreams: accounts (<entry>): its sidecar could not be read\n(KeyError), not expanded` |\n| a source tag naming no entry | `# upstreams: <leaf id>: its source tag\nnames no entry, not expanded` |\n| the entry itself is version 3 | `# upstreams: lineage version 3 holds\nits upstreams inline; nothing to join` |\n\nOnly the errors an unreadable sidecar raises are caught: `OSError`,\n`ValueError`, `KeyError` and `TypeError`. Anything else is a bug and\npropagates.\n\n## Where it lives\n\n`lineage_utils.join_upstream_lineage(dag, lineage_of, depth) ->\nJoinedLineage(dag, notes)` sits beside the renderers so the TUI's\nLineage panel (#2792) reuses it. An upstream's sidecar is a git blob in\nthe same catalog, so no archive is fetched.\n\n## Tests (`test_cli_lineage.py`, on the #2789 composed fixture)\n\n- `-u` off: the output equals the stored lineage, with nothing on\nstderr.\n- Joined:\n- the entry's own nodes, plus each upstream's own nodes under its\nprefix, with hashes kept;\n  - each upstream linked from its source's RemoteTable;\n  - `events` reached two levels deep;\n  - the compact tree reaches all three upstream tables;\n  - boundaries, `--node`, `--expand` and mermaid on spliced nodes.\n- `--upstream-depth 1`: `events` isn't joined, and stderr names it.\n- Each case in the table: an absent upstream, no lineage, and an\nunreadable sidecar each print their line, exit 0, and the others are\nstill joined.\n- A version-3 upstream (uncut, written with `LINEAGE_VERSION` 3) is\nspliced as written: its upstream appears once and is not spliced again\nunder it.\n- A composed version-3 entry prints the same with and without `-u`.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T14:56:39-05:00",
+          "tree_id": "c8f011cd0091f2200523b4c419b22ea8743c440b",
+          "url": "https://github.com/xorq-labs/xorq/commit/3eb817d3ab84b3d2c8da5a5d9c28dacc3371b7a8"
+        },
+        "date": 1797451306090,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 10.290423594098847,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0046706751259116665",
+            "extra": "mean: 97.17772945454458 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.4871304653497215,
+            "unit": "iter/sec",
+            "range": "stddev: 0.025057203486035417",
+            "extra": "mean: 286.76873720000344 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.1327684168302985,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07869594976390835",
+            "extra": "mean: 882.7929744000016 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.293585354997941,
+            "unit": "iter/sec",
+            "range": "stddev: 0.044554706732940215",
+            "extra": "mean: 303.6204901999952 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.865062633413217,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005583297197944885",
+            "extra": "mean: 258.72801940001295 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.1645771211827647,
+            "unit": "iter/sec",
+            "range": "stddev: 0.043510795956367365",
+            "extra": "mean: 315.99798699999724 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 239.27656881628488,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014382172522154232",
+            "extra": "mean: 4.1792642085560585 msec\nrounds: 374"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.069776477987851,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04297491253717549",
+            "extra": "mean: 197.24735485712992 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 15.460064204383757,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014222064199175093",
+            "extra": "mean: 64.68278441666797 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 18.66163283552638,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0033808037915024317",
+            "extra": "mean: 53.58587904999865 msec\nrounds: 20"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 25.331578416321406,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00692448456112288",
+            "extra": "mean: 39.476418862067014 msec\nrounds: 29"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 15.08454091990043,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00649685828964011",
+            "extra": "mean: 66.29303505556076 msec\nrounds: 18"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 11.428725972935975,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008937330763139928",
+            "extra": "mean: 87.49881678570911 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.211320840863829,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01620400477239039",
+            "extra": "mean: 138.67085129999737 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.776295115244284,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04393566376537735",
+            "extra": "mean: 209.36729742857503 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 5.7148263928442145,
+            "unit": "iter/sec",
+            "range": "stddev: 0.021100274116035926",
+            "extra": "mean: 174.9834432857215 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.8035591217212477,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013430839922351103",
+            "extra": "mean: 262.91164879999656 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.5774520833760315,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03140820259682146",
+            "extra": "mean: 279.5285518000014 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.572914874074012,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03176684881458756",
+            "extra": "mean: 388.664238399997 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.5347311074228265,
+            "unit": "iter/sec",
+            "range": "stddev: 0.061225077947680395",
+            "extra": "mean: 394.51916500000834 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 2.0300526658024842,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07614367889999725",
+            "extra": "mean: 492.5980575999972 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 2.108497603872511,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07763004724495763",
+            "extra": "mean: 474.27134760000627 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.7393515962117583,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07542235437841467",
+            "extra": "mean: 574.9268878000066 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.5279601079417398,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08953296292382258",
+            "extra": "mean: 654.4673481999894 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.2950060822641463,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10505579673143234",
+            "extra": "mean: 772.1971453999913 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.7983193573963608,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13086941992408171",
+            "extra": "mean: 1.2526315324000166 sec\nrounds: 5"
           }
         ]
       }
