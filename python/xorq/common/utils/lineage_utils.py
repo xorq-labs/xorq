@@ -1222,8 +1222,9 @@ def join_upstream_lineage(
 
     *lineage_of* maps an ``entry_name`` to that entry's stored lineage, or
     ``None`` when the catalog does not hold it; it may raise OSError,
-    ValueError, KeyError or TypeError for a sidecar it cannot read. *depth* is how many entry levels to join: 1 splices the direct
-    upstreams and leaves theirs as leaves.
+    ValueError, KeyError or TypeError for a sidecar it cannot read. *depth* is
+    how many entry levels to join: 1 splices the direct upstreams and leaves
+    theirs as leaves.
 
     An upstream with lineage version 3 or lower is spliced as written and not
     descended into: such a sidecar already holds its own upstreams. An entry of

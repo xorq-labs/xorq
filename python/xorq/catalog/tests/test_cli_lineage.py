@@ -593,7 +593,8 @@ def test_lineage_of_a_sidecar_without_lineage_explains_itself(
 # ── --upstreams: joining an entry's lineage to its catalog sources' ─────────
 #
 # From lineage version 4 an entry's lineage stops at its catalog sources;
-# `--upstreams` joins each upstream's own lineage back in. The fixture is the composed catalog of test_sidecar_size:
+# `--upstreams` joins each upstream's own lineage back in. The fixture is the
+# composed catalog of test_sidecar_size:
 # `composed` reads `accounts`, `event-totals` and `customers`, and
 # `event-totals` reads `events`, so the join is two entries deep.
 
