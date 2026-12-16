@@ -13,6 +13,7 @@ from pathlib import Path
 import pandas as pd
 import pyarrow as pa
 import pytest
+import yaml12
 from attr import evolve
 from git import PushInfo
 from git import Repo as GitRepo
@@ -89,7 +90,7 @@ from xorq.catalog.zip_utils import (
     write_zip,
 )
 from xorq.common.utils.caching_utils import CacheKey
-from xorq.ibis_yaml.enums import REQUIRED_ARCHIVE_NAMES, ExprKind
+from xorq.ibis_yaml.enums import REQUIRED_ARCHIVE_NAMES, DumpFiles, ExprKind
 
 
 def test_catalog_add(catalog, data_dict):
@@ -2724,15 +2725,27 @@ def test_distinct_backends_sorts_names_out_of_profile_order() -> None:
 
 
 def test_sidecar_backends_distinct_sorted(catalog):
-    """A build with several connections on two backends lists each backend once."""
+    """Several connections on three backends whose profiles come in an order
+    their names don't sort to: the sidecar lists each backend once, sorted."""
     tbl = pa.table({"x": [1, 2]})
-    first, second, duck = xo.connect(), xo.connect(), xo.duckdb.connect()
+    first, second = xo.connect(), xo.connect()
+    duck, lite = xo.duckdb.connect(), xo.sqlite.connect()
     expr = (
         first.create_table("a", tbl)
         .union(second.create_table("b", tbl).into_backend(first))
         .union(duck.create_table("c", tbl).into_backend(first))
+        .union(lite.create_table("d", tbl).into_backend(first))
     )
     entry = catalog.add(expr)
+    profiles = BuildZip(entry.catalog_path).read_dump_file(
+        DumpFiles.profiles, yaml12.parse_yaml
+    )
+    in_profile_order = list(
+        dict.fromkeys(v["con_name"] for v in profiles.values() if isinstance(v, dict))
+    )
+    # the profiles follow their hashes; if those ever sort by name, this test
+    # no longer tells a sorted list from an insertion-order one
+    assert in_profile_order != sorted(in_profile_order)
     backends = entry.sidecar_metadata["backends"]
-    assert backends == ["duckdb", "xorq_datafusion"]
+    assert backends == ["duckdb", "sqlite", "xorq_datafusion"]
     assert entry.backends == tuple(backends)
