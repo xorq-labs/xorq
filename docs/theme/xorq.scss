@@ -4,7 +4,7 @@
 // Midnight ink, Blue Sky as a flat plate, Archivo and Geist Mono, heavy wide
 // headings in sentence case, square corners. The site's shared chrome lives in
 // xorq-website home/_chrome-style.html (classes prefixed xc-); the footer here
-// (theme/footer.html) is a copy of its footer, and the Quarto navbar below is
+// (theme/footer.html) is generated from it by docs/sync_site_footer.py, and the Quarto navbar below is
 // drawn to the same box as its header so the two read as one site.
 //
 // Fonts are Google Fonts, loaded by theme/header.html.
@@ -380,8 +380,10 @@ h4 {
   font-weight:640;
   border-left:2px solid $xq-pen;
 }
-.sidebar-navigation .sidebar-section .sidebar-item-container > .sidebar-item-text,
-.sidebar-navigation .sidebar-section .sidebar-item-container > a > .sidebar-item-text {
+// Section headers only: the collapsible <li class="sidebar-item-section">.
+// The links inside a section sit in its <ul class="sidebar-section"> and keep
+// the item style above.
+.sidebar-navigation .sidebar-item-section > .sidebar-item-container > .sidebar-item-text {
   font-family:$font-family-monospace;
   font-size:11px;
   font-weight:400;
