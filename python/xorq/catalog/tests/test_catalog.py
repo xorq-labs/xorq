@@ -11,7 +11,9 @@ import uuid
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
 import pytest
+import yaml12
 from attr import evolve
 from git import PushInfo
 from git import Repo as GitRepo
@@ -37,6 +39,7 @@ from xorq.catalog.catalog import (
     CatalogAddition,
     CatalogAlias,
     CatalogEntry,
+    _distinct_backends,
     _format_push_failures,
 )
 from xorq.catalog.constants import CONTENT_STORE_YAML, MAIN_BRANCH
@@ -87,7 +90,7 @@ from xorq.catalog.zip_utils import (
     write_zip,
 )
 from xorq.common.utils.caching_utils import CacheKey
-from xorq.ibis_yaml.enums import REQUIRED_ARCHIVE_NAMES, ExprKind
+from xorq.ibis_yaml.enums import REQUIRED_ARCHIVE_NAMES, DumpFiles, ExprKind
 
 
 def test_catalog_add(catalog, data_dict):
@@ -2707,3 +2710,42 @@ def test_catalog_entry_get_overwrites_a_previous_get(catalog, tmp_path):
     second = entry.get(dir_path=tmp_path)
     assert second == first
     assert second.read_bytes() == entry.catalog_path.read_bytes()
+
+
+def test_distinct_backends_sorts_names_out_of_profile_order() -> None:
+    """Profiles in an order their names don't sort to come back distinct and sorted."""
+    profiles = {
+        "b1_0": {"con_name": "xorq_datafusion"},
+        "c2_1": {"con_name": "duckdb"},
+        "d3_2": {"con_name": "xorq_datafusion"},
+        "e4_3": {"con_name": "sqlite"},
+        "version": 1,
+    }
+    assert _distinct_backends(profiles) == ["duckdb", "sqlite", "xorq_datafusion"]
+
+
+def test_sidecar_backends_distinct_sorted(catalog):
+    """Several connections on three backends whose profiles come in an order
+    their names don't sort to: the sidecar lists each backend once, sorted."""
+    tbl = pa.table({"x": [1, 2]})
+    first, second = xo.connect(), xo.connect()
+    duck, lite = xo.duckdb.connect(), xo.sqlite.connect()
+    expr = (
+        first.create_table("a", tbl)
+        .union(second.create_table("b", tbl).into_backend(first))
+        .union(duck.create_table("c", tbl).into_backend(first))
+        .union(lite.create_table("d", tbl).into_backend(first))
+    )
+    entry = catalog.add(expr)
+    profiles = BuildZip(entry.catalog_path).read_dump_file(
+        DumpFiles.profiles, yaml12.parse_yaml
+    )
+    in_profile_order = list(
+        dict.fromkeys(v["con_name"] for v in profiles.values() if isinstance(v, dict))
+    )
+    # the profiles follow their hashes; if those ever sort by name, this test
+    # no longer tells a sorted list from an insertion-order one
+    assert in_profile_order != sorted(in_profile_order)
+    backends = entry.sidecar_metadata["backends"]
+    assert backends == ["duckdb", "sqlite", "xorq_datafusion"]
+    assert entry.backends == tuple(backends)
