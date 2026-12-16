@@ -11,7 +11,7 @@
 
 </div>
 
-When teams copy a metric definition between scripts, the copies can drift.
+When teams copy a pipeline definition between scripts, the copies can drift.
 For the five payments in the example below, one report counts **3 disputes** because
 it counts every filing. Another counts **1** because it counts only disputes
 the bank upheld.
@@ -249,7 +249,7 @@ the ledger. The agents found entries with `list-aliases` and `schema`, as in
 step 3.
 
 [Inspect the benchmark](https://github.com/xorq-labs/bench-dabstep) ·
-[See how a reviewed metric definition changes the answer](https://xorq.dev/blog/faithful-reproducible-wrong/)
+[See how a reviewed pipeline definition changes the answer](https://xorq.dev/blog/faithful-reproducible-wrong/)
 
 ## Explore a larger pipeline
 
