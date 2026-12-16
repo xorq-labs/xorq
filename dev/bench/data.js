@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797451311306,
+  "lastUpdate": 1797458538017,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -110292,6 +110292,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.13086941992408171",
             "extra": "mean: 1.2526315324000166 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dbaca3a48d614ac85f02ffef6bcd8e01974ca3d3",
+          "message": "feat(tui): open a catalog source's upstream lineage with `u` (#2792)\n\nStacked on #2791 (the cross-entry join this reuses).\n\nAfter #2790 the TUI's Lineage panel shows one leaf per catalog source,\nand there is no way to reach the upstream's graph from the panel. This\nadds that.\n\n## The key: `u` (Upstream)\n\nWith the Lineage panel focused, `u` on a catalog source's row (its\n`Tag[catalog-source]` row or the RemoteTable row under it) opens that\nupstream entry's own lineage under the source, **one entry level per\npress**. A source inside an opened upstream opens the same way. `u` on\nan opened source closes it, **and everything opened inside it**.\n\n`]` and `[` keep meaning columns. Like them, `u` shows in the footer\nonly while the panel has focus. Expansion is never automatic.\n\n**When sidecars are read.** An upstream's sidecar is read on the `u`\npress and nowhere else:\n- the screen holds the joined graph, so a refresh that rebuilds the\nentry's row (its aliases changed) reads nothing;\n- the catalog refreshes every 10 s; when its set of entries changes,\nopened upstreams close instead of being re-read or shown stale;\n- `upstream_lineage` is the only reader, and `expand_upstreams` (called\nfrom the key's action) its only caller.\n\n**Version 3.** A version-3 upstream opens as written, with its own\nupstreams inline; a source already inline in it does not open a second\ntime. A version-3 entry renders as today, and `u` does nothing on it.\n\nAn upstream that can't be opened is named on a dim line under the tree,\nand in a notification, since the line can be below the panel's view:\n- not in this catalog;\n- has no lineage;\n- its sidecar could not be read.\n\n## Shared with `xorq catalog lineage --upstreams`\n\n`lineage_utils` gains:\n- `expand_upstream_leaves(dag, leaves, lineage_of)`: the join with the\nchoice of sources handed in;\n- `source_leaf_of(dag, node_id)`;\n- `upstream_prefix(dag, leaf)`.\n\nThe single-source splice (`_splice_upstream`, `_merged`) is shared with\n`join_upstream_lineage`. Opening every source one at a time gives the\nsame nodes, edges and notes as the CLI's join.\n\nA source inside a spliced upstream keeps its parent's prefix, so a node\nhas the same id here and in the CLI.\n\n## TUI changes\n- **`CatalogRowData`:**\n  - `expand_upstreams(leaves)` reads the upstreams;\n- `lineage_lines`, `lineage_panel_rich`, `lineage_panel_text` and\n`lineage_expandable_in` render from a `JoinedLineage` passed in, or from\nthe entry's own lineage.\n- **`CatalogScreen`:**\n  - `_lineage_upstreams` and `_lineage_joined` per entry;\n  - `_close_upstreams` runs on an entry-set change.\n\n## Tests (`test_tui.py`, Textual pilot, on the #2789 composed fixture)\n- **One level per press:**\n  - one row per source, and no `InMemoryTable`;\n- `u` on `event-totals` adds its rows but not `events`'s, and `u` on the\nnested `events` adds those;\n- closing `event-totals` clears the nested state, and reopening it opens\none level, not two.\n- **An absent upstream:** the rows don't change, and the panel shows the\nline.\n- **A changed join:** reopening a source whose upstream reads\ndifferently now (absent at first, present later) shows the new join's\nrows, not the first join's.\n- **No early reads** (spy on `upstream_lineage`):\n  - moving over every row reads nothing, and `u` reads one upstream;\n  - an alias rebuild of the row plus a move reads nothing;\n  - closing opened upstreams reads nothing.\n- **Refresh:** a real refresh with the same entries keeps an opened\nupstream; one that finds an entry added closes it, and so does one that\nfinds an entry removed. Neither reads a sidecar.\n- **Version 3:**\n  - a version-3 entry is unchanged by `u`;\n  - a version-3 upstream opens as written;\n  - its inline source doesn't open again.\n- **Revert probes:**\n  - making `u` a no-op fails all 6 tests;\n- replacing the refresh's `_close_upstreams` call with `pass`, or\nnarrowing its condition to only added or only removed entries, fails the\nrefresh test;\n  - dropping the nested close fails the first;\n- dropping both inline checks (the guard in `action_lineage_upstream`\nand `has_children` in `expand_upstream_leaves`) fails the version-3\ntest; either one alone covers it, so dropping just one passes.\n\nThe 4 `test_data_view_*` failures in this environment fail the same way\non the base branch.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T16:57:22-05:00",
+          "tree_id": "2fc702b983503064b37a0a5d50af63665084787a",
+          "url": "https://github.com/xorq-labs/xorq/commit/dbaca3a48d614ac85f02ffef6bcd8e01974ca3d3"
+        },
+        "date": 1797458533444,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 12.870353961606245,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005833671642712053",
+            "extra": "mean: 77.6979407857092 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 4.272748040924175,
+            "unit": "iter/sec",
+            "range": "stddev: 0.026105674063525403",
+            "extra": "mean: 234.04141559999516 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.3296129214349395,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10075554679006014",
+            "extra": "mean: 752.0985873999962 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 4.671724715608894,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010086371889107607",
+            "extra": "mean: 214.0537083999959 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.6851370225188926,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05014163050094617",
+            "extra": "mean: 271.3603304000003 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 4.514057999921607,
+            "unit": "iter/sec",
+            "range": "stddev: 0.019863425255053503",
+            "extra": "mean: 221.53016199999342 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 266.6169849558168,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015266933529737872",
+            "extra": "mean: 3.750698779245883 msec\nrounds: 530"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 6.745615006219974,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09230665703747341",
+            "extra": "mean: 148.2444519999916 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 28.483382692001044,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0003690429835181725",
+            "extra": "mean: 35.1081895999954 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 25.053613913050217,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005611034516602283",
+            "extra": "mean: 39.91440131034783 msec\nrounds: 29"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 28.059633404790016,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007941376103786809",
+            "extra": "mean: 35.6383843499998 msec\nrounds: 40"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 21.67996556286525,
+            "unit": "iter/sec",
+            "range": "stddev: 0.002671501575302186",
+            "extra": "mean: 46.125534521736526 msec\nrounds: 23"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 16.519325498968197,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0030462387993235034",
+            "extra": "mean: 60.535159263158796 msec\nrounds: 19"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 11.301927720554207,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0052222997086495615",
+            "extra": "mean: 88.4804809166629 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 7.539492640635026,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006847048366545841",
+            "extra": "mean: 132.63491957142801 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 6.2684371485018975,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0295686621595243",
+            "extra": "mean: 159.52939724999737 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.675781992643064,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04681220281639068",
+            "extra": "mean: 272.0509545999903 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 5.000734416190883,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009943478113491208",
+            "extra": "mean: 199.9706276666681 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.614241558774746,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06430928829740372",
+            "extra": "mean: 382.52012200000536 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.858821079866152,
+            "unit": "iter/sec",
+            "range": "stddev: 0.053340371108517734",
+            "extra": "mean: 349.7945384000104 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 2.3910578567904297,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07195503630967395",
+            "extra": "mean: 418.2249279999951 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 2.668099095787406,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0290330781881345",
+            "extra": "mean: 374.7986728000001 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.842556093576379,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09138211393784637",
+            "extra": "mean: 542.7243183999963 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.791004177102088,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08079156585455537",
+            "extra": "mean: 558.3459898000001 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.5227844138833766,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09999732719275688",
+            "extra": "mean: 656.6917752000222 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.9036425315007047,
+            "unit": "iter/sec",
+            "range": "stddev: 0.16203849193011352",
+            "extra": "mean: 1.1066322856000057 sec\nrounds: 5"
           }
         ]
       }
