@@ -3363,7 +3363,9 @@ def test_lineage_cursor_reads_no_upstream_until_u(composed_catalog) -> None:
             assert read == [composed.entry_name("customers")]
             assert screen._lineage_rows == opened_rows
 
-            # the catalog's entries changed: opened upstreams close, unread
+            # closing, as a refresh does when the entries change, reads nothing
+            # (test_lineage_refresh_closes_upstreams_when_entries_change drives
+            # the refresh itself)
             screen._close_upstreams()
             await settle(pilot)
             assert screen._lineage_upstreams == {}
@@ -3378,38 +3380,58 @@ def test_lineage_refresh_closes_upstreams_when_entries_change(
     composed_catalog: ComposedCatalog, tmp_path: Path
 ) -> None:
     """A refresh that finds the same entries keeps opened upstreams; one that
-    finds an entry added closes them, so no join stays as it was read."""
+    finds an entry added, or one removed, closes them without reading any
+    sidecar, so no join stays as it was read."""
     path = tmp_path / "catalog"
     shutil.copytree(composed_catalog.catalog.repo_path, path, symlinks=True)
     catalog = Catalog.from_kwargs(path=str(path), init=False)
     composed = catalog.get_catalog_entry("composed", maybe_alias=True)
     customers = f"{composed_catalog.entry_name('customers')}:"
+    read: list[str] = []
+    real = CatalogRowData.upstream_lineage
+
+    def recording(self: CatalogRowData, entry_name: str) -> LineageDAG | None:
+        read.append(entry_name)
+        return real(self, entry_name)
 
     def opened(screen: CatalogScreen) -> bool:
         return any(n["id"].startswith(customers) for n in _row_nodes(screen))
+
+    async def refresh(pilot: Pilot) -> None:
+        await asyncio.to_thread(pilot.app.screen._do_refresh_locked)
+        await settle(pilot)
 
     async def _test():
         app = _make_tui(catalog)
         async with app.run_test(size=(120, 60)) as pilot:
             screen = await _select_lineage_entry(pilot, catalog, composed)
             # the first refresh learns every entry, so the next ones compare
-            await asyncio.to_thread(screen._do_refresh_locked)
-            await settle(pilot)
+            await refresh(pilot)
             await _focus_lineage_panel(pilot)
             await _press_upstream_on(pilot, _source_row_id(screen, "customers"))
             assert opened(screen)
+            assert len(read) == 1
 
-            await asyncio.to_thread(screen._do_refresh_locked)
-            await settle(pilot)
+            await refresh(pilot)
             assert opened(screen)
 
-            catalog.add(xo.memtable({"x": [1]}, name="late"), aliases=("late",))
-            await asyncio.to_thread(screen._do_refresh_locked)
-            await settle(pilot)
+            late = catalog.add(xo.memtable({"x": [1]}, name="late"), aliases=("late",))
+            await refresh(pilot)
             assert screen._lineage_upstreams == {}
             assert not opened(screen)
 
-    _run(_test())
+            await _press_upstream_on(pilot, _source_row_id(screen, "customers"))
+            assert opened(screen)
+            assert len(read) == 2
+
+            catalog.remove(late.name)
+            await refresh(pilot)
+            assert screen._lineage_upstreams == {}
+            # closing reads nothing: only the two `u` presses did
+            assert len(read) == 2
+
+    with patch.object(CatalogRowData, "upstream_lineage", recording):
+        _run(_test())
 
 
 @pytest.fixture
