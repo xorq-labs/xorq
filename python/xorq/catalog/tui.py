@@ -63,7 +63,7 @@ from xorq.vendor.ibis.expr.types.core import SqlQueries
 if TYPE_CHECKING:
     # Imported for annotations only: lineage_utils is loaded lazily at call
     # sites so importing the TUI does not pull in the expression machinery.
-    from xorq.common.utils.lineage_utils import LineageRow
+    from xorq.common.utils.lineage_utils import JoinedLineage, LineageDAG, LineageRow
 
 
 logger = get_logger(__name__)
@@ -372,36 +372,101 @@ class CatalogRowData:
         # per fold state rather than once per key.
         return {}
 
+    def upstream_lineage(self, entry_name: str) -> "LineageDAG | None":
+        """An upstream entry's stored lineage, or None if the catalog lacks it.
+
+        Called only by ``expand_upstreams``, which the screen calls only when
+        the user presses `u`: selecting or moving over an entry reads no
+        sidecar but that entry's own.
+        """
+        from xorq.common.utils.lineage_utils import LineageDAG  # noqa: PLC0415
+
+        try:
+            upstream = self.entry.catalog.get_catalog_entry(entry_name)
+        except ValueError:
+            return None
+        # present but with no lineage recorded: nothing to splice, not absent
+        return upstream.metadata.lineage or LineageDAG(nodes=(), edges=(), root="")
+
+    def expand_upstreams(self, leaves: frozenset[str]) -> "JoinedLineage | None":
+        """This entry's lineage with the source leaves in *leaves* opened one
+        entry level each, reading those upstreams' sidecars now."""
+        from xorq.common.utils.lineage_utils import (  # noqa: PLC0415
+            expand_upstream_leaves,
+        )
+
+        lineage = self.entry.metadata.lineage
+        if not lineage or not lineage.nodes:
+            return None
+        return expand_upstream_leaves(lineage, leaves, self.upstream_lineage)
+
+    def lineage_dag(self, joined: "JoinedLineage | None" = None) -> "LineageDAG | None":
+        """*joined*'s graph, or this entry's own when nothing is opened."""
+        match joined:
+            case None:
+                lineage = self.entry.metadata.lineage
+                return lineage if lineage and lineage.nodes else None
+            case _:
+                return joined.dag
+
+    def source_leaf(
+        self, node_id: str, joined: "JoinedLineage | None" = None
+    ) -> str | None:
+        """The catalog-source leaf *node_id* stands for, if it is one."""
+        from xorq.common.utils.lineage_utils import source_leaf_of  # noqa: PLC0415
+
+        dag = self.lineage_dag(joined)
+        return None if dag is None else source_leaf_of(dag, node_id)
+
     def lineage_lines(
-        self, expand_columns: frozenset[str] = frozenset()
+        self,
+        expand_columns: frozenset[str] = frozenset(),
+        joined: "JoinedLineage | None" = None,
     ) -> "tuple[LineageRow, ...]":
-        """The tree's rows, listing the columns of every node in *expand_columns*."""
+        """The tree's rows, listing the columns of every node in *expand_columns*,
+        over *joined*'s graph when upstreams are opened."""
         from xorq.common.utils.lineage_utils import (  # noqa: PLC0415
             compact_lineage_rows,
         )
 
-        if expand_columns in self._lineage_line_cache:
-            return self._lineage_line_cache[expand_columns]
-        lineage = self.entry.metadata.lineage
+        # Rows over a joined graph are keyed by that join, not by the leaves it
+        # was asked to open: the same leaves joined again can read a different
+        # graph (an upstream added, removed or made readable since). Only the
+        # current join's rows are kept, so a stale one is never served.
+        cache = self._lineage_line_cache
+        key = (expand_columns, None if joined is None else id(joined))
+        match cache.get(key):
+            case (cached_joined, rows) if cached_joined is joined:
+                return rows
+        if joined is not None:
+            for stale in tuple(
+                k for k, (j, _) in cache.items() if j is not None and j is not joined
+            ):
+                del cache[stale]
+        dag = self.lineage_dag(joined)
         rows = (
             ()
-            if not lineage or not lineage.nodes
-            else compact_lineage_rows(lineage, expand_columns=expand_columns)
+            if dag is None
+            else compact_lineage_rows(dag, expand_columns=expand_columns)
         )
-        self._lineage_line_cache[expand_columns] = rows
+        cache[key] = (joined, rows)
         return rows
 
-    @cached_property
-    def lineage_expandable(self) -> frozenset[str]:
+    def lineage_expandable_in(
+        self, joined: "JoinedLineage | None" = None
+    ) -> frozenset[str]:
         """Ids of the nodes that store a schema, so `]` has columns to show."""
         from xorq.common.utils.lineage_utils import node_columns  # noqa: PLC0415
 
-        lineage = self.entry.metadata.lineage
-        if not lineage or not lineage.nodes:
+        dag = self.lineage_dag(joined)
+        if dag is None:
             return frozenset()
-        return frozenset(
-            nid for nid, node in lineage.by_id.items() if node_columns(node)
-        )
+        return frozenset(nid for nid, node in dag.by_id.items() if node_columns(node))
+
+    @cached_property
+    def lineage_expandable(self) -> frozenset[str]:
+        """Ids of this entry's own nodes that store a schema."""
+        return self.lineage_expandable_in()
 
     @cached_property
     def lineage_rich(self) -> Text:
@@ -432,6 +497,7 @@ class CatalogRowData:
         self,
         expand_columns: frozenset[str] = frozenset(),
         cursor_row: int | None = None,
+        joined: "JoinedLineage | None" = None,
     ) -> Text:
         # Cache/Hash first: the lineage tree is unbounded in depth, so rendering
         # it last would push the entry's identity off the top of the panel.
@@ -441,7 +507,7 @@ class CatalogRowData:
         text.append("\nHash: ", style="bold")
         text.append(self.hash)
         text.append("\n\n")
-        rows = self.lineage_lines(expand_columns)
+        rows = self.lineage_lines(expand_columns, joined)
         if not rows:
             text.append("(empty)", style="dim")
         else:
@@ -450,17 +516,21 @@ class CatalogRowData:
                     rows,
                     expanded=expand_columns,
                     cursor_row=cursor_row,
-                    expandable=self.lineage_expandable,
+                    expandable=self.lineage_expandable_in(joined),
                 )
             )
+            # Below the tree, so the cursor's row offsets are unchanged.
+            for note in joined.notes if joined is not None else ():
+                text.append(f"\nupstream {note}", style="dim italic")
         return text
 
     def lineage_panel_text(
         self,
         expand_columns: frozenset[str] = frozenset(),
         cursor_row: int | None = None,
+        joined: "JoinedLineage | None" = None,
     ) -> str:
-        return self.lineage_panel_rich(expand_columns, cursor_row).plain
+        return self.lineage_panel_rich(expand_columns, cursor_row, joined).plain
 
     @property
     def row_key(self) -> str:
@@ -959,6 +1029,8 @@ class CatalogScreen(Screen):
         Binding("[", "lineage_collapse", "Fold", key_display="["),
         Binding("right_square_bracket", "lineage_expand", "Columns", show=False),
         Binding("left_square_bracket", "lineage_collapse", "Fold", show=False),
+        # Open or close the upstream entry's lineage under a catalog source.
+        Binding("u", "lineage_upstream", "Upstream"),
         Binding("tab", "focus_next_panel", "Next", show=False),
         Binding("shift+tab", "focus_prev_panel", "Prev", show=False),
         Binding("e", "open_data_view", "Explore"),
@@ -1001,6 +1073,11 @@ class CatalogScreen(Screen):
         # the fold keys act on. Keyed by entry hash so browsing away and back
         # keeps each entry's expansions, and a refresh re-render preserves them.
         self._lineage_expanded: dict[str, frozenset[str]] = {}
+        # Per entry: the catalog-source leaves whose upstream lineage is open,
+        # and the graph with them spliced in, read when `u` was pressed. Kept
+        # here, not on the row, so a row rebuilt by a refresh reads nothing.
+        self._lineage_upstreams: dict[str, frozenset[str]] = {}
+        self._lineage_joined: dict[str, JoinedLineage] = {}
         self._lineage_cursor: dict[str, str] = {}
         # Rows of the entry rendered last, so cursor moves need no re-walk.
         self._lineage_rows: "tuple[LineageRow, ...]" = ()
@@ -1288,6 +1365,10 @@ class CatalogScreen(Screen):
         if prev_new:
             self.app.call_from_thread(self._relabel_leaves, prev_new)
 
+        if removed or (new_keys and cached_rows):
+            # an upstream may have arrived or gone: no opened join stays as read
+            self.app.call_from_thread(self._close_upstreams)
+
         match (bool(removed), bool(cached_rows)):
             case (True, _) | (_, False):
                 # re-render when rows were removed or on first refresh
@@ -1524,7 +1605,8 @@ class CatalogScreen(Screen):
         cursor sat on moves down, and the user expects to still be on it.
         """
         expanded = self._lineage_expanded.get(row_data.row_key, frozenset())
-        rows = row_data.lineage_lines(expanded)
+        joined = self._lineage_joined.get(row_data.row_key)
+        rows = row_data.lineage_lines(expanded, joined)
         self._lineage_rows = rows
         cursor = self._lineage_cursor.get(row_data.row_key, 0)
         if keep_node is not None:
@@ -1536,7 +1618,7 @@ class CatalogScreen(Screen):
         self._lineage_cursor[row_data.row_key] = cursor
         self.query_one("#lineage-content", Static).update(
             row_data.lineage_panel_rich(
-                expanded, cursor if self._lineage_focused() else None
+                expanded, cursor if self._lineage_focused() else None, joined
             )
         )
 
@@ -1577,7 +1659,8 @@ class CatalogScreen(Screen):
         if height <= 0:
             return
         expanded = self._lineage_expanded.get(row_data.row_key, frozenset())
-        lines = row_data.lineage_panel_text(expanded).split("\n")
+        joined = self._lineage_joined.get(row_data.row_key)
+        lines = row_data.lineage_panel_text(expanded, joined=joined).split("\n")
         width = self.query_one("#lineage-content", Static).content_size.width
         y = sum(
             max(1, math.ceil(cell_len(line) / width)) if width > 0 else 1
@@ -1609,10 +1692,14 @@ class CatalogScreen(Screen):
         # came from -- which is the node the user is looking at.
         node_id = row.node_id
         expanded = self._lineage_expanded.get(key, frozenset())
+        joined = self._lineage_joined.get(key)
         if expand:
             # No schema stored at this node: `]` is a no-op, as the missing marker
             # already says.
-            if node_id not in row_data.lineage_expandable or node_id in expanded:
+            if (
+                node_id not in row_data.lineage_expandable_in(joined)
+                or node_id in expanded
+            ):
                 return
             expanded = expanded | {node_id}
         else:
@@ -1621,6 +1708,70 @@ class CatalogScreen(Screen):
             expanded = expanded - {node_id}
         self._lineage_expanded[key] = expanded
         self._render_lineage_panel(row_data, keep_node=node_id)
+
+    def action_lineage_upstream(self) -> None:
+        """`u`: open, or close, the upstream entry's lineage under the catalog
+        source on the cursor row (its tag or its RemoteTable).
+
+        One entry level per press; a source inside an opened upstream opens the
+        same way, and closing an upstream closes what was opened inside it. The
+        upstreams' sidecars are read here and nowhere else.
+        """
+        from xorq.common.utils.lineage_utils import upstream_prefix  # noqa: PLC0415
+
+        if not self._lineage_focused():
+            return
+        row_data = self._selected_row_data()
+        row = self._lineage_cursor_row()
+        if row_data is None or row is None or row.node_id is None:
+            return
+        own = row_data.lineage_dag()
+        if own is None or own.version < 4:
+            # a version 3 entry already holds its upstreams inline
+            return
+        key = row_data.row_key
+        joined = self._lineage_joined.get(key)
+        dag = row_data.lineage_dag(joined)
+        leaf = row_data.source_leaf(row.node_id, joined)
+        if leaf is None:
+            return
+        upstreams = self._lineage_upstreams.get(key, frozenset())
+        if leaf not in upstreams and any(e["from"] == leaf for e in dag.edges):
+            # its upstream is already inline (a version 3 graph spliced as written)
+            return
+        match leaf in upstreams:
+            case True:
+                inside = upstream_prefix(dag, leaf)
+                upstreams = frozenset(
+                    opened
+                    for opened in upstreams
+                    if opened != leaf and not opened.startswith(inside)
+                )
+            case _:
+                upstreams = upstreams | {leaf}
+        new_joined = row_data.expand_upstreams(upstreams) if upstreams else None
+        self._lineage_upstreams[key] = upstreams
+        match new_joined:
+            case None:
+                self._lineage_joined.pop(key, None)
+            case _:
+                self._lineage_joined[key] = new_joined
+                # The notes print under the tree, which can be off-screen.
+                seen = frozenset(joined.notes if joined is not None else ())
+                for note in new_joined.notes:
+                    if note not in seen:
+                        self.app.notify(f"upstream {note}", severity="warning")
+        self._render_lineage_panel(row_data, keep_node=row.node_id)
+
+    def _close_upstreams(self) -> None:
+        """Close every opened upstream: the catalog's entries changed, so what
+        the join read may be stale. Nothing is read until `u` again."""
+        if not (self._lineage_upstreams or self._lineage_joined):
+            return
+        self._lineage_upstreams = {}
+        self._lineage_joined = {}
+        if (row_data := self._selected_row_data()) is not None:
+            self._render_lineage_panel(row_data)
 
     def action_view_sql(self) -> None:
         self._set_active_view("sql")
@@ -1854,7 +2005,7 @@ class CatalogScreen(Screen):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action in ("add_alias", "remove_alias", "delete_entry"):
             return self._tree_action_available()
-        if action in ("lineage_expand", "lineage_collapse"):
+        if action in ("lineage_expand", "lineage_collapse", "lineage_upstream"):
             # None hides the binding: the fold keys only mean anything while the
             # Lineage panel has focus, so that is the only time they are offered.
             return True if self._lineage_focused() else None

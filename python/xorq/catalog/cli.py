@@ -1810,7 +1810,8 @@ def lineage(
     written by an older xorq already holds its own upstreams, so it is joined as
     written and not descended into. An upstream that is not expanded (not in
     this catalog, past the depth bound, with no lineage or an unreadable
-    sidecar) is named on stderr and the rest prints.
+    sidecar) is named on stderr and the rest prints. In the TUI's Lineage
+    panel, `u` on a source's row opens its upstream one level at a time.
 
     \b
     Levels:
