@@ -787,19 +787,35 @@ class Catalog:
         catalog_entry = CatalogEntry(name, self)
         return catalog_entry
 
-    def load(self, name_or_alias, con=None):
-        """Return a tagged RemoteTable expression for a catalog entry (by hash or alias)."""
+    def load(self, name_or_alias, con=None, con_cache=None):
+        """Return a tagged RemoteTable expression for a catalog entry (by hash or alias).
+
+        Pass the same ``con_cache`` dict to every ``load`` in a script that
+        composes several entries: entries on one profile then hydrate onto one
+        connection (keyed by profile content, as ``CatalogEntry.load_expr``
+        does), so they join without "Multiple backends found", and each still
+        sits under its ``catalog-source`` tag. ``None`` (the default) hydrates
+        fresh connections per load.
+
+        ``con`` and ``con_cache`` are independent: ``con_cache`` hydrates the
+        entry's own connections, ``con`` picks the backend of the wrapping
+        ``RemoteTable`` (default: the hydrated entry's backend). Passing both
+        does both.
+        """
         from xorq.catalog.bind import _make_source_expr  # noqa: PLC0415
 
         entry = self.get_catalog_entry(name_or_alias, maybe_alias=True)
         alias = name_or_alias if name_or_alias in self.list_aliases() else None
-        return _make_source_expr(entry, con=con, alias=alias)
+        return _make_source_expr(entry, con=con, alias=alias, con_cache=con_cache)
 
-    def bind(self, source_entry, *transforms, con=None):
-        """Bind a source entry through one or more transform entries."""
+    def bind(self, source_entry, *transforms, con=None, con_cache=None):
+        """Bind a source entry through one or more transform entries.
+
+        ``con_cache`` shares connections across loads, as in ``load``.
+        """
         from xorq.catalog.bind import bind  # noqa: PLC0415
 
-        return bind(source_entry, *transforms, con=con)
+        return bind(source_entry, *transforms, con=con, con_cache=con_cache)
 
     def get_zip(self, name, dir_path=None):
         """Export an entry's archive to *dir_path* (default: cwd).  Returns the output path."""

@@ -109,8 +109,15 @@ def _make_source_tag(expr, entry, alias):
     )
 
 
-def _resolve_source(source, con, alias, cache_dir=None):
-    """Resolve *source* to a ``(tagged_expr, backend)`` pair."""
+def _resolve_source(source, con, alias, cache_dir=None, con_cache=None):
+    """Resolve *source* to a ``(tagged_expr, backend)`` pair.
+
+    ``con_cache`` reaches ``CatalogEntry.load_expr``, so the entry's own
+    connections are hydrated from it; ``con`` only picks the backend of the
+    wrapping ``RemoteTable``. The two are independent: passing both hydrates
+    the entry through ``con_cache`` and wraps it on ``con``. An ``Expr`` source
+    is already hydrated, so ``con_cache`` does not touch it.
+    """
     from xorq.catalog.catalog import CatalogEntry  # noqa: PLC0415
     from xorq.vendor.ibis.expr.types.core import Expr  # noqa: PLC0415
 
@@ -118,7 +125,7 @@ def _resolve_source(source, con, alias, cache_dir=None):
         case CatalogEntry():
             if not source.is_content_local:
                 source.fetch()
-            loaded = source.load_expr(cache_dir=cache_dir)
+            loaded = source.load_expr(cache_dir=cache_dir, con_cache=con_cache)
             resolved_con = con if con is not None else loaded._find_backend()
             node = RemoteTable.from_expr(resolved_con, loaded)
             tagged = _make_source_tag(node.to_expr(), source, alias)
@@ -177,6 +184,7 @@ def bind(
     con: "BaseBackend | None" = None,
     alias: str | None = None,
     cache_dir: str | None = None,
+    con_cache: dict | None = None,
 ) -> "Expr":
     """Bind a source through one or more unbound transform entries.
 
@@ -196,13 +204,22 @@ def bind(
         ``CacheTag`` is re-pointed at ``cache_dir`` (``replace_base_path``),
         matching ``_make_source_expr``. Without it a lean pinned entry can't
         relocate its external cache on the fuse/bind path (#2133).
+    con_cache : dict, optional
+        Connections keyed by profile content, shared across loads: pass the
+        same dict to several ``bind`` / ``Catalog.load`` calls and entries on
+        one profile hydrate onto one connection, so the results compose
+        without "Multiple backends found". ``None`` (the default) hydrates
+        fresh connections per load. Independent of ``con``, which only picks
+        the backend of the wrapping ``RemoteTable``.
     """
     if not transforms:
         raise ValueError("At least one transform entry is required.")
 
     _validate_one_catalog(source, transforms)
 
-    source_expr, resolved_con = _resolve_source(source, con, alias, cache_dir=cache_dir)
+    source_expr, resolved_con = _resolve_source(
+        source, con, alias, cache_dir=cache_dir, con_cache=con_cache
+    )
     source_schema = source_expr.as_table().schema()
     _validate_chain(source_schema, transforms)
 
@@ -228,9 +245,11 @@ def _eval_code(code, source):
     return safe_eval(code, namespace)
 
 
-def _make_source_expr(source, con=None, alias=None, cache_dir=None):
+def _make_source_expr(source, con=None, alias=None, cache_dir=None, con_cache=None):
     """Wrap a CatalogEntry as a RemoteTable + HashingTag without transforms."""
-    source_expr, _ = _resolve_source(source, con, alias, cache_dir=cache_dir)
+    source_expr, _ = _resolve_source(
+        source, con, alias, cache_dir=cache_dir, con_cache=con_cache
+    )
     return source_expr
 
 
