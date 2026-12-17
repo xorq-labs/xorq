@@ -77,7 +77,7 @@ def make_put_descriptor(
 def abandon_exchange(
     writer: pa.flight.FlightStreamWriter, reader: pa.flight.FlightStreamReader
 ) -> None:
-    """End an exchange whose input failed part way, without waiting on it.
+    """End an exchange that failed part way, without waiting on it.
 
     Closing the writer alone would wait for the call to finish, but the server
     is still waiting for input that will never come, and a read of its output
@@ -89,11 +89,15 @@ def abandon_exchange(
     Contract
     --------
     Silences
-        - Any ``pyarrow.ArrowException`` from closing the cancelled writer;
-          the caller re-raises the error that made it abandon the exchange.
+        - Any ``pyarrow.ArrowException`` from closing the cancelled writer:
+          the cancel's own error, or the server's if the call had already
+          failed. The caller re-raises the error that made it abandon the
+          exchange.
     """
     reader.cancel()
     with contextlib.suppress(pa.ArrowException):
+        # no test pins this close: without it the writer's destructor closes
+        # it, printing "Close() failed: Cancelled"
         writer.close()
 
 
