@@ -396,6 +396,14 @@ def test_catalog_load_con_and_con_cache_are_independent(
     assert rt.remote_expr._find_backend() is con
 
 
+def test_catalog_load_con_cache_is_keyword_only(
+    one_profile_catalog: tuple[Catalog, tuple[CatalogEntry, ...]],
+) -> None:
+    catalog, _ = one_profile_catalog
+    with pytest.raises(TypeError, match="positional argument"):
+        catalog.load("left", None, {})
+
+
 def test_catalog_bind_con_cache_shares_connections(
     one_profile_catalog: tuple[Catalog, tuple[CatalogEntry, ...]],
 ) -> None:

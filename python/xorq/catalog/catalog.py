@@ -787,7 +787,7 @@ class Catalog:
         catalog_entry = CatalogEntry(name, self)
         return catalog_entry
 
-    def load(self, name_or_alias, con=None, con_cache=None):
+    def load(self, name_or_alias, con=None, *, con_cache=None):
         """Return a tagged RemoteTable expression for a catalog entry (by hash or alias).
 
         Pass the same ``con_cache`` dict to every ``load`` in a script that
@@ -797,7 +797,8 @@ class Catalog:
         sits under its ``catalog-source`` tag. ``None`` (the default) hydrates
         fresh connections per load. Each load's extract dir is anchored on the
         shared connection, so none is swept before that connection is
-        released or the process exits.
+        released or the process exits. ``load`` never closes the connections
+        in ``con_cache``: whoever owns the dict calls ``disconnect()`` on them.
 
         ``con`` and ``con_cache`` are independent: ``con_cache`` hydrates the
         entry's own connections, ``con`` picks the backend of the wrapping

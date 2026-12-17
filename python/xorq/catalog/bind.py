@@ -213,7 +213,8 @@ def bind(
         backend of the ``RemoteTable`` wrappers ``bind`` adds around the
         source and each step. Only ``source`` is
         hydrated through it: a transform entry that holds a table of its own
-        still loads it on a fresh connection.
+        still loads it on a fresh connection. ``bind`` never closes the
+        connections in it: whoever owns the dict calls ``disconnect()`` on them.
     """
     if not transforms:
         raise ValueError("At least one transform entry is required.")
