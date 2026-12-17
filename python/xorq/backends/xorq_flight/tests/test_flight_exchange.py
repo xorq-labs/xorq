@@ -753,6 +753,15 @@ def test_call_scoped_reader_close_stops_reads_before_it_gets_the_lock() -> None:
     assert reads == [0]
 
 
+def close_or_fail(server: FlightServer, timeout: float = 30) -> None:
+    # a call the client left open makes close wait for it: fail instead of hanging
+    closer = threading.Thread(target=server.close, daemon=True)
+    closer.start()
+    closer.join(timeout)
+    if closer.is_alive():
+        pytest.fail("closing the server hung: the exchange's call was left open")
+
+
 def test_exchange_input_failure_reaches_the_caller() -> None:
     schema = pa.schema([("a", pa.int64())])
 
@@ -777,9 +786,11 @@ def test_exchange_input_failure_reaches_the_caller() -> None:
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     thread.join(timeout=30)
-    server.close()
+    if thread.is_alive():
+        # closing the server would wait on the hung call too
+        pytest.fail("the exchange hung instead of raising")
+    close_or_fail(server)
 
-    assert not thread.is_alive(), "the exchange hung instead of raising"
     assert outcome, "the exchange ended without raising"
     assert "input failed" in str(outcome[0])
 
@@ -822,7 +833,7 @@ def test_exchange_input_failure_while_a_read_waits_reaches_the_caller() -> None:
     if thread.is_alive():
         # closing the server would wait on the hung call too
         pytest.fail("the exchange hung instead of raising")
-    server.close()
+    close_or_fail(server)
 
     assert outcome, "the exchange ended without raising"
     assert "input failed" in str(outcome[0])
