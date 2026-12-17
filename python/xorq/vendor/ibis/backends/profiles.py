@@ -439,19 +439,26 @@ class Profile:
         if con.name == "xorq_flight":
             return None
 
-        kwargs_name = "config" if con.name == "duckdb" else "kwargs"
-        arguments = get_combined_arguments()
-        kwargs = toolz.dissoc(arguments, kwargs_name) | arguments.get(kwargs_name, {})
-
-        # Fix port type if needed
-        if (
-            "port" in kwargs
-            and kwargs["port"] is not None
-            and isinstance(kwargs["port"], str)
-        ):
-            kwargs["port"] = int(kwargs["port"])
-
+        kwargs = normalize_connect_arguments(con.name, get_combined_arguments())
         return cls(con_name=con.name, kwargs_tuple=tuple(sorted(kwargs.items())))
+
+
+def normalize_connect_arguments(con_name: str, arguments: dict) -> dict:
+    """``do_connect``'s bound arguments as a profile records them.
+
+    The ``**kwargs`` parameter (duckdb's ``**config``) is flattened into the
+    rest, and a string port becomes an int, so ``port="5432"`` (as
+    ``connect_env`` passes it) and ``port=5432`` record the same connection.
+    ``Profile.from_con`` and ``caching_utils.database_key`` both read connect
+    arguments through this, so a profile and a key never disagree on them.
+    """
+    kwargs_name = "config" if con_name == "duckdb" else "kwargs"
+    kwargs = toolz.dissoc(arguments, kwargs_name) | arguments.get(kwargs_name, {})
+    match kwargs.get("port"):
+        case str() as port:
+            return kwargs | {"port": int(port)}
+        case _:
+            return kwargs
 
 
 # Static secret keys by connection name, mirrored from each backend's
