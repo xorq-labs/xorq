@@ -1762,6 +1762,21 @@ def _lineage_boundaries_lines(
     help="List this node's columns under it: name and type per field, and both "
     "sides of a Flight boundary's schema change. Same handle forms as --node.",
 )
+@click.option(
+    "-u",
+    "--upstreams",
+    is_flag=True,
+    default=False,
+    help="Join in each catalog source's own lineage from its entry's sidecar, "
+    "under the source's RemoteTable, down to --upstream-depth entries.",
+)
+@click.option(
+    "--upstream-depth",
+    type=click.IntRange(min=1),
+    default=3,
+    show_default=True,
+    help="With --upstreams: how many entry levels to join.",
+)
 @click.pass_context
 def lineage(
     ctx: click.Context,
@@ -1770,6 +1785,8 @@ def lineage(
     handle: str | None,
     fmt: str,
     expand_handle: str | None,
+    upstreams: bool,
+    upstream_depth: int,
 ) -> None:
     """Show the lineage recorded in an entry's metadata sidecar.
 
@@ -1785,6 +1802,16 @@ def lineage(
 
     The TUI's Lineage panel expands the same way, with `]` and `[` on the node
     under its cursor.
+
+    An entry's lineage stops at its catalog sources: each upstream entry's
+    graph is in that entry's own sidecar. `--upstreams` joins them back in,
+    each under its source's RemoteTable, to `--upstream-depth` entry levels;
+    every level, `--node` and `--expand` then see the joined graph. An upstream
+    written by an older xorq already holds its own upstreams, so it is joined as
+    written and not descended into. An upstream that is not expanded (not in
+    this catalog, past the depth bound, with no lineage or an unreadable
+    sidecar) is named on stderr and the rest prints. In the TUI's Lineage
+    panel, `u` on a source's row opens its upstream one level at a time.
 
     \b
     Levels:
@@ -1829,10 +1856,14 @@ def lineage(
       # What flows through one node: its columns, in the tree or in the diagram
       xorq catalog lineage penguins-prod --expand @cached_node_14
       xorq catalog lineage penguins-prod -f mermaid --expand @cached_node_14
+      # The graph through its catalog sources, two entries deep
+      xorq catalog lineage penguins-prod --upstreams --upstream-depth 2
     """
     from xorq.common.utils.lineage_utils import (  # noqa: PLC0415
+        LineageDAG,
         format_compact_lineage,
         format_mermaid_lineage,
+        join_upstream_lineage,
     )
 
     if fmt == "mermaid" and level == "boundaries":
@@ -1863,6 +1894,24 @@ def lineage(
                 f"Entry {name!r} has no lineage in its metadata sidecar — "
                 f"rebuild it with a current xorq to record one."
             )
+        if upstreams:
+
+            def lineage_of(entry_name: str) -> LineageDAG | None:
+                try:
+                    upstream = catalog.get_catalog_entry(entry_name)
+                except ValueError:
+                    return None
+                # An entry whose sidecar records no lineage is present, with
+                # nothing to splice -- not absent.
+                return upstream.metadata.lineage or LineageDAG(
+                    nodes=(), edges=(), root=""
+                )
+
+            joined = join_upstream_lineage(dag, lineage_of, upstream_depth)
+            dag = joined.dag
+            # stderr, so --level raw stays one JSON document on stdout
+            for note in joined.notes:
+                click.echo(f"# upstreams: {note}", err=True)
 
         selected = dag.nodes if handle is None else _resolve_lineage(dag, handle, name)
         expand_ids = (

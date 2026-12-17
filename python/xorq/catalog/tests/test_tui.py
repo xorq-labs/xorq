@@ -16,22 +16,29 @@ IMPORTANT — populating the catalog tree in pilot tests:
 
 import asyncio
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from attr import evolve
 from textual.containers import VerticalScroll
 from textual.pilot import Pilot
 from textual.widgets import DataTable, Input, Select, Static, Tree
 
 import xorq.api as xo
+import xorq.common.utils.lineage_utils as lineage_utils
 from xorq.caching import ParquetSnapshotCache
 from xorq.catalog.bind import _eval_code
 from xorq.catalog.catalog import Catalog, CatalogAlias, CatalogEntry
 from xorq.catalog.exceptions import CatalogPushError
 from xorq.catalog.tests.conftest import every_storage_backend
+from xorq.catalog.tests.sidecar_fixture import (
+    ComposedCatalog,
+    build_composed_catalog,
+)
 from xorq.catalog.tests.testing import (
     Assert,
     Press,
@@ -2585,7 +2592,9 @@ async def _select_lineage_entry(
     screen._render_refresh(catalog.repo.working_dir, rows)
     await settle(pilot)
     wanted = rows[0].row_key
-    for _ in range(2 * len(rows) + 2):
+    # the refresh worker may already have loaded the whole catalog, so walk
+    # far enough to pass a leaf and a group for every entry it holds
+    for _ in range(2 * max(len(rows), len(catalog.list())) + 2):
         await pilot.press("j")
         await settle(pilot)
         selected = screen._selected_row_data()
@@ -3148,5 +3157,329 @@ def test_data_view_load_error_shows_in_status(
             assert isinstance(data_screen, DataViewScreen)
             status = data_screen.query_one("#data-view-status", Static)
             await wait_until(pilot, lambda: "Error" in str(status.content))
+
+    _run(_test())
+
+
+# ---------------------------------------------------------------------------
+# Lineage panel: an upstream entry's lineage, opened with `u`
+#
+# From lineage version 4 an entry's lineage stops at its catalog sources. The
+# panel shows that cut lineage; `u` on a source's row (its tag or the
+# RemoteTable under it) opens that upstream entry's own lineage, one entry level
+# per press. The fixture is test_sidecar_size's composed catalog: `composed`
+# reads `accounts`, `event-totals` and `customers`; `event-totals` reads
+# `events`.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def composed_catalog(tmp_path_factory):
+    return build_composed_catalog(tmp_path_factory.mktemp("tui-upstreams") / "c")
+
+
+def _row_nodes(screen: CatalogScreen) -> tuple[dict, ...]:
+    """The lineage node behind each rendered row, in the joined graph."""
+    row_data = screen._selected_row_data()
+    joined = screen._lineage_joined.get(row_data.row_key)
+    by_id = row_data.lineage_dag(joined).by_id
+    return tuple(by_id[row.node_id] for row in screen._lineage_rows)
+
+
+def _source_row_id(screen: CatalogScreen, alias: str) -> str:
+    (node_id,) = {
+        node["id"]
+        for node in _row_nodes(screen)
+        if node.get("tag_metadata", {}).get("alias") == alias
+    }
+    return node_id
+
+
+async def _press_upstream_on(pilot: Pilot, node_id: str) -> None:
+    """Seat the lineage cursor on *node_id*'s row and press `u`."""
+    # _move_cursor_to walks down only: start from the top row.
+    for _ in pilot.app.screen._lineage_rows:
+        await pilot.press("k")
+    await settle(pilot)
+    await _move_cursor_to(pilot, node_id)
+    await pilot.press("u")
+    await settle(pilot)
+
+
+def test_lineage_upstream_key_opens_one_entry_level(composed_catalog) -> None:
+    composed = composed_catalog
+
+    async def _test():
+        app = _make_tui(composed.catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(
+                pilot, composed.catalog, composed.entry
+            )
+            await _focus_lineage_panel(pilot)
+            own_rows = screen._lineage_rows
+
+            # the cut lineage: one row per source, nothing from inside one
+            nodes = _row_nodes(screen)
+            assert {
+                n["tag_metadata"]["alias"]
+                for n in nodes
+                if n.get("tag_metadata", {}).get("tag") == "catalog-source"
+            } == {"accounts", "event-totals", "customers"}
+            assert "InMemoryTable" not in {n["type"] for n in nodes}
+
+            await _press_upstream_on(pilot, _source_row_id(screen, "event-totals"))
+
+            totals = f"{composed.entry_name('event-totals')}:"
+            events = f"{totals}{composed.entry_name('events')}:"
+            ids = {n["id"] for n in _row_nodes(screen)}
+            assert any(i.startswith(totals) for i in ids)
+            # one level: event-totals' own source stays a leaf
+            assert not any(i.startswith(events) for i in ids)
+            assert _source_row_id(screen, "events").startswith(totals)
+            one_level_rows = screen._lineage_rows
+
+            await _press_upstream_on(pilot, _source_row_id(screen, "events"))
+            assert any(
+                i.startswith(events) for i in (n["id"] for n in _row_nodes(screen))
+            )
+            assert "InMemoryTable" in _lineage_body(screen)
+
+            # `u` again on event-totals closes it, and with it what was under it
+            await _press_upstream_on(pilot, _source_row_id(screen, "event-totals"))
+            assert screen._lineage_rows == own_rows
+            assert screen._lineage_upstreams[composed.entry.name] == frozenset()
+
+            # so opening it again opens one level, not the two it had
+            await _press_upstream_on(pilot, _source_row_id(screen, "event-totals"))
+            assert screen._lineage_rows == one_level_rows
+
+    _run(_test())
+
+
+def test_lineage_upstream_key_names_an_absent_upstream(
+    composed_catalog, tmp_path
+) -> None:
+    path = tmp_path / "catalog"
+    shutil.copytree(composed_catalog.catalog.repo_path, path, symlinks=True)
+    catalog = Catalog.from_kwargs(path=str(path), init=False)
+    accounts = composed_catalog.entry_name("accounts")
+    catalog.remove(accounts)
+    composed = catalog.get_catalog_entry("composed", maybe_alias=True)
+
+    async def _test():
+        app = _make_tui(catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(pilot, catalog, composed)
+            await _focus_lineage_panel(pilot)
+            own_rows = screen._lineage_rows
+
+            await _press_upstream_on(pilot, _source_row_id(screen, "accounts"))
+
+            assert screen._lineage_rows == own_rows
+            assert (
+                f"upstream accounts ({accounts}): not in this catalog, not expanded"
+                in _lineage_body(screen)
+            )
+
+    _run(_test())
+
+
+def test_lineage_upstream_reopened_shows_the_new_join(
+    composed_catalog: ComposedCatalog,
+) -> None:
+    """Reopening a source whose upstream reads differently now (absent at first,
+    present later) shows the new join's rows, not the first join's."""
+    composed = composed_catalog
+    real = CatalogRowData.upstream_lineage
+    absent = {"yes": True}
+
+    def flaky(self: CatalogRowData, entry_name: str) -> "LineageDAG | None":
+        return None if absent["yes"] else real(self, entry_name)
+
+    async def _test():
+        app = _make_tui(composed.catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(
+                pilot, composed.catalog, composed.entry
+            )
+            await _focus_lineage_panel(pilot)
+            own_rows = screen._lineage_rows
+            leaf = _source_row_id(screen, "customers")
+
+            await _press_upstream_on(pilot, leaf)
+            assert screen._lineage_rows == own_rows
+            assert "not in this catalog" in _lineage_body(screen)
+
+            # close it, the upstream becomes readable, open it again
+            await _press_upstream_on(pilot, leaf)
+            absent["yes"] = False
+            await _press_upstream_on(pilot, leaf)
+
+            customers = f"{composed.entry_name('customers')}:"
+            assert screen._lineage_rows != own_rows
+            assert any(n["id"].startswith(customers) for n in _row_nodes(screen))
+            assert "not in this catalog" not in _lineage_body(screen)
+
+    with patch.object(CatalogRowData, "upstream_lineage", flaky):
+        _run(_test())
+
+
+def test_lineage_cursor_reads_no_upstream_until_u(composed_catalog) -> None:
+    """Selecting an entry and moving over its rows reads only its own sidecar;
+    an upstream's is read when `u` opens it, and only that one."""
+    composed = composed_catalog
+    read: list[str] = []
+    real = CatalogRowData.upstream_lineage
+
+    def recording(self, entry_name):
+        read.append(entry_name)
+        return real(self, entry_name)
+
+    async def _test():
+        app = _make_tui(composed.catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(
+                pilot, composed.catalog, composed.entry
+            )
+            await _focus_lineage_panel(pilot)
+            for key in ("j", "k"):
+                for _ in screen._lineage_rows:
+                    await pilot.press(key)
+                    await settle(pilot)
+            assert read == []
+
+            await _press_upstream_on(pilot, _source_row_id(screen, "customers"))
+            assert read == [composed.entry_name("customers")]
+            opened_rows = screen._lineage_rows
+
+            # a refresh that rebuilds the row (its aliases changed) reads nothing
+            key = composed.entry.name
+            screen._row_cache[key] = evolve(
+                screen._row_cache[key], aliases=("composed", "renamed")
+            )
+            screen._apply_alias_changes({key})
+            await pilot.press("j")
+            await settle(pilot)
+            assert read == [composed.entry_name("customers")]
+            assert screen._lineage_rows == opened_rows
+
+            # closing, as a refresh does when the entries change, reads nothing
+            # (test_lineage_refresh_closes_upstreams_when_entries_change drives
+            # the refresh itself)
+            screen._close_upstreams()
+            await settle(pilot)
+            assert screen._lineage_upstreams == {}
+            assert "InMemoryTable" not in _lineage_body(screen)
+            assert read == [composed.entry_name("customers")]
+
+    with patch.object(CatalogRowData, "upstream_lineage", recording):
+        _run(_test())
+
+
+def test_lineage_refresh_closes_upstreams_when_entries_change(
+    composed_catalog: ComposedCatalog, tmp_path: Path
+) -> None:
+    """A refresh that finds the same entries keeps opened upstreams; one that
+    finds an entry added, or one removed, closes them without reading any
+    sidecar, so no join stays as it was read."""
+    path = tmp_path / "catalog"
+    shutil.copytree(composed_catalog.catalog.repo_path, path, symlinks=True)
+    catalog = Catalog.from_kwargs(path=str(path), init=False)
+    composed = catalog.get_catalog_entry("composed", maybe_alias=True)
+    customers = f"{composed_catalog.entry_name('customers')}:"
+    read: list[str] = []
+    real = CatalogRowData.upstream_lineage
+
+    def recording(self: CatalogRowData, entry_name: str) -> LineageDAG | None:
+        read.append(entry_name)
+        return real(self, entry_name)
+
+    def opened(screen: CatalogScreen) -> bool:
+        return any(n["id"].startswith(customers) for n in _row_nodes(screen))
+
+    async def refresh(pilot: Pilot) -> None:
+        await asyncio.to_thread(pilot.app.screen._do_refresh_locked)
+        await settle(pilot)
+
+    async def _test():
+        app = _make_tui(catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(pilot, catalog, composed)
+            # the first refresh learns every entry, so the next ones compare
+            await refresh(pilot)
+            await _focus_lineage_panel(pilot)
+            await _press_upstream_on(pilot, _source_row_id(screen, "customers"))
+            assert opened(screen)
+            assert len(read) == 1
+
+            await refresh(pilot)
+            assert opened(screen)
+
+            late = catalog.add(xo.memtable({"x": [1]}, name="late"), aliases=("late",))
+            await refresh(pilot)
+            assert screen._lineage_upstreams == {}
+            assert not opened(screen)
+
+            await _press_upstream_on(pilot, _source_row_id(screen, "customers"))
+            assert opened(screen)
+            assert len(read) == 2
+
+            catalog.remove(late.name)
+            await refresh(pilot)
+            assert screen._lineage_upstreams == {}
+            # closing reads nothing: only the two `u` presses did
+            assert len(read) == 2
+
+    with patch.object(CatalogRowData, "upstream_lineage", recording):
+        _run(_test())
+
+
+@pytest.fixture
+def version_3_catalog(tmp_path, monkeypatch) -> Catalog:
+    """`old` is a version 3 entry over `base`, uncut as xorq 0.5.2 wrote it;
+    `top` (version 4) reads `old`."""
+    catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
+    catalog.add(xo.memtable({"k": [1, 2]}, name="base_data"), aliases=("base",))
+    with monkeypatch.context() as patched:
+        patched.setattr(lineage_utils, "LINEAGE_VERSION", 3)
+        patched.setattr(
+            lineage_utils, "catalog_source_remote_tables", lambda expr: frozenset()
+        )
+        base = catalog.load("base")
+        catalog.add(base.filter(base.k > 1), aliases=("old",))
+    old = catalog.load("old")
+    catalog.add(old.filter(old.k > 0), aliases=("top",))
+    return catalog
+
+
+def test_lineage_upstream_key_on_version_3(version_3_catalog) -> None:
+    catalog = version_3_catalog
+    old = catalog.get_catalog_entry("old", maybe_alias=True)
+    top = catalog.get_catalog_entry("top", maybe_alias=True)
+    assert old.metadata.lineage.version == 3
+
+    async def _test():
+        app = _make_tui(catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            # a version 3 entry renders as today, its upstream inline; `u` does nothing
+            screen = await _select_lineage_entry(pilot, catalog, old, top)
+            await _focus_lineage_panel(pilot)
+            before = screen._lineage_rows
+            assert "InMemoryTable" in _lineage_body(screen)
+            await _press_upstream_on(pilot, _source_row_id(screen, "base"))
+            assert screen._lineage_rows == before
+            assert old.name not in screen._lineage_upstreams
+
+            # a version 3 upstream of a version 4 entry opens as written
+            screen = await _select_lineage_entry(pilot, catalog, top, old)
+            await _focus_lineage_panel(pilot)
+            assert "InMemoryTable" not in _lineage_body(screen)
+            await _press_upstream_on(pilot, _source_row_id(screen, "old"))
+            opened = screen._lineage_rows
+            assert _lineage_body(screen).count("InMemoryTable") == 1
+            assert "upstream" not in _lineage_body(screen)
+            # and its own source, already inline, does not open a second time
+            await _press_upstream_on(pilot, _source_row_id(screen, "base"))
+            assert screen._lineage_rows == opened
 
     _run(_test())

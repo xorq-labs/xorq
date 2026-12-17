@@ -1429,6 +1429,18 @@ def stamp_rebased_from(
     path.write_text(json.dumps(metadata, indent=2))
 
 
+def _distinct_backends(profiles_data: dict) -> list[str]:
+    """The build's backend names, each once, sorted.
+
+    A build holds a profile for every connection, so a backend with several
+    connections would otherwise repeat; the profiles' own order follows their
+    hashes, not their names.
+    """
+    return sorted(
+        {v["con_name"] for v in profiles_data.values() if isinstance(v, dict)}
+    )
+
+
 @frozen
 class CatalogAddition:
     """Encapsulates the operation of adding a build archive to a catalog.
@@ -1461,9 +1473,7 @@ class CatalogAddition:
         profiles_data = self.build_zip.read_dump_file(
             DumpFiles.profiles, yaml12.parse_yaml
         )
-        backends = [
-            v["con_name"] for v in profiles_data.values() if isinstance(v, dict)
-        ]
+        backends = _distinct_backends(profiles_data)
         # Lifted from the archive, so a catalog copy, which re-adds from the
         # archive, keeps it.
         rebased_from = self.build_zip.read_dump_file(

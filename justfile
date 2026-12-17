@@ -53,6 +53,14 @@ docs-apigen *args:
     uv run --no-sync python docs/generate_cli_reference.py
     uv run --no-sync python docs/generate_llms_txt.py
 
+# rebuild docs/theme/footer.html from xorq.dev's shared footer (needs gh access to xorq-website)
+docs-sync-footer *args:
+    uv run --no-sync python docs/sync_site_footer.py {{ args }}
+
+# redraw the docs' social preview cards (needs Chromium; pass --browser PATH if not on PATH)
+docs-og-cards *args:
+    uv run --no-sync python docs/generate_og_cards.py {{ args }}
+
 # build documentation
 docs-render:
     uv run --no-sync quarto render docs
