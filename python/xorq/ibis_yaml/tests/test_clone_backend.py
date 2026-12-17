@@ -12,8 +12,6 @@ import pytest
 
 import xorq.api as xo
 from xorq.backends._lazy import LazyBackend
-from xorq.backends.duckdb import Backend as DuckDBBackend
-from xorq.backends.snowflake import Backend as SnowflakeBackend
 from xorq.backends.sqlite import Backend as SqliteBackend
 from xorq.common.utils.graph_utils import replace_sources
 from xorq.common.utils.provenance_utils import get_expr_hash
@@ -40,16 +38,55 @@ def with_table(con: BaseBackend) -> BaseBackend:
     return con
 
 
+def duckdb_memory(tmp_path: Path) -> BaseBackend:
+    """duckdb is an extra: without it, its cases skip rather than fail to collect."""
+    pytest.importorskip("duckdb")
+    return with_table(xo.duckdb.connect())
+
+
 MAKE_CON = pytest.mark.parametrize(
     "make_con",
     (
         sqlite_file,
         lambda tmp_path: with_table(xo.sqlite.connect()),
-        lambda tmp_path: with_table(xo.duckdb.connect()),
+        duckdb_memory,
         lambda tmp_path: with_table(xo.connect()),
     ),
     ids=("sqlite-file", "sqlite-memory", "duckdb", "xorq"),
 )
+# backends whose disconnect() closes ``.con``
+MAKE_CLOSABLE_CON = pytest.mark.parametrize(
+    "make_con", (sqlite_file, duckdb_memory), ids=("sqlite-file", "duckdb")
+)
+
+
+@pytest.fixture
+def sqlite_connects(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The database of every sqlite ``do_connect``, the call a lazy backend
+    makes on first use."""
+    seen = []
+    do_connect = SqliteBackend.do_connect
+
+    def counted(self, database=None, **kwargs):
+        seen.append(database)
+        return do_connect(self, database, **kwargs)
+
+    monkeypatch.setattr(SqliteBackend, "do_connect", counted)
+    return seen
+
+
+@pytest.fixture
+def copied(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Every object ``copy.copy`` is called on."""
+    seen = []
+    monkeypatch.setattr(copy_module, "copy", lambda x: seen.append(x) or copy(x))
+    return seen
+
+
+def lazy_sqlite(tmp_path: Path) -> LazyBackend:
+    """An unconnected lazy backend whose profile is known before it connects,
+    as ``Profile.get_con(lazy=True)`` makes one."""
+    return sqlite_file(tmp_path)._profile.get_con(lazy=True)
 
 
 @pytest.fixture
@@ -101,6 +138,31 @@ def test_clone_hashes_as_the_reconnecting_clone_did(make_con, tmp_path: Path) ->
     assert before == after
 
 
+@MAKE_CON
+def test_a_table_created_on_the_clone_is_seen_by_the_original(
+    make_con, tmp_path: Path
+) -> None:
+    con = make_con(tmp_path)
+    cloned = _clone_backend_with_profile(con, con._profile.clone(idx=3))
+
+    cloned.create_table("u", pd.DataFrame({"b": [1]}))
+
+    assert "u" in con.list_tables()
+
+
+@MAKE_CLOSABLE_CON
+def test_disconnecting_the_clone_closes_the_shared_connection(
+    make_con, tmp_path: Path
+) -> None:
+    con = make_con(tmp_path)
+    cloned = _clone_backend_with_profile(con, con._profile.clone(idx=3))
+
+    cloned.disconnect()
+
+    with pytest.raises(Exception, match="(?i)closed"):
+        con.con.execute("SELECT 1")
+
+
 def test_normalize_profiles_opens_no_connection(
     tmp_path: Path, connects: list[BaseBackend]
 ) -> None:
@@ -120,6 +182,9 @@ def test_normalize_profiles_opens_no_connection(
 def test_snowflake_clone_does_not_log_in(monkeypatch: pytest.MonkeyPatch) -> None:
     """Snowflake's ``do_connect`` is the login. A backend that never connected
     stands in for a live one: the clone must not reach ``do_connect`` at all."""
+    # imported here: an install without the snowflake extra skips this alone
+    SnowflakeBackend = pytest.importorskip("xorq.backends.snowflake").Backend
+
     logins = []
     monkeypatch.setattr(
         SnowflakeBackend, "do_connect", lambda self, **kwargs: logins.append(kwargs)
@@ -135,13 +200,9 @@ def test_snowflake_clone_does_not_log_in(monkeypatch: pytest.MonkeyPatch) -> Non
     assert cloned._profile.idx == 3
 
 
-def test_backend_without_con_is_still_rebuilt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_backend_without_con_is_still_rebuilt(copied: list[Any]) -> None:
     """Unchanged (xorq#m1e6): pandas holds no ``.con``, so its clone is the
     reconstruction ``copy`` makes."""
-    copied = []
-    monkeypatch.setattr(copy_module, "copy", lambda x: copied.append(x) or copy(x))
     con = xo.pandas.connect({"t": pd.DataFrame({"a": [1]})})
     cloned = _clone_backend_with_profile(con, con._profile.clone(idx=5))
 
@@ -152,22 +213,51 @@ def test_backend_without_con_is_still_rebuilt(
     assert cloned.dictionary is con.dictionary
 
 
-def test_lazy_backend_is_still_copied(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unchanged: a ``LazyBackend`` holds no ``.con`` of its own (its
-    ``__class__`` reports the wrapped backend's), so it goes through ``copy``."""
-    copied = []
-    monkeypatch.setattr(copy_module, "copy", lambda x: copied.append(x) or copy(x))
-    lazy = LazyBackend(DuckDBBackend().connect, database=":memory:")
+def test_connected_lazy_clone_wraps_a_clone_sharing_the_connection(
+    tmp_path: Path, sqlite_connects: list[str], copied: list[Any]
+) -> None:
+    lazy = lazy_sqlite(tmp_path)
     lazy.list_tables()
-    assert "con" not in vars(lazy)
+    original = lazy._profile
+    profile = original.clone(idx=original.idx + 4)
+    del sqlite_connects[:]
 
-    cloned = _clone_backend_with_profile(lazy, lazy._profile.clone(idx=4))
+    cloned = _clone_backend_with_profile(lazy, profile)
 
-    assert copied == [lazy]
+    assert sqlite_connects == []
+    assert copied == []
     assert type(cloned) is LazyBackend
     assert cloned is not lazy
+    assert cloned.is_connected
     assert cloned.con is lazy.con
-    assert cloned._profile.idx == 4
+    assert cloned._profile == profile
+    assert lazy._profile == original
+    assert cloned.list_tables() == lazy.list_tables()
+
+
+def test_unconnected_lazy_clone_stays_unconnected_until_used(
+    tmp_path: Path, sqlite_connects: list[str], copied: list[Any]
+) -> None:
+    lazy = lazy_sqlite(tmp_path)
+    original = lazy._profile
+    profile = original.clone(idx=original.idx + 4)
+    del sqlite_connects[:]
+
+    cloned = _clone_backend_with_profile(lazy, profile)
+
+    assert sqlite_connects == []
+    assert copied == []
+    assert type(cloned) is LazyBackend
+    assert not cloned.is_connected
+    assert not lazy.is_connected
+    assert cloned._profile == profile
+    assert lazy._profile == original
+
+    assert "t" in cloned.list_tables()
+    assert len(sqlite_connects) == 1
+    assert cloned._profile == profile
+    assert not lazy.is_connected
+    assert lazy._profile == original
 
 
 def test_the_counter_sees_the_reconnecting_clone(

@@ -30,6 +30,7 @@ from attr.validators import (
 import xorq
 import xorq.vendor.ibis as ibis
 import xorq.vendor.ibis.expr.types as ir
+from xorq.backends._lazy import LazyBackend
 from xorq.caching import (
     ParquetCache,
     ParquetSnapshotCache,
@@ -378,23 +379,35 @@ class YamlExpressionTranslator:
 
 
 def _clone_backend_with_profile(backend, profile):
-    """Shallow-copy a backend and assign a new profile.
+    """Shallow-copy a backend and assign a new profile; ``backend`` is left as
+    it was.
 
     A backend that holds its connection in ``.con`` (sqlite, duckdb, postgres,
     snowflake, ...) is copied attribute by attribute, so the clone shares the
-    original's connection and session state and nothing connects.
-    ``copy(backend)`` does not do that: ``BaseBackend.__reduce__`` rebuilds
-    the backend from its profile, which opens a connection (a login on
-    snowflake) that assigning ``.con`` afterwards would drop without closing.
+    original's connection and nothing connects. It shares the attributes as
+    they are at clone time: state reached through them (the connection, its
+    tables, a dict mutated in place) is shared, but an attribute either one
+    rebinds later is that one's own. ``copy(backend)`` does not do that:
+    ``BaseBackend.__reduce__`` rebuilds the backend from its profile, which
+    opens a connection (a login on snowflake) that assigning ``.con``
+    afterwards would drop without closing.
 
-    Other backends (pandas, a ``LazyBackend``) keep ``copy``: nothing on them
-    says which state to share.
+    A ``LazyBackend`` gets a new wrapper: around this same kind of clone of
+    the backend it wraps if connected, unconnected otherwise.
+
+    Other backends keep ``copy``: nothing on them says which state to share.
+    Those are pandas, a backend that keeps its connection under another name
+    (bigquery ``.client``, pyiceberg ``.catalog``) and most backends that
+    have not connected yet.
     """
     from copy import copy  # noqa: PLC0415
 
     match backend:
+        # first: isinstance(lazy, BaseBackend) asks its __class__, which
+        # reports the wrapped backend's
+        case LazyBackend():
+            return backend.clone_with_profile(profile, _clone_backend_with_profile)
         case BaseBackend() if "con" in vars(backend):
-            # type(), not __class__: the instance that owns these attributes
             cloned = object.__new__(type(backend))
             vars(cloned).update(vars(backend))
         case _:
