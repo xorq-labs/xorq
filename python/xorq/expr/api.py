@@ -567,15 +567,26 @@ def _refuse_before_transform(units: tuple[ir.Expr, ...]) -> None:
 
 def _redact_location(location: Any) -> str:
     """``location`` without what may carry a credential: a URL's userinfo,
-    query string (a presigned ``X-Amz-Signature``) and fragment."""
+    and an http(s) URL's query string (a presigned ``X-Amz-Signature``) and
+    fragment, each replaced by a marker. Other schemes (``s3://``, ``gs://``)
+    keep ``?`` and ``#`` as the object-key characters they are there."""
     text = str(location)
     parts = urlsplit(text)
     match parts:
-        case SplitResult(scheme=scheme, netloc=netloc) if len(scheme) > 1 and (
-            netloc or parts.query or parts.fragment
+        case SplitResult(scheme="http" | "https" as scheme, netloc=netloc):
+            return urlunsplit(
+                (
+                    scheme,
+                    netloc.rpartition("@")[2],
+                    parts.path,
+                    "<redacted>" if parts.query else "",
+                    "<redacted>" if parts.fragment else "",
+                )
+            )
+        case SplitResult(scheme=scheme, netloc=netloc) if (
+            len(scheme) > 1 and "@" in netloc
         ):
-            host = netloc.rpartition("@")[2]
-            return urlunsplit((scheme, host, parts.path, "", ""))
+            return text.replace(netloc, netloc.rpartition("@")[2], 1)
         case _:
             return text
 
@@ -597,7 +608,7 @@ def _describe_read_kwarg(value: Any) -> str:
 
 
 def _describe_registered_leaf(
-    token: str, node: ops.PhysicalTable, differing: frozenset[str]
+    token: str, node: ops.PhysicalTable, differing: frozenset[str], schemas_differ: bool
 ) -> str:
     match node:
         case Read():
@@ -611,9 +622,17 @@ def _describe_registered_leaf(
                 tuple(location) if isinstance(location, (tuple, list)) else (location,)
             )
             shown = ", ".join(repr(_redact_location(loc)) for loc in locations)
+            schema = ", ".join(
+                f"{name}: {dtype}" for name, dtype in node.schema.items()
+            )
             kwargs = ", ".join(
-                f"{key}={_describe_read_kwarg(read_kwargs.get(key, _MISSING))}"
-                for key in sorted(differing)
+                (
+                    *(
+                        f"{key}={_describe_read_kwarg(read_kwargs.get(key, _MISSING))}"
+                        for key in sorted(differing)
+                    ),
+                    *((f"schema={{{schema}}}",) if schemas_differ else ()),
+                )
             )
             return (
                 f"{node.method_name}({shown}{', ' if kwargs else ''}{kwargs}) "
@@ -640,13 +659,15 @@ def _differing_read_kwargs(nodes: tuple[ops.PhysicalTable, ...]) -> frozenset[st
 
 
 def _registered_leaves(unit: ir.Expr) -> tuple[ops.PhysicalTable, ...]:
-    # stops at opaque nodes like every BOUNDARY pass, and at TeeNode, whose
-    # parent streams from a boundary of its own
+    # stops at opaque nodes like every BOUNDARY pass; at TeeNode, whose parent
+    # streams from a boundary of its own; and at CacheTag, a pin, whose parent
+    # is the cache's own read (named for its key, like the cache pass's reads)
+    # and whose upstream never executes
     return tuple(
         dict.fromkeys(
             unit.op().find(
                 (Read, ops.InMemoryTable),
-                filter=lambda node: not isinstance(node, TeeNode),
+                filter=lambda node: not isinstance(node, (TeeNode, CacheTag)),
             )
         )
     )
@@ -657,8 +678,9 @@ def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
     ``InMemoryTable``) share a name but not content.
 
     A backend holds one table per name: a later ``Read`` registration replaces
-    an earlier one and a memtable is skipped when its name exists, so the query
-    would silently read one leaf in place of the other. The same leaf used
+    an earlier one, and a later memtable replaces an earlier one on
+    xorq-datafusion but is skipped when its name exists elsewhere (duckdb), so
+    the query would silently read one leaf in place of the other. The same leaf used
     twice, or two leaves of equal content, register harmlessly and pass.
     Content is the leaf's token (what the cache keys it by); it is computed
     only for names held by more than one distinct leaf.
@@ -666,15 +688,15 @@ def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
     Runs on the expression as written, before any effectful pass, so nothing
     (an inner cache, a remote upload) is written for a run that refuses, and
     a cache pass's own reads -- one name for one key, in any location -- are
-    never mistaken for user leaves. Each of the ``units`` (``expr``, each
-    opaque payload, each ``TeeNode`` parent) is checked on its own: they
-    register at separate boundaries. It moves no key, hash or lineage.
+    never mistaken for user leaves. ``units`` comes from
+    :func:`_execution_units`, ``units[0]`` being the root; each unit and each
+    ``TeeNode`` parent is checked on its own: they register at separate
+    boundaries. It moves no key, hash or lineage.
     """
     from xorq.common.utils.dasher import tokenize  # noqa: PLC0415
 
-    tee_parents = tuple(
-        node.parent.to_expr() for unit in units for node in walk_nodes(TeeNode, unit)
-    )
+    # one walk from the root: walk_nodes already descends every nested payload
+    tee_parents = tuple(node.parent.to_expr() for node in walk_nodes(TeeNode, units[0]))
     collisions = tuple(
         (name, distinct)
         for unit in dict.fromkeys((*units, *tee_parents))
@@ -689,9 +711,13 @@ def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
     )
     match collisions:
         case ((name, distinct), *_):
-            differing = _differing_read_kwargs(tuple(node for _, node in distinct))
+            nodes = tuple(node for _, node in distinct)
+            differing = _differing_read_kwargs(nodes)
+            schemas_differ = (
+                len({node.schema for node in nodes if isinstance(node, Read)}) > 1
+            )
             described = "; ".join(
-                _describe_registered_leaf(token, node, differing)
+                _describe_registered_leaf(token, node, differing, schemas_differ)
                 for token, node in distinct
             )
             raise RegisteredNameCollisionError(

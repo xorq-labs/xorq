@@ -184,10 +184,14 @@ def test_same_named_memtables_in_separate_into_backend_payloads_run():
 # --- the check runs on the expression as written ---
 
 
+@pytest.mark.parametrize(
+    "pinned", (pytest.param(False, id="live"), pytest.param(True, id="pinned"))
+)
 @pytest.mark.parametrize("cache_type", (ParquetCache, ParquetSnapshotCache))
-def test_one_expr_cached_in_two_locations_runs(parquet_dir, cache_type):
+def test_one_expr_cached_in_two_locations_runs(parquet_dir, cache_type, pinned):
     # a cache's own read is named for its key, so both locations read under one
-    # name; they are not user leaves and must not be taken for a collision
+    # name, live or pinned; they are not user leaves and must not be taken for
+    # a collision
     con = xo.connect()
     base = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="base")
     a, b = (
@@ -196,6 +200,10 @@ def test_one_expr_cached_in_two_locations_runs(parquet_dir, cache_type):
         )
         for sub in ("k1", "k2")
     )
+    if pinned:
+        a.execute()
+        b.execute()
+        a, b = a.ls.pin(), b.ls.pin()
 
     assert _rows(_join(a, b)) == [(1, 100, 100)]
 
@@ -234,15 +242,28 @@ def test_same_name_under_a_tee_and_outside_runs(parquet_dir):
     (
         pytest.param(
             "https://bucket.s3.amazonaws.com/a.parquet?X-Amz-Signature=SECRET",
-            "https://bucket.s3.amazonaws.com/a.parquet",
+            "https://bucket.s3.amazonaws.com/a.parquet?<redacted>",
             id="presigned-query",
         ),
         pytest.param(
             "https://user:SECRET@host:8443/a.parquet#SECRET",
-            "https://host:8443/a.parquet",
+            "https://host:8443/a.parquet#<redacted>",
             id="userinfo-and-fragment",
         ),
         pytest.param("s3://bucket/key.parquet", "s3://bucket/key.parquet", id="s3"),
+        # outside http(s), ? and # are object-key characters: kept, so two keys
+        # never print alike
+        pytest.param(
+            "s3://bucket/a#1.parquet", "s3://bucket/a#1.parquet", id="s3-hash"
+        ),
+        pytest.param(
+            "gs://bucket/a?b.parquet", "gs://bucket/a?b.parquet", id="gs-query"
+        ),
+        pytest.param(
+            "s3://KEY:SECRET@bucket/a.parquet",
+            "s3://bucket/a.parquet",
+            id="s3-userinfo",
+        ),
         pytest.param("/data/a.parquet", "/data/a.parquet", id="local"),
         pytest.param(r"C:\data\a.parquet", r"C:\data\a.parquet", id="windows"),
     ),
@@ -302,3 +323,21 @@ def test_collision_message_names_differing_read_kwargs(parquet_dir):
     message = str(excinfo.value)
     assert "hive_partitioning=<unset>" in message
     assert "hive_partitioning=True" in message
+
+
+def test_collision_message_shows_differing_schemas(parquet_dir):
+    con = xo.connect()
+    path = str(parquet_dir / "a.parquet")
+    a, b = (
+        deferred_read_parquet(
+            path, con, table_name="t", schema=xo.schema({"id": "int64", "v": v})
+        )
+        for v in ("int64", "float64")
+    )
+
+    with pytest.raises(RegisteredNameCollisionError) as excinfo:
+        _join(a, b).execute()
+
+    message = str(excinfo.value)
+    assert "schema={id: int64, v: int64}" in message
+    assert "schema={id: int64, v: float64}" in message
