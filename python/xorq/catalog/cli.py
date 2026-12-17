@@ -2345,6 +2345,9 @@ def _eval_entry(catalog_entry, code, instream=None, cache_dir=None):
     """Evaluate a single catalog entry to an expression."""
     from xorq.catalog.bind import _eval_code, _make_source_expr  # noqa: PLC0415
 
+    # An entry composed from several loads records one profile per load. This
+    # hydrates the ones with the same content onto one connection, not one each.
+    con_cache = {}
     match catalog_entry.kind:
         case ExprKind.UnboundExpr:
             import pyarrow as pa  # noqa: PLC0415
@@ -2353,7 +2356,9 @@ def _eval_entry(catalog_entry, code, instream=None, cache_dir=None):
             from xorq.common.utils.io_utils import maybe_open  # noqa: PLC0415
             from xorq.expr.api import read_pyarrow_stream  # noqa: PLC0415
 
-            loaded_expr = catalog_entry.load_expr(cache_dir=cache_dir)
+            loaded_expr = catalog_entry.load_expr(
+                cache_dir=cache_dir, con_cache=con_cache
+            )
             try:
                 with maybe_open(instream, "rb") as stream:
                     input_expr = read_pyarrow_stream(stream)
@@ -2365,7 +2370,9 @@ def _eval_entry(catalog_entry, code, instream=None, cache_dir=None):
                 ) from err
             expr = replace_unbound(loaded_expr, input_expr.op())
         case ExprKind.Source | ExprKind.Expr | ExprKind.Composed | ExprKind.ExprBuilder:
-            expr = _make_source_expr(catalog_entry, cache_dir=cache_dir)
+            expr = _make_source_expr(
+                catalog_entry, cache_dir=cache_dir, con_cache=con_cache
+            )
         case _:
             raise click.ClickException(
                 f"Unsupported entry kind {catalog_entry.kind!r} for 'run'."

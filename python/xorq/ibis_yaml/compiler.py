@@ -103,6 +103,7 @@ from xorq.ibis_yaml.enums import (
 )
 from xorq.ibis_yaml.sql import find_relations, generate_sql_plans
 from xorq.ibis_yaml.utils import freeze
+from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
 from xorq.vendor.ibis.expr.operations import DatabaseTable, InMemoryTable
@@ -379,18 +380,28 @@ class YamlExpressionTranslator:
 def _clone_backend_with_profile(backend, profile):
     """Shallow-copy a backend and assign a new profile.
 
-    Some backends (xorq, duckdb) have a ``.con`` that holds the
-    underlying connection engine with registered tables and UDFs.
-    ``copy()`` may not share this by reference (e.g. ``do_connect`` is
-    re-invoked), so we explicitly assign it to ensure the clone sees
-    the same session state as the original.
+    A backend that holds its connection in ``.con`` (sqlite, duckdb, postgres,
+    snowflake, ...) is copied attribute by attribute, so the clone shares the
+    original's connection and session state and nothing connects.
+    ``copy(backend)`` does not do that: ``BaseBackend.__reduce__`` rebuilds
+    the backend from its profile, which opens a connection (a login on
+    snowflake) that assigning ``.con`` afterwards would drop without closing.
+
+    Other backends (pandas, a ``LazyBackend``) keep ``copy``: nothing on them
+    says which state to share.
     """
     from copy import copy  # noqa: PLC0415
 
-    cloned = copy(backend)
+    match backend:
+        case BaseBackend() if "con" in vars(backend):
+            # type(), not __class__: the instance that owns these attributes
+            cloned = object.__new__(type(backend))
+            vars(cloned).update(vars(backend))
+        case _:
+            cloned = copy(backend)
+            if hasattr(backend, "con"):
+                cloned.con = backend.con
     cloned._profile = profile
-    if hasattr(backend, "con"):
-        cloned.con = backend.con
     return cloned
 
 
