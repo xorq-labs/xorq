@@ -809,7 +809,9 @@ class Catalog:
         shared through ``con_cache`` (a ``ConCacheDuckDBWarning`` says so) and
         its ``RemoteTable`` defaults to a host connection of the same profile,
         not the one its payload streams from; duckdb loads through one
-        ``con_cache`` share that host, so they still compose.
+        ``con_cache`` share that host, so they still compose. N duckdb loads
+        of one profile thus hold N + 1 connections, not 1; all of them are in
+        ``con_cache`` for its owner to close.
         """
         from xorq.catalog.bind import _make_source_expr  # noqa: PLC0415
 

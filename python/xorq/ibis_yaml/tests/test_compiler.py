@@ -2056,8 +2056,9 @@ def test_hydrate_cons_con_cache_shares_every_backend_but_duckdb(
     tmp_path: pathlib.Path, make_con, shared: bool
 ) -> None:
     """w4c7: duckdb streams one result per connection, so ``con_cache`` never
-    holds a duckdb connection -- two hydrations of one duckdb profile get two
-    connections, and a warning says why -- while every other backend shares."""
+    shares a duckdb connection -- two hydrations of one duckdb profile get two
+    connections, both held in ``con_cache`` for its owner to close, and a
+    warning says why -- while every other backend shares one."""
     profiles = dehydrate_cons((make_con(tmp_path),))
     con_cache: dict = {}
     with warnings.catch_warnings(record=True) as caught:
@@ -2069,9 +2070,10 @@ def test_hydrate_cons_con_cache_shares_every_backend_but_duckdb(
     duckdb_warnings = tuple(
         w for w in caught if issubclass(w.category, ConCacheDuckDBWarning)
     )
-    assert (first is second, len(con_cache), bool(duckdb_warnings)) == (
+    held = tuple(map(id, con_cache.values()))
+    assert (first is second, held, bool(duckdb_warnings)) == (
         shared,
-        int(shared),
+        (id(first),) if shared else (id(first), id(second)),
         not shared,
     )
 

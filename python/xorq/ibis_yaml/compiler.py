@@ -572,11 +572,13 @@ def hydrate_cons(
         the *same* dict across those calls; leave it `None` (the default) for
         an unrelated single load, which keeps today's per-call behavior.
 
-        A duckdb connection is never put in ``con_cache``: each load connects
-        its own (and a `ConCacheDuckDBWarning` says so, once), since two
-        loads' remote streams on one duckdb connection cannot both be open --
-        duckdb streams one result per connection. An entry the caller placed
-        in ``con_cache`` itself is still used.
+        A duckdb connection is never shared through ``con_cache``: each load
+        connects its own (and a `ConCacheDuckDBWarning` says so, once), since
+        two loads' remote streams on one duckdb connection cannot both be open
+        -- duckdb streams one result per connection. Each is still held in
+        ``con_cache``, under a key of its own that no load reads, so the
+        dict's owner closes it with the rest. An entry the caller placed under
+        a profile's content key itself is still used.
     """
 
     def kwargs_to_con(kwargs):
@@ -596,7 +598,10 @@ def hydrate_cons(
                 warnings.warn(
                     ConCacheDuckDBWarning(_CON_CACHE_DUCKDB_MESSAGE), stacklevel=1
                 )
-                return profile.get_con(lazy=lazy)
+                con = profile.get_con(lazy=lazy)
+                # held for the dict's owner to close, under a key no load reads
+                con_cache[f"unshared:{key}:{id(con)}"] = con
+                return con
             case (False, _):
                 con_cache[key] = profile.get_con(lazy=lazy)
             case _:

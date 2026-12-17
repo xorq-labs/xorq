@@ -21,7 +21,7 @@ from xorq.catalog.bind import (
 from xorq.catalog.catalog import Catalog, CatalogEntry
 from xorq.catalog.composer import ExprComposer
 from xorq.common.utils.defer_utils import deferred_read_parquet
-from xorq.common.utils.graph_utils import walk_nodes
+from xorq.common.utils.graph_utils import find_all_sources, walk_nodes
 from xorq.common.utils.lineage_utils import catalog_source_remote_tables
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable
 from xorq.ibis_yaml.compiler import ConCacheDuckDBWarning
@@ -459,14 +459,21 @@ def test_catalog_load_con_cache_gives_duckdb_loads_their_own_connections(
             duckdb_catalog.load(name, con_cache=con_cache) for name in ("a", "b")
         )
     (left_rt,), (right_rt,) = map(catalog_source_remote_tables, (left, right))
-    (host,) = con_cache.values()
+    (host,) = (
+        con for key, con in con_cache.items() if key.startswith("remote-table-host:")
+    )
     payloads = (
         left_rt.remote_expr._find_backend(),
         right_rt.remote_expr._find_backend(),
     )
     assert left_rt.source is right_rt.source is host
-    assert len({id(con) for con in (host, *payloads)}) == 3
+    assert sorted(map(id, con_cache.values())) == sorted(map(id, (host, *payloads)))
+    assert len(con_cache) == 3
     joined = left.join(right.rename(w="v"), "id")
+    # the dict's owner can close every connection the join runs on
+    assert {id(con) for con in find_all_sources(joined)} == set(
+        map(id, con_cache.values())
+    )
     assert [
         list(expr.execute().itertuples(index=False, name=None))
         for expr in (joined, joined.ls.fused)
