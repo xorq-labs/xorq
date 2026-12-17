@@ -855,6 +855,10 @@ class BaseBackend(abc.ABC, _FileIOHandler, CacheHandler):
     supports_temporary_tables = False
     supports_python_udfs = False
     supports_in_memory_tables = True
+    # Whether a `SessionPool` (xorq.ibis_yaml.compiler) may hand several
+    # backend objects one connection: True only where concurrent statements
+    # on one connection have been checked (see the pool's docstring).
+    supports_shared_sessions = False
 
     def __init__(self, *args, **kwargs):
         from xorq.common.utils.env_utils import maybe_substitute_env_var

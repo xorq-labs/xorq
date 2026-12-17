@@ -6,6 +6,7 @@ import datetime
 import functools
 import json
 import operator
+import os
 import pathlib
 import shutil
 import sys
@@ -43,7 +44,7 @@ from xorq.common.exceptions import (
     UnboundExpressionError,
     XorqError,
 )
-from xorq.common.utils.caching_utils import get_xorq_cache_dir
+from xorq.common.utils.caching_utils import _ConnectConfig, get_xorq_cache_dir
 from xorq.common.utils.dasher import tokenize
 from xorq.common.utils.defer_utils import (
     is_multi_read_path,
@@ -54,6 +55,8 @@ from xorq.common.utils.file_utils import (
     normalize_read_path_md5sum,
 )
 from xorq.common.utils.graph_utils import (
+    BACKEND_LEAF_NODE_TYPES,
+    _node_cons,
     exclusively_pinned_leaves,
     find_all_sources,
     opaque_ops,
@@ -104,10 +107,15 @@ from xorq.ibis_yaml.enums import (
 )
 from xorq.ibis_yaml.sql import find_relations, generate_sql_plans
 from xorq.ibis_yaml.utils import freeze
+from xorq.loader import _find_entry_point
 from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
-from xorq.vendor.ibis.expr.operations import DatabaseTable, InMemoryTable
+from xorq.vendor.ibis.expr.operations import (
+    DatabaseTable,
+    InMemoryTable,
+    SQLQueryResult,
+)
 from xorq.vendor.ibis.expr.types.core import ExprMetadata, SqlQueries
 
 
@@ -567,8 +575,142 @@ def _refuse_bytes_profile_kwargs(profiles: dict) -> None:
                 )
 
 
+# Leaves that only name a table on their backend's connection. Any other
+# leaf that holds a backend (a Read, RemoteTable, CachedNode, TeeNode, ...)
+# creates or registers a table there when it runs.
+_SESSION_NEUTRAL_LEAVES = (DatabaseTable, SQLQueryResult)
+
+
+@frozen
+class SessionPool:
+    """One connection per connection content, shared by the backends of every
+    load made through it, for as long as the ``with`` block lasts.
+
+    Pass it where a load takes ``con_cache``::
+
+        with SessionPool() as pool:
+            expr = catalog.load("entry", con_cache=pool)
+            expr.execute()
+
+    A load's profiles that differ only in ``idx`` (a composed entry records
+    one per upstream load) then log in once. Each profile still gets a
+    backend object of its own, whose ``.con`` is the shared connection, so
+    fuse and streaming see as many backends as without the pool. Profiles
+    are matched by what they connect with (``_ConnectConfig``: the connect
+    arguments bound, normalised and ``${ENV}``-resolved, without connecting)
+    and by process, so a forked child never uses its parent's connection and
+    two profiles reading different environment values never share.
+
+    Only backends whose class sets ``supports_shared_sessions`` (snowflake)
+    share; any other profile connects as it would without the pool, and so
+    does a lazy load (``lazy=True``), which connects on first use.
+
+    A backend that would create a table on the shared connection when it
+    runs (a ``Read``'s temporary table, a ``RemoteTable`` target, a cache, a
+    tee) reconnects on a connection of its own as the load finishes
+    (``privatise``): two of them could otherwise create the same name on one
+    session. A memtable with an explicit name still registers on the shared
+    connection: two different memtables given one name in two expressions
+    run through one pool would see one table (within one expression the
+    registered-name check raises).
+
+    The pool owns what it opened: leaving the ``with`` block closes each
+    shared connection, and each private one ``privatise`` opened, once.
+    ``disconnect()`` on a backend that shares a connection leaves it open for
+    the others; ``reconnect()`` on one gives it a connection of its own,
+    which its caller closes. A backend used after the block has a closed
+    connection.
+    """
+
+    _shared: dict = field(factory=dict, init=False, repr=False)
+    _private: list = field(factory=list, init=False, repr=False)
+
+    def __enter__(self) -> SessionPool:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+    @staticmethod
+    def key(profile: Profile) -> tuple:
+        """What ``profile`` connects with, in this process; never connects."""
+        config = _ConnectConfig.from_backend(profile.get_con(lazy=True))
+        return (config.backend_cls, config.kwargs_tuple, os.getpid())
+
+    def get_con(self, profile: Profile, lazy: bool = False) -> BaseBackend:
+        """A backend for ``profile``: on the shared connection where it may share."""
+        backend_cls = _find_entry_point(profile.con_name).load().Backend
+        match (lazy, backend_cls.supports_shared_sessions):
+            case (False, True):
+                return self._share(profile)
+            case _:
+                return profile.get_con(lazy=lazy)
+
+    def _share(self, profile: Profile) -> BaseBackend:
+        key = self.key(profile)
+        if key not in self._shared:
+            self._shared[key] = profile.get_con()
+        primary = self._shared[key]
+        recorded = primary._profile  # xorq-style: disable=protected-access
+        # a profile of its own, as connecting gives each backend: equal
+        # content, a fresh idx, so no two of these backends compare equal
+        sharer = _clone_backend_with_profile(
+            primary,
+            Profile(con_name=recorded.con_name, kwargs_tuple=recorded.kwargs_tuple),
+        )
+        # what SQLBackend.disconnect leaves open, and is_sharing looks for
+        sharer._session_pool_con = primary.con  # xorq-style: disable=protected-access
+        return sharer
+
+    def is_sharing(self, backend: BaseBackend) -> bool:
+        """Whether ``backend`` is on one of this pool's shared connections."""
+        # through vars: asking a lazy backend for an attribute connects it
+        con = vars(backend).get("_session_pool_con")
+        return (
+            con is not None
+            and vars(backend).get("con") is con
+            and any(con is primary.con for primary in self._shared.values())
+        )
+
+    def privatise(self, expr: ir.Expr) -> None:
+        """Give each backend of ``expr`` that creates tables when it runs a
+        connection of its own; see the class docstring."""
+        leaves = walk_nodes(BACKEND_LEAF_NODE_TYPES, expr)
+        creating = {
+            id(backend): backend
+            for leaf in leaves
+            if type(leaf) not in _SESSION_NEUTRAL_LEAVES
+            for backend in _node_cons(leaf)
+            if self.is_sharing(backend)
+        }
+        for backend in creating.values():
+            backend.reconnect()
+            self._private.append((os.getpid(), backend))
+
+    def close(self) -> None:
+        """Close each connection this process opened through the pool, once;
+        a parent process's are the parent's to close."""
+        pid = os.getpid()
+        owned = (
+            *(
+                primary
+                for (*_, key_pid), primary in self._shared.items()
+                if key_pid == pid
+            ),
+            *(backend for owner_pid, backend in self._private if owner_pid == pid),
+        )
+        self._shared.clear()
+        self._private.clear()
+        # every one is closed even if one raises; the first error propagates
+        with contextlib.ExitStack() as stack:
+            for backend in owned:
+                stack.callback(backend.disconnect)
+
+
 def hydrate_cons(
-    hash_to_profile_kwargs: dict, lazy: bool = False, con_cache: dict | None = None
+    hash_to_profile_kwargs: dict,
+    lazy: bool = False,
+    con_cache: dict | SessionPool | None = None,
 ) -> dict:
     """Reconstruct connections from their dumped profile kwargs.
 
@@ -582,6 +724,8 @@ def hydrate_cons(
         already shares one connection across every read in that build. Pass
         the *same* dict across those calls; leave it `None` (the default) for
         an unrelated single load, which keeps today's per-call behavior.
+        A `SessionPool` instead gives each profile a backend of its own on
+        a shared connection; see its docstring.
     """
 
     def kwargs_to_con(kwargs):
@@ -591,8 +735,13 @@ def hydrate_cons(
             case _:
                 dct["kwargs_tuple"] = tuple(map(tuple, dct["kwargs_tuple"]))
         profile = Profile(**dct)
-        if con_cache is None:
-            return profile.get_con(lazy=lazy)
+        match con_cache:
+            case None:
+                return profile.get_con(lazy=lazy)
+            case SessionPool():
+                return con_cache.get_con(profile, lazy=lazy)
+            case _:
+                pass
         key = profile_content_key(profile)
         if key not in con_cache:
             con_cache[key] = profile.get_con(lazy=lazy)
@@ -1063,7 +1212,9 @@ class ExprLoader:
     )
     # Shared with `hydrate_cons` -- see its docstring. `None` (the default)
     # keeps this load's connections private to it, matching prior behavior.
-    con_cache = field(validator=optional(instance_of(dict)), default=None)
+    con_cache = field(
+        validator=optional(instance_of((dict, SessionPool))), default=None
+    )
 
     @property
     def expr_hash(self):
@@ -1092,6 +1243,12 @@ class ExprLoader:
                 "expression is unbound; pass raise_on_unbound=False to load anyway"
             )
         expr = YamlExpressionTranslator.from_yaml(yaml_dict, profiles=profiles)
+        match self.con_cache:
+            case SessionPool() as pool:
+                # before any Read resolves to a table on its connection
+                pool.privatise(expr)
+            case _:
+                pass
         expr = self.deferred_reads_to_memtables(
             expr, self.expr_path, read_only_parquet_metadata=read_only_parquet_metadata
         )

@@ -11,7 +11,7 @@ import warnings
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import cache, partial, reduce
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,6 +66,7 @@ from xorq.cli_options import (
     relocate_reads_option,
     rename_params_option,
     serve_options,
+    share_sessions_option,
     sync_option,
     unbind_options,
 )
@@ -2341,8 +2342,12 @@ def _report_aliases(
         )
 
 
-def _eval_entry(catalog_entry, code, instream=None, cache_dir=None):
-    """Evaluate a single catalog entry to an expression."""
+def _eval_entry(catalog_entry, code, instream=None, cache_dir=None, con_cache=None):
+    """Evaluate a single catalog entry to an expression.
+
+    ``con_cache`` (a dict or a ``SessionPool``) hydrates the entry's
+    connections; ``None`` connects each profile anew.
+    """
     from xorq.catalog.bind import _eval_code, _make_source_expr  # noqa: PLC0415
 
     match catalog_entry.kind:
@@ -2353,7 +2358,9 @@ def _eval_entry(catalog_entry, code, instream=None, cache_dir=None):
             from xorq.common.utils.io_utils import maybe_open  # noqa: PLC0415
             from xorq.expr.api import read_pyarrow_stream  # noqa: PLC0415
 
-            loaded_expr = catalog_entry.load_expr(cache_dir=cache_dir)
+            loaded_expr = catalog_entry.load_expr(
+                cache_dir=cache_dir, con_cache=con_cache
+            )
             try:
                 with maybe_open(instream, "rb") as stream:
                     input_expr = read_pyarrow_stream(stream)
@@ -2365,7 +2372,9 @@ def _eval_entry(catalog_entry, code, instream=None, cache_dir=None):
                 ) from err
             expr = replace_unbound(loaded_expr, input_expr.op())
         case ExprKind.Source | ExprKind.Expr | ExprKind.Composed | ExprKind.ExprBuilder:
-            expr = _make_source_expr(catalog_entry, cache_dir=cache_dir)
+            expr = _make_source_expr(
+                catalog_entry, cache_dir=cache_dir, con_cache=con_cache
+            )
         case _:
             raise click.ClickException(
                 f"Unsupported entry kind {catalog_entry.kind!r} for 'run'."
@@ -2396,8 +2405,14 @@ def _parse_rename_params(raw_rename_params):
     return result
 
 
-def _compose_expr(catalog, entries, code, rename_map=None, cache_dir=None):
-    """Build a composed expression from catalog entries and/or inline code."""
+def _compose_expr(
+    catalog, entries, code, rename_map=None, cache_dir=None, con_cache=None
+):
+    """Build a composed expression from catalog entries and/or inline code.
+
+    ``con_cache`` hydrates the source entry's connections, as in
+    ``_eval_entry``.
+    """
 
     from xorq.catalog.bind import (  # noqa: PLC0415
         _eval_code,
@@ -2432,10 +2447,11 @@ def _compose_expr(catalog, entries, code, rename_map=None, cache_dir=None):
             source=source_entry,
             transforms=transform_entries,
             code=code,
+            con_cache=con_cache,
         ).expr
 
     def _load(entry):
-        return entry.load_expr(cache_dir=cache_dir)
+        return entry.load_expr(cache_dir=cache_dir, con_cache=con_cache)
 
     if source_name in rename_map:
         source_expr = rename_params(_load(source_entry), rename_map[source_name])
@@ -3038,13 +3054,15 @@ def union(
 
 
 def _resolve_single_entry(
-    catalog, entry, code, instream, rename_map, span, cache_dir=None
+    catalog, entry, code, instream, rename_map, span, cache_dir=None, con_cache=None
 ):
     """Resolve a single catalog entry to an expression."""
     catalog_entry = _get_catalog_entry(catalog, entry)
 
     span.set_attribute("kind", str(catalog_entry.kind))
-    expr = _eval_entry(catalog_entry, code, instream, cache_dir=cache_dir)
+    expr = _eval_entry(
+        catalog_entry, code, instream, cache_dir=cache_dir, con_cache=con_cache
+    )
 
     if rename_map and entry in rename_map:
         from xorq.common.utils.graph_utils import rename_params  # noqa: PLC0415
@@ -3083,12 +3101,34 @@ def _log_run_metrics(rl, span, prefix, elapsed, output_format, output_path):
         rl.log_span_event(span, f"{prefix}.output_written", file_metrics)
 
 
+def _share_sessions_args(ctx) -> tuple[str, ...]:
+    """``--share-sessions`` for the re-invoked process, only where it would
+    not resolve the same choice on its own.
+
+    It inherits ``XORQ_SESSION_POOL``, so a choice read from the variable
+    needs no flag, and an explicit ``--no-share-sessions`` needs one only
+    while the variable is set. Passing no flag otherwise keeps an entry
+    pinned to a xorq without the option runnable.
+    """
+    params = {param.name: param for param in ctx.command.params}
+    source = ctx.get_parameter_source("share_sessions")
+    match (source, ctx.params.get("share_sessions")):
+        case (click.core.ParameterSource.COMMANDLINE, True):
+            return ("--share-sessions",)
+        case (click.core.ParameterSource.COMMANDLINE, False) if (
+            params["share_sessions"].resolve_envvar_value(ctx) is not None
+        ):
+            return ("--no-share-sessions",)
+        case _:
+            return ()
+
+
 def _reinvoke_and_log(ctx, catalog, entries, span, rl):
     """Reinvoke the current Click command in the entries' pinned env and log metrics."""
     from xorq.common.utils.profile_utils import timed  # noqa: PLC0415
 
     span.set_attribute("path", "uv-reinvoke")
-    forwarded = _forward_ctx_params(ctx, exclude={"use_this_venv"})
+    forwarded = _forward_ctx_params(ctx, exclude={"use_this_venv", "share_sessions"})
     inner_cmd = (
         "xorq",
         "catalog",
@@ -3097,6 +3137,7 @@ def _reinvoke_and_log(ctx, catalog, entries, span, rl):
         ctx.info_name,
         *entries,
         *forwarded,
+        *_share_sessions_args(ctx),
         "--use-this-venv",
     )
     with timed() as get_elapsed, _uv_reinvoke_xorq_cli(catalog, entries, *inner_cmd):
@@ -3118,6 +3159,7 @@ def _resolve_and_execute(
 ):
     from xorq.cli import _apply_cli_params, arbitrate_output_format  # noqa: PLC0415
     from xorq.common.utils.profile_utils import timed  # noqa: PLC0415
+    from xorq.ibis_yaml.compiler import SessionPool  # noqa: PLC0415
 
     p = ctx.params
     entries = p["entries"]
@@ -3129,37 +3171,54 @@ def _resolve_and_execute(
     limit = p.get("limit")
     output_path = p.get("output_path")
     output_format = p.get("output_format")
+    share_sessions = p.get("share_sessions", False)
 
     rename_map = _parse_rename_params(raw_rename_params) if raw_rename_params else None
 
     span.set_attribute("path", "in-process")
-    with timed() as get_elapsed:
-        if len(entries) > 1:
-            expr = _compose_expr(
-                catalog, entries, code, rename_map=rename_map, cache_dir=cache_dir
+    span.set_attribute("share_sessions", share_sessions)
+    # The run owns the pool: its connections live from the first load to the
+    # end of execution and close once, here. Off, every load connects anew.
+    with SessionPool() if share_sessions else nullcontext() as pool:
+        with timed() as get_elapsed:
+            if len(entries) > 1:
+                expr = _compose_expr(
+                    catalog,
+                    entries,
+                    code,
+                    rename_map=rename_map,
+                    cache_dir=cache_dir,
+                    con_cache=pool,
+                )
+            else:
+                (entry,) = entries
+                expr = _resolve_single_entry(
+                    catalog,
+                    entry,
+                    code,
+                    instream,
+                    rename_map,
+                    span,
+                    cache_dir=cache_dir,
+                    con_cache=pool,
+                )
+            rl.log_span_event(
+                span,
+                f"{span_prefix}.expr_loaded",
+                {"elapsed_s": round(get_elapsed(), 3)},
             )
-        else:
-            (entry,) = entries
-            expr = _resolve_single_entry(
-                catalog, entry, code, instream, rename_map, span, cache_dir=cache_dir
-            )
-        rl.log_span_event(
-            span,
-            f"{span_prefix}.expr_loaded",
-            {"elapsed_s": round(get_elapsed(), 3)},
-        )
 
-    expr = _apply_cli_params(expr, raw_params)
+        expr = _apply_cli_params(expr, raw_params)
 
-    if fuse:
-        expr = expr.ls.fused
-    if expr_transform is not None:
-        expr = expr_transform(expr)
-    if limit is not None:
-        expr = expr.limit(limit)
+        if fuse:
+            expr = expr.ls.fused
+        if expr_transform is not None:
+            expr = expr_transform(expr)
+        if limit is not None:
+            expr = expr.limit(limit)
 
-    with timed() as get_elapsed:
-        arbitrate_output_format(expr, output_path, output_format)
+        with timed() as get_elapsed:
+            arbitrate_output_format(expr, output_path, output_format)
 
     _log_run_metrics(rl, span, span_prefix, get_elapsed(), output_format, output_path)
 
@@ -3178,6 +3237,7 @@ def _resolve_and_execute(
     help="Stream to read Arrow IPC record batches from.",
 )
 @fuse_option
+@share_sessions_option
 @rename_params_option
 @params_option
 @cache_dir_option
@@ -3203,6 +3263,7 @@ def run(
     limit,
     instream,
     fuse,
+    share_sessions,
     raw_rename_params,
     raw_params,
     cache_dir,
@@ -3329,6 +3390,7 @@ def run(
     help="Stream to read Arrow IPC record batches from.",
 )
 @fuse_option
+@share_sessions_option
 @rename_params_option
 @params_option
 @cache_dir_option
@@ -3355,6 +3417,7 @@ def run_cached(
     limit,
     instream,
     fuse,
+    share_sessions,
     raw_rename_params,
     raw_params,
     cache_dir,
