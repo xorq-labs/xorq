@@ -17,9 +17,16 @@ from xorq.common.exceptions import RegisteredNameCollisionError
 from xorq.common.utils.defer_utils import deferred_read_parquet
 
 
+def _connect_duckdb():
+    # resolved inside the test: collection must not import duckdb, an optional
+    # dependency, and its cases skip where it is not installed
+    pytest.importorskip("duckdb")
+    return xo.duckdb.connect()
+
+
 ENGINES = (
     pytest.param(xo.connect, id="xorq-datafusion"),
-    pytest.param(xo.duckdb.connect, id="duckdb"),
+    pytest.param(_connect_duckdb, id="duckdb"),
 )
 
 EXECUTE_METHODS = (
@@ -85,7 +92,7 @@ def test_same_named_memtables_raise(execute):
 
 def test_same_named_memtables_on_duckdb_raise(parquet_dir):
     # the duckdb read pins the whole expression, memtables included, to duckdb
-    con = xo.duckdb.connect()
+    con = _connect_duckdb()
     base = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="base")
     a = xo.memtable(_frame(100), name="t")
     b = xo.memtable(_frame(-1), name="t")
@@ -110,7 +117,7 @@ def test_collision_inside_an_into_backend_payload_raises(parquet_dir):
     con = xo.connect()
     a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
     b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="t")
-    expr = _join(a, b).into_backend(xo.duckdb.connect())
+    expr = _join(a, b).into_backend(_connect_duckdb())
 
     with pytest.raises(RegisteredNameCollisionError):
         expr.execute()
@@ -162,7 +169,7 @@ def test_distinct_memtable_names_run():
 
 def test_same_named_memtables_in_separate_into_backend_payloads_run():
     # each payload is its own boundary and registers on its own; no collision
-    con = xo.duckdb.connect()
+    con = _connect_duckdb()
     a = xo.memtable(_frame(100), name="t").into_backend(con)
     b = xo.memtable(_frame(-1), name="t").into_backend(con)
 

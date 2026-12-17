@@ -30,6 +30,13 @@ def _cwd_in_tmp_path(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
 
+def _connect_duckdb():
+    # resolved inside the test: collection must not import duckdb, an optional
+    # dependency, and its cases skip where it is not installed
+    pytest.importorskip("duckdb")
+    return xo.duckdb.connect()
+
+
 def _frame(value: int) -> pd.DataFrame:
     return pd.DataFrame({"id": [1], "v": [value]})
 
@@ -57,7 +64,7 @@ def _read_sources(connect):
 SOURCES = (
     pytest.param(_memtable_sources, id="memtable"),
     pytest.param(_read_sources(xo.connect), id="read-xorq-datafusion"),
-    pytest.param(_read_sources(xo.duckdb.connect), id="read-duckdb"),
+    pytest.param(_read_sources(_connect_duckdb), id="read-duckdb"),
 )
 
 
@@ -134,7 +141,7 @@ def test_cli_no_fuse_run_of_same_named_duckdb_sources_refuses_on_stream(
 ):
     # unfused on one shared duckdb connection the sources stream concurrently,
     # which duckdb refuses (as on main); what matters here is no wrong rows
-    _add_joined(catalog_path, tmp_path, _read_sources(xo.duckdb.connect))
+    _add_joined(catalog_path, tmp_path, _read_sources(_connect_duckdb))
 
     result = _run(runner, catalog_path, "run", "--no-fuse")
 
