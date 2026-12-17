@@ -427,7 +427,9 @@ def open_con(profile: Profile, con_cache: dict) -> Any:
 
     Its own function so that the cache has one place to live. ``con_cache`` is
     required and the caller owns closing it, so every connection this module
-    opens is one ``close_cons`` can reach.
+    opens is one ``close_cons`` can reach. It also holds the ``Exception`` a
+    failed dial raised, so it is not a ``con_cache`` for ``Catalog.load`` or
+    ``CatalogEntry.load_expr``, which return its values unchecked.
     """
     from xorq.ibis_yaml.compiler import profile_content_key  # noqa: PLC0415
 

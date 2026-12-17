@@ -795,7 +795,8 @@ class Catalog:
         connection (keyed by profile content, as ``CatalogEntry.load_expr``
         does), so they join without "Multiple backends found", and each still
         sits under its ``catalog-source`` tag. ``None`` (the default) hydrates
-        fresh connections per load.
+        fresh connections per load. Each load's extract dir is anchored on the
+        shared connection, so none is swept while that connection lives.
 
         ``con`` and ``con_cache`` are independent: ``con_cache`` hydrates the
         entry's own connections, ``con`` picks the backend of the wrapping

@@ -210,7 +210,9 @@ def bind(
         one profile hydrate onto one connection, so the results compose
         without "Multiple backends found". ``None`` (the default) hydrates
         fresh connections per load. Independent of ``con``, which only picks
-        the backend of the wrapping ``RemoteTable``.
+        the backend of the wrapping ``RemoteTable``. Only ``source`` is
+        hydrated through it: a transform entry that holds a table of its own
+        still loads it on a fresh connection.
     """
     if not transforms:
         raise ValueError("At least one transform entry is required.")
