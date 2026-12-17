@@ -43,14 +43,14 @@ def is_in_memory_sqlite(profile: Profile) -> bool:
 
     Such a database holds per-session data under one config, so only the idx
     identifies it. Read from the profile, as ``Backend.is_in_memory`` is not:
-    asking the backend would connect a lazy one. The database is read by its
-    spelling, so ``Path(":memory:")`` reads as a file.
+    asking the backend would connect a lazy one. sqlite opens a path-like
+    database by its string, so ``Path(":memory:")`` is in memory too.
     """
     if profile.con_name != BackendName.SQLITE:
         return False
     kwargs = dict(profile.kwargs_tuple)
     database = kwargs.get("database")
-    if database in (None, "", ":memory:"):
+    if database is None or str(database) in ("", ":memory:"):
         return True
     reads_uri = kwargs.get("uri") or _sqlite_reads_uris_by_default()
     if not (reads_uri and str(database).startswith("file:")):
@@ -70,7 +70,7 @@ def is_in_memory_duckdb(profile: Profile) -> bool:
     """
     if profile.con_name != BackendName.DUCKDB:
         return False
-    return dict(profile.kwargs_tuple).get("database", ":memory:") == ":memory:"
+    return str(dict(profile.kwargs_tuple).get("database", ":memory:")) == ":memory:"
 
 
 def is_session_held(profile: Profile) -> bool:

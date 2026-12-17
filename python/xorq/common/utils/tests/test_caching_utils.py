@@ -20,6 +20,7 @@ from xorq.common.utils.dasher._opaque import (
 )
 from xorq.common.utils.dasher._relations import _dt_normalize_memo, _normalize_read_xorq
 from xorq.common.utils.tests._test_helpers import FakeRead
+from xorq.vendor.ibis.backends.profiles import Profile
 
 
 def test_default_caching_dir():
@@ -47,6 +48,99 @@ def test_database_key_shared_by_connections_to_one_file(sqlite_file):
     first, second = (xo.sqlite.connect(sqlite_file) for _ in range(2))
     assert first is not second
     assert database_key(first) == database_key(second)
+
+
+# Spellings of one sqlite file; ``relative`` assumes the cwd is the file's dir.
+CONNECTION_FORMS = {
+    "positional": lambda path: xo.sqlite.connect(path),
+    "keyword": lambda path: xo.sqlite.connect(database=path),
+    "path-object": lambda path: xo.sqlite.connect(Path(path)),
+    "relative": lambda path: xo.sqlite.connect(Path(path).name),
+    "profile-get-con": lambda path: xo.sqlite.connect(path)._profile.get_con(),
+    "lazy-profile-get-con": lambda path: xo.sqlite.connect(path)._profile.get_con(
+        lazy=True
+    ),
+}
+
+
+@pytest.mark.parametrize("form", tuple(CONNECTION_FORMS))
+def test_one_sqlite_file_is_one_database_however_connected(
+    sqlite_file, monkeypatch, form
+):
+    """One file named positionally, by keyword, as a Path, relatively or
+    through its profile is one database: same key, and a join runs."""
+    monkeypatch.chdir(Path(sqlite_file).parent)
+    reference = xo.sqlite.connect(sqlite_file)
+    other = CONNECTION_FORMS[form](sqlite_file)
+
+    assert database_key(other) == database_key(reference)
+    expr = reference.table("l").join(other.table("r"), "id")
+    assert find_backend(expr.op())[0] is min(
+        (reference, other), key=lambda con: con._profile.idx
+    )
+    if form != "path-object":  # a Path in a profile does not tokenize (pre-existing)
+        assert expr.to_pyarrow().to_pylist() == [{"id": 1, "v": 10, "w": 20}]
+
+
+def test_database_key_leaves_a_lazy_backend_unconnected(sqlite_file):
+    lazy = xo.sqlite.connect(sqlite_file)._profile.get_con(lazy=True)
+    assert database_key(lazy) == database_key(xo.sqlite.connect(sqlite_file))
+    assert not lazy.is_connected
+
+
+@pytest.mark.parametrize("same_file", (True, False), ids=("same-file", "two-files"))
+def test_database_key_resolves_env_references(
+    sqlite_file, tmp_path, monkeypatch, same_file
+):
+    """Profiles keep ``${ENV}`` references; the key uses what they resolve to."""
+    other_file = sqlite_file if same_file else str(tmp_path / "other.sqlite")
+    monkeypatch.setenv("XORQ_TEST_DB_ONE", sqlite_file)
+    monkeypatch.setenv("XORQ_TEST_DB_TWO", other_file)
+    one, two = (
+        Profile(con_name="sqlite", kwargs_tuple=(("database", ref),)).get_con(lazy=True)
+        for ref in ("${XORQ_TEST_DB_ONE}", "${XORQ_TEST_DB_TWO}")
+    )
+    assert (database_key(one) == database_key(two)) is same_file
+    assert database_key(one) == database_key(xo.sqlite.connect(sqlite_file))
+    assert not (one.is_connected or two.is_connected)
+
+
+def test_database_key_of_from_connection_backends_is_their_connection():
+    """from_connection records no connect arguments, so every trino backend
+    built from a connection had one key; each is now its own connection.
+    Trino stores the connection without using it, so a stand-in will do."""
+    pytest.importorskip("trino")
+    trino_backend = pytest.importorskip("xorq.backends.trino").Backend
+
+    first, second = (trino_backend.from_connection(object()) for _ in range(2))
+    assert database_key(first) != database_key(second)
+    assert database_key(first)[0] == "session"
+
+
+@pytest.mark.parametrize(
+    ("change", "same"),
+    (((), True), ((("role", "OTHER"),), False), ((("warehouse", "OTHER"),), False)),
+    ids=("same-config", "other-role", "other-warehouse"),
+)
+def test_database_key_separates_roles_and_warehouses(change, same):
+    """Owner decision (dwh8): one database through another role or warehouse
+    is another key; computing it neither connects nor calls the network."""
+    base = {
+        "account": "acct",
+        "user": "u",
+        "database": "DB",
+        "schema": "S",
+        "warehouse": "WH",
+        "role": "R",
+    }
+    first, second = (
+        Profile(con_name="snowflake", kwargs_tuple=tuple(kwargs.items())).get_con(
+            lazy=True
+        )
+        for kwargs in (base, base | dict(change))
+    )
+    assert (database_key(first) == database_key(second)) is same
+    assert not (first.is_connected or second.is_connected)
 
 
 def test_database_key_differs_across_sessions():

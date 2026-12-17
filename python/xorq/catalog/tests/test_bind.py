@@ -1120,25 +1120,48 @@ def test_fuse_multi_origin_relocated_reads_are_correct(
     assert set(actual["x"]) == {2, 3, 10, 20, 30}
 
 
+SQLITE_SPELLINGS = {
+    "positional": lambda path: xo.sqlite.connect(str(path)),
+    "keyword": lambda path: xo.sqlite.connect(database=str(path)),
+    "relative": lambda path: xo.sqlite.connect(path.name),
+}
+
+
 @pytest.mark.parametrize(
-    ("files", "fused"),
-    ((("one", "one"), True), (("a", "b"), False)),
-    ids=("one-database", "two-databases"),
+    ("files", "spelling", "fused"),
+    (
+        (("one", "one"), "positional", True),
+        (("one", "one"), "keyword", True),
+        (("one", "one"), "relative", True),
+        (("a", "b"), "positional", False),
+    ),
+    ids=(
+        "one-database",
+        "one-database-keyword",
+        "one-database-relative",
+        "two-databases",
+    ),
 )
 def test_fuse_strips_remote_tables_only_within_one_database(
-    catalog: Catalog, tmp_path: Path, files: tuple[str, str], fused: bool
+    catalog: Catalog,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: tuple[str, str],
+    spelling: str,
+    fused: bool,
 ) -> None:
-    """dwh8: sources on separate connections to one database fuse into one query;
-    sources in two databases keep their RemoteTables, and either way run correctly."""
+    """dwh8: sources on separate connections to one database fuse into one query,
+    however the second connection spells the file; sources in two databases keep
+    their RemoteTables. Either way the rows are right."""
+    monkeypatch.chdir(tmp_path)
     for file, table_name, v in zip(files, ("l", "r"), (100, -1)):
         xo.sqlite.connect(str(tmp_path / f"{file}.sqlite")).create_table(
             table_name, pd.DataFrame({"id": [1], "v": [v]})
         )
+    connects = (SQLITE_SPELLINGS["positional"], SQLITE_SPELLINGS[spelling])
     sources = tuple(
-        catalog.add(
-            xo.sqlite.connect(str(tmp_path / f"{file}.sqlite")).table(table_name)
-        )
-        for file, table_name in zip(files, ("l", "r"))
+        catalog.add(connect(tmp_path / f"{file}.sqlite").table(table_name))
+        for connect, file, table_name in zip(connects, files, ("l", "r"))
     )
     local = xo.connect()
     left, right = (catalog.load(source.name, con=local) for source in sources)
@@ -1147,6 +1170,31 @@ def test_fuse_strips_remote_tables_only_within_one_database(
     result = fuse_catalog_source(joined)
 
     assert (not walk_nodes(RemoteTable, result)) == fused
+    assert result.to_pyarrow().to_pylist() == [{"id": 1, "v": 100, "w": -1}]
+
+
+@pytest.mark.parametrize("spelling", tuple(SQLITE_SPELLINGS))
+def test_fuse_joins_a_source_with_a_live_connection_to_its_database(
+    catalog: Catalog,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spelling: str,
+) -> None:
+    """A catalog source joined with the user's own connection to the same file
+    fuses into one query and runs (review of #2804: it raised "2 different
+    databases" when the two connections spelled the file differently)."""
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "one.sqlite"
+    seed = xo.sqlite.connect(str(path))
+    seed.create_table("l", pd.DataFrame({"id": [1], "v": [100]}))
+    seed.create_table("r", pd.DataFrame({"id": [1], "w": [-1]}))
+    source = catalog.add(xo.sqlite.connect(str(path)).table("l"))
+    live = SQLITE_SPELLINGS[spelling](path)
+    joined = catalog.load(source.name).join(live.table("r"), "id")
+
+    result = fuse_catalog_source(joined)
+
+    assert not walk_nodes(RemoteTable, result)
     assert result.to_pyarrow().to_pylist() == [{"id": 1, "v": 100, "w": -1}]
 
 
