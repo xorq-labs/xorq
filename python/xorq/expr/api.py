@@ -16,7 +16,7 @@ import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.schema as sch
 import xorq.vendor.ibis.expr.types as ir
 from xorq.backends.xorq_datafusion import Backend
-from xorq.common.exceptions import XorqError
+from xorq.common.exceptions import RegisteredNameCollisionError, XorqError
 from xorq.common.utils.caching_utils import find_backend
 from xorq.common.utils.defer_utils import (  # noqa: F403
     deferred_read_csv,
@@ -270,9 +270,70 @@ def _make_cache_replacer(expr: ir.Expr) -> Replacer:
     return fn
 
 
-def _make_deferred_reads_replacer() -> Replacer:
+def _describe_registered_leaf(token: str, node: ops.PhysicalTable) -> str:
+    match node:
+        case Read():
+            read_kwargs = dict(node.read_kwargs)
+            path = (
+                read_kwargs.get("hash_path")
+                or read_kwargs.get("source")
+                or read_kwargs.get("source_list")
+            )
+            return f"{node.method_name}({str(path)!r}) on {node.source.name}"
+        case ops.InMemoryTable():
+            return (
+                f"memtable with columns {tuple(node.schema.names)} "
+                f"(content token {token[:12]})"
+            )
+        case _:
+            return repr(node)
+
+
+def _raise_on_registered_name_collision(expr: ir.Expr) -> None:
+    """Refuse ``expr`` when two of the leaves it registers by name at this
+    boundary (``Read``, ``InMemoryTable``) share a name but not content.
+
+    A backend holds one table per name: a later ``Read`` registration replaces
+    an earlier one and a memtable is skipped when its name exists, so the query
+    would silently read one leaf in place of the other. The same leaf used
+    twice, or two leaves of equal content, register harmlessly and pass.
+    Content is the leaf's token (what the cache keys it by); it is computed
+    only for names held by more than one distinct leaf. Runs after keying, so
+    it moves no key, hash or lineage.
+    """
+    from xorq.common.utils.dasher import tokenize  # noqa: PLC0415
+
+    leaves = tuple(dict.fromkeys(expr.op().find((Read, ops.InMemoryTable))))
+    collisions = tuple(
+        (name, distinct)
+        for name, nodes in toolz.groupby(lambda node: node.name, leaves).items()
+        if len(nodes) > 1
+        for distinct in (
+            tuple({tokenize(node.to_expr()): node for node in nodes}.items()),
+        )
+        if len(distinct) > 1
+    )
+    match collisions:
+        case ((name, distinct), *_):
+            described = "; ".join(
+                _describe_registered_leaf(token, node) for token, node in distinct
+            )
+            raise RegisteredNameCollisionError(
+                f"{len(distinct)} different tables are registered under the name "
+                f"{name!r} in one expression: {described}. The backend holds one "
+                f"table per name, so one would be read in place of the other. "
+                f"Give each a distinct table_name= (deferred reads) or name= "
+                f"(memtables)."
+            )
+        case _:
+            return
+
+
+def _make_deferred_reads_replacer(expr: ir.Expr) -> Replacer:
     """Build the BOUNDARY replacer that resolves each deferred `Read` via
-    ``make_dt()`` at this execution boundary."""
+    ``make_dt()`` at this execution boundary, after refusing leaves whose
+    registered names collide (see :func:`_raise_on_registered_name_collision`)."""
+    _raise_on_registered_name_collision(expr)
     span = get_current_span()
 
     def replace_read(node, _kwargs):
@@ -516,7 +577,7 @@ _PASSES = (
     TransformPass(
         name="deferred_reads",
         traversal=Traversal.BOUNDARY,
-        build=lambda expr, ctx: _make_deferred_reads_replacer(),
+        build=lambda expr, ctx: _make_deferred_reads_replacer(expr),
         after=("remote",),
     ),
 )
