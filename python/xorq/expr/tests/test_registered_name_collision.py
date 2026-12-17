@@ -18,7 +18,7 @@ import xorq.api as xo
 from xorq.caching import ParquetCache, ParquetSnapshotCache
 from xorq.common.exceptions import RegisteredNameCollisionError
 from xorq.common.utils.defer_utils import deferred_read_parquet
-from xorq.expr.api import _redact_location
+from xorq.common.utils.redact_utils import redact_location
 from xorq.writes import ParquetWriteThrough
 
 
@@ -269,7 +269,7 @@ def test_same_name_under_a_tee_and_outside_runs(parquet_dir):
     ),
 )
 def test_redact_location(location, shown):
-    assert _redact_location(location) == shown
+    assert redact_location(location) == shown
 
 
 @pytest.fixture

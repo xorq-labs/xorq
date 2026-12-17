@@ -30,8 +30,10 @@ import numbers
 import operator
 import pathlib
 import pickle
+import re
 import tempfile
 import threading
+import traceback
 import types
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -718,6 +720,60 @@ def test_http_modification_time_key_tracks_etag(head_server):
 
     assert key_for('"v1"') == key_for('"v1"')
     assert key_for('"v1"') != key_for('"v2"')
+
+
+class _NotFoundHandler(BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def not_found_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NotFoundHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("userinfo", "tail"),
+    (
+        pytest.param("", "?X-Amz-Signature=SIGNATURE#FRAGMENT", id="query-fragment"),
+        pytest.param("USERNAME:PASSWORD@", "", id="userinfo"),
+        # urllib reads PASS as a port and quotes it in InvalidURL
+        pytest.param("USERNAME:PASS/WORD@", "", id="userinfo-password-with-slash"),
+    ),
+)
+def test_http_head_failure_message_carries_no_credentials(
+    not_found_server, userinfo, tail
+):
+    """A failed HEAD, issued while tokenizing an http read, names the URL
+    without its query, fragment or userinfo -- in the message and in every
+    exception chained to it."""
+    host, port = not_found_server.server_address
+    expr = xo.deferred_read_csv(
+        f"http://{userinfo}{host}:{port}/data.csv{tail}",
+        con=xo.connect(),
+        schema=xo.schema({"a": "int64"}),
+    )
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        ModificationTimeStrategy().calc_key(expr)
+
+    shown = "".join(traceback.format_exception(excinfo.value))
+    assert f"http://{host}:{port}/data.csv" in str(excinfo.value)
+    assert not {"USERNAME", "PASSWORD", "PASS", "WORD", "SIGNATURE", "FRAGMENT"} & set(
+        re.findall(r"\w+", shown)
+    )
 
 
 def test_dasher_tokenize_dunder_is_invoked():

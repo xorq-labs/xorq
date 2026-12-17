@@ -9,6 +9,7 @@ HTTP and cloud paths use ``HEAD`` / object-metadata calls.
 
 from __future__ import annotations
 
+import http.client
 import itertools
 import pathlib
 import re
@@ -19,6 +20,7 @@ import yaml12
 
 from xorq.common.constants import CLOUD_SCHEMES, HTTP_SCHEMES, REMOTE_SCHEMES
 from xorq.common.utils.file_utils import normalize_read_path_stat
+from xorq.common.utils.redact_utils import redact_location
 
 
 # Catalog-extract tempdir prefix. ``xorq.catalog.expr_utils.load_expr_from_zip``
@@ -53,9 +55,20 @@ def _normalize_path_stat(path: str, **kwargs) -> tuple:
         try:
             resp = urllib.request.urlopen(req, timeout=10)
         except (urllib.error.URLError, OSError) as exc:
+            # URLError/OSError text names a status or a socket error, never
+            # the URL; the URL itself is shown redacted
             raise OSError(
-                f"failed to HEAD {path!r} for cache-key metadata: {exc}"
+                f"failed to HEAD {redact_location(path)!r} for cache-key "
+                f"metadata: {exc}"
             ) from exc
+        except http.client.InvalidURL:
+            # its text quotes the URL's netloc -- a password split at an
+            # unencoded / reads as a port -- so neither it nor the chained
+            # exception is shown
+            raise OSError(
+                f"failed to HEAD {redact_location(path)!r} for cache-key "
+                f"metadata: invalid URL"
+            ) from None
         headers = resp.info()
         return (
             ("url", path),
