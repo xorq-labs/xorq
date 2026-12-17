@@ -22,6 +22,7 @@ from xorq.common.utils.session_utils import is_session_held
 from xorq.config import default_backend, env_config
 from xorq.expr.relations import CachedNode, Read
 from xorq.vendor.ibis import BaseBackend
+from xorq.vendor.ibis.backends.profiles import normalize_connect_arguments
 from xorq.vendor.ibis.expr import operations as ops
 
 
@@ -40,18 +41,20 @@ def get_xorq_cache_dir() -> pathlib.Path:
 
 
 @frozen
-class ConnectConfig:
-    """A backend's connect call as ``do_connect`` sees it: arguments bound to
-    their parameter names with defaults applied, ``**kwargs`` flattened, and
-    ``${ENV}`` references resolved.
+class _ConnectConfig:
+    """A backend's connect call as its profile records it: arguments bound to
+    ``do_connect``'s parameters with defaults applied, then normalised as
+    ``Profile.from_con`` normalises them (``normalize_connect_arguments``),
+    with ``${ENV}`` references resolved.
 
     It reads like a ``Profile`` (``con_name``, ``kwargs_tuple``), so
     ``is_session_held`` takes it, and it is built without connecting a lazy
-    backend or touching the network.
+    backend or touching the network. ``kwargs_tuple`` holds resolved secrets,
+    so it is kept out of the repr.
     """
 
     backend_cls: type
-    kwargs_tuple: tuple[tuple[str, Any], ...]
+    kwargs_tuple: tuple[tuple[str, Any], ...] = field(repr=False)
     can_reconnect: bool
 
     @property
@@ -59,15 +62,15 @@ class ConnectConfig:
         return self.backend_cls.name
 
     @classmethod
-    def from_backend(cls, backend: BaseBackend) -> ConnectConfig:
+    def from_backend(cls, backend: BaseBackend) -> _ConnectConfig:
         match backend:
             case LazyBackend() if not backend.is_connected:
                 # What the deferred connect() will be called with; it resolves
                 # env references as BaseBackend.__init__ does, on connect.
                 read = functools.partial(object.__getattribute__, backend)
                 backend_cls = read("_backend_cls")
-                args = tuple(map(maybe_substitute_env_var, read("_args")))
-                kwargs = toolz.valmap(maybe_substitute_env_var, read("_kwargs"))
+                args = tuple(map(_resolve_env_reference, read("_args")))
+                kwargs = toolz.valmap(_resolve_env_reference, read("_kwargs"))
                 can_reconnect = True
             case _:
                 # BaseBackend.__init__ stored these already resolved.
@@ -75,7 +78,9 @@ class ConnectConfig:
                 args = backend._con_args  # xorq-style: disable=protected-access
                 kwargs = backend._con_kwargs  # xorq-style: disable=protected-access
                 can_reconnect = getattr(backend, "_can_reconnect", True)
-        arguments = _bind_connect_arguments(backend_cls, args, kwargs)
+        arguments = normalize_connect_arguments(
+            backend_cls.name, _bind_connect_arguments(backend_cls, args, kwargs)
+        )
         return cls(
             backend_cls=backend_cls,
             kwargs_tuple=tuple(
@@ -88,11 +93,23 @@ class ConnectConfig:
         )
 
 
+def _resolve_env_reference(value: Any) -> Any:
+    """``value`` with a ``${ENV}`` reference resolved, as connecting would."""
+    try:
+        return maybe_substitute_env_var(value)
+    except KeyError as missing:
+        # Name the variable only: never echo connect values, which hold secrets.
+        raise XorqError(
+            f"Environment variable {missing.args[0]!r} referenced by a "
+            "connection's arguments is not set"
+        ) from None
+
+
 def _bind_connect_arguments(
     backend_cls: type, args: tuple, kwargs: dict[str, Any]
 ) -> dict[str, Any]:
     """``args`` and ``kwargs`` by ``do_connect`` parameter name, defaults applied
-    (so an omitted default equals a passed one) and ``**kwargs`` flattened."""
+    so an omitted default equals a passed one."""
     signature = inspect.signature(backend_cls.do_connect)
     try:
         bound = signature.bind(None, *args, **kwargs)  # None stands in for self
@@ -100,25 +117,14 @@ def _bind_connect_arguments(
         return {"args": args, **kwargs}
     bound.apply_defaults()
     self_name, *_ = signature.parameters
-    var_keyword = next(
-        (
-            parameter.name
-            for parameter in signature.parameters.values()
-            if parameter.kind is inspect.Parameter.VAR_KEYWORD
-        ),
-        None,
-    )
-    return {
-        name: value
-        for name, value in bound.arguments.items()
-        if name not in (self_name, var_keyword)
-    } | bound.arguments.get(var_keyword, {})
+    return toolz.dissoc(bound.arguments, self_name)
 
 
 def _resolve_database(backend_cls: type, name: str, value: Any) -> Any:
-    """A local file database as its resolved path, so one file named relatively,
+    """A local file database as its absolute path, so one file named relatively,
     absolutely or as a ``Path`` is one database. In-memory names (":memory:",
-    ":memory:<name>") and URIs ("file:", "md:") stay as spelled."""
+    ":memory:<name>") and URIs ("file:", "md:") stay as spelled. A relative
+    path resolves against the cwd now, not when the backend connected."""
     match (backend_cls.name, name, value):
         case (BackendName.SQLITE | BackendName.DUCKDB, "database", str() | Path()):
             text = str(value)
@@ -145,10 +151,14 @@ def _canonical(value: Any) -> Hashable:
             return tuple(sorted(map(repr, value)))
         case Path():
             return str(value)
-        case Hashable():
-            return value
         case _:
-            return repr(value)
+            # isinstance(value, Hashable) holds for a frozen class holding
+            # a list, which still fails to hash: only hashing tells.
+            try:
+                hash(value)
+            except TypeError:
+                return repr(value)
+            return value
 
 
 def database_key(backend: BaseBackend) -> tuple[str, Any]:
@@ -164,14 +174,30 @@ def database_key(backend: BaseBackend) -> tuple[str, Any]:
     in-memory sqlite or duckdb), or that was built around an existing
     connection (``from_connection``, which records no connect arguments), is
     identified by that connection alone. Any other is identified by its class
-    and normalised connect arguments (see ``ConnectConfig``): connections to
-    one database share a key however they spell it, while one database reached
-    with a different role, warehouse or user does not, since those can change
-    which rows a query sees. Never connects a lazy backend.
+    and its connect arguments, normalised (see ``_ConnectConfig``): bound to
+    ``do_connect``'s parameters with defaults applied, ``**kwargs`` flattened,
+    a string port read as an int, ``${ENV}`` references resolved, and a local
+    sqlite/duckdb database file made absolute. So positional vs keyword, an
+    omitted vs an explicit default, a profile's ``get_con()`` vs the original
+    call, and a relative vs an absolute path to one file share a key.
+
+    Any other difference in the arguments splits the key, even when both
+    reach one database: a default spelled out differently (postgres
+    ``host=None`` vs ``"localhost"``), a client-side option (``autocommit``,
+    sqlite ``type_map``, duckdb ``threads``), a sqlite ``file:`` URI vs its
+    plain path. Split keys are the safe direction: fuse keeps the sources
+    apart and ``find_backend`` raises, naming ``into_backend()``. A different
+    role, warehouse or user splits it on purpose, since those can change
+    which rows a query sees.
+
+    A relative file path resolves against the cwd when the key is computed,
+    not when the backend connected: two connections to one relative name
+    opened from different cwds are two files with one key. Never connects a
+    lazy backend.
     """
-    config = ConnectConfig.from_backend(backend)
+    config = _ConnectConfig.from_backend(backend)
     match config:
-        case ConnectConfig(can_reconnect=False):
+        case _ConnectConfig(can_reconnect=False):
             return ("session", _session_id(backend))
         case _ if is_session_held(config):
             return ("session", _session_id(backend))

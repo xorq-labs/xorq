@@ -4,11 +4,13 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from attrs import frozen
 
 import xorq.api as xo
 from xorq.caching.strategy import SnapshotStrategy, snapshot_normalize_read
 from xorq.common.exceptions import XorqError
 from xorq.common.utils.caching_utils import (
+    _ConnectConfig,
     database_key,
     find_backend,
     get_xorq_cache_dir,
@@ -103,6 +105,64 @@ def test_database_key_resolves_env_references(
     assert (database_key(one) == database_key(two)) is same_file
     assert database_key(one) == database_key(xo.sqlite.connect(sqlite_file))
     assert not (one.is_connected or two.is_connected)
+
+
+def test_database_key_reads_a_string_port_as_its_profile_does():
+    """connect_env passes ``port="8080"``; Profile.from_con records 8080, so a
+    catalog-loaded connection passes an int. Both are one database."""
+    pytest.importorskip("trino")
+    trino_backend = pytest.importorskip("xorq.backends.trino").Backend
+    # constructing a backend object records its arguments without connecting
+    live = trino_backend(host="h", port="8080", user="u", database="c", schema="s")
+    from_profile = live._profile.get_con(lazy=True)
+
+    assert database_key(live) == database_key(from_profile)
+    assert not from_profile.is_connected
+
+
+@frozen
+class _FrozenHoldingList:
+    items: list
+
+
+def test_database_key_hashes_arguments_that_claim_to_be_hashable(sqlite_file):
+    """A frozen attrs class holding a list passes isinstance(_, Hashable) yet
+    fails to hash; find_backend puts keys in a frozenset."""
+    lazy = Profile(
+        con_name="sqlite",
+        kwargs_tuple=(
+            ("database", sqlite_file),
+            ("type_map", _FrozenHoldingList(["x"])),
+        ),
+    ).get_con(lazy=True)
+    assert hash(database_key(lazy))
+    assert not lazy.is_connected
+
+
+def test_database_key_names_a_missing_env_variable_only(monkeypatch):
+    monkeypatch.delenv("XORQ_TEST_UNSET_DB", raising=False)
+    lazy = Profile(
+        con_name="sqlite",
+        kwargs_tuple=(("database", "${XORQ_TEST_UNSET_DB}"), ("type_map", None)),
+    ).get_con(lazy=True)
+    with pytest.raises(XorqError, match="'XORQ_TEST_UNSET_DB'.* not set"):
+        database_key(lazy)
+
+
+def test_connect_config_repr_hides_resolved_secrets(monkeypatch):
+    monkeypatch.setenv("XORQ_TEST_SECRET", "s3cret-value")
+    lazy = Profile(
+        con_name="snowflake",
+        kwargs_tuple=(
+            ("account", "acct"),
+            ("user", "u"),
+            ("password", "${XORQ_TEST_SECRET}"),
+        ),
+    ).get_con(lazy=True)
+    config = _ConnectConfig.from_backend(lazy)
+    assert ("password", "s3cret-value") in config.kwargs_tuple
+    assert "s3cret-value" not in repr(config)
+    assert "s3cret-value" not in str(config)
 
 
 def test_database_key_of_from_connection_backends_is_their_connection():
