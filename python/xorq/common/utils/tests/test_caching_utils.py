@@ -1,11 +1,18 @@
 import asyncio
+import itertools
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 import xorq.api as xo
 from xorq.caching.strategy import SnapshotStrategy, snapshot_normalize_read
-from xorq.common.utils.caching_utils import get_xorq_cache_dir
+from xorq.common.exceptions import XorqError
+from xorq.common.utils.caching_utils import (
+    database_key,
+    find_backend,
+    get_xorq_cache_dir,
+)
 from xorq.common.utils.dasher import with_caches
 from xorq.common.utils.dasher._opaque import (
     _expr_normalize_memo,
@@ -21,6 +28,62 @@ def test_default_caching_dir():
     assert isinstance(actual_dir, Path)
 
     assert actual_dir.match("**/.cache/xorq/")
+
+
+# --- database_key / find_backend (2f9c) -------------------------------------
+
+
+@pytest.fixture
+def sqlite_file(tmp_path):
+    """A sqlite file holding tables ``l`` and ``r``."""
+    path = str(tmp_path / "one.sqlite")
+    seed = xo.sqlite.connect(path)
+    seed.create_table("l", pd.DataFrame({"id": [1], "v": [10]}))
+    seed.create_table("r", pd.DataFrame({"id": [1], "w": [20]}))
+    return path
+
+
+def test_database_key_shared_by_connections_to_one_file(sqlite_file):
+    first, second = (xo.sqlite.connect(sqlite_file) for _ in range(2))
+    assert first is not second
+    assert database_key(first) == database_key(second)
+
+
+def test_database_key_differs_across_sessions():
+    """A session-held backend holds its own tables: same config, different key."""
+    first, second = xo.connect(), xo.connect()
+    assert database_key(first) != database_key(second)
+
+
+def test_find_backend_raises_on_two_databases(sqlite_file, tmp_path):
+    other_path = str(tmp_path / "two.sqlite")
+    xo.sqlite.connect(other_path).create_table(
+        "r", pd.DataFrame({"id": [1], "w": [-1]})
+    )
+    expr = (
+        xo.sqlite.connect(sqlite_file)
+        .table("l")
+        .join(xo.sqlite.connect(other_path).table("r"), "id")
+    )
+    with pytest.raises(XorqError, match="2 different databases"):
+        find_backend(expr.op())
+
+
+@pytest.mark.parametrize("order", tuple(itertools.permutations(range(3))))
+def test_find_backend_picks_min_idx_connection_of_one_database(sqlite_file, order):
+    """Connections to one database are interchangeable; the earliest profile
+    wins whatever order the expression reads them in."""
+    cons = tuple(xo.sqlite.connect(sqlite_file) for _ in range(3))
+    first, second, third = (cons[i] for i in order)
+    expr = (
+        first.table("l")
+        .join(second.table("r"), "id")
+        .join(third.table("l").select("id", z="v"), "id")
+    )
+    backend, has_unbound = find_backend(expr.op())
+    assert backend is min(cons, key=lambda con: con._profile.idx)
+    assert backend is cons[0]
+    assert not has_unbound
 
 
 # --- SnapshotStrategy.normalize_backend ------------------------------------

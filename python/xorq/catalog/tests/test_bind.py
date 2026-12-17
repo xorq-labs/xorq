@@ -1120,6 +1120,36 @@ def test_fuse_multi_origin_relocated_reads_are_correct(
     assert set(actual["x"]) == {2, 3, 10, 20, 30}
 
 
+@pytest.mark.parametrize(
+    ("files", "fused"),
+    ((("one", "one"), True), (("a", "b"), False)),
+    ids=("one-database", "two-databases"),
+)
+def test_fuse_strips_remote_tables_only_within_one_database(
+    catalog: Catalog, tmp_path: Path, files: tuple[str, str], fused: bool
+) -> None:
+    """dwh8: sources on separate connections to one database fuse into one query;
+    sources in two databases keep their RemoteTables, and either way run correctly."""
+    for file, table_name, v in zip(files, ("l", "r"), (100, -1)):
+        xo.sqlite.connect(str(tmp_path / f"{file}.sqlite")).create_table(
+            table_name, pd.DataFrame({"id": [1], "v": [v]})
+        )
+    sources = tuple(
+        catalog.add(
+            xo.sqlite.connect(str(tmp_path / f"{file}.sqlite")).table(table_name)
+        )
+        for file, table_name in zip(files, ("l", "r"))
+    )
+    local = xo.connect()
+    left, right = (catalog.load(source.name, con=local) for source in sources)
+    joined = left.join(right.rename(w="v"), "id")
+
+    result = fuse_catalog_source(joined)
+
+    assert (not walk_nodes(RemoteTable, result)) == fused
+    assert result.to_pyarrow().to_pylist() == [{"id": 1, "v": 100, "w": -1}]
+
+
 def test_fused_entry_survives_gc_of_loaded_wrapper(catalog: Catalog) -> None:
     """GH #1998: a fused entry still returns its rows once the loaded Expr wrapper is collected (the catalog run --limit path)."""
     con = xo.connect()
