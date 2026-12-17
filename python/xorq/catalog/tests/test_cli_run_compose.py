@@ -1666,3 +1666,52 @@ def test_source_and_transform_catalog_sits_beside_catalog_path(
 
     assert path != catalog_path
     assert {source_name, transform_name} <= set(Catalog.from_kwargs(path=path).list())
+
+
+@pytest.fixture
+def duckdb_con_cache_join(catalog, tmp_path):
+    """w4c7's scenario: two duckdb entries loaded through one ``con_cache``,
+    joined, and cataloged as ``j_cc``."""
+    for name, v in (("a", 100), ("b", -1)):
+        path = tmp_path / f"{name}.parquet"
+        pd.DataFrame({"id": [1], "v": [v]}).to_parquet(path)
+        catalog.add(
+            deferred_read_parquet(str(path), xo.duckdb.connect()), aliases=(name,)
+        )
+    con_cache = {}
+    left, right = (catalog.load(name, con_cache=con_cache) for name in ("a", "b"))
+    catalog.add(left.join(right.rename(w="v"), "id"), aliases=("j_cc",))
+    return str(catalog.repo_path)
+
+
+@pytest.mark.filterwarnings("ignore::xorq.ibis_yaml.compiler.ConCacheDuckDBWarning")
+@pytest.mark.parametrize(
+    "command",
+    (("run",), ("run", "--no-fuse"), ("run-cached",)),
+    ids=("run", "run-no-fuse", "run-cached"),
+)
+def test_run_duckdb_con_cache_join(runner, duckdb_con_cache_join, tmp_path, command):
+    """w4c7: the duckdb loads do not share a connection, so no remote stream is
+    cut by another statement on its connection, and every run path returns the
+    joined row."""
+    verb, *flags = command
+    cache_flags = (
+        ("--cache-dir", str(tmp_path / "cache")) if verb == "run-cached" else ()
+    )
+    result = runner.invoke(
+        cli,
+        [
+            "--path",
+            duckdb_con_cache_join,
+            verb,
+            "j_cc",
+            *flags,
+            *cache_flags,
+            "-o",
+            "-",
+            "-f",
+            "csv",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[-2:] == ['"id","v","w"', "1,100,-1"]

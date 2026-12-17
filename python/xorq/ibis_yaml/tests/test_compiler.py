@@ -62,6 +62,7 @@ from xorq.ibis_yaml.common import (
 )
 from xorq.ibis_yaml.compiler import (
     ArtifactStore,
+    ConCacheDuckDBWarning,
     DumpFiles,
     ExprDumper,
     ExprKind,
@@ -73,8 +74,11 @@ from xorq.ibis_yaml.compiler import (
     _prepare_relocatable_reads,
     _sanitize_generated_names,
     build_expr,
+    dehydrate_cons,
+    hydrate_cons,
     load_expr,
     make_read_op,
+    profile_content_key,
 )
 from xorq.ibis_yaml.config import config
 from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RegistryEnum, WritePhase
@@ -2024,8 +2028,8 @@ def test_load_expr_con_cache_shares_same_profile_connections(
     counterpart to `combine.py`'s `_rebind_same_profile_sources` -- callers
     that load several builds up front (join_builds/union_builds, catalog
     join/union) share one cache across all their loads."""
-    left = deferred_read_parquet(sample_parquet, xo.duckdb.connect(), table_name="t")
-    right = deferred_read_parquet(sample_parquet, xo.duckdb.connect(), table_name="t")
+    left = deferred_read_parquet(sample_parquet, xo.connect(), table_name="t")
+    right = deferred_read_parquet(sample_parquet, xo.connect(), table_name="t")
     left_path = build_expr(left, builds_dir=builds_dir)
     right_path = build_expr(right, builds_dir=builds_dir)
 
@@ -2036,6 +2040,55 @@ def test_load_expr_con_cache_shares_same_profile_connections(
     left_backends, _ = loaded_left._find_backends()
     right_backends, _ = loaded_right._find_backends()
     assert left_backends[0] is right_backends[0]
+
+
+@pytest.mark.parametrize(
+    ("make_con", "shared"),
+    (
+        (lambda tmp_path: xo.duckdb.connect(), False),
+        (lambda tmp_path: xo.duckdb.connect(str(tmp_path / "f.duckdb")), False),
+        (lambda tmp_path: xo.sqlite.connect(str(tmp_path / "f.sqlite")), True),
+        (lambda tmp_path: xo.connect(), True),
+    ),
+    ids=("duckdb-memory", "duckdb-file", "sqlite", "xorq"),
+)
+def test_hydrate_cons_con_cache_shares_every_backend_but_duckdb(
+    tmp_path: pathlib.Path, make_con, shared: bool
+) -> None:
+    """w4c7: duckdb streams one result per connection, so ``con_cache`` never
+    holds a duckdb connection -- two hydrations of one duckdb profile get two
+    connections, and a warning says why -- while every other backend shares."""
+    profiles = dehydrate_cons((make_con(tmp_path),))
+    con_cache: dict = {}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ((first,), (second,)) = (
+            tuple(hydrate_cons(profiles, con_cache=con_cache).values())
+            for _ in range(2)
+        )
+    duckdb_warnings = tuple(
+        w for w in caught if issubclass(w.category, ConCacheDuckDBWarning)
+    )
+    assert (first is second, len(con_cache), bool(duckdb_warnings)) == (
+        shared,
+        int(shared),
+        not shared,
+    )
+
+
+def test_hydrate_cons_uses_a_duckdb_connection_the_caller_put_in_con_cache(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A caller that seeds ``con_cache`` itself (as rebase seeds connections a
+    swap left, unconnected) gets that connection back, duckdb or not."""
+    con = xo.duckdb.connect(str(tmp_path / "f.duckdb"))
+    profiles = dehydrate_cons((con,))
+    seeded = con._profile.get_con(lazy=True)
+    con_cache = {profile_content_key(con._profile): seeded}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConCacheDuckDBWarning)
+        (hydrated,) = hydrate_cons(profiles, con_cache=con_cache).values()
+    assert hydrated is seeded
 
 
 def test_load_expr_without_con_cache_keeps_connections_independent(

@@ -38,6 +38,7 @@ from xorq.caching import (
 )
 from xorq.common.compat import StrEnum
 from xorq.common.constants import REMOTE_SCHEMES
+from xorq.common.enums import BackendName
 from xorq.common.exceptions import (
     UnboundExpressionError,
     XorqError,
@@ -543,6 +544,18 @@ def _refuse_bytes_profile_kwargs(profiles: dict) -> None:
                 )
 
 
+class ConCacheDuckDBWarning(UserWarning):
+    """`hydrate_cons` gave a duckdb profile its own connection instead of
+    sharing it through ``con_cache``."""
+
+
+_CON_CACHE_DUCKDB_MESSAGE = (
+    "con_cache does not share duckdb connections: duckdb streams one result "
+    "per connection, so two loads reading through one connection would cut "
+    "each other's streams; each duckdb load gets its own connection"
+)
+
+
 def hydrate_cons(
     hash_to_profile_kwargs: dict, lazy: bool = False, con_cache: dict | None = None
 ) -> dict:
@@ -558,6 +571,12 @@ def hydrate_cons(
         already shares one connection across every read in that build. Pass
         the *same* dict across those calls; leave it `None` (the default) for
         an unrelated single load, which keeps today's per-call behavior.
+
+        A duckdb connection is never put in ``con_cache``: each load connects
+        its own (and a `ConCacheDuckDBWarning` says so, once), since two
+        loads' remote streams on one duckdb connection cannot both be open --
+        duckdb streams one result per connection. An entry the caller placed
+        in ``con_cache`` itself is still used.
     """
 
     def kwargs_to_con(kwargs):
@@ -570,8 +589,18 @@ def hydrate_cons(
         if con_cache is None:
             return profile.get_con(lazy=lazy)
         key = profile_content_key(profile)
-        if key not in con_cache:
-            con_cache[key] = profile.get_con(lazy=lazy)
+        match (key in con_cache, profile.con_name):
+            case (False, BackendName.DUCKDB):
+                # stacklevel=1: the warning's location is this line, so the
+                # default filter shows it once per process, not once per caller
+                warnings.warn(
+                    ConCacheDuckDBWarning(_CON_CACHE_DUCKDB_MESSAGE), stacklevel=1
+                )
+                return profile.get_con(lazy=lazy)
+            case (False, _):
+                con_cache[key] = profile.get_con(lazy=lazy)
+            case _:
+                pass
         return con_cache[key]
 
     profiles = toolz.valmap(

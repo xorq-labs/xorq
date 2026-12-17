@@ -24,6 +24,7 @@ from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.common.utils.graph_utils import walk_nodes
 from xorq.common.utils.lineage_utils import catalog_source_remote_tables
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable
+from xorq.ibis_yaml.compiler import ConCacheDuckDBWarning
 from xorq.ibis_yaml.enums import ExprKind
 from xorq.vendor.ibis import Schema
 from xorq.vendor.ibis.expr import operations as ops
@@ -422,6 +423,54 @@ def test_catalog_bind_con_cache_shares_connections(
 
     (con,) = con_cache.values()
     assert bound.join(right, "id")._find_backend() is con
+
+
+@pytest.fixture
+def duckdb_catalog(catalog: Catalog, tmp_path: Path) -> Catalog:
+    """Two source entries, each a deferred parquet read on its own in-memory
+    duckdb connection: one profile, so ``con_cache`` would share it."""
+    for name, v in (("a", 100), ("b", -1)):
+        path = tmp_path / f"{name}.parquet"
+        pd.DataFrame({"id": [1], "v": [v]}).to_parquet(path)
+        catalog.add(
+            deferred_read_parquet(str(path), xo.duckdb.connect()), aliases=(name,)
+        )
+    return catalog
+
+
+def test_catalog_load_duckdb_executes_unfused(duckdb_catalog: Catalog) -> None:
+    """w4c7: the RemoteTable around a duckdb load is not put on the connection
+    its payload streams from (duckdb streams one result per connection)."""
+    loaded = duckdb_catalog.load("a")
+    (rt,) = catalog_source_remote_tables(loaded)
+    assert rt.source is not rt.remote_expr._find_backend()
+    assert list(loaded.execute().itertuples(index=False, name=None)) == [(1, 100)]
+
+
+def test_catalog_load_con_cache_gives_duckdb_loads_their_own_connections(
+    duckdb_catalog: Catalog,
+) -> None:
+    """w4c7: ``con_cache`` does not share a duckdb connection between loads; the
+    loads wrap on one host connection instead, so they still compose, and the
+    join runs unfused and fused."""
+    con_cache = {}
+    with pytest.warns(ConCacheDuckDBWarning, match="duckdb streams one result"):
+        left, right = (
+            duckdb_catalog.load(name, con_cache=con_cache) for name in ("a", "b")
+        )
+    (left_rt,), (right_rt,) = map(catalog_source_remote_tables, (left, right))
+    (host,) = con_cache.values()
+    payloads = (
+        left_rt.remote_expr._find_backend(),
+        right_rt.remote_expr._find_backend(),
+    )
+    assert left_rt.source is right_rt.source is host
+    assert len({id(con) for con in (host, *payloads)}) == 3
+    joined = left.join(right.rename(w="v"), "id")
+    assert [
+        list(expr.execute().itertuples(index=False, name=None))
+        for expr in (joined, joined.ls.fused)
+    ] == [[(1, 100, -1)], [(1, 100, -1)]]
 
 
 def test_catalog_source_tag_enters_the_build_hash(

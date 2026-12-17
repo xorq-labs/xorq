@@ -109,6 +109,33 @@ def _make_source_tag(expr, entry, alias):
     )
 
 
+def _wrapping_con(loaded, con_cache):
+    """The backend the ``RemoteTable`` around a loaded entry is put on.
+
+    The entry's own backend, except for duckdb, which streams one result per
+    connection: the query over the ``RemoteTable`` cannot run on the connection
+    its payload streams from. A duckdb load wraps instead on a host connection
+    of the same profile: a fresh one, or with ``con_cache`` one kept there under
+    a key no load hydrates from, so every duckdb load through that dict wraps on
+    it and they compose (``hydrate_cons`` gives each its own payload connection).
+    """
+    from xorq.common.enums import BackendName  # noqa: PLC0415
+    from xorq.ibis_yaml.compiler import profile_content_key  # noqa: PLC0415
+
+    backend = loaded._find_backend()  # xorq-style: disable=protected-access
+    profile = backend._profile  # xorq-style: disable=protected-access
+    match (con_cache, profile.con_name):
+        case (None, BackendName.DUCKDB):
+            return profile.get_con()
+        case (dict(), BackendName.DUCKDB):
+            key = f"remote-table-host:{profile_content_key(profile)}"
+            if key not in con_cache:
+                con_cache[key] = profile.get_con()
+            return con_cache[key]
+        case _:
+            return backend
+
+
 def _resolve_source(source, con, alias, cache_dir=None, con_cache=None):
     """Resolve *source* to a ``(tagged_expr, backend)`` pair.
 
@@ -126,7 +153,7 @@ def _resolve_source(source, con, alias, cache_dir=None, con_cache=None):
             if not source.is_content_local:
                 source.fetch()
             loaded = source.load_expr(cache_dir=cache_dir, con_cache=con_cache)
-            resolved_con = con if con is not None else loaded._find_backend()
+            resolved_con = con if con is not None else _wrapping_con(loaded, con_cache)
             node = RemoteTable.from_expr(resolved_con, loaded)
             tagged = _make_source_tag(node.to_expr(), source, alias)
             return tagged, resolved_con
@@ -208,8 +235,10 @@ def bind(
         Connections keyed by profile content, shared across loads: pass the
         same dict to several ``bind`` / ``Catalog.load`` calls and entries on
         one profile hydrate onto one connection, so the results compose
-        without "Multiple backends found". ``None`` (the default) hydrates
-        fresh connections per load. Independent of ``con``, which picks the
+        without "Multiple backends found" (duckdb loads each get their own
+        connection and compose on a shared host one instead; see
+        ``_wrapping_con``). ``None`` (the default) hydrates fresh connections
+        per load. Independent of ``con``, which picks the
         backend of the ``RemoteTable`` wrappers ``bind`` adds around the
         source and each step. Only ``source`` is
         hydrated through it: a transform entry that holds a table of its own

@@ -804,6 +804,12 @@ class Catalog:
         entry's own connections, ``con`` picks the backend of the wrapping
         ``RemoteTable`` (default: the hydrated entry's backend). Passing both
         does both.
+
+        duckdb streams one result per connection, so a duckdb entry is never
+        shared through ``con_cache`` (a ``ConCacheDuckDBWarning`` says so) and
+        its ``RemoteTable`` defaults to a host connection of the same profile,
+        not the one its payload streams from; duckdb loads through one
+        ``con_cache`` share that host, so they still compose.
         """
         from xorq.catalog.bind import _make_source_expr  # noqa: PLC0415
 
