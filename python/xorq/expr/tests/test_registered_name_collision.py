@@ -1,0 +1,343 @@
+"""Two registered leaves (deferred reads, memtables) of one expression that share
+a table name but not content must raise, never return one leaf's rows for the
+other's. The same leaf used twice, equal-content leaves and distinct names run.
+"""
+
+from __future__ import annotations
+
+import functools
+import http.server
+import re
+import threading
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+import xorq.api as xo
+from xorq.caching import ParquetCache, ParquetSnapshotCache
+from xorq.common.exceptions import RegisteredNameCollisionError
+from xorq.common.utils.defer_utils import deferred_read_parquet
+from xorq.expr.api import _redact_location
+from xorq.writes import ParquetWriteThrough
+
+
+def _connect_duckdb():
+    # resolved inside the test: collection must not import duckdb, an optional
+    # dependency, and its cases skip where it is not installed
+    pytest.importorskip("duckdb")
+    return xo.duckdb.connect()
+
+
+ENGINES = (
+    pytest.param(xo.connect, id="xorq-datafusion"),
+    pytest.param(_connect_duckdb, id="duckdb"),
+)
+
+EXECUTE_METHODS = (
+    pytest.param(lambda expr: expr.execute(), id="execute"),
+    pytest.param(lambda expr: expr.to_pyarrow(), id="to_pyarrow"),
+    pytest.param(lambda expr: expr.to_pyarrow_batches().read_all(), id="batches"),
+)
+
+# a joined to b on id: right rows are 1,100,-1; a collision reads one twice
+EXPECTED = [(1, 100, -1)]
+
+
+def _rows(expr) -> list[tuple]:
+    return sorted(expr.execute().itertuples(index=False, name=None))
+
+
+def _join(left, right):
+    return left.join(right.rename(w="v"), "id")
+
+
+@pytest.fixture
+def parquet_dir(tmp_path: Path) -> Path:
+    for name, value in (("a", 100), ("b", -1)):
+        pd.DataFrame({"id": [1], "v": [value]}).to_parquet(tmp_path / f"{name}.parquet")
+    return tmp_path
+
+
+def _frame(value: int) -> pd.DataFrame:
+    return pd.DataFrame({"id": [1], "v": [value]})
+
+
+# --- collisions raise ---
+
+
+@pytest.mark.parametrize("execute", EXECUTE_METHODS)
+@pytest.mark.parametrize("connect", ENGINES)
+def test_same_named_reads_on_one_con_raise(parquet_dir, connect, execute):
+    con = connect()
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
+    b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="t")
+
+    with pytest.raises(RegisteredNameCollisionError) as excinfo:
+        execute(_join(a, b))
+
+    message = str(excinfo.value)
+    assert "'t'" in message
+    assert str(parquet_dir / "a.parquet") in message
+    assert str(parquet_dir / "b.parquet") in message
+    assert "distinct table_name=" in message
+
+
+@pytest.mark.parametrize("execute", EXECUTE_METHODS)
+def test_same_named_memtables_raise(execute):
+    a = xo.memtable(_frame(100), name="t")
+    b = xo.memtable(_frame(-1), name="t")
+
+    with pytest.raises(
+        RegisteredNameCollisionError,
+        match=re.escape("2 different tables are registered under the name 't'"),
+    ):
+        execute(_join(a, b))
+
+
+def test_same_named_memtables_on_duckdb_raise(parquet_dir):
+    # the duckdb read pins the whole expression, memtables included, to duckdb
+    con = _connect_duckdb()
+    base = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="base")
+    a = xo.memtable(_frame(100), name="t")
+    b = xo.memtable(_frame(-1), name="t")
+    expr = base.select("id").join(_join(a, b), "id")
+
+    with pytest.raises(RegisteredNameCollisionError, match="memtable"):
+        expr.execute()
+
+
+@pytest.mark.parametrize("connect", ENGINES)
+def test_read_and_memtable_sharing_a_name_raise(parquet_dir, connect):
+    con = connect()
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
+    b = xo.memtable(_frame(-1), name="t")
+
+    with pytest.raises(RegisteredNameCollisionError, match="read_parquet.*memtable"):
+        _join(a, b).execute()
+
+
+def test_collision_inside_an_into_backend_payload_raises(parquet_dir):
+    # the payload executes at its own boundary, which runs the same check
+    con = xo.connect()
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
+    b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="t")
+    expr = _join(a, b).into_backend(_connect_duckdb())
+
+    with pytest.raises(RegisteredNameCollisionError):
+        expr.execute()
+
+
+# --- non-collisions run ---
+
+
+@pytest.mark.parametrize("connect", ENGINES)
+def test_same_read_used_twice_runs(parquet_dir, connect):
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), connect(), table_name="t")
+
+    assert _rows(_join(a, a)) == [(1, 100, 100)]
+
+
+@pytest.mark.parametrize("connect", ENGINES)
+def test_equal_reads_built_twice_under_one_name_run(parquet_dir, connect):
+    con = connect()
+    path = str(parquet_dir / "a.parquet")
+    a = deferred_read_parquet(path, con, table_name="t")
+    a_again = deferred_read_parquet(path, con, table_name="t")
+
+    assert _rows(_join(a, a_again)) == [(1, 100, 100)]
+
+
+def test_equal_content_memtables_under_one_name_run():
+    # two frame objects, equal content: registering either serves both
+    a = xo.memtable(_frame(100), name="t")
+    a_again = xo.memtable(_frame(100), name="t")
+
+    assert _rows(_join(a, a_again)) == [(1, 100, 100)]
+
+
+@pytest.mark.parametrize("connect", ENGINES)
+def test_distinct_read_names_run(parquet_dir, connect):
+    con = connect()
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="ta")
+    b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="tb")
+
+    assert _rows(_join(a, b)) == EXPECTED
+
+
+def test_distinct_memtable_names_run():
+    a = xo.memtable(_frame(100), name="ta")
+    b = xo.memtable(_frame(-1), name="tb")
+
+    assert _rows(_join(a, b)) == EXPECTED
+
+
+def test_same_named_memtables_in_separate_into_backend_payloads_run():
+    # each payload is its own boundary and registers on its own; no collision
+    con = _connect_duckdb()
+    a = xo.memtable(_frame(100), name="t").into_backend(con)
+    b = xo.memtable(_frame(-1), name="t").into_backend(con)
+
+    assert _rows(_join(a, b)) == EXPECTED
+
+
+# --- the check runs on the expression as written ---
+
+
+@pytest.mark.parametrize(
+    "pinned", (pytest.param(False, id="live"), pytest.param(True, id="pinned"))
+)
+@pytest.mark.parametrize("cache_type", (ParquetCache, ParquetSnapshotCache))
+def test_one_expr_cached_in_two_locations_runs(parquet_dir, cache_type, pinned):
+    # a cache's own read is named for its key, so both locations read under one
+    # name, live or pinned; they are not user leaves and must not be taken for
+    # a collision
+    con = xo.connect()
+    base = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="base")
+    a, b = (
+        base.cache(
+            cache_type.from_kwargs(source=con, relative_path=str(parquet_dir / sub))
+        )
+        for sub in ("k1", "k2")
+    )
+    if pinned:
+        a.execute()
+        b.execute()
+        a, b = a.ls.pin(), b.ls.pin()
+
+    assert _rows(_join(a, b)) == [(1, 100, 100)]
+
+
+def test_collision_beside_an_inner_cache_raises_and_writes_nothing(parquet_dir):
+    con = xo.connect()
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
+    b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="t")
+    cache_dir = parquet_dir / "inner"
+    side = xo.memtable(pd.DataFrame({"id": [1], "z": [7]}), name="side").cache(
+        ParquetCache.from_kwargs(source=con, relative_path=str(cache_dir))
+    )
+
+    with pytest.raises(RegisteredNameCollisionError):
+        _join(a, b).join(side, "id").execute()
+
+    assert not tuple(cache_dir.rglob("*.parquet"))
+
+
+def test_same_name_under_a_tee_and_outside_runs(parquet_dir):
+    # a tee's parent streams from a boundary of its own, so its leaves do not
+    # meet the outer ones (xorq-datafusion only: duckdb cannot tee re-entrantly)
+    con = xo.connect()
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
+    b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="t")
+    teed = a.tee(ParquetWriteThrough(path=parquet_dir / "teed.parquet"))
+
+    assert _rows(_join(teed, b)) == EXPECTED
+
+
+# --- the message ---
+
+
+@pytest.mark.parametrize(
+    ("location", "shown"),
+    (
+        pytest.param(
+            "https://bucket.s3.amazonaws.com/a.parquet?X-Amz-Signature=SECRET",
+            "https://bucket.s3.amazonaws.com/a.parquet?<redacted>",
+            id="presigned-query",
+        ),
+        pytest.param(
+            "https://user:SECRET@host:8443/a.parquet#SECRET",
+            "https://host:8443/a.parquet#<redacted>",
+            id="userinfo-and-fragment",
+        ),
+        pytest.param("s3://bucket/key.parquet", "s3://bucket/key.parquet", id="s3"),
+        # outside http(s), ? and # are object-key characters: kept, so two keys
+        # never print alike
+        pytest.param(
+            "s3://bucket/a#1.parquet", "s3://bucket/a#1.parquet", id="s3-hash"
+        ),
+        pytest.param(
+            "gs://bucket/a?b.parquet", "gs://bucket/a?b.parquet", id="gs-query"
+        ),
+        pytest.param(
+            "s3://KEY:SECRET@bucket/a.parquet",
+            "s3://bucket/a.parquet",
+            id="s3-userinfo",
+        ),
+        pytest.param("/data/a.parquet", "/data/a.parquet", id="local"),
+        pytest.param(r"C:\data\a.parquet", r"C:\data\a.parquet", id="windows"),
+    ),
+)
+def test_redact_location(location, shown):
+    assert _redact_location(location) == shown
+
+
+@pytest.fixture
+def http_root(parquet_dir):
+    handler = functools.partial(_QuietHandler, directory=str(parquet_dir))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def test_collision_message_drops_url_query_and_fragment(http_root):
+    con = xo.connect()
+    schema = xo.schema({"id": "int64", "v": "int64"})
+    a, b = (
+        deferred_read_parquet(
+            # userinfo is covered by test_redact_location: urllib's HEAD, which
+            # tokenizing an http read issues, cannot send it
+            f"http://{http_root}/{name}.parquet?X-Amz-Signature=SIGNATURE#FRAGMENT",
+            con,
+            table_name="t",
+            schema=schema,
+        )
+        for name in ("a", "b")
+    )
+
+    with pytest.raises(RegisteredNameCollisionError) as excinfo:
+        _join(a, b).execute()
+
+    message = str(excinfo.value)
+    assert f"http://{http_root}/a.parquet" in message
+    assert f"http://{http_root}/b.parquet" in message
+    assert not {"SIGNATURE", "FRAGMENT"} & set(re.findall(r"\w+", message))
+
+
+def test_collision_message_names_differing_read_kwargs(parquet_dir):
+    con = _connect_duckdb()
+    path = str(parquet_dir / "a.parquet")
+    a = deferred_read_parquet(path, con, table_name="t")
+    b = deferred_read_parquet(path, con, table_name="t", hive_partitioning=True)
+
+    with pytest.raises(RegisteredNameCollisionError) as excinfo:
+        _join(a, b).execute()
+
+    message = str(excinfo.value)
+    assert "hive_partitioning=<unset>" in message
+    assert "hive_partitioning=True" in message
+
+
+def test_collision_message_shows_differing_schemas(parquet_dir):
+    con = xo.connect()
+    path = str(parquet_dir / "a.parquet")
+    a, b = (
+        deferred_read_parquet(
+            path, con, table_name="t", schema=xo.schema({"id": "int64", "v": v})
+        )
+        for v in ("int64", "float64")
+    )
+
+    with pytest.raises(RegisteredNameCollisionError) as excinfo:
+        _join(a, b).execute()
+
+    message = str(excinfo.value)
+    assert "schema={id: int64, v: int64}" in message
+    assert "schema={id: int64, v: float64}" in message
