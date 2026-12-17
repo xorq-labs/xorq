@@ -755,11 +755,21 @@ def test_call_scoped_reader_close_stops_reads_before_it_gets_the_lock() -> None:
 
 def close_or_fail(server: FlightServer, timeout: float = 30) -> None:
     # a call the client left open makes close wait for it: fail instead of hanging
-    closer = threading.Thread(target=server.close, daemon=True)
+    errors = []
+
+    def close():
+        try:
+            server.close()
+        except Exception as e:
+            errors.append(e)
+
+    closer = threading.Thread(target=close, daemon=True)
     closer.start()
     closer.join(timeout)
     if closer.is_alive():
         pytest.fail("closing the server hung: the exchange's call was left open")
+    if errors:
+        raise errors[0]
 
 
 def test_exchange_input_failure_reaches_the_caller() -> None:
