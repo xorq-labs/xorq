@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 from pathlib import Path
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -17,10 +18,11 @@ from xorq.catalog.bind import (
     bind,
     fuse_catalog_source,
 )
-from xorq.catalog.catalog import Catalog
+from xorq.catalog.catalog import Catalog, CatalogEntry
 from xorq.catalog.composer import ExprComposer
 from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.common.utils.graph_utils import walk_nodes
+from xorq.common.utils.lineage_utils import catalog_source_remote_tables
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable
 from xorq.ibis_yaml.enums import ExprKind
 from xorq.vendor.ibis import Schema
@@ -315,6 +317,130 @@ def test_catalog_source_executes(catalog_with_entries):
     expr = catalog.load("my-source")
     result = expr.execute()
     assert len(result) == 3
+
+
+@pytest.fixture
+def one_profile_catalog(
+    catalog: Catalog, tmp_path: Path
+) -> tuple[Catalog, tuple[CatalogEntry, ...]]:
+    """Two source entries, each built on its own connection to one sqlite file.
+
+    Both connections share one profile (con_name + kwargs), so a shared
+    ``con_cache`` hydrates them onto one connection; without it each load
+    hydrates its own.
+    """
+    db_path = str(tmp_path / "shared.sqlite")
+    seed = xo.sqlite.connect(db_path)
+    seed.create_table("left", pd.DataFrame({"id": [1, 2], "v": ["a", "b"]}))
+    seed.create_table("right", pd.DataFrame({"id": [1, 2], "w": ["x", "y"]}))
+    entries = tuple(
+        catalog.add(xo.sqlite.connect(db_path).table(name), aliases=(name,))
+        for name in ("left", "right")
+    )
+    return catalog, entries
+
+
+def test_catalog_load_con_cache_shares_one_connection_per_profile(
+    one_profile_catalog: tuple[Catalog, tuple[CatalogEntry, ...]],
+) -> None:
+    catalog, entries = one_profile_catalog
+    con_cache = {}
+    left, right = (
+        catalog.load(name, con_cache=con_cache) for name in ("left", "right")
+    )
+
+    (con,) = con_cache.values()
+    assert left._find_backend() is right._find_backend() is con
+    joined = left.join(right, "id")
+    assert sorted(joined.execute().itertuples(index=False, name=None)) == [
+        (1, "a", "x"),
+        (2, "b", "y"),
+    ]
+    tagged = {
+        alias: catalog_source_remote_tables(expr)
+        for alias, expr in (("left", left), ("right", right))
+    }
+    assert {alias: len(rts) for alias, rts in tagged.items()} == {
+        "left": 1,
+        "right": 1,
+    }
+    assert all(rt.source is con for rts in tagged.values() for rt in rts)
+    composed = catalog.add(joined, aliases=("joined",))
+    assert sorted(
+        (source["kind"], source["entry_name"]) for source in composed.composed_from
+    ) == sorted(("source", entry.name) for entry in entries)
+
+
+def test_catalog_load_without_con_cache_hydrates_per_load(
+    one_profile_catalog: tuple[Catalog, tuple[CatalogEntry, ...]],
+) -> None:
+    catalog, _ = one_profile_catalog
+    left, right = (catalog.load(name) for name in ("left", "right"))
+    assert left._find_backend() is not right._find_backend()
+    with pytest.raises(Exception, match="Multiple backends found"):
+        left.join(right, "id").execute()
+
+
+def test_catalog_load_con_and_con_cache_are_independent(
+    one_profile_catalog: tuple[Catalog, tuple[CatalogEntry, ...]],
+) -> None:
+    """con_cache hydrates the entry; con picks the wrapping RemoteTable's backend."""
+    catalog, _ = one_profile_catalog
+    con_cache = {}
+    local = xo.connect()
+    left = catalog.load("left", con=local, con_cache=con_cache)
+
+    (con,) = con_cache.values()
+    (rt,) = catalog_source_remote_tables(left)
+    assert rt.source is local
+    assert rt.remote_expr._find_backend() is con
+
+
+def test_catalog_load_con_cache_is_keyword_only(
+    one_profile_catalog: tuple[Catalog, tuple[CatalogEntry, ...]],
+) -> None:
+    catalog, _ = one_profile_catalog
+    with pytest.raises(TypeError, match="positional argument"):
+        catalog.load("left", None, {})
+
+
+def test_catalog_bind_con_cache_shares_connections(
+    one_profile_catalog: tuple[Catalog, tuple[CatalogEntry, ...]],
+) -> None:
+    catalog, _ = one_profile_catalog
+    unbound = ops.UnboundTable(
+        name="placeholder", schema=Schema({"id": "int64", "v": "string"})
+    ).to_expr()
+    transform = catalog.add(unbound.filter(unbound.id > 1))
+    con_cache = {}
+    bound = catalog.bind(
+        catalog.get_catalog_entry("left", maybe_alias=True),
+        transform,
+        con_cache=con_cache,
+    )
+    right = catalog.load("right", con_cache=con_cache)
+
+    (con,) = con_cache.values()
+    assert bound.join(right, "id")._find_backend() is con
+
+
+def test_catalog_source_tag_enters_the_build_hash(
+    one_profile_catalog: tuple[Catalog, tuple[CatalogEntry, ...]],
+) -> None:
+    """HashingTag metadata is hashed by design (see HashingTag's docstring), so
+    the same RemoteTables with and without their catalog-source tags build
+    under different names."""
+    catalog, _ = one_profile_catalog
+    con_cache = {}
+    left, right = (
+        catalog.load(name, con_cache=con_cache) for name in ("left", "right")
+    )
+    tagged = catalog.add(left.join(right, "id"), aliases=("tagged",))
+    untagged = catalog.add(
+        left.op().parent.to_expr().join(right.op().parent.to_expr(), "id"),
+        aliases=("untagged",),
+    )
+    assert tagged.name != untagged.name
 
 
 # --- catalog.bind() tests ---
