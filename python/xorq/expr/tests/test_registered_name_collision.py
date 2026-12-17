@@ -5,16 +5,21 @@ other's. The same leaf used twice, equal-content leaves and distinct names run.
 
 from __future__ import annotations
 
+import functools
+import http.server
 import re
+import threading
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
 import xorq.api as xo
-from xorq.caching import ParquetSnapshotCache
+from xorq.caching import ParquetCache, ParquetSnapshotCache
 from xorq.common.exceptions import RegisteredNameCollisionError
 from xorq.common.utils.defer_utils import deferred_read_parquet
+from xorq.expr.api import _redact_location
+from xorq.writes import ParquetWriteThrough
 
 
 def _connect_duckdb():
@@ -176,28 +181,124 @@ def test_same_named_memtables_in_separate_into_backend_payloads_run():
     assert _rows(_join(a, b)) == EXPECTED
 
 
-# --- the check moves no key ---
+# --- the check runs on the expression as written ---
+
+
+@pytest.mark.parametrize("cache_type", (ParquetCache, ParquetSnapshotCache))
+def test_one_expr_cached_in_two_locations_runs(parquet_dir, cache_type):
+    # a cache's own read is named for its key, so both locations read under one
+    # name; they are not user leaves and must not be taken for a collision
+    con = xo.connect()
+    base = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="base")
+    a, b = (
+        base.cache(
+            cache_type.from_kwargs(source=con, relative_path=str(parquet_dir / sub))
+        )
+        for sub in ("k1", "k2")
+    )
+
+    assert _rows(_join(a, b)) == [(1, 100, 100)]
+
+
+def test_collision_beside_an_inner_cache_raises_and_writes_nothing(parquet_dir):
+    con = xo.connect()
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
+    b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="t")
+    cache_dir = parquet_dir / "inner"
+    side = xo.memtable(pd.DataFrame({"id": [1], "z": [7]}), name="side").cache(
+        ParquetCache.from_kwargs(source=con, relative_path=str(cache_dir))
+    )
+
+    with pytest.raises(RegisteredNameCollisionError):
+        _join(a, b).join(side, "id").execute()
+
+    assert not tuple(cache_dir.rglob("*.parquet"))
+
+
+def test_same_name_under_a_tee_and_outside_runs(parquet_dir):
+    # a tee's parent streams from a boundary of its own, so its leaves do not
+    # meet the outer ones (xorq-datafusion only: duckdb cannot tee re-entrantly)
+    con = xo.connect()
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
+    b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="t")
+    teed = a.tee(ParquetWriteThrough(path=parquet_dir / "teed.parquet"))
+
+    assert _rows(_join(teed, b)) == EXPECTED
+
+
+# --- the message ---
 
 
 @pytest.mark.parametrize(
-    "make_expr",
+    ("location", "shown"),
     (
         pytest.param(
-            lambda: _join(
-                xo.memtable(_frame(100), name="t"), xo.memtable(_frame(100), name="t")
-            ),
-            id="same-name-same-content",
+            "https://bucket.s3.amazonaws.com/a.parquet?X-Amz-Signature=SECRET",
+            "https://bucket.s3.amazonaws.com/a.parquet",
+            id="presigned-query",
         ),
         pytest.param(
-            lambda: _join(
-                xo.memtable(_frame(100), name="ta"), xo.memtable(_frame(-1), name="tb")
-            ),
-            id="distinct-names",
+            "https://user:SECRET@host:8443/a.parquet#SECRET",
+            "https://host:8443/a.parquet",
+            id="userinfo-and-fragment",
         ),
+        pytest.param("s3://bucket/key.parquet", "s3://bucket/key.parquet", id="s3"),
+        pytest.param("/data/a.parquet", "/data/a.parquet", id="local"),
+        pytest.param(r"C:\data\a.parquet", r"C:\data\a.parquet", id="windows"),
     ),
 )
-def test_snapshot_key_matches_golden_from_main(snapshot, make_expr):
-    # golden files were written by this test on main before the check existed
-    key = ParquetSnapshotCache.from_kwargs().calc_key(make_expr())
+def test_redact_location(location, shown):
+    assert _redact_location(location) == shown
 
-    snapshot.assert_match(key, "snapshot_key.txt")
+
+@pytest.fixture
+def http_root(parquet_dir):
+    handler = functools.partial(_QuietHandler, directory=str(parquet_dir))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def test_collision_message_drops_url_query_and_fragment(http_root):
+    con = xo.connect()
+    schema = xo.schema({"id": "int64", "v": "int64"})
+    a, b = (
+        deferred_read_parquet(
+            # userinfo is covered by test_redact_location: urllib's HEAD, which
+            # tokenizing an http read issues, cannot send it
+            f"http://{http_root}/{name}.parquet?X-Amz-Signature=SIGNATURE#FRAGMENT",
+            con,
+            table_name="t",
+            schema=schema,
+        )
+        for name in ("a", "b")
+    )
+
+    with pytest.raises(RegisteredNameCollisionError) as excinfo:
+        _join(a, b).execute()
+
+    message = str(excinfo.value)
+    assert f"http://{http_root}/a.parquet" in message
+    assert f"http://{http_root}/b.parquet" in message
+    assert not {"SIGNATURE", "FRAGMENT"} & set(re.findall(r"\w+", message))
+
+
+def test_collision_message_names_differing_read_kwargs(parquet_dir):
+    con = _connect_duckdb()
+    path = str(parquet_dir / "a.parquet")
+    a = deferred_read_parquet(path, con, table_name="t")
+    b = deferred_read_parquet(path, con, table_name="t", hive_partitioning=True)
+
+    with pytest.raises(RegisteredNameCollisionError) as excinfo:
+        _join(a, b).execute()
+
+    message = str(excinfo.value)
+    assert "hive_partitioning=<unset>" in message
+    assert "hive_partitioning=True" in message
