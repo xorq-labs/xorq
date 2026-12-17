@@ -666,17 +666,15 @@ def exchange_limit(expr: xo.Table, backend: str, n: int = 1_000) -> tuple:
 
 # a regression of the duckdb case segfaults: the server's scan thread reads the
 # exchange stream after the call ended, which takes down this test process
-# Under load the rows sometimes come back empty: when the server refuses a
-# write, pyarrow's client closes the stream, and that close discards server
-# output not yet read. Seen on pyarrow 20 and 21. Not strict, so the test still
-# runs and a segfault still fails the run; only the row count may fall short.
-@pytest.mark.xfail(
-    strict=False,
-    reason="pyarrow can drop the server's unread output on a refused write",
-)
 @pytest.mark.parametrize("backend", tuple(EXCHANGE_CONNECTS))
 def test_exchange_limit_returns_rows_without_reading_all_input(backend: str) -> None:
     table, sent, counts = exchange_limit(EXCHANGE_IN.limit(3), backend)
+    if table.num_rows == 0:
+        # Under load, when the server refuses a write, pyarrow's client closes
+        # the stream, and that close discards server output not yet read. Seen
+        # on pyarrow 20 and 21. Only this empty result is expected; every other
+        # outcome still meets the assertions below.
+        pytest.xfail("pyarrow dropped the server's unread output on a refused write")
 
     assert table.num_rows == 3
     assert sent < 1_000
