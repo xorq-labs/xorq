@@ -77,7 +77,8 @@ def _pin_extract_dir_lifetime(expr: "Expr", td: str) -> None:
     is then swept only once every expression derived from ``expr`` is gone.
     Backends are fresh per load (``Profile.get_con`` connects anew) unless the
     load passed a ``con_cache``: then one backend anchors every load made
-    through that dict, and none of their dirs is swept while it lives.
+    through that dict, and none of their dirs is swept before it is released
+    (or ``atexit``).
 
     Note: anchoring makes ``expr``/``backend`` mutually referential, so ``td`` is
     reclaimed by cyclic GC (or ``atexit``) rather than promptly at refcount-zero;

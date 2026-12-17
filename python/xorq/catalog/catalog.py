@@ -796,7 +796,8 @@ class Catalog:
         does), so they join without "Multiple backends found", and each still
         sits under its ``catalog-source`` tag. ``None`` (the default) hydrates
         fresh connections per load. Each load's extract dir is anchored on the
-        shared connection, so none is swept while that connection lives.
+        shared connection, so none is swept before that connection is
+        released or the process exits.
 
         ``con`` and ``con_cache`` are independent: ``con_cache`` hydrates the
         entry's own connections, ``con`` picks the backend of the wrapping
