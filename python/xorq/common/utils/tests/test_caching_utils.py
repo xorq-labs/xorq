@@ -7,9 +7,12 @@ import pytest
 from attrs import frozen
 
 import xorq.api as xo
+from xorq.backends._lazy import LazyBackend
+from xorq.backends.sqlite import Backend as SqliteBackend
 from xorq.caching.strategy import SnapshotStrategy, snapshot_normalize_read
 from xorq.common.exceptions import XorqError
 from xorq.common.utils.caching_utils import (
+    _bind_connect_arguments,
     _ConnectConfig,
     database_key,
     find_backend,
@@ -21,7 +24,9 @@ from xorq.common.utils.dasher._opaque import (
     _parent_token_memo,
 )
 from xorq.common.utils.dasher._relations import _dt_normalize_memo, _normalize_read_xorq
+from xorq.common.utils.session_utils import is_in_memory_duckdb
 from xorq.common.utils.tests._test_helpers import FakeRead
+from xorq.ibis_yaml.compiler import _clone_backend_with_profile
 from xorq.vendor.ibis.backends.profiles import Profile
 
 
@@ -33,7 +38,7 @@ def test_default_caching_dir():
     assert actual_dir.match("**/.cache/xorq/")
 
 
-# --- database_key / find_backend (2f9c) -------------------------------------
+# --- database_key / find_backend -------------------------------------------
 
 
 @pytest.fixture
@@ -183,7 +188,7 @@ def test_database_key_of_from_connection_backends_is_their_connection():
     ids=("same-config", "other-role", "other-warehouse"),
 )
 def test_database_key_separates_roles_and_warehouses(change, same):
-    """Owner decision (dwh8): one database through another role or warehouse
+    """By design, one database through another role or warehouse
     is another key; computing it neither connects nor calls the network."""
     base = {
         "account": "acct",
@@ -238,6 +243,112 @@ def test_find_backend_picks_min_idx_connection_of_one_database(sqlite_file, orde
     assert backend is min(cons, key=lambda con: con._profile.idx)
     assert backend is cons[0]
     assert not has_unbound
+
+
+def test_database_key_repr_hides_resolved_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The key itself, not only the config inside it, keeps secrets out of its
+    repr: a failing key comparison prints both keys."""
+    monkeypatch.setenv("XORQ_TEST_SECRET", "s3cret-value")
+    lazy = Profile(
+        con_name="snowflake",
+        kwargs_tuple=(
+            ("account", "acct"),
+            ("user", "u"),
+            ("password", "${XORQ_TEST_SECRET}"),
+        ),
+    ).get_con(lazy=True)
+    assert "s3cret-value" not in repr(database_key(lazy))
+
+
+# Each opens a database private to its connection.
+IN_MEMORY_FORMS = {
+    "sqlite-default": lambda: xo.sqlite.connect(),
+    "sqlite-empty": lambda: xo.sqlite.connect(""),
+    "sqlite-memory": lambda: xo.sqlite.connect(":memory:"),
+    "sqlite-uri-memory": lambda: xo.sqlite.connect("file::memory:", uri=True),
+    "duckdb-default": lambda: xo.duckdb.connect(),
+    "duckdb-memory": lambda: xo.duckdb.connect(":memory:"),
+}
+
+
+@pytest.mark.parametrize("form", tuple(IN_MEMORY_FORMS))
+def test_database_key_keeps_in_memory_databases_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    """Two in-memory sqlite or duckdb connections hold different tables under
+    one config, so each is its own session, never one file in the cwd."""
+    monkeypatch.chdir(tmp_path)
+    first, second = (IN_MEMORY_FORMS[form]() for _ in range(2))
+    first_key, second_key = database_key(first), database_key(second)
+    assert first_key[0] == second_key[0] == "session"
+    assert first_key != second_key
+
+
+@pytest.mark.parametrize(
+    "database",
+    (pytest.param(":memory:", id="str"), pytest.param(Path(":memory:"), id="path")),
+)
+def test_is_in_memory_duckdb_reads_a_path_by_its_string(database: str | Path) -> None:
+    profile = Profile(con_name="duckdb", kwargs_tuple=(("database", database),))
+    assert is_in_memory_duckdb(profile)
+
+
+def test_find_backend_raises_on_no_backends_without_a_default() -> None:
+    with pytest.raises(XorqError, match=r"^Expression depends on no backends$"):
+        find_backend(xo.literal(1).op())
+
+
+def test_database_key_reads_a_string_port_as_an_int() -> None:
+    """connect_env passes ``port="8080"``, a catalog-loaded profile 8080."""
+    pytest.importorskip("trino")
+    trino_backend = pytest.importorskip("xorq.backends.trino").Backend
+    as_str, as_int = (
+        trino_backend(host="h", port=port, user="u", database="c", schema="s")
+        for port in ("8080", 8080)
+    )
+    assert database_key(as_str) == database_key(as_int)
+
+
+def test_database_key_shared_by_a_clone_of_a_session() -> None:
+    """A clone shares its original's ``con``, so its session and its tables."""
+    original = xo.connect()
+    clone = _clone_backend_with_profile(original, original._profile)
+    assert clone is not original
+    assert database_key(clone) == database_key(original)
+
+
+class _NoKwargsBackend:
+    def do_connect(self, database: str | None = None) -> None:
+        pass
+
+
+def test_bind_connect_arguments_keeps_arguments_do_connect_rejects() -> None:
+    """Arguments that do not bind are keyed as passed, not raised on."""
+    assert _bind_connect_arguments(_NoKwargsBackend, (), {"bogus": 1}) == {
+        "args": (),
+        "bogus": 1,
+    }
+
+
+def test_database_key_resolves_env_references_in_positional_arguments(
+    sqlite_file: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XORQ_TEST_DB_ONE", sqlite_file)
+    lazy = LazyBackend(SqliteBackend().connect, "${XORQ_TEST_DB_ONE}")
+    assert database_key(lazy) == database_key(xo.sqlite.connect(sqlite_file))
+    assert not lazy.is_connected
+
+
+def test_database_key_follows_a_symlink_to_the_file(
+    sqlite_file: str, tmp_path: Path
+) -> None:
+    link = tmp_path / "link.sqlite"
+    link.symlink_to(sqlite_file)
+    assert database_key(xo.sqlite.connect(str(link))) == database_key(
+        xo.sqlite.connect(sqlite_file)
+    )
 
 
 # --- SnapshotStrategy.normalize_backend ------------------------------------

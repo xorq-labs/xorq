@@ -242,7 +242,7 @@ def test_run_entry_joining_tables_of_two_databases(
     command: str,
     table_names: tuple[str, str],
 ) -> None:
-    """dwh8: tables in two database files are not fused into one query.
+    """Tables in two database files are not fused into one query.
 
     Fused, a same-named table resolved on whichever file find_backend popped
     (rows depended on PYTHONHASHSEED); different names raised "no such table".
