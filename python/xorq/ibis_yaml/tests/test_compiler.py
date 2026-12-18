@@ -2055,11 +2055,12 @@ def test_load_expr_con_cache_shares_same_profile_connections(
 def test_hydrate_cons_con_cache_shares_every_backend_but_in_memory_duckdb(
     tmp_path: pathlib.Path, make_con, shared: bool
 ) -> None:
-    """w4c7: duckdb streams one result per connection, so ``con_cache`` never
-    shares an in-memory duckdb connection -- two hydrations of one such profile
-    get two connections, both held in ``con_cache`` for its owner to close, and
-    a warning says why -- while every other backend, file-backed duckdb
-    included, shares one."""
+    """w4c7: duckdb streams one result per connection, so ``con_cache`` does
+    not share an unnamed in-memory duckdb connection -- two hydrations of one
+    such profile get two connections, both held in ``con_cache`` for its owner
+    to close -- while every other backend, file-backed duckdb included, shares
+    one. ``hydrate_cons`` itself never warns: its internal callers (catalog
+    join/union, join_builds) did not ask to share."""
     profiles = dehydrate_cons((make_con(tmp_path),))
     con_cache: dict = {}
     with warnings.catch_warnings(record=True) as caught:
@@ -2072,26 +2073,33 @@ def test_hydrate_cons_con_cache_shares_every_backend_but_in_memory_duckdb(
         w for w in caught if issubclass(w.category, ConCacheDuckDBWarning)
     )
     held = tuple(map(id, con_cache.values()))
-    assert (first is second, held, bool(duckdb_warnings)) == (
+    assert (first is second, held, duckdb_warnings) == (
         shared,
         (id(first),) if shared else (id(first), id(second)),
-        not shared,
+        (),
     )
 
 
+@pytest.mark.parametrize(
+    "make_con",
+    (
+        lambda tmp_path: xo.duckdb.connect(),
+        lambda tmp_path: xo.duckdb.connect(str(tmp_path / "f.duckdb")),
+    ),
+    ids=("duckdb-memory", "duckdb-file"),
+)
 def test_hydrate_cons_uses_a_duckdb_connection_the_caller_put_in_con_cache(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, make_con
 ) -> None:
     """A caller that seeds ``con_cache`` itself (as rebase seeds connections a
-    swap left, unconnected) gets that connection back, duckdb or not."""
-    con = xo.duckdb.connect(str(tmp_path / "f.duckdb"))
+    swap left, unconnected) gets that connection back, in-memory duckdb
+    included, and nothing else is added to the dict."""
+    con = make_con(tmp_path)
     profiles = dehydrate_cons((con,))
     seeded = con._profile.get_con(lazy=True)
     con_cache = {profile_content_key(con._profile): seeded}
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", ConCacheDuckDBWarning)
-        (hydrated,) = hydrate_cons(profiles, con_cache=con_cache).values()
-    assert hydrated is seeded
+    (hydrated,) = hydrate_cons(profiles, con_cache=con_cache).values()
+    assert (hydrated is seeded, tuple(con_cache.values())) == (True, (seeded,))
 
 
 def test_load_expr_without_con_cache_keeps_connections_independent(

@@ -481,6 +481,33 @@ def test_catalog_load_con_cache_gives_duckdb_loads_their_own_connections(
     ] == [[(1, 100, -1)], [(1, 100, -1)]]
 
 
+def test_catalog_load_con_wins_over_the_duckdb_host(duckdb_catalog: Catalog) -> None:
+    """An explicit ``con`` wraps an in-memory duckdb load, not a host
+    connection: with ``con_cache`` no host is created, so N loads hold N
+    connections."""
+    con = xo.connect()
+    con_cache = {}
+    with pytest.warns(ConCacheDuckDBWarning):
+        loaded = duckdb_catalog.load("a", con=con, con_cache=con_cache)
+    (rt,) = catalog_source_remote_tables(loaded)
+    assert (rt.source is con, len(con_cache)) == (True, 1)
+
+
+def test_catalog_load_file_duckdb_wraps_on_its_own_connection(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    """Without ``con_cache``, a file-backed duckdb entry's ``RemoteTable`` goes
+    on the connection its payload hydrated onto, as on main: only unnamed
+    in-memory duckdb gets a host connection."""
+    db_path = str(tmp_path / "own.duckdb")
+    seed = xo.duckdb.connect(db_path)
+    seed.create_table("l", pd.DataFrame({"id": [1], "v": [100]}))
+    seed.disconnect()
+    catalog.add(xo.duckdb.connect(db_path).table("l"), aliases=("l",))
+    (rt,) = catalog_source_remote_tables(catalog.load("l"))
+    assert rt.source is rt.remote_expr._find_backend()
+
+
 def test_catalog_load_con_cache_shares_file_duckdb_and_fuses(
     catalog: Catalog, tmp_path: Path
 ) -> None:

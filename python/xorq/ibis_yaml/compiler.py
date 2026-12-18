@@ -545,8 +545,9 @@ def _refuse_bytes_profile_kwargs(profiles: dict) -> None:
 
 
 class ConCacheDuckDBWarning(UserWarning):
-    """`hydrate_cons` gave an in-memory duckdb profile its own connection
-    instead of sharing it through ``con_cache``."""
+    """A ``Catalog.load`` / ``bind`` caller passed ``con_cache`` and
+    `hydrate_cons` gave an in-memory duckdb profile its own connection
+    instead of sharing it."""
 
 
 _CON_CACHE_DUCKDB_MESSAGE = (
@@ -572,14 +573,18 @@ def hydrate_cons(
         the *same* dict across those calls; leave it `None` (the default) for
         an unrelated single load, which keeps today's per-call behavior.
 
-        An in-memory duckdb connection is never shared through ``con_cache``:
-        each load connects its own (and a `ConCacheDuckDBWarning` says so,
-        once), since two loads' remote streams on one duckdb connection cannot
-        both be open -- duckdb streams one result per connection. Each is
-        still held in ``con_cache``, under a key of its own that no
-        load reads, so the dict's owner closes it with the rest. A file-backed
-        duckdb profile shares like any other. An entry the caller placed under
-        a profile's content key itself is still used.
+        An unnamed in-memory duckdb connection (``database=":memory:"``, see
+        `is_in_memory_duckdb`) is not shared through ``con_cache``: each load
+        connects its own, since two loads' remote streams on one duckdb
+        connection cannot both be open -- duckdb streams one result per
+        connection. Each is still held in ``con_cache``, under a key of its
+        own that no load reads, so the dict's owner closes it with the rest.
+        Two exceptions share as before: a named in-memory database
+        (``":memory:<name>"``) and a connection the caller placed under a
+        profile's content key itself. A file-backed duckdb profile shares like
+        any other. ``Catalog.load`` / ``bind`` warn (`ConCacheDuckDBWarning`);
+        this function does not, since its internal callers never asked to
+        share.
     """
 
     def kwargs_to_con(kwargs):
@@ -594,11 +599,6 @@ def hydrate_cons(
         key = profile_content_key(profile)
         match (key in con_cache, is_in_memory_duckdb(profile)):
             case (False, True):
-                # stacklevel=1: the warning's location is this line, so the
-                # default filter shows it once per process, not once per caller
-                warnings.warn(
-                    ConCacheDuckDBWarning(_CON_CACHE_DUCKDB_MESSAGE), stacklevel=1
-                )
                 con = profile.get_con(lazy=lazy)
                 # held for the dict's owner to close, under a key no load reads
                 con_cache[f"unshared:{key}:{id(con)}"] = con

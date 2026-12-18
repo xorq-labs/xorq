@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import warnings
 from functools import reduce
 from typing import TYPE_CHECKING
 
 from xorq.catalog.enums import CatalogTag
-from xorq.common.utils.graph_utils import replace_nodes, replace_unbound, walk_nodes
+from xorq.common.utils.graph_utils import (
+    find_all_sources,
+    replace_nodes,
+    replace_unbound,
+    walk_nodes,
+)
 from xorq.expr.relations import HashingTag, Read, RemoteTable, gen_name
 from xorq.ibis_yaml.enums import ExprKind
 from xorq.vendor.ibis.expr.schema import Schema
@@ -129,12 +135,38 @@ def _wrapping_con(loaded, con_cache):
         case (None, True):
             return profile.get_con()
         case (dict(), True):
+            # the profile in the key keeps two in-memory profiles' hosts apart;
+            # no test pins that part of the key (accepted limit)
             key = f"remote-table-host:{profile_content_key(profile)}"
             if key not in con_cache:
                 con_cache[key] = profile.get_con()
             return con_cache[key]
         case _:
             return backend
+
+
+def _warn_unshared_duckdb(loaded: Expr, con_cache: dict | None) -> None:
+    """Warn a caller who passed ``con_cache`` that an in-memory duckdb load in
+    it was not shared (``hydrate_cons`` gave it its own connection).
+
+    Warned here, on the ``Catalog.load`` / ``bind`` path, not in
+    ``hydrate_cons``: internal callers (``catalog join``/``union``,
+    ``join_builds``/``union_builds``, rebase) pass a ``con_cache`` of their own,
+    and a user of those never asked to share.
+    """
+    from xorq.common.utils.session_utils import is_in_memory_duckdb  # noqa: PLC0415
+    from xorq.ibis_yaml.compiler import (  # noqa: PLC0415
+        _CON_CACHE_DUCKDB_MESSAGE,
+        ConCacheDuckDBWarning,
+    )
+
+    if con_cache is not None and any(
+        is_in_memory_duckdb(source._profile)  # xorq-style: disable=protected-access
+        for source in find_all_sources(loaded)
+    ):
+        # stacklevel=1: the warning's location is this line, so the default
+        # filter shows it once, not once per caller
+        warnings.warn(ConCacheDuckDBWarning(_CON_CACHE_DUCKDB_MESSAGE), stacklevel=1)
 
 
 def _resolve_source(source, con, alias, cache_dir=None, con_cache=None):
@@ -154,6 +186,7 @@ def _resolve_source(source, con, alias, cache_dir=None, con_cache=None):
             if not source.is_content_local:
                 source.fetch()
             loaded = source.load_expr(cache_dir=cache_dir, con_cache=con_cache)
+            _warn_unshared_duckdb(loaded, con_cache)
             resolved_con = con if con is not None else _wrapping_con(loaded, con_cache)
             node = RemoteTable.from_expr(resolved_con, loaded)
             tagged = _make_source_tag(node.to_expr(), source, alias)
@@ -236,9 +269,9 @@ def bind(
         Connections keyed by profile content, shared across loads: pass the
         same dict to several ``bind`` / ``Catalog.load`` calls and entries on
         one profile hydrate onto one connection, so the results compose
-        without "Multiple backends found" (in-memory duckdb loads each get
-        their own connection and compose on a shared host one instead; see
-        ``_wrapping_con``). ``None`` (the default) hydrates fresh connections
+        without "Multiple backends found" (unnamed in-memory duckdb loads
+        each get their own connection and compose on a shared host one
+        instead; see ``_wrapping_con``). ``None`` (the default) hydrates fresh connections
         per load. Independent of ``con``, which picks the
         backend of the ``RemoteTable`` wrappers ``bind`` adds around the
         source and each step. Only ``source`` is
