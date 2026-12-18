@@ -10,6 +10,7 @@ their ``do_connect`` counted the way a login would be.
 from __future__ import annotations
 
 import functools
+import importlib
 import sqlite3
 import uuid
 from functools import reduce
@@ -23,7 +24,6 @@ from click.testing import CliRunner, Result
 
 import xorq.api as xo
 import xorq.ibis_yaml.compiler as compiler
-from xorq.backends.duckdb import Backend as DuckDBBackend
 from xorq.backends.sqlite import Backend as SqliteBackend
 from xorq.catalog.catalog import Catalog
 from xorq.catalog.cli import _share_sessions_args, cli
@@ -36,8 +36,34 @@ from xorq.vendor.ibis.backends.profiles import Profile
 
 
 N_TABLES = 24
-BACKENDS = {"sqlite": SqliteBackend, "duckdb": DuckDBBackend}
-KINDS = pytest.mark.parametrize("kind", tuple(BACKENDS))
+
+
+def importable(name: str) -> bool:
+    """Whether ``name`` imports: a minimal wheel ships without duckdb."""
+    try:
+        importlib.import_module(name)
+    except ImportError:
+        return False
+    return True
+
+
+needs_duckdb = pytest.mark.skipif(
+    not importable("duckdb"), reason="duckdb is not installed"
+)
+# file-backed backends that take part as shipped, by profile con_name
+BACKENDS = {
+    "sqlite": SqliteBackend,
+    **(
+        {"duckdb": importlib.import_module("xorq.backends.duckdb").Backend}
+        if importable("duckdb")
+        else {}
+    ),
+}
+FILE_KINDS = (
+    pytest.param("sqlite", id="sqlite"),
+    pytest.param("duckdb", id="duckdb", marks=needs_duckdb),
+)
+KINDS = pytest.mark.parametrize("kind", FILE_KINDS)
 
 
 @pytest.fixture(autouse=True)
@@ -144,7 +170,7 @@ def world(request: pytest.FixtureRequest, catalog: Catalog, tmp_path: Path):
     )
 
 
-WORLDS = pytest.mark.parametrize("world", tuple(BACKENDS), indirect=True)
+WORLDS = pytest.mark.parametrize("world", FILE_KINDS, indirect=True)
 
 
 def pooled_sources(expr, kind: str) -> tuple[BaseBackend, ...]:
@@ -274,6 +300,7 @@ def test_the_flag_and_env_var_toggle_the_pool(
     assert len(ran.connects) == expected
 
 
+@needs_duckdb
 def test_duckdb_streams_of_two_sharers_interleave(tmp_path: Path) -> None:
     """duckdb serves one pending result per connection: on the connection
     itself, a statement from one sharer would silently cut another's open
@@ -292,12 +319,13 @@ def test_duckdb_streams_of_two_sharers_interleave(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "connect_session",
     (
-        lambda: xo.duckdb.connect(),
-        lambda: xo.sqlite.connect(),
-        lambda: xo.connect(),
-        lambda: xo.pandas.connect(),
+        pytest.param(
+            lambda: xo.duckdb.connect(), id="duckdb-memory", marks=needs_duckdb
+        ),
+        pytest.param(lambda: xo.sqlite.connect(), id="sqlite-memory"),
+        pytest.param(lambda: xo.connect(), id="xorq-datafusion"),
+        pytest.param(lambda: xo.pandas.connect(), id="pandas"),
     ),
-    ids=("duckdb-memory", "sqlite-memory", "xorq-datafusion", "pandas"),
 )
 def test_a_session_held_profile_keeps_a_session_per_idx(connect_session) -> None:
     """Two in-memory sessions of one config are two databases: never pooled."""
@@ -323,6 +351,7 @@ def memory_world(catalog: Catalog) -> SimpleNamespace:
     )
 
 
+@needs_duckdb
 @FUSE
 def test_in_memory_duckdb_runs_as_without_the_pool(
     runner: CliRunner, memory_world, connects, fuse_flags
@@ -569,6 +598,7 @@ def test_the_reinvoked_run_resolves_the_choice_the_outer_one_did(
     assert captured["args"] == expected
 
 
+@needs_duckdb
 @pytest.mark.parametrize("read_world", ("duckdb",), indirect=True)
 def test_a_read_on_a_duckdb_cursor_keeps_sharing(read_world, connects) -> None:
     """A duckdb sharer's TEMP objects live on its own cursor, so its Read
