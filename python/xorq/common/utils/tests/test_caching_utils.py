@@ -14,6 +14,7 @@ from xorq.common.exceptions import XorqError
 from xorq.common.utils.caching_utils import (
     _bind_connect_arguments,
     _ConnectConfig,
+    _profile_order,
     database_key,
     find_backend,
     get_xorq_cache_dir,
@@ -26,6 +27,8 @@ from xorq.common.utils.dasher._opaque import (
 from xorq.common.utils.dasher._relations import _dt_normalize_memo, _normalize_read_xorq
 from xorq.common.utils.session_utils import is_in_memory_duckdb
 from xorq.common.utils.tests._test_helpers import FakeRead
+from xorq.config import default_backend
+from xorq.flight.backend import Backend as FlightBackend
 from xorq.ibis_yaml.compiler import _clone_backend_with_profile
 from xorq.vendor.ibis.backends.profiles import Profile
 
@@ -298,6 +301,21 @@ def test_is_in_memory_duckdb_reads_a_path_by_its_string(database: str | Path) ->
 def test_find_backend_raises_on_no_backends_without_a_default() -> None:
     with pytest.raises(XorqError, match=r"^Expression depends on no backends$"):
         find_backend(xo.literal(1).op())
+
+
+def test_find_backend_returns_the_default_for_no_backends_when_asked() -> None:
+    assert find_backend(xo.literal(1).op(), use_default=True) == (
+        default_backend(),
+        False,
+    )
+
+
+def test_profile_order_puts_a_profile_less_backend_last(sqlite_file: str) -> None:
+    """Profile.from_con records no profile for a flight backend."""
+    flight = FlightBackend()
+    assert flight._profile is None
+    profiled = xo.sqlite.connect(sqlite_file)
+    assert _profile_order(flight) > _profile_order(profiled)
 
 
 def test_database_key_reads_a_string_port_as_an_int() -> None:

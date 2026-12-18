@@ -50,7 +50,9 @@ class _ConnectConfig:
     It reads like a ``Profile`` (``con_name``, ``kwargs_tuple``), so
     ``is_session_held`` takes it, and it is built without connecting a lazy
     backend or touching the network. ``kwargs_tuple`` holds resolved secrets,
-    so it is kept out of the repr.
+    so it is kept out of the repr. It still takes part in equality, so pytest's
+    field-by-field diff of two unequal configs prints it; compare keys, whose
+    failure diff shows only reprs.
     """
 
     backend_cls: type
@@ -223,10 +225,14 @@ def _session_id(backend: BaseBackend) -> int:
             return id(getattr(backend, "con", backend))
 
 
-def _profile_order(backend: BaseBackend) -> int:
-    """Earliest profile first. Every backend has a profile: BaseBackend.__init__
-    records one, and a lazy backend without one connects to report it."""
-    return backend._profile.idx  # xorq-style: disable=protected-access
+def _profile_order(backend: BaseBackend) -> tuple[int, int]:
+    """Earliest profile first; a profile-less backend (``Profile.from_con``
+    records none for xorq_flight) sorts after the rest."""
+    match backend._profile:  # xorq-style: disable=protected-access
+        case None:
+            return (1, 0)
+        case profile:
+            return (0, profile.idx)
 
 
 def find_backend(op: ops.Node, use_default=False) -> tuple[BaseBackend, bool]:
