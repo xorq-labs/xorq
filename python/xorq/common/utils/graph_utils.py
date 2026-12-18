@@ -691,7 +691,7 @@ def _is_rebind_clone(old_backend, new_backend):
     """True when *new_backend* is a copy of *old_backend* sharing its live ``con``.
 
     ``normalize_profiles`` makes such pairs (``_clone_backend_with_profile``
-    sets ``cloned.con = backend.con``) to canonicalize ``Profile.idx``; a
+    shares the original's ``con``) to canonicalize ``Profile.idx``; a
     rebind across them moves no data, so there is nothing to probe.
 
     A backend mapped to itself is excluded: ``normalize_profiles`` never

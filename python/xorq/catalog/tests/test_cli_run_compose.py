@@ -229,6 +229,50 @@ def test_run_entry_joining_tables_of_one_database(
     assert sorted(result.output.strip().splitlines()[1:]) == ['1,"a","x"', '2,"b","y"']
 
 
+@pytest.mark.parametrize("command", ("run", "run-cached"))
+@pytest.mark.parametrize(
+    "table_names",
+    (("t", "t"), ("only_a", "only_b")),
+    ids=("same-name", "different-names"),
+)
+def test_run_entry_joining_tables_of_two_databases(
+    runner: CliRunner,
+    catalog_path: str,
+    tmp_path: Path,
+    command: str,
+    table_names: tuple[str, str],
+) -> None:
+    """Tables in two database files are not fused into one query.
+
+    Fused, a same-named table resolved on whichever file find_backend popped
+    (rows depended on PYTHONHASHSEED); different names raised "no such table".
+    """
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    for alias, table_name, v in zip(("a", "b"), table_names, (100, -1)):
+        db_path = str(tmp_path / f"{alias}.sqlite")
+        xo.sqlite.connect(db_path).create_table(
+            table_name, pd.DataFrame({"id": [1], "v": [v]})
+        )
+        catalog.add(xo.sqlite.connect(db_path).table(table_name), aliases=(alias,))
+    local = xo.connect()
+    joined = catalog.load("a", con=local).join(
+        catalog.load("b", con=local).rename(w="v"), "id"
+    )
+    catalog.add(joined, aliases=("joined",))
+    cache_args = (
+        ("--cache-dir", str(tmp_path / "cache")) if command == "run-cached" else ()
+    )
+
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, command, "joined", *cache_args]
+        + ["-o", "-", "-f", "csv"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip().splitlines() == ['"id","v","w"', "1,100,-1"]
+
+
 def test_run_no_entries(runner, catalog_with_source_and_transform):
     catalog_path, _, _ = catalog_with_source_and_transform
     result = runner.invoke(

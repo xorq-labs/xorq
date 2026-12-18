@@ -88,6 +88,29 @@ class LazyBackend:
         if backend is not None:
             setattr(backend, name, value)
 
+    def clone_with_profile(self, profile, clone_backend):
+        """A new wrapper that reports ``profile``; ``self`` is left as it was.
+
+        Connected, it wraps ``clone_backend(backend, profile)`` of the
+        backend ``self`` wraps. Not yet connected, it stays so: it connects
+        on first use through the same ``connect`` call as ``self``, on its
+        own connection, and the backend it gets then carries ``profile``.
+        """
+        lock = object.__getattribute__(self, "_lock")
+        with lock:
+            backend = object.__getattribute__(self, "_backend")
+        cloned = object.__new__(LazyBackend)
+        vars(cloned).update(vars(self))
+        object.__setattr__(cloned, "_unconnected_profile", profile)
+        object.__setattr__(cloned, "_lock", threading.Lock())
+        object.__setattr__(
+            cloned,
+            "_backend",
+            None if backend is None else clone_backend(backend, profile),
+        )
+        object.__setattr__(cloned, "_connected", backend is not None)
+        return cloned
+
     def __repr__(self):
         backend_cls = object.__getattribute__(self, "_backend_cls")
         connected = object.__getattribute__(self, "_connected")
