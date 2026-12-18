@@ -22,3 +22,14 @@ document.addEventListener("DOMContentLoaded", () => {
   toggler.before(bar);
 });
 </script>
+<!-- Cmd+K / Ctrl+K opens the header search on every page. Quarto's own search
+     shortcuts (website.search.keyboard-shortcut) take single keys only. -->
+<script>
+document.addEventListener("keydown", (e) => {
+  if (e.key.toLowerCase() !== "k" || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+  const button = document.querySelector("#quarto-search .aa-DetachedSearchButton, #quarto-search .aa-SubmitButton, #quarto-search input");
+  if (!button) return;
+  e.preventDefault();
+  button.click();
+});
+</script>
