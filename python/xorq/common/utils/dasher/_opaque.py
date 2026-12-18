@@ -536,21 +536,18 @@ def _normalize_expr_xorq(expr):
     return result
 
 
-def _collect_param_anchors(op: Node) -> tuple[str, ...]:
+def _collect_param_anchors(params: tuple[Node, ...]) -> tuple[str, ...]:
     """Return a stable tuple of per-parameter identity strings.
 
-    Walks the op graph for NamedScalarParameter nodes and produces a
-    content-stable anchor for each occurrence (preserving graph order).
-    These anchors are folded into the structural hash so that two
-    same-dtype parameters produce distinct tokens even though their
-    placeholders (typed NULLs) are identical in SQL.
+    Takes the op graph's NamedScalarParameter nodes in graph order and
+    produces a content-stable anchor for each occurrence. These anchors are
+    folded into the structural hash so that two same-dtype parameters produce
+    distinct tokens even though their placeholders (typed NULLs) are identical
+    in SQL.
     """
-    import xorq.expr.operations as xops  # noqa: PLC0415
-    from xorq.common.utils.graph_utils import walk_nodes  # noqa: PLC0415
-
     return tuple(
         _stable_opaque_name("param", p.label, str(p.dtype), str(p.default))
-        for p in walk_nodes(xops.NamedScalarParameter, op)
+        for p in params
     )
 
 
@@ -575,10 +572,11 @@ def _decompose_expr(
     strings for each NamedScalarParameter in graph order, *hashing_tags*
     carry user-supplied metadata, and *tee_nodes* carry writer identity.
     """
+    import xorq.expr.operations as xops  # noqa: PLC0415
     from xorq.common.utils.graph_utils import (  # noqa: PLC0415
         exclusively_pinned_leaves,
         replace_nodes,
-        walk_nodes,
+        visit_order,
     )
     from xorq.expr.api import get_compiler, to_sql  # noqa: PLC0415
     from xorq.expr.relations import (  # noqa: PLC0415
@@ -594,9 +592,22 @@ def _decompose_expr(
     )
     from xorq.vendor.ibis.expr.operations.udf import AggUDF, ScalarUDF  # noqa: PLC0415
 
+    # One walk, partitioned by type: the visit order does not depend on the
+    # types asked for, so each partition is exactly what a separate
+    # ``walk_nodes(typ, op)`` returns. Separate walks cost one full traversal
+    # per type at every opaque level (each nested RemoteTable re-decomposes its
+    # whole subtree), which dominated a warm run-cached hit. The walk descends
+    # the same Any-typed boundaries as ``replace_nodes`` below, so leaves
+    # reachable only through opaque sub-expressions still contribute their
+    # data identity to the hash.
+    nodes = visit_order(op)
+
+    def of_type(typs):
+        return tuple(n for n in nodes if isinstance(n, typs))
+
     compiler = get_compiler(expr)
     # Collect param anchors *before* replacement erases the identity.
-    param_anchors = _collect_param_anchors(op)
+    param_anchors = _collect_param_anchors(of_type(xops.NamedScalarParameter))
     # Use replace_nodes (not op.replace) so the opaque-placeholder rewrite
     # descends into Any-typed sub-expressions (RemoteTable.remote_expr,
     # CachedNode.parent, FlightExpr/UDXF.input_expr,
@@ -604,24 +615,19 @@ def _decompose_expr(
     # keep their gen_name()-randomized names and leak randomness into SQL.
     rewritten = replace_nodes(_xorq_opaque_to_placeholder, op)
     sql = str(to_sql(rewritten.to_expr().unbind(), compiler=compiler))
-    # walk_nodes descends through the same Any-typed boundaries, so leaves
-    # reachable only through opaque sub-expressions still contribute their
-    # data identity to the hash.
-    reads = tuple(walk_nodes(Read, op))
+    reads = of_type(Read)
     dts = tuple(
-        n
-        for n in walk_nodes(DatabaseTable, op)
-        if not isinstance(n, (CachedNode, Read))
+        n for n in of_type(DatabaseTable) if not isinstance(n, (CachedNode, Read))
     )
-    udfs = tuple(walk_nodes((AggUDF, ScalarUDF), op))
-    mems = tuple(walk_nodes(InMemoryTable, op))
-    hashing_tags = tuple(walk_nodes(HashingTag, op))
-    tee_nodes = tuple(walk_nodes(TeeNode, op))
+    udfs = of_type((AggUDF, ScalarUDF))
+    mems = of_type(InMemoryTable)
+    hashing_tags = of_type(HashingTag)
+    tee_nodes = of_type(TeeNode)
     # A pinned read (CacheTag) is a hash *leaf*: its identity is the cache key,
     # folded in _hash_expr_components via __dasher_tokenize__. Prune the leaves
     # that token already represents -- those exclusively under a pin -- from the
     # data/identity collections gathered above (see exclusively_pinned_leaves).
-    cache_tags = tuple(walk_nodes(CacheTag, op))
+    cache_tags = of_type(CacheTag)
     if cache_tags:
         pinned_leaf_types = (
             Read,
