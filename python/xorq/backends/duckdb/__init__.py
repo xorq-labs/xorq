@@ -138,13 +138,29 @@ class Backend(IbisDuckDBBackend):
             self._connection_stream = ConnectionStream()
             reader = self.con.sql(sql).fetch_arrow_reader(chunk_size)
             return bind_scope_to_reader(self._connection_stream, reader)
+        cursor = self._settled_cursor()
+        reader = cursor.sql(sql).fetch_arrow_reader(chunk_size)
+        return bind_scope_to_reader(cursor, reader)
+
+    def _settled_cursor(self):
+        """A cursor of the connection with its LOCAL settings: it sees the
+        database's persistent relations, none of the connection's TEMP ones."""
         cursor = self.con.cursor()
         defaults = frozenset(cursor.execute(LOCAL_SETTINGS_SQL).fetchall())
         settings = frozenset(self.con.execute(LOCAL_SETTINGS_SQL).fetchall())
         for name, value in settings - defaults:
             cursor.execute(f"SET {name} = {sge.convert(value).sql(self.dialect)}")
-        reader = cursor.sql(sql).fetch_arrow_reader(chunk_size)
-        return bind_scope_to_reader(cursor, reader)
+        return cursor
+
+    def _on_share(self) -> None:
+        # duckdb keeps one pending result per connection: a statement from
+        # another backend on the same connection would silently empty this
+        # one's open stream, so each sharer runs on a cursor of its own -- a
+        # client context of the same database, as a second connection to the
+        # file would be, without opening it again.
+        self.con = self._settled_cursor()
+        self._record_batch_readers_consumed = {}
+        self._connection_stream = None
 
     def _check_no_connection_stream(self) -> None:
         match self._connection_stream:

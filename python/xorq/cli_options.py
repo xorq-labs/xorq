@@ -284,6 +284,22 @@ fuse_option = click.option(
 )
 
 
+share_sessions_option = click.option(
+    "--share-sessions/--no-share-sessions",
+    default=False,
+    show_default=True,
+    envvar="XORQ_SESSION_POOL",
+    show_envvar=True,
+    help=(
+        "Connect once per connection content for the whole run: the "
+        "entries' profiles that differ only in idx share one connection "
+        "(one login on snowflake). Postgres/redshift, in-memory and "
+        "session-held backends connect per profile as before. In-process "
+        "runs only (--use-this-venv, which the default path re-invokes with)."
+    ),
+)
+
+
 rename_params_option = click.option(
     "--rename-params",
     "raw_rename_params",

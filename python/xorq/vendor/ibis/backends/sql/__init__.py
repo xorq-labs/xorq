@@ -549,6 +549,12 @@ class SQLBackend(BaseBackend, _DatabaseSchemaHandler):
         )
 
     def disconnect(self):
+        # A backend a SessionPool handed out shares the pool's connection,
+        # which the pool closes when it exits: closing it here would close
+        # it under every other backend sharing it. One that has reconnected
+        # since holds a connection of its own and closes it.
+        if self.con is vars(self).get("_session_pool_con"):
+            return
         # This is part of the Python DB-API specification so should work for
         # _most_ sqlglot backends
         self.con.close()

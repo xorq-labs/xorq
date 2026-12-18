@@ -855,6 +855,12 @@ class BaseBackend(abc.ABC, _FileIOHandler, CacheHandler):
     supports_temporary_tables = False
     supports_python_udfs = False
     supports_in_memory_tables = True
+    # Whether a `SessionPool` (xorq.ibis_yaml.compiler) may hand several
+    # backend objects one connection. A backend opts out where several
+    # backends interleaving result streams on one connection (``--no-fuse``)
+    # is unsafe and ``_on_share`` cannot make it safe: shown by a test, or for
+    # postgres reasoned until a live check (see its ``Backend``).
+    supports_shared_sessions = True
 
     def __init__(self, *args, **kwargs):
         from xorq.common.utils.env_utils import maybe_substitute_env_var
@@ -968,6 +974,13 @@ class BaseBackend(abc.ABC, _FileIOHandler, CacheHandler):
         new_backend = self.__class__(*args, **kwargs)
         new_backend.reconnect()
         return new_backend
+
+    def _on_share(self) -> None:
+        """Called by a `SessionPool` on a backend it cloned from its pooled
+        connection, before handing it out. The clone already holds that
+        connection in ``.con``; a backend whose driver serves one pending
+        result per connection replaces it here with a handle of its own on
+        the same session (duckdb: ``con.cursor()``)."""
 
     @abc.abstractmethod
     def disconnect(self) -> None:
