@@ -3349,6 +3349,13 @@ def run(
                             catalog_entry.fetch()
                         span.set_attribute("kind", str(catalog_entry.kind))
                         span.set_attribute("path", "archive")
+                        if share_sessions:
+                            click.echo(
+                                "warning: --share-sessions / XORQ_SESSION_POOL "
+                                "has no effect on a single unmodified entry run "
+                                "from its archive; pass --use-this-venv to pool",
+                                err=True,
+                            )
                         with (
                             timed() as get_elapsed,
                             extract_build_zip_context(

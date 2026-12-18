@@ -382,12 +382,61 @@ def test_in_memory_duckdb_runs_as_without_the_pool(
     assert pooled.connects == plain.connects
 
 
-def test_postgres_opts_out() -> None:
-    """Interleaved psycopg-fallback streams on one connection nest
-    transactions out of order; see ``postgres.Backend``. Not testable
-    offline: the live checklist covers it."""
-    postgres = pytest.importorskip("xorq.backends.postgres")
-    assert postgres.Backend.supports_shared_sessions is False
+@needs_duckdb
+@FUSE
+def test_a_single_in_memory_duckdb_entry_runs_as_without_the_pool(
+    runner: CliRunner,
+    memory_world: SimpleNamespace,
+    connects: list,
+    fuse_flags: tuple[str, ...],
+) -> None:
+    """A load of one in-memory duckdb entry is wrapped on a host connection,
+    not on the connection its payload streams from."""
+
+    def args(*flags):
+        return (
+            "--path",
+            str(memory_world.catalog.repo_path),
+            "run",
+            "a",
+            "--use-this-venv",
+            *flags,
+            *fuse_flags,
+            "-o",
+            "-",
+            "-f",
+            "csv",
+        )
+
+    pooled = invoke(runner, args("--share-sessions"), connects)
+    plain = invoke(runner, args(), connects)
+    assert pooled.rows == plain.rows == ('"id","a"', "1,0", "2,1")
+
+
+@needs_duckdb
+def test_a_pooled_in_memory_duckdb_load_streams_and_the_pool_closes_its_host(
+    memory_world: SimpleNamespace,
+) -> None:
+    with SessionPool() as pool:
+        expr = memory_world.catalog.load("a", con_cache=pool)
+        host = expr._find_backend()
+        assert sum(batch.num_rows for batch in expr.to_pyarrow_batches()) == 2
+        assert not is_closed(host.con)
+    assert is_closed(host.con)
+
+
+def test_a_backend_that_opts_out_connects_per_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, connects: list
+) -> None:
+    """``supports_shared_sessions = False`` (postgres, redshift) keeps the
+    pool out; postgres's own setting is pinned in its backend's tests."""
+    monkeypatch.setattr(SqliteBackend, "supports_shared_sessions", False)
+    profile = file_profile("sqlite", tmp_path / "o.sqlite")
+    with SessionPool() as pool:
+        first, second = pool.get_con(profile), pool.get_con(profile)
+        assert first.con is not second.con
+        assert len(connects) == 2
+        assert pool._shared == {}
 
 
 def test_snowflake_shares() -> None:
@@ -562,6 +611,73 @@ def test_a_backend_used_by_a_read_gets_a_connection_of_its_own(
         private = read.source.con
     assert id(private) in disconnects
     assert is_closed(private)
+
+
+@pytest.mark.parametrize("world", (pytest.param("sqlite", id="sqlite"),), indirect=True)
+@pytest.mark.parametrize(
+    ("flags", "warned"),
+    (
+        pytest.param(("--share-sessions",), True, id="share"),
+        pytest.param((), False, id="default"),
+    ),
+)
+def test_the_archive_path_says_it_does_not_pool(
+    world: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: tuple[str, ...],
+    warned: bool,
+) -> None:
+    """A single unmodified entry runs from its archive, outside the pool
+    (a plain ``CliRunner``: the ``runner`` fixture adds --use-this-venv)."""
+    ran = []
+    monkeypatch.setattr(packager.PackagedRunner, "run", lambda self: ran.append(self))
+    args = ("--path", str(world.catalog.repo_path), "run", "t0", *flags)
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert len(ran) == 1
+    assert ("--use-this-venv to pool" in result.stderr) is warned
+
+
+@needs_duckdb
+def test_a_child_process_does_not_close_its_parents_handles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = file_profile("duckdb", unique_database(tmp_path, "duckdb"))
+    pool = SessionPool()
+    handle = pool.get_con(profile).con
+    monkeypatch.setattr(compiler.os, "getpid", lambda: -1)
+    pool.close()
+    assert not is_closed(handle)
+
+
+@pytest.mark.parametrize(
+    "read_world", (pytest.param("sqlite", id="sqlite"),), indirect=True
+)
+def test_a_child_process_does_not_close_its_parents_private_connections(
+    read_world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = SessionPool()
+    expr = read_world.mixed.load_expr(con_cache=pool)
+    (read,) = walk_nodes(Read, expr)
+    assert not pool.is_sharing(read.source)
+    monkeypatch.setattr(compiler.os, "getpid", lambda: -1)
+    pool.close()
+    assert not is_closed(read.source.con)
+
+
+@needs_duckdb
+def test_duckdb_sharers_keep_their_own_record_batch_reader_state(
+    tmp_path: Path,
+) -> None:
+    profile = file_profile("duckdb", unique_database(tmp_path, "duckdb"))
+    with SessionPool() as pool:
+        first, second = pool.get_con(profile), pool.get_con(profile)
+        (primary,) = pool._shared.values()
+        states = tuple(
+            backend._record_batch_readers_consumed
+            for backend in (primary, first, second)
+        )
+        assert len(set(map(id, states))) == 3
 
 
 REINVOKE_CHOICES = pytest.mark.parametrize(

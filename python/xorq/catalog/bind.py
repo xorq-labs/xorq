@@ -126,10 +126,14 @@ def _wrapping_con(loaded, con_cache):
     instead on a host connection of the same profile: a fresh one, or with
     ``con_cache`` one kept there under a key no load hydrates from, so such
     loads through that dict wrap on it and compose (``hydrate_cons`` gives
-    each its own payload connection).
+    each its own payload connection); with a ``SessionPool``, the pool's
+    ``host``, which the pool closes.
     """
     from xorq.common.utils.session_utils import is_in_memory_duckdb  # noqa: PLC0415
-    from xorq.ibis_yaml.compiler import profile_content_key  # noqa: PLC0415
+    from xorq.ibis_yaml.compiler import (  # noqa: PLC0415
+        SessionPool,
+        profile_content_key,
+    )
 
     backend = loaded._find_backend()  # xorq-style: disable=protected-access
     profile = backend._profile  # xorq-style: disable=protected-access
@@ -143,6 +147,8 @@ def _wrapping_con(loaded, con_cache):
             if key not in con_cache:
                 con_cache[key] = profile.get_con()
             return con_cache[key]
+        case (SessionPool(), True):
+            return con_cache.host(profile)
         case _:
             return backend
 

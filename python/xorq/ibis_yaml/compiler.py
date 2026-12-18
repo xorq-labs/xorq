@@ -627,7 +627,10 @@ class SessionPool:
     there when it runs (a ``Read``'s temporary table, a ``RemoteTable``
     target, a cache, a tee) reconnects on a connection of its own as the
     load finishes (``privatise``): two of them could otherwise create the
-    same name on one session. One on a handle of its own creates its TEMP
+    same name on one session. That covers the leaves a load reads, not the
+    ``RemoteTable`` that ``catalog.bind`` wraps a whole load in afterwards:
+    it stays on the pooled connection, under a fresh generated name, so it
+    meets no other table's. One on a handle of its own creates its TEMP
     objects there and keeps sharing. A memtable with an explicit name still
     registers on the pooled connection: two different memtables given one
     name in two expressions run through one pool would see one table (within
@@ -645,6 +648,7 @@ class SessionPool:
     _unshareable: set = field(factory=set, init=False, repr=False)
     _handles: list = field(factory=list, init=False, repr=False)
     _private: list = field(factory=list, init=False, repr=False)
+    _hosts: dict = field(factory=dict, init=False, repr=False)
 
     def __enter__(self) -> SessionPool:
         return self
@@ -699,6 +703,16 @@ class SessionPool:
         sharer._session_pool_con = sharer.con  # xorq-style: disable=protected-access
         return sharer
 
+    def host(self, profile: Profile) -> BaseBackend:
+        """A connection of ``profile``'s content that no load hydrates from,
+        kept for the pool's life: ``catalog.bind`` wraps an in-memory duckdb
+        load on it, since the query over that load cannot run on the
+        connection its payload streams from. Closed with the pool."""
+        key = self.key(profile)
+        if key not in self._hosts:
+            self._hosts[key] = profile.get_con()
+        return self._hosts[key]
+
     def _pooled_cons(self) -> tuple:
         return (
             *(primary.con for primary in self._shared.values()),
@@ -751,8 +765,10 @@ class SessionPool:
                 if key_pid == pid
             ),
             *(backend for owner, backend in self._private if owner == pid),
+            *(host for (*_, key_pid), host in self._hosts.items() if key_pid == pid),
         )
         self._shared.clear()
+        self._hosts.clear()
         self._unshareable.clear()
         self._handles.clear()
         self._private.clear()
