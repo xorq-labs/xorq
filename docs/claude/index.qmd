@@ -20,6 +20,31 @@ You talk to Claude in plain language. It picks the matching skill and runs the
 
 A SessionStart hook loads the [essentials.md](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/_shared/essentials.md) once per session, so each skill has access to the same information in context without duplication.
 
+## Try it on the payments ledger
+
+Start Claude Code in the directory where you ran
+[Try Xorq in five minutes](../getting_started/five_minute_quickstart.qmd), so
+`ledger/` holds the `disputes` entry. Then ask:
+
+> Use the ledger in `./ledger`. Find the disputes entry. Show me what it
+> counts. Build an online-only report from that exact version and show me
+> which definition you used.
+
+Claude answers the first parts with the catalog-explore skill and builds the
+report with composer. Each part of its answer is something you can check
+yourself:
+
+| Claude's answer should include | Check it with |
+|--------------------------------|---------------|
+| The `disputes` entry and its entry hash | `xorq catalog -p ledger list-aliases` and `xorq catalog -p ledger list` |
+| What it counts: every payment whose status is not `none`, so payment 4 counts although its dispute was dismissed | `xorq catalog -p ledger show disputes --json`: `expr_metadata.sql_queries` holds `status <> 'none'` |
+| A new entry with only the online rows, payments 1 and 3 | `xorq catalog -p ledger run <new alias> -f csv -o -` |
+| The exact version it built on | `xorq catalog -p ledger show <new alias> --json`: `expr_metadata.composed_from` names `disputes` and its entry hash, `bdb9c7f99972` |
+
+The report reuses the saved rule rather than restating it, so if `disputes`
+changes, the [same steps as without an agent](../how_to/change_a_definition.qmd)
+show which reports are affected.
+
 ## Skills
 
 <!-- vale Google.WordList = NO -->
@@ -41,17 +66,18 @@ A SessionStart hook loads the [essentials.md](https://github.com/xorq-labs/claud
 
 ## Example
 
-A session, one line per turn—what you say, and the skill Claude reaches for.
+The same work as a session, one line per turn: what you say, and the skill
+Claude reaches for.
 
 <!-- vale Google.WordList = NO -->
 
 | You ask | Skill |
 |---------|-------|
-| "Use a catalog called `demo`." | _(setup)_ |
-| "Ingest `customers.csv` as `customers`." | ingest |
-| "Show the catalog and preview `customers`." | catalog-explore |
-| "From `customers`, keep `age > 30`, select name and age." | composer |
-| "Fit a classifier on `transactions` for `is_fraud`, save it." | ml |
+| "Use the ledger in `./ledger`." | _(setup)_ |
+| "Find the disputes entry and show me what it counts." | catalog-explore |
+| "Build an online-only report from that exact version." | composer |
+| "Which definition did you use?" | catalog-explore |
+| "Bring in `refunds.csv` as `refunds`." | ingest |
 | "That run was slow, what happened?" | diagnose |
 
 <!-- vale Google.WordList = YES -->
