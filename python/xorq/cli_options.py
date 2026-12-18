@@ -284,6 +284,9 @@ fuse_option = click.option(
 )
 
 
+# Shared by ``catalog run`` and ``catalog run-cached``. The help describes
+# ``catalog run``'s routing; ``catalog run-cached`` re-invokes every run
+# without --use-this-venv.
 share_sessions_option = click.option(
     "--share-sessions/--no-share-sessions",
     default=False,
@@ -294,8 +297,14 @@ share_sessions_option = click.option(
         "Connect once per connection content for the whole run: the "
         "entries' profiles that differ only in idx share one connection "
         "(one login on snowflake). Postgres/redshift, in-memory and "
-        "session-held backends connect per profile as before. In-process "
-        "runs only (--use-this-venv, which the default path re-invokes with)."
+        "session-held backends connect per profile as before. Without "
+        "--use-this-venv a pooled run re-invokes in the entries' pinned env "
+        "and passes the choice as XORQ_SESSION_POOL, which an entry pinned "
+        "to a xorq without the pool ignores (it then connects per profile). "
+        "A single unmodified bound entry re-invokes only when its pinned xorq "
+        "has the pool (then, as with --limit, that xorq fuses it unless "
+        "--no-fuse); otherwise it runs from its archive with a warning. An "
+        "unbound entry always re-invokes."
     ),
 )
 
