@@ -7,16 +7,18 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 import pyarrow as pa
 import toolz
 
+import xorq.expr.udf as expr_udf
 import xorq.vendor.ibis.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.schema as sch
 import xorq.vendor.ibis.expr.types as ir
 from xorq.backends.xorq_datafusion import Backend
-from xorq.common.exceptions import XorqError
+from xorq.common.exceptions import RegisteredNameCollisionError, XorqError
 from xorq.common.utils.caching_utils import find_backend
 from xorq.common.utils.defer_utils import (  # noqa: F403
     deferred_read_csv,
@@ -532,19 +534,13 @@ _EXECUTED_PAYLOADS = {
 }
 
 
-def _refuse_before_transform(expr: ir.Expr) -> None:
-    """Let each backend refuse what it will be asked to run, before any pass
-    does work on its behalf.
-
-    The passes are effectful: they upload remote tables into placeholders,
-    build caches and start upstream readers. A refusal raised from inside a
-    backend's own read path therefore lands after that work, which is then
-    thrown away -- a whole upstream uploaded for nothing, and a placeholder
-    leaked if the process dies before the scope closes. So every expression
-    that will execute -- ``expr`` itself and each opaque payload in it -- is
-    offered to each backend it reads from first.
-    """
-    units = (
+def _execution_units(expr: ir.Expr) -> tuple[ir.Expr, ...]:
+    """``expr`` and each payload in it of a kind ``_EXECUTED_PAYLOADS`` lists:
+    expressions that execute at a boundary of their own. An
+    ``ExprScalarUDF``'s ``computed_kwargs_expr``, which the backend executes
+    nested while compiling, is not among them: :func:`_registration_groups`
+    checks it with the unit that holds it."""
+    return (
         expr,
         *(
             to_node(getattr(node, field)).to_expr()
@@ -553,10 +549,276 @@ def _refuse_before_transform(expr: ir.Expr) -> None:
             if isinstance(node, typ)
         ),
     )
+
+
+def _refuse_before_transform(units: tuple[ir.Expr, ...]) -> None:
+    """Let each backend refuse what it will be asked to run, before any pass
+    does work on its behalf.
+
+    The passes are effectful: they upload remote tables into placeholders,
+    build caches and start upstream readers. A refusal raised from inside a
+    backend's own read path therefore lands after that work, which is then
+    thrown away -- a whole upstream uploaded for nothing, and a placeholder
+    leaked if the process dies before the scope closes. So each of the
+    ``units`` from :func:`_execution_units` is offered to each backend it
+    reads from first.
+    """
     for unit in units:
         tables = unit.op().find((ops.DatabaseTable, ops.SQLQueryResult))
         for source in dict.fromkeys(table.source for table in tables):
             source.refuse_before_execute(unit)
+
+
+def _redact_location(location: Any) -> str:
+    """``location`` without what may carry a credential: a URL's userinfo,
+    and an http(s) URL's query string (a presigned ``X-Amz-Signature``) and
+    fragment, each replaced by a marker. Other schemes (``s3://``, ``gs://``)
+    keep ``?`` and ``#`` as the object-key characters they are there."""
+    text = str(location)
+    parts = urlsplit(text)
+    match parts:
+        case SplitResult(scheme="http" | "https" as scheme, netloc=netloc):
+            return urlunsplit(
+                (
+                    scheme,
+                    netloc.rpartition("@")[2],
+                    parts.path,
+                    "<redacted>" if parts.query else "",
+                    "<redacted>" if parts.fragment else "",
+                )
+            )
+        case SplitResult(scheme=scheme, netloc=netloc) if (
+            len(scheme) > 1 and "@" in netloc
+        ):
+            return text.replace(netloc, netloc.rpartition("@")[2], 1)
+        case _:
+            return text
+
+
+# read kwargs that locate or name the read; shown (redacted) or implied elsewhere
+_READ_IDENTITY_KEYS = frozenset(("hash_path", "source", "source_list", "table_name"))
+
+
+def _describe_read_kwarg(value: Any) -> str:
+    # only plain scalars are printed: any other value (storage_options, a
+    # string) may carry a credential
+    match value:
+        case _ if value is _MISSING:
+            return "<unset>"
+        case bool() | int() | float() | None:
+            return repr(value)
+        case _:
+            return "..."
+
+
+def _describe_registered_leaf(
+    token: str, node: ops.PhysicalTable, differing: frozenset[str], schemas_differ: bool
+) -> str:
+    match node:
+        case Read():
+            read_kwargs = dict(node.read_kwargs)
+            location = (
+                read_kwargs.get("hash_path")
+                or read_kwargs.get("source")
+                or read_kwargs.get("source_list")
+            )
+            locations = (
+                tuple(location) if isinstance(location, (tuple, list)) else (location,)
+            )
+            shown = ", ".join(repr(_redact_location(loc)) for loc in locations)
+            schema = ", ".join(
+                f"{name}: {dtype}" for name, dtype in node.schema.items()
+            )
+            kwargs = ", ".join(
+                (
+                    *(
+                        f"{key}={_describe_read_kwarg(read_kwargs.get(key, _MISSING))}"
+                        for key in sorted(differing)
+                    ),
+                    *((f"schema={{{schema}}}",) if schemas_differ else ()),
+                )
+            )
+            return (
+                f"{node.method_name}({shown}{', ' if kwargs else ''}{kwargs}) "
+                f"on {node.source.name}"
+            )
+        case ops.InMemoryTable():
+            return (
+                f"memtable with columns {tuple(node.schema.names)} "
+                f"(content token {token[:12]})"
+            )
+        case _:
+            return repr(node)
+
+
+def _differing_read_kwargs(nodes: tuple[ops.PhysicalTable, ...]) -> frozenset[str]:
+    """The read kwargs, other than location and name, whose values differ
+    among the ``Read`` nodes of ``nodes``."""
+    kwargs = tuple(dict(node.read_kwargs) for node in nodes if isinstance(node, Read))
+    return frozenset(
+        key
+        for key in frozenset().union(*kwargs) - _READ_IDENTITY_KEYS
+        if len({repr(each.get(key, _MISSING)) for each in kwargs}) > 1
+    )
+
+
+def _backends(expr: ir.Expr) -> frozenset:
+    """The backends ``expr``'s bound tables name (those Expr._find_backends
+    reads; a ``Read``, a cache, a remote table and a Flight node are each a
+    ``DatabaseTable``), else the default backend, which ``.execute()`` runs
+    it on and a ``con=None`` read is bound to (``None`` while none exists, a
+    value no bound table names).
+
+    Backends are compared as objects (by profile), not by session: a clone
+    sharing another backend's ``con`` counts as another backend, so leaves
+    registered through it are not grouped with the original's. Accepted: of
+    the paths probed, none puts such a clone on only one side of an
+    expression UDF (``normalize_profiles`` maps a backend to one clone across
+    the whole graph; building and loading, and loading with one
+    ``con_cache``, give one backend object per session)."""
+    from xorq.config import options  # noqa: PLC0415
+
+    tables = expr.op().find((ops.DatabaseTable, ops.SQLQueryResult))
+    return frozenset(table.source for table in tables) or frozenset(
+        (options.default_backend,)
+    )
+
+
+def _is_searched(node: ops.Node) -> bool:
+    # the leaf search stops at TeeNode, whose parent streams from a boundary
+    # of its own, and at CacheTag, a pin, whose parent is the cache's own read
+    # (named for its key, like the cache pass's reads) and whose upstream
+    # never executes. The units and tee parents handed to the check come from
+    # walk_nodes, which does descend a pin's upstream: a collision inside an
+    # into_backend payload or a tee there still refuses the pin. Accepted:
+    # such a pin was written before this check existed and already holds one
+    # leaf's rows in place of the other's.
+    return not isinstance(node, (TeeNode, CacheTag))
+
+
+def _own_leaves(unit: ir.Expr) -> tuple[ops.PhysicalTable, ...]:
+    # stops at opaque nodes like every BOUNDARY pass, and where _is_searched says
+    return tuple(
+        dict.fromkeys(unit.op().find((Read, ops.InMemoryTable), filter=_is_searched))
+    )
+
+
+def _nested_units(
+    unit: ir.Expr, memo: dict[ops.Node, tuple[ir.Expr, ...]]
+) -> tuple[ir.Expr, ...]:
+    """Every unit the backend executes nested while it compiles ``unit``:
+    each ``ExprScalarUDF``'s ``computed_kwargs_expr``, every payload inside it
+    (a training expression behind ``.cache()`` or ``into_backend``) and every
+    tee parent inside those, and theirs in turn, whatever backend each runs
+    on. ``memo`` holds each unit's
+    answer for one check: a training expression shared by several UDFs is
+    walked once."""
+    if (node := unit.op()) in memo:
+        return memo[node]
+    memo[node] = nested = tuple(
+        dict.fromkeys(
+            each
+            for udf_node in node.find(expr_udf.ExprScalarUDF, filter=_is_searched)
+            for training in _execution_units(udf_node.computed_kwargs_expr)
+            for nested_unit in (
+                training,
+                *(tee.parent.to_expr() for tee in walk_nodes(TeeNode, training)),
+            )
+            for each in (nested_unit, *_nested_units(nested_unit, memo))
+        )
+    )
+    return nested
+
+
+def _registration_groups(
+    unit: ir.Expr, memo: dict[ops.Node, tuple[ir.Expr, ...]]
+) -> tuple[tuple[ops.PhysicalTable, ...], ...]:
+    """The sets of leaves registered by name in one session at one time:
+    ``unit``'s own; each nested unit's own (:func:`_nested_units`), so its
+    collisions refuse here, before any pass has side effects, and not only
+    when it executes; and ``unit``'s own with those of each nested unit that
+    runs on ``unit``'s backend. Those nested units execute while the backend
+    compiles ``unit``'s query: after ``unit``'s reads register and before the
+    query reads them (``unit``'s memtables register after them). A nested
+    unit runs to completion before the next starts, so two nested units never
+    meet."""
+    own = _own_leaves(unit)
+    backends = _backends(unit)
+    nested_units = _nested_units(unit, memo)
+    return (
+        own,
+        *(_own_leaves(nested) for nested in nested_units),
+        *(
+            (*own, *_own_leaves(nested))
+            for nested in nested_units
+            if _backends(nested) & backends
+        ),
+    )
+
+
+def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
+    """Refuse when two leaves one boundary registers by name (``Read``,
+    ``InMemoryTable``) share a name but not content.
+
+    A backend holds one table per name: a later ``Read`` registration replaces
+    an earlier one, and a later memtable replaces an earlier one on
+    xorq-datafusion but is skipped when its name exists elsewhere (duckdb), so
+    the query would silently read one leaf in place of the other. The same leaf used
+    twice, or two leaves with one token, register harmlessly and pass.
+    Content is the leaf's token (what the cache keys it by). A ``Read``'s token
+    includes its location, so two reads of byte-identical files at different
+    paths (a copy, a symlink) under one name refuse. The token is computed
+    only for names held by more than one distinct leaf, once per leaf per
+    check, and on every execution (nothing carries it across executions): a
+    large memtable shared by name is hashed in full each run, and a local
+    read is hashed in full before the error.
+
+    Runs on the expression as written, before any effectful pass, so nothing
+    (an inner cache, a remote upload) is written for a run that refuses, and
+    a cache pass's own reads -- one name for one key, in any location -- are
+    never mistaken for user leaves. ``units`` comes from
+    :func:`_execution_units`, ``units[0]`` being the root; each unit and each
+    ``TeeNode`` parent is checked on its own: they register at separate
+    boundaries. An ``ExprScalarUDF``'s ``computed_kwargs_expr`` on the same
+    backend is checked with the unit that holds it (:func:`_registration_groups`).
+    It moves no key, hash or lineage.
+    """
+    from xorq.common.utils.dasher import tokenize  # noqa: PLC0415
+
+    # one walk from the root: walk_nodes already descends every nested payload
+    tee_parents = tuple(node.parent.to_expr() for node in walk_nodes(TeeNode, units[0]))
+    memo = {}
+    # a leaf can sit in several groups; it is tokenized once
+    token_of = functools.cache(lambda node: tokenize(node.to_expr()))
+    collisions = tuple(
+        (name, distinct)
+        for unit in dict.fromkeys((*units, *tee_parents))
+        for group in _registration_groups(unit, memo)
+        for name, nodes in toolz.groupby(lambda node: node.name, group).items()
+        if len(nodes) > 1
+        for distinct in (tuple({token_of(node): node for node in nodes}.items()),)
+        if len(distinct) > 1
+    )
+    match collisions:
+        case ((name, distinct), *_):
+            nodes = tuple(node for _, node in distinct)
+            differing = _differing_read_kwargs(nodes)
+            schemas_differ = (
+                len({node.schema for node in nodes if isinstance(node, Read)}) > 1
+            )
+            described = "; ".join(
+                _describe_registered_leaf(token, node, differing, schemas_differ)
+                for token, node in distinct
+            )
+            raise RegisteredNameCollisionError(
+                f"{len(distinct)} different tables are registered under the name "
+                f"{name!r} in one expression: {described}. The backend holds one "
+                f"table per name, so one would be read in place of the other. "
+                f"Give each a distinct table_name= (deferred reads) or name= "
+                f"(memtables)."
+            )
+        case _:
+            return
 
 
 @tracer.start_as_current_span("_transform_expr")
@@ -574,7 +836,9 @@ def _transform_expr(
     -- not just its own. The driver (``run_transform_passes``) selects each
     pass's traversal from its record and asserts the ``after`` ordering.
     """
-    _refuse_before_transform(expr)
+    units = _execution_units(expr)
+    _refuse_before_transform(units)
+    _raise_on_registered_name_collision(units)
     ctx = TransformCtx(
         scope=RemoteTableScope(),
         name_values=_resolve_params(params),
