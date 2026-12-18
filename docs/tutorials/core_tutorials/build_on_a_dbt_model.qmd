@@ -9,8 +9,8 @@ it a catalog), and lets a teammate or an agent reuse that analysis by name.
 
 In this tutorial a dbt model, `disputes`, keeps every payment a customer
 disputed. You save a Xorq pipeline over it, compose an online-only report from
-a fresh clone, and then change the dbt model twice to see what the ledger
-does and doesn't protect.
+a fresh clone, and then change the dbt model three ways to see what the
+ledger catches and how to bring entries up to date.
 
 The tutorial uses PostgreSQL in Docker so it runs on a laptop. With your own
 warehouse, skip the container and point the connection settings at it.
@@ -19,7 +19,7 @@ warehouse, skip the container and point the connection settings at it.
 
 - Docker, for the local PostgreSQL
 - [uv](https://docs.astral.sh/uv/), which runs dbt without installing it
-- Git, Bash or Zsh, and a Python 3.11 to 3.13 virtual environment with Xorq's
+- Git, Bash or Zsh, and a Python 3.13 virtual environment with Xorq's
   PostgreSQL extra:
 
 ```bash
@@ -27,7 +27,7 @@ python -m pip install "xorq[postgres]"
 ```
 
 Commands that connect to the warehouse from your shell, such as
-`check-sources`, need the extra installed where `xorq` runs.
+`check-sources` and `rebase`, need the extra installed where `xorq` runs.
 
 ## 1. Start PostgreSQL and set the connection
 
@@ -90,20 +90,22 @@ dbt ends with `Completed successfully` and creates the table
 
 ## 3. Save a pipeline over the model
 
-Save this as `disputes.py`. It reads the model's table and selects the columns
-the pipeline relies on.
+Save this as `disputes.py`. It reads the model's table:
 
 ```python
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.13,<3.14"
 # dependencies = ["xorq[postgres]"]
 # ///
 import xorq.api as xo
 
 con = xo.postgres.connect_env()
-disputes = con.table("disputes", database="analytics")
-expr = disputes.select("id", "channel", "status")
+expr = con.table("disputes", database="analytics")
 ```
+
+`requires-python` builds the entry on Python 3.13, the same version as your
+virtual environment. Step 6 rebases entries, and `rebase` rebuilds an entry
+only on the Python version it was built with.
 
 Build it, add it to a new ledger and run it:
 
@@ -197,7 +199,7 @@ The report changed, and neither entry did: their hashes and schemas are the
 same. Xorq records the table it reads, not the dbt SQL that produced it. A
 change to a model's logic is a change to your data, so review it in dbt.
 
-**The model's columns change.** Suppose the model gains a column:
+**The model gains a column.** Suppose the model adds a currency:
 
 ```bash
 cd ..
@@ -205,7 +207,15 @@ sed -i.bak "s/select id, channel, status/select id, channel, status, 'usd' as cu
   shop/models/disputes.sql
 (cd shop && uvx --from dbt-core --with dbt-postgres dbt build --profiles-dir .)
 cd report
-xorq catalog -p . check-sources disputes
+xorq catalog -p . run online-disputes -f csv -o -
+```
+
+The run fails with `Target schema's field names are not matching the record
+batch's field names`: the entry recorded three columns, and the table now has
+four. `check-sources` shows which entries drifted:
+
+```bash
+xorq catalog -p . check-sources disputes online-disputes
 ```
 
 ```text
@@ -213,15 +223,76 @@ disputes
   DatabaseTable analytics.disputes: changed
     recorded: id int32, channel string, status string
     live:     id int32, channel string, status string, currency string
+online-disputes
+  DatabaseTable analytics.disputes: changed
+    recorded: id int32, channel string, status string
+    live:     id int32, channel string, status string, currency string
 
-1 entries, 1 drifted, 0 missing
+2 entries, 2 drifted, 0 missing
 ```
 
-`check-sources` compares the schema recorded at build time with the table
-now and exits with code 3 when they differ, so you can run it in CI after
-`dbt build`. The entries keep running because `disputes.py` selects its
-columns. An entry built on the bare table, `con.table(...)` with no
-`select`, fails at run time once the table gains a column.
+It exits with code 3 when anything drifted, so you can run it in CI after
+`dbt build`. To fix the entries, **rebase** them: `rebase` rebuilds an entry's
+recorded pipeline over the table as it is now and saves the result as a new
+entry. `--move-aliases` moves the entry's aliases to the new one.
+
+```bash
+xorq catalog -p . rebase disputes --move-aliases --no-sync
+xorq catalog -p . rebase online-disputes --move-aliases --no-sync
+xorq catalog -p . run online-disputes -f csv -o -
+```
+
+Each rebase reports what changed in its output, such as
+`Output: currency string added`, and the alias it moved. The report runs
+again, with the new column. It still counts only upheld disputes, from the
+logic change above:
+
+```csv
+"id","channel","status","currency"
+3,"online","upheld","usd"
+6,"online","upheld","usd"
+```
+
+Rebase never edits an entry: the originals stay in the ledger, and
+`git log` shows each new entry and each alias move as its own commit.
+
+**The model renames a column.** Suppose dbt renames `channel` to
+`payment_channel`:
+
+```bash
+cd ..
+sed -i.bak "s/select id, channel,/select id, channel as payment_channel,/" \
+  shop/models/disputes.sql
+(cd shop && uvx --from dbt-core --with dbt-postgres dbt build --profiles-dir .)
+cd report
+xorq catalog -p . rebase online-disputes --move-aliases --no-sync
+```
+
+This rebase refuses with exit code 4, because the online filter reads
+`channel` and the table no longer has it. Rebase never guesses a rename; it
+lists what the table lost and gained instead:
+
+```text
+analytics.disputes: recorded columns gone: channel; live columns new: payment_channel
+if a gone column was renamed to a new one, --rename <source> <old> <new> maps it
+```
+
+Tell it which live column the old one became:
+
+```bash
+xorq catalog -p . rebase online-disputes --move-aliases --no-sync \
+  --rename analytics.disputes channel payment_channel
+xorq catalog -p . run online-disputes -f csv -o -
+```
+
+The new entry reads `payment_channel` wherever the pipeline used `channel`,
+so the filter and the report's columns stay the same:
+
+```csv
+"id","channel","status","currency"
+3,"online","upheld","usd"
+6,"online","upheld","usd"
+```
 
 ## 7. Clean up
 
@@ -233,6 +304,8 @@ docker stop xorq-dbt-pg
 
 - [Check catalog entries for source drift](../../how_to/check_source_drift.qmd)
   covers every verdict `check-sources` gives.
+- [`xorq catalog rebase`](../../api_reference/cli/catalog/rebase.qmd) covers
+  `--dry-run`, `--swap` and the other options.
 - [Change a definition](../../how_to/change_a_definition.qmd) shows how to
   publish a new version of an entry and move its alias.
 - [Connect to a backend](../../how_to/connect_to_backends.qmd) covers
