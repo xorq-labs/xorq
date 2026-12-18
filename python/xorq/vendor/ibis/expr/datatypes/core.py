@@ -523,7 +523,7 @@ class Null(Primitive):
 
 @public
 class Boolean(Primitive):
-    """[](`True`) or [](`False`) values."""
+    """`True` or `False` values."""
 
     scalar = "BooleanScalar"
     column = "BooleanColumn"
