@@ -648,7 +648,9 @@ class SessionPool:
     ``privatise`` opened and each ``host``, once. ``disconnect()`` on a
     sharer leaves the session open for the others; ``reconnect()`` on one gives it a
     connection of its own, which its caller closes. A backend used after the
-    block has a closed connection.
+    block has a closed connection. A connection the pool did not hand out is
+    not its to close: an in-memory duckdb load's own connection stays open
+    after the block, as without a ``con_cache``.
     """
 
     _shared: dict = field(factory=dict, init=False, repr=False)

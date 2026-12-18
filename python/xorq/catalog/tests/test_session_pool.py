@@ -671,6 +671,28 @@ def test_the_archive_path_says_it_does_not_pool(
     assert ("--use-this-venv to pool" in result.stderr) is warned
 
 
+@pytest.mark.parametrize("world", (pytest.param("sqlite", id="sqlite"),), indirect=True)
+def test_a_pooled_single_entry_load_wraps_on_its_pooled_backend(
+    world: SimpleNamespace, connects: list
+) -> None:
+    del connects[:]
+    with SessionPool() as pool:
+        expr = world.catalog.load("t0", con_cache=pool)
+        assert pool.is_sharing(expr._find_backend())
+        assert connects == [(world.kind, world.database)]
+
+
+@needs_duckdb
+def test_a_child_process_does_not_close_its_parents_host(
+    memory_world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = SessionPool()
+    host = memory_world.catalog.load("a", con_cache=pool)._find_backend()
+    monkeypatch.setattr(compiler.os, "getpid", lambda: -1)
+    pool.close()
+    assert not is_closed(host.con)
+
+
 @needs_duckdb
 def test_a_child_process_does_not_close_its_parents_handles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
