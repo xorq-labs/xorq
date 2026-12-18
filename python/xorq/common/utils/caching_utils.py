@@ -50,7 +50,9 @@ class _ConnectConfig:
     It reads like a ``Profile`` (``con_name``, ``kwargs_tuple``), so
     ``is_session_held`` takes it, and it is built without connecting a lazy
     backend or touching the network. ``kwargs_tuple`` holds resolved secrets,
-    so it is kept out of the repr.
+    so it is kept out of the repr. It still takes part in equality, so pytest's
+    field-by-field diff of two unequal configs prints it; compare keys, whose
+    failure diff shows only reprs.
     """
 
     backend_cls: type
@@ -94,7 +96,10 @@ class _ConnectConfig:
 
 
 def _resolve_env_reference(value: Any) -> Any:
-    """``value`` with a ``${ENV}`` reference resolved, as connecting would."""
+    """``value`` with a ``${ENV}`` reference resolved, as connecting would.
+
+    Only a missing variable becomes an ``XorqError``; a malformed value (a bare
+    ``"$"``) raises what connecting would raise."""
     try:
         return maybe_substitute_env_var(value)
     except KeyError as missing:
@@ -123,8 +128,10 @@ def _bind_connect_arguments(
 def _resolve_database(backend_cls: type, name: str, value: Any) -> Any:
     """A local file database as its absolute path, so one file named relatively,
     absolutely or as a ``Path`` is one database. In-memory names (":memory:",
-    ":memory:<name>") and URIs ("file:", "md:") stay as spelled. A relative
-    path resolves against the cwd now, not when the backend connected."""
+    ":memory:<name>") and URIs ("file:", "md:") stay as spelled; so does a
+    relative name that parses as one ("data:x.db"), which then keys apart
+    from the same file's absolute path (the safe direction). A relative path
+    resolves against the cwd now, not when the backend connected."""
     match (backend_cls.name, name, value):
         case (BackendName.SQLITE | BackendName.DUCKDB, "database", str() | Path()):
             text = str(value)
@@ -190,10 +197,12 @@ def database_key(backend: BaseBackend) -> tuple[str, Any]:
     role, warehouse or user splits it on purpose, since those can change
     which rows a query sees.
 
-    A relative file path resolves against the cwd when the key is computed,
-    not when the backend connected: two connections to one relative name
-    opened from different cwds are two files with one key. Never connects a
-    lazy backend.
+    Arguments whose meaning ambient state fixes at connect time are keyed as
+    spelled, so two databases can share a key: a relative sqlite/duckdb path
+    resolves against the cwd when the key is computed, not when the backend
+    connected; a relative pyiceberg ``warehouse_path`` is not resolved; postgres
+    ``host``/``database`` left ``None`` read ``PG*`` variables at connect.
+    Never connects a lazy backend.
     """
     config = _ConnectConfig.from_backend(backend)
     match config:
@@ -202,7 +211,8 @@ def database_key(backend: BaseBackend) -> tuple[str, Any]:
         case _ if is_session_held(config):
             return ("session", _session_id(backend))
         case _:
-            return ("db", (config.backend_cls, config.kwargs_tuple))
+            # the config itself, so its repr keeps resolved secrets hidden
+            return ("db", config)
 
 
 def _session_id(backend: BaseBackend) -> int:
@@ -216,7 +226,8 @@ def _session_id(backend: BaseBackend) -> int:
 
 
 def _profile_order(backend: BaseBackend) -> tuple[int, int]:
-    """Earliest profile first; a profile-less backend sorts after the rest."""
+    """Earliest profile first; a profile-less backend (``Profile.from_con``
+    records none for xorq_flight) sorts after the rest."""
     match backend._profile:  # xorq-style: disable=protected-access
         case None:
             return (1, 0)
@@ -253,7 +264,7 @@ def find_backend(op: ops.Node, use_default=False) -> tuple[BaseBackend, bool]:
         case () if use_default:
             return default_backend(), has_unbound
         case ():
-            raise XorqError("Expression depends on no backends, and found no default")
+            raise XorqError("Expression depends on no backends")
         case (backend,):
             return backend, has_unbound
         case _:

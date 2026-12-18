@@ -1150,7 +1150,7 @@ def test_fuse_strips_remote_tables_only_within_one_database(
     spelling: str,
     fused: bool,
 ) -> None:
-    """dwh8: sources on separate connections to one database fuse into one query,
+    """Sources on separate connections to one database fuse into one query,
     however the second connection spells the file; sources in two databases keep
     their RemoteTables. Either way the rows are right."""
     monkeypatch.chdir(tmp_path)
@@ -1181,8 +1181,8 @@ def test_fuse_joins_a_source_with_a_live_connection_to_its_database(
     spelling: str,
 ) -> None:
     """A catalog source joined with the user's own connection to the same file
-    fuses into one query and runs (review of #2804: it raised "2 different
-    databases" when the two connections spelled the file differently)."""
+    fuses into one query and runs, even when the two connections spell the
+    file differently."""
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "one.sqlite"
     seed = xo.sqlite.connect(str(path))
