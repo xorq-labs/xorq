@@ -182,7 +182,9 @@ def test_normalize_profiles_opens_no_connection(
 def test_snowflake_clone_does_not_log_in(monkeypatch: pytest.MonkeyPatch) -> None:
     """Snowflake's ``do_connect`` is the login. A backend that never connected
     stands in for a live one: the clone must not reach ``do_connect`` at all."""
-    # imported here: an install without the snowflake extra skips this alone
+    # The module imports without the snowflake extra (it imports the connector
+    # only for type checking), so this test runs there too; nothing here
+    # connects. importorskip covers an install that cannot import it at all.
     SnowflakeBackend = pytest.importorskip("xorq.backends.snowflake").Backend
 
     logins = []
@@ -201,8 +203,8 @@ def test_snowflake_clone_does_not_log_in(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_backend_without_con_is_still_rebuilt(copied: list[Any]) -> None:
-    """Unchanged (xorq#m1e6): pandas holds no ``.con``, so its clone is the
-    reconstruction ``copy`` makes."""
+    """Unchanged: pandas holds no ``.con``, so its clone is the reconstruction
+    ``copy`` makes."""
     con = xo.pandas.connect({"t": pd.DataFrame({"a": [1]})})
     cloned = _clone_backend_with_profile(con, con._profile.clone(idx=5))
 
