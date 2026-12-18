@@ -671,10 +671,11 @@ def _backends(expr: ir.Expr) -> frozenset:
 
     Backends are compared as objects (by profile), not by session: a clone
     sharing another backend's ``con`` counts as another backend, so leaves
-    registered through it are not grouped with the original's. Accepted: no
-    executing path puts such a clone on only one side of an expression UDF
-    (``normalize_profiles`` maps a backend to one clone across the whole
-    graph)."""
+    registered through it are not grouped with the original's. Accepted: of
+    the paths probed, none puts such a clone on only one side of an
+    expression UDF (``normalize_profiles`` maps a backend to one clone across
+    the whole graph; building and loading, and loading with one
+    ``con_cache``, give one backend object per session)."""
     from xorq.config import options  # noqa: PLC0415
 
     tables = expr.op().find((ops.DatabaseTable, ops.SQLQueryResult))
