@@ -74,6 +74,13 @@ def _examples_connect_kwargs():
 
 
 class Backend(IbisPostgresBackend):
+    # Not in a SessionPool: without an ADBC URI, or for a session-local temp
+    # table, a stream falls back to a server-side psycopg cursor inside
+    # ``con.transaction()`` (``_psycopg_batches``), and two such streams
+    # interleaved on one psycopg connection close their transactions out of
+    # order (OutOfOrderTransactionNesting). Redshift inherits this. Until a
+    # live two-stream test says otherwise, each profile keeps its connection.
+    supports_shared_sessions = False
     _top_level_methods = ("connect_examples", "connect_env")
     _secret_keys = (
         "password",

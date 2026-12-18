@@ -291,10 +291,11 @@ share_sessions_option = click.option(
     envvar="XORQ_SESSION_POOL",
     show_envvar=True,
     help=(
-        "Log in once per connection content for the whole run: the entries' "
-        "profiles that differ only in idx share one connection (snowflake "
-        "only; other backends connect as before). In-process runs only "
-        "(--use-this-venv, which the default path re-invokes with)."
+        "Connect once per connection content for the whole run: the "
+        "entries' profiles that differ only in idx share one connection "
+        "(one login on snowflake). Postgres/redshift, in-memory and "
+        "session-held backends connect per profile as before. In-process "
+        "runs only (--use-this-venv, which the default path re-invokes with)."
     ),
 )
 

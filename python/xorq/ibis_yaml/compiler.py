@@ -71,6 +71,7 @@ from xorq.common.utils.node_utils import (
     recreate,
     update_read_kwargs,
 )
+from xorq.common.utils.session_utils import is_session_held
 from xorq.config import default_backend
 from xorq.expr.api import deferred_read_parquet
 from xorq.expr.relations import (
@@ -593,36 +594,53 @@ class SessionPool:
             expr.execute()
 
     A load's profiles that differ only in ``idx`` (a composed entry records
-    one per upstream load) then log in once. Each profile still gets a
-    backend object of its own, whose ``.con`` is the shared connection, so
-    fuse and streaming see as many backends as without the pool. Profiles
-    are matched by what they connect with (``_ConnectConfig``: the connect
-    arguments bound, normalised and ``${ENV}``-resolved, without connecting)
-    and by process, so a forked child never uses its parent's connection and
-    two profiles reading different environment values never share.
+    one per upstream load) then connect once -- one login, on snowflake.
+    Each profile still gets a backend object of its own on the pooled
+    connection, so fuse and streaming see as many backends as without the
+    pool. Profiles are matched by what they connect with (``_ConnectConfig``:
+    the connect arguments bound, normalised and ``${ENV}``-resolved, without
+    connecting) and by process, so a forked child never uses its parent's
+    connection and two profiles reading different environment values never
+    share.
 
-    Only backends whose class sets ``supports_shared_sessions`` (snowflake)
-    share; any other profile connects as it would without the pool, and so
-    does a lazy load (``lazy=True``), which connects on first use.
+    Every backend shares unless:
 
-    A backend that would create a table on the shared connection when it
-    runs (a ``Read``'s temporary table, a ``RemoteTable`` target, a cache, a
-    tee) reconnects on a connection of its own as the load finishes
-    (``privatise``): two of them could otherwise create the same name on one
-    session. A memtable with an explicit name still registers on the shared
-    connection: two different memtables given one name in two expressions
-    run through one pool would see one table (within one expression the
-    registered-name check raises).
+    - its class sets ``supports_shared_sessions = False`` (postgres and
+      redshift: interleaved streams on one psycopg connection are unsafe);
+    - its profile holds its tables in the session (pandas, datafusion,
+      in-memory sqlite or duckdb): two such profiles are two databases,
+      however equal their arguments, so each keeps its own;
+    - it keeps its connection somewhere other than ``.con`` (bigquery
+      ``.client``, pyiceberg ``.catalog``): nothing says what to share, so
+      each profile connects as without the pool;
+    - the load is lazy (``lazy=True``): it connects on first use.
+
+    A backend may take a handle of its own on the pooled session
+    (``BaseBackend._on_share``): duckdb serves one pending result per
+    connection, so each of its sharers runs on its own cursor, a client
+    context with its own TEMP objects.
+
+    A backend on the pooled connection itself that would create a table
+    there when it runs (a ``Read``'s temporary table, a ``RemoteTable``
+    target, a cache, a tee) reconnects on a connection of its own as the
+    load finishes (``privatise``): two of them could otherwise create the
+    same name on one session. One on a handle of its own creates its TEMP
+    objects there and keeps sharing. A memtable with an explicit name still
+    registers on the pooled connection: two different memtables given one
+    name in two expressions run through one pool would see one table (within
+    one expression the registered-name check raises).
 
     The pool owns what it opened: leaving the ``with`` block closes each
-    shared connection, and each private one ``privatise`` opened, once.
-    ``disconnect()`` on a backend that shares a connection leaves it open for
-    the others; ``reconnect()`` on one gives it a connection of its own,
-    which its caller closes. A backend used after the block has a closed
-    connection.
+    pooled connection, each per-sharer handle, and each private connection
+    ``privatise`` opened, once. ``disconnect()`` on a sharer leaves the
+    session open for the others; ``reconnect()`` on one gives it a
+    connection of its own, which its caller closes. A backend used after the
+    block has a closed connection.
     """
 
     _shared: dict = field(factory=dict, init=False, repr=False)
+    _unshareable: set = field(factory=set, init=False, repr=False)
+    _handles: list = field(factory=list, init=False, repr=False)
     _private: list = field(factory=list, init=False, repr=False)
 
     def __enter__(self) -> SessionPool:
@@ -632,24 +650,37 @@ class SessionPool:
         self.close()
 
     @staticmethod
-    def key(profile: Profile) -> tuple:
-        """What ``profile`` connects with, in this process; never connects."""
-        config = _ConnectConfig.from_backend(profile.get_con(lazy=True))
+    def config(profile: Profile) -> _ConnectConfig:
+        """What ``profile`` connects with; never connects."""
+        return _ConnectConfig.from_backend(profile.get_con(lazy=True))
+
+    @classmethod
+    def key(cls, profile: Profile) -> tuple:
+        """The pool key of ``profile`` in this process; never connects."""
+        config = cls.config(profile)
         return (config.backend_cls, config.kwargs_tuple, os.getpid())
 
     def get_con(self, profile: Profile, lazy: bool = False) -> BaseBackend:
-        """A backend for ``profile``: on the shared connection where it may share."""
+        """A backend for ``profile``: on the pooled connection where it may share."""
         backend_cls = _find_entry_point(profile.con_name).load().Backend
         match (lazy, backend_cls.supports_shared_sessions):
-            case (False, True):
+            case (False, True) if not is_session_held(self.config(profile)):
                 return self._share(profile)
             case _:
                 return profile.get_con(lazy=lazy)
 
     def _share(self, profile: Profile) -> BaseBackend:
         key = self.key(profile)
+        if key in self._unshareable:
+            return profile.get_con()
         if key not in self._shared:
-            self._shared[key] = profile.get_con()
+            primary = profile.get_con()
+            if "con" not in vars(primary):
+                # the connection lives elsewhere: this profile and the next
+                # of its content connect as without the pool
+                self._unshareable.add(key)
+                return primary
+            self._shared[key] = primary
         primary = self._shared[key]
         recorded = primary._profile  # xorq-style: disable=protected-access
         # a profile of its own, as connecting gives each backend: equal
@@ -658,30 +689,48 @@ class SessionPool:
             primary,
             Profile(con_name=recorded.con_name, kwargs_tuple=recorded.kwargs_tuple),
         )
+        sharer._on_share()  # xorq-style: disable=protected-access
+        if sharer.con is not primary.con:
+            self._handles.append((os.getpid(), sharer.con))
         # what SQLBackend.disconnect leaves open, and is_sharing looks for
-        sharer._session_pool_con = primary.con  # xorq-style: disable=protected-access
+        sharer._session_pool_con = sharer.con  # xorq-style: disable=protected-access
         return sharer
 
+    def _pooled_cons(self) -> tuple:
+        return (
+            *(primary.con for primary in self._shared.values()),
+            *(con for _, con in self._handles),
+        )
+
     def is_sharing(self, backend: BaseBackend) -> bool:
-        """Whether ``backend`` is on one of this pool's shared connections."""
+        """Whether ``backend`` is on this pool's connections, as handed out."""
         # through vars: asking a lazy backend for an attribute connects it
         con = vars(backend).get("_session_pool_con")
         return (
             con is not None
             and vars(backend).get("con") is con
-            and any(con is primary.con for primary in self._shared.values())
+            and any(con is pooled for pooled in self._pooled_cons())
+        )
+
+    def _on_pooled_connection(self, backend: BaseBackend) -> bool:
+        """Whether ``backend`` shares the pooled connection itself, not a
+        handle of its own ``_on_share`` took."""
+        con = vars(backend).get("con")
+        return self.is_sharing(backend) and any(
+            con is primary.con for primary in self._shared.values()
         )
 
     def privatise(self, expr: ir.Expr) -> None:
-        """Give each backend of ``expr`` that creates tables when it runs a
-        connection of its own; see the class docstring."""
+        """Give each backend of ``expr`` on the pooled connection itself that
+        creates tables when it runs a connection of its own; see the class
+        docstring."""
         leaves = walk_nodes(BACKEND_LEAF_NODE_TYPES, expr)
         creating = {
             id(backend): backend
             for leaf in leaves
             if type(leaf) not in _SESSION_NEUTRAL_LEAVES
             for backend in _node_cons(leaf)
-            if self.is_sharing(backend)
+            if self._on_pooled_connection(backend)
         }
         for backend in creating.values():
             backend.reconnect()
@@ -691,20 +740,27 @@ class SessionPool:
         """Close each connection this process opened through the pool, once;
         a parent process's are the parent's to close."""
         pid = os.getpid()
-        owned = (
+        handles = tuple(con for owner, con in self._handles if owner == pid)
+        backends = (
             *(
                 primary
                 for (*_, key_pid), primary in self._shared.items()
                 if key_pid == pid
             ),
-            *(backend for owner_pid, backend in self._private if owner_pid == pid),
+            *(backend for owner, backend in self._private if owner == pid),
         )
         self._shared.clear()
+        self._unshareable.clear()
+        self._handles.clear()
         self._private.clear()
-        # every one is closed even if one raises; the first error propagates
+        # every one is closed even if one raises; the first error propagates.
+        # ExitStack runs callbacks last-in first-out: handles before the
+        # connections they were taken from.
         with contextlib.ExitStack() as stack:
-            for backend in owned:
+            for backend in backends:
                 stack.callback(backend.disconnect)
+            for con in handles:
+                stack.callback(con.close)
 
 
 def hydrate_cons(

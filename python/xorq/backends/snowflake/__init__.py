@@ -57,12 +57,6 @@ class Backend(IbisSnowflakeBackend):
     # deferred_read_* rejects a list/tuple of paths up front: the readers
     # take a single path
     reads_single_path = True
-    # One snowflake connection runs statements from several cursors
-    # (connector threadsafety 2, a cursor per statement), so a SessionPool
-    # may share one login among the profiles of a load. Confirmed by the
-    # live checklist in the SessionPool PR, not by an offline test.
-    supports_shared_sessions = True
-
     _top_level_methods = (
         "connect_env",
         "connect_env_mfa",
