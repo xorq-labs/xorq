@@ -30,6 +30,7 @@ from attr.validators import (
 import xorq
 import xorq.vendor.ibis as ibis
 import xorq.vendor.ibis.expr.types as ir
+from xorq.backends._lazy import LazyBackend
 from xorq.caching import (
     ParquetCache,
     ParquetSnapshotCache,
@@ -67,6 +68,7 @@ from xorq.common.utils.node_utils import (
     recreate,
     update_read_kwargs,
 )
+from xorq.common.utils.session_utils import is_in_memory_duckdb
 from xorq.config import default_backend
 from xorq.expr.api import deferred_read_parquet
 from xorq.expr.relations import (
@@ -103,6 +105,7 @@ from xorq.ibis_yaml.enums import (
 )
 from xorq.ibis_yaml.sql import find_relations, generate_sql_plans
 from xorq.ibis_yaml.utils import freeze
+from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
 from xorq.vendor.ibis.expr.operations import DatabaseTable, InMemoryTable
@@ -377,20 +380,45 @@ class YamlExpressionTranslator:
 
 
 def _clone_backend_with_profile(backend, profile):
-    """Shallow-copy a backend and assign a new profile.
+    """Shallow-copy a backend and assign a new profile; ``backend`` is left as
+    it was.
 
-    Some backends (xorq, duckdb) have a ``.con`` that holds the
-    underlying connection engine with registered tables and UDFs.
-    ``copy()`` may not share this by reference (e.g. ``do_connect`` is
-    re-invoked), so we explicitly assign it to ensure the clone sees
-    the same session state as the original.
+    A backend that holds its connection in ``.con`` (sqlite, duckdb, postgres,
+    snowflake, ...) is copied attribute by attribute, so the clone shares the
+    original's connection and nothing connects. It shares the attributes as
+    they are at clone time: state reached through them (the connection, its
+    tables, a dict mutated in place) is shared, but an attribute either one
+    rebinds later is that one's own. ``copy(backend)`` does not do that:
+    ``BaseBackend.__reduce__`` rebuilds the backend from its profile, which
+    opens a connection (a login on snowflake) that assigning ``.con``
+    afterwards would drop without closing.
+
+    A ``LazyBackend`` gets a new wrapper: around this same kind of clone of
+    the backend it wraps if connected, unconnected otherwise.
+
+    Other backends keep ``copy``: nothing on them says which state to share.
+    Those are pandas, a backend that keeps its connection under another name
+    (bigquery ``.client``, pyiceberg ``.catalog``) and most backends that
+    have not connected yet.
     """
     from copy import copy  # noqa: PLC0415
 
-    cloned = copy(backend)
+    match backend:
+        # first: isinstance(lazy, BaseBackend) asks its __class__, which
+        # reports the wrapped backend's
+        case LazyBackend():
+            return backend.clone_with_profile(profile, _clone_backend_with_profile)
+        case BaseBackend() if "con" in vars(backend):
+            cloned = object.__new__(type(backend))
+            vars(cloned).update(vars(backend))
+        case _:
+            cloned = copy(backend)
+            # true only for a ``con`` outside the instance dict (a class
+            # attribute or property); no in-tree backend has one, so no test
+            # reaches the assignment
+            if hasattr(backend, "con"):
+                cloned.con = backend.con
     cloned._profile = profile
-    if hasattr(backend, "con"):
-        cloned.con = backend.con
     return cloned
 
 
@@ -543,6 +571,19 @@ def _refuse_bytes_profile_kwargs(profiles: dict) -> None:
                 )
 
 
+class ConCacheDuckDBWarning(UserWarning):
+    """A ``Catalog.load`` / ``bind`` caller passed ``con_cache`` and
+    `hydrate_cons` gave an in-memory duckdb profile its own connection
+    instead of sharing it."""
+
+
+_CON_CACHE_DUCKDB_MESSAGE = (
+    "con_cache does not share in-memory duckdb connections: duckdb streams "
+    "one result per connection, so two loads reading through one connection "
+    "would cut each other's streams; each such load gets its own connection"
+)
+
+
 def hydrate_cons(
     hash_to_profile_kwargs: dict, lazy: bool = False, con_cache: dict | None = None
 ) -> dict:
@@ -558,6 +599,20 @@ def hydrate_cons(
         already shares one connection across every read in that build. Pass
         the *same* dict across those calls; leave it `None` (the default) for
         an unrelated single load, which keeps today's per-call behavior.
+
+        An unnamed in-memory duckdb connection (``database=":memory:"``, see
+        `is_in_memory_duckdb`) is not shared through ``con_cache``: each load
+        connects its own, since two loads' remote streams on one duckdb
+        connection cannot both be open -- duckdb streams one result per
+        connection. Each is still held in ``con_cache``, under a key of its
+        own that no load reads, so the dict's owner closes it with the rest.
+        Two exceptions share as before: a named in-memory database
+        (``":memory:<name>"``) and a connection the caller placed under a
+        profile's content key itself. A file-backed duckdb profile shares like
+        any other. ``Catalog.load`` / ``bind`` warn (`ConCacheDuckDBWarning`);
+        this function does not, so neither does ``load_expr(con_cache=)``:
+        its internal callers (catalog join/union, join_builds/union_builds,
+        rebase) did not ask to share.
     """
 
     def kwargs_to_con(kwargs):
@@ -570,8 +625,16 @@ def hydrate_cons(
         if con_cache is None:
             return profile.get_con(lazy=lazy)
         key = profile_content_key(profile)
-        if key not in con_cache:
-            con_cache[key] = profile.get_con(lazy=lazy)
+        match (key in con_cache, is_in_memory_duckdb(profile)):
+            case (False, True):
+                con = profile.get_con(lazy=lazy)
+                # held for the dict's owner to close, under a key no load reads
+                con_cache[f"unshared:{key}:{id(con)}"] = con
+                return con
+            case (False, False):
+                con_cache[key] = profile.get_con(lazy=lazy)
+            case _:
+                pass
         return con_cache[key]
 
     profiles = toolz.valmap(

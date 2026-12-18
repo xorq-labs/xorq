@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -21,9 +22,10 @@ from xorq.catalog.bind import (
 from xorq.catalog.catalog import Catalog, CatalogEntry
 from xorq.catalog.composer import ExprComposer
 from xorq.common.utils.defer_utils import deferred_read_parquet
-from xorq.common.utils.graph_utils import walk_nodes
+from xorq.common.utils.graph_utils import find_all_sources, walk_nodes
 from xorq.common.utils.lineage_utils import catalog_source_remote_tables
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable
+from xorq.ibis_yaml.compiler import ConCacheDuckDBWarning
 from xorq.ibis_yaml.enums import ExprKind
 from xorq.vendor.ibis import Schema
 from xorq.vendor.ibis.expr import operations as ops
@@ -422,6 +424,123 @@ def test_catalog_bind_con_cache_shares_connections(
 
     (con,) = con_cache.values()
     assert bound.join(right, "id")._find_backend() is con
+
+
+@pytest.fixture
+def duckdb_catalog(catalog: Catalog, tmp_path: Path) -> Catalog:
+    """Two source entries, each a deferred parquet read on its own in-memory
+    duckdb connection: one profile, so ``con_cache`` would share it."""
+    for name, v in (("a", 100), ("b", -1)):
+        path = tmp_path / f"{name}.parquet"
+        pd.DataFrame({"id": [1], "v": [v]}).to_parquet(path)
+        catalog.add(
+            deferred_read_parquet(str(path), xo.duckdb.connect()), aliases=(name,)
+        )
+    return catalog
+
+
+def test_catalog_load_duckdb_executes_unfused(duckdb_catalog: Catalog) -> None:
+    """w4c7: the RemoteTable around a duckdb load is not put on the connection
+    its payload streams from (duckdb streams one result per connection)."""
+    loaded = duckdb_catalog.load("a")
+    (rt,) = catalog_source_remote_tables(loaded)
+    assert rt.source is not rt.remote_expr._find_backend()
+    assert list(loaded.execute().itertuples(index=False, name=None)) == [(1, 100)]
+
+
+def test_catalog_load_without_con_cache_does_not_warn(duckdb_catalog: Catalog) -> None:
+    """The unshared-duckdb warning is for a caller who passed ``con_cache``."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConCacheDuckDBWarning)
+        duckdb_catalog.load("a")
+
+
+def test_catalog_load_con_cache_gives_duckdb_loads_their_own_connections(
+    duckdb_catalog: Catalog,
+) -> None:
+    """w4c7: ``con_cache`` does not share a duckdb connection between loads; the
+    loads wrap on one host connection instead, so they still compose, and the
+    join runs unfused and fused."""
+    con_cache = {}
+    with pytest.warns(ConCacheDuckDBWarning, match="duckdb streams one result"):
+        left, right = (
+            duckdb_catalog.load(name, con_cache=con_cache) for name in ("a", "b")
+        )
+    (left_rt,), (right_rt,) = map(catalog_source_remote_tables, (left, right))
+    (host,) = (
+        con for key, con in con_cache.items() if key.startswith("remote-table-host:")
+    )
+    payloads = (
+        left_rt.remote_expr._find_backend(),
+        right_rt.remote_expr._find_backend(),
+    )
+    assert left_rt.source is right_rt.source is host
+    assert sorted(map(id, con_cache.values())) == sorted(map(id, (host, *payloads)))
+    assert len(con_cache) == 3
+    joined = left.join(right.rename(w="v"), "id")
+    # the dict's owner can close every connection the join runs on
+    assert {id(con) for con in find_all_sources(joined)} == set(
+        map(id, con_cache.values())
+    )
+    assert [
+        list(expr.execute().itertuples(index=False, name=None))
+        for expr in (joined, joined.ls.fused)
+    ] == [[(1, 100, -1)], [(1, 100, -1)]]
+
+
+def test_catalog_load_con_wins_over_the_duckdb_host(duckdb_catalog: Catalog) -> None:
+    """An explicit ``con`` wraps an in-memory duckdb load, not a host
+    connection: with ``con_cache`` no host is created, so N loads hold N
+    connections."""
+    con = xo.connect()
+    con_cache = {}
+    with pytest.warns(ConCacheDuckDBWarning):
+        loaded = duckdb_catalog.load("a", con=con, con_cache=con_cache)
+    (rt,) = catalog_source_remote_tables(loaded)
+    assert (rt.source is con, len(con_cache)) == (True, 1)
+
+
+def test_catalog_load_file_duckdb_wraps_on_its_own_connection(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    """Without ``con_cache``, a file-backed duckdb entry's ``RemoteTable`` goes
+    on the connection its payload hydrated onto, as on main: only unnamed
+    in-memory duckdb gets a host connection."""
+    db_path = str(tmp_path / "own.duckdb")
+    seed = xo.duckdb.connect(db_path)
+    seed.create_table("l", pd.DataFrame({"id": [1], "v": [100]}))
+    seed.disconnect()
+    catalog.add(xo.duckdb.connect(db_path).table("l"), aliases=("l",))
+    (rt,) = catalog_source_remote_tables(catalog.load("l"))
+    assert rt.source is rt.remote_expr._find_backend()
+
+
+def test_catalog_load_con_cache_shares_file_duckdb_and_fuses(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    """w4c7 leaves file-backed duckdb as it was: entries reading persistent
+    tables of one file share one connection through ``con_cache``, wrap on it,
+    and the fused join runs as one query."""
+    db_path = str(tmp_path / "shared.duckdb")
+    seed = xo.duckdb.connect(db_path)
+    seed.create_table("l", pd.DataFrame({"id": [1], "v": [100]}))
+    seed.create_table("r", pd.DataFrame({"id": [1], "w": [-1]}))
+    seed.disconnect()
+    for name in ("l", "r"):
+        catalog.add(xo.duckdb.connect(db_path).table(name), aliases=(name,))
+    con_cache = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConCacheDuckDBWarning)
+        left, right = (catalog.load(name, con_cache=con_cache) for name in ("l", "r"))
+    (con,) = con_cache.values()
+    assert all(
+        rt.source is con
+        for expr in (left, right)
+        for rt in catalog_source_remote_tables(expr)
+    )
+    fused = left.join(right, "id").ls.fused
+    assert not walk_nodes(RemoteTable, fused)
+    assert list(fused.execute().itertuples(index=False, name=None)) == [(1, 100, -1)]
 
 
 def test_catalog_source_tag_enters_the_build_hash(
@@ -1118,6 +1237,84 @@ def test_fuse_multi_origin_relocated_reads_are_correct(
     # A: x in [1,2,3] filtered x>1 -> {2,3}; B: x in [10,20,30] filtered -> all.
     assert len(actual) == 5
     assert set(actual["x"]) == {2, 3, 10, 20, 30}
+
+
+SQLITE_SPELLINGS = {
+    "positional": lambda path: xo.sqlite.connect(str(path)),
+    "keyword": lambda path: xo.sqlite.connect(database=str(path)),
+    "relative": lambda path: xo.sqlite.connect(path.name),
+}
+
+
+@pytest.mark.parametrize(
+    ("files", "spelling", "fused"),
+    (
+        (("one", "one"), "positional", True),
+        (("one", "one"), "keyword", True),
+        (("one", "one"), "relative", True),
+        (("a", "b"), "positional", False),
+    ),
+    ids=(
+        "one-database",
+        "one-database-keyword",
+        "one-database-relative",
+        "two-databases",
+    ),
+)
+def test_fuse_strips_remote_tables_only_within_one_database(
+    catalog: Catalog,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: tuple[str, str],
+    spelling: str,
+    fused: bool,
+) -> None:
+    """Sources on separate connections to one database fuse into one query,
+    however the second connection spells the file; sources in two databases keep
+    their RemoteTables. Either way the rows are right."""
+    monkeypatch.chdir(tmp_path)
+    for file, table_name, v in zip(files, ("l", "r"), (100, -1)):
+        xo.sqlite.connect(str(tmp_path / f"{file}.sqlite")).create_table(
+            table_name, pd.DataFrame({"id": [1], "v": [v]})
+        )
+    connects = (SQLITE_SPELLINGS["positional"], SQLITE_SPELLINGS[spelling])
+    sources = tuple(
+        catalog.add(connect(tmp_path / f"{file}.sqlite").table(table_name))
+        for connect, file, table_name in zip(connects, files, ("l", "r"))
+    )
+    local = xo.connect()
+    left, right = (catalog.load(source.name, con=local) for source in sources)
+    joined = left.join(right.rename(w="v"), "id")
+
+    result = fuse_catalog_source(joined)
+
+    assert (not walk_nodes(RemoteTable, result)) == fused
+    assert result.to_pyarrow().to_pylist() == [{"id": 1, "v": 100, "w": -1}]
+
+
+@pytest.mark.parametrize("spelling", tuple(SQLITE_SPELLINGS))
+def test_fuse_joins_a_source_with_a_live_connection_to_its_database(
+    catalog: Catalog,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spelling: str,
+) -> None:
+    """A catalog source joined with the user's own connection to the same file
+    fuses into one query and runs, even when the two connections spell the
+    file differently."""
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "one.sqlite"
+    seed = xo.sqlite.connect(str(path))
+    seed.create_table("l", pd.DataFrame({"id": [1], "v": [100]}))
+    seed.create_table("r", pd.DataFrame({"id": [1], "w": [-1]}))
+    source = catalog.add(xo.sqlite.connect(str(path)).table("l"))
+    live = SQLITE_SPELLINGS[spelling](path)
+    joined = catalog.load(source.name).join(live.table("r"), "id")
+
+    result = fuse_catalog_source(joined)
+
+    assert not walk_nodes(RemoteTable, result)
+    assert result.to_pyarrow().to_pylist() == [{"id": 1, "v": 100, "w": -1}]
 
 
 def test_fused_entry_survives_gc_of_loaded_wrapper(catalog: Catalog) -> None:

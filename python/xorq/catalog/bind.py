@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import warnings
 from functools import reduce
 from typing import TYPE_CHECKING
 
 from xorq.catalog.enums import CatalogTag
-from xorq.common.utils.graph_utils import replace_nodes, replace_unbound, walk_nodes
+from xorq.common.utils.caching_utils import database_key
+from xorq.common.utils.graph_utils import (
+    find_all_sources,
+    replace_nodes,
+    replace_unbound,
+    walk_nodes,
+)
 from xorq.expr.relations import HashingTag, Read, RemoteTable, gen_name
 from xorq.ibis_yaml.enums import ExprKind
 from xorq.vendor.ibis.expr.schema import Schema
@@ -109,6 +116,67 @@ def _make_source_tag(expr, entry, alias):
     )
 
 
+def _wrapping_con(loaded, con_cache):
+    """The backend the ``RemoteTable`` around a loaded entry is put on.
+
+    Called only when the caller passed no ``con``. The entry's own backend,
+    except for unnamed in-memory duckdb (`is_in_memory_duckdb`): duckdb
+    streams one result per connection, and the query over the ``RemoteTable``
+    cannot run on the connection its payload streams from. Such a load wraps
+    instead on a host connection of the same profile: a fresh one, or with
+    ``con_cache`` one kept there under a key no load hydrates from, so such
+    loads through that dict wrap on it and compose (``hydrate_cons`` gives
+    each its own payload connection).
+    """
+    from xorq.common.utils.session_utils import is_in_memory_duckdb  # noqa: PLC0415
+    from xorq.ibis_yaml.compiler import profile_content_key  # noqa: PLC0415
+
+    backend = loaded._find_backend()  # xorq-style: disable=protected-access
+    profile = backend._profile  # xorq-style: disable=protected-access
+    match (con_cache, is_in_memory_duckdb(profile)):
+        case (None, True):
+            return profile.get_con()
+        case (dict(), True):
+            # the profile in the key keeps two in-memory profiles' hosts apart;
+            # no test pins that part of the key (accepted limit)
+            key = f"remote-table-host:{profile_content_key(profile)}"
+            if key not in con_cache:
+                con_cache[key] = profile.get_con()
+            return con_cache[key]
+        case _:
+            return backend
+
+
+def _warn_unshared_duckdb(loaded: Expr, con_cache: dict | None) -> None:
+    """Warn a caller who passed ``con_cache`` that an in-memory duckdb load in
+    it was not shared (``hydrate_cons`` gave it its own connection).
+
+    Warned here, on the ``Catalog.load`` / ``bind`` path, not in
+    ``hydrate_cons``: internal callers (``catalog join``/``union``,
+    ``join_builds``/``union_builds``, rebase) pass a ``con_cache`` of their own,
+    and their users did not ask to share. ``load_expr(con_cache=)`` called
+    directly does not warn either.
+
+    The check reads the loaded sources' profiles, not what ``hydrate_cons``
+    did: an in-memory duckdb connection the caller put in ``con_cache`` itself
+    is shared, yet still warned about. Detection through a source below the
+    root backend is not pinned by a test. Both are accepted limits.
+    """
+    from xorq.common.utils.session_utils import is_in_memory_duckdb  # noqa: PLC0415
+    from xorq.ibis_yaml.compiler import (  # noqa: PLC0415
+        _CON_CACHE_DUCKDB_MESSAGE,
+        ConCacheDuckDBWarning,
+    )
+
+    if con_cache is not None and any(
+        is_in_memory_duckdb(source._profile)  # xorq-style: disable=protected-access
+        for source in find_all_sources(loaded)
+    ):
+        # stacklevel=1: the warning's location is this line, so the default
+        # filter shows it once, not once per caller
+        warnings.warn(ConCacheDuckDBWarning(_CON_CACHE_DUCKDB_MESSAGE), stacklevel=1)
+
+
 def _resolve_source(source, con, alias, cache_dir=None, con_cache=None):
     """Resolve *source* to a ``(tagged_expr, backend)`` pair.
 
@@ -126,7 +194,8 @@ def _resolve_source(source, con, alias, cache_dir=None, con_cache=None):
             if not source.is_content_local:
                 source.fetch()
             loaded = source.load_expr(cache_dir=cache_dir, con_cache=con_cache)
-            resolved_con = con if con is not None else loaded._find_backend()
+            _warn_unshared_duckdb(loaded, con_cache)
+            resolved_con = con if con is not None else _wrapping_con(loaded, con_cache)
             node = RemoteTable.from_expr(resolved_con, loaded)
             tagged = _make_source_tag(node.to_expr(), source, alias)
             return tagged, resolved_con
@@ -208,8 +277,10 @@ def bind(
         Connections keyed by profile content, shared across loads: pass the
         same dict to several ``bind`` / ``Catalog.load`` calls and entries on
         one profile hydrate onto one connection, so the results compose
-        without "Multiple backends found". ``None`` (the default) hydrates
-        fresh connections per load. Independent of ``con``, which picks the
+        without "Multiple backends found" (unnamed in-memory duckdb loads
+        each get their own connection and compose on a shared host one
+        instead; see ``_wrapping_con``). ``None`` (the default) hydrates fresh connections
+        per load. Independent of ``con``, which picks the
         backend of the ``RemoteTable`` wrappers ``bind`` adds around the
         source and each step. Only ``source`` is
         hydrated through it: a transform entry that holds a table of its own
@@ -258,9 +329,17 @@ def _make_source_expr(source, con=None, alias=None, cache_dir=None, con_cache=No
 
 
 def _reads_span_backends(expr: Expr) -> bool:
-    """Whether ``expr``'s own payload (not behind a RemoteTable) reads on several backends."""
+    """Whether ``expr``'s own payload (not behind a RemoteTable) needs rows moved
+    between its backends to run.
+
+    It does when it spans several backends and either holds a deferred read
+    (each registers on its own connection) or reads tables from more than one
+    database (see ``database_key``). Separate connections to one database do not.
+    """
     backends, _ = expr._find_backends()  # xorq-style: disable=protected-access
-    return len(backends) > 1 and bool(expr.op().find(Read))
+    return len(backends) > 1 and (
+        bool(expr.op().find(Read)) or len(frozenset(map(database_key, backends))) > 1
+    )
 
 
 def fuse_catalog_source(expr):
