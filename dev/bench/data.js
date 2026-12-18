@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797609333205,
+  "lastUpdate": 1797611900756,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -112352,6 +112352,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.18666857581489302",
             "extra": "mean: 1.8301861211999948 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "72f7ad1afda974d938e2b626dd427b07c97a1ec9",
+          "message": "feat(catalog): one connection per connection content via an opt-in SessionPool (#2806)\n\n## One connection per connection content: an opt-in `SessionPool`\n\nBuilds on #2802 (clone without reconnecting), #2803 (registered-name\ncollisions raise) and #2804 (fuse guard by database), all merged; this\nbranch targets main.\n\n#### Why\nA composed entry records one profile per upstream load. A 24-table join\non one database therefore holds 24 profiles that differ only in `idx`,\nand every `catalog run-cached` of it connects once per profile, cache\nhits included. On Snowflake that was about 47 logins on main and 24\nafter #2802, at about 0.5 s each.\n\n#### What it does\n`SessionPool` (`python/xorq/ibis_yaml/compiler.py`) is a context manager\npassed in the existing `con_cache` slot. A plain dict keeps its current\nmeaning.\n\n- **Key:** backend class, the profile's connect arguments as\n`_ConnectConfig` resolves them (bound to `do_connect`, normalised,\n`${ENV}` resolved), and the process id. Computing the key never\nconnects.\n- **One object per idx:** each idx still gets a backend object of its\nown on the pooled connection, the no-reconnect clone from #2802, with a\nfresh idx. Fuse, the fuse guard and `--no-fuse` streaming therefore see\nas many backends as without the pool.\n- **Per-sharer handles:** `BaseBackend._on_share()` lets a backend give\neach sharer a handle of its own on the session. DuckDB gives each sharer\na `con.cursor()` carrying the connection's LOCAL settings, because it\nserves only one pending result per connection.\n- **CLI:** `catalog run` and `catalog run-cached` own one pool for the\nwhole load and execute (`_resolve_and_execute`). It closes on exit.\n- **Library:**\n\n  ```python\n  with SessionPool() as pool:\n      expr = catalog.load(\"entry\", con_cache=pool)\n      expr.execute()\n  ```\n\n#### Which backends share\n\n| Backend | Shares | Mechanism | Evidence | Live check needed |\n|---|---|---|---|---|\n| sqlite (file) | yes | sharers use the connection itself; sqlite3\ncursors interleave | `test_pooled_run_cached_…[*-sqlite]` (fused,\nno-fuse), `test_disconnecting_a_sharer…[sqlite]`,\n`test_a_backend_used_by_a_read…[sqlite]` | no |\n| sqlite (`:memory:`) | no | session-held: each idx keeps its session |\n`test_a_session_held_profile…[sqlite-memory]` | no |\n| duckdb (file) | yes | per-sharer `con.cursor()` with LOCAL settings\n(`_on_share`); TEMP objects per cursor, so Reads keep sharing |\n`test_pooled_run_cached_…[*-duckdb]`,\n`test_duckdb_streams_of_two_sharers_interleave`,\n`test_a_read_on_a_duckdb_cursor_keeps_sharing` | no |\n| duckdb (`:memory:`) | no | session-held; a load of one such entry is\nwrapped on a pool-owned host connection, not on its payload's |\n`test_a_session_held_profile…[duckdb-memory]`,\n`test_in_memory_duckdb_runs_as_without_the_pool[fused/no-fuse]`,\n`test_a_single_in_memory_duckdb_entry_runs_as_without_the_pool[fused/no-fuse]`,\n`test_a_pooled_in_memory_duckdb_load_streams_and_the_pool_closes_its_host`\n| no |\n| xorq-datafusion / datafusion | no | session-held |\n`test_a_session_held_profile…[xorq-datafusion]`; datafusion reasoned\n(same `is_session_held` branch) | no |\n| pandas | no | session-held, and holds no `.con` |\n`test_a_session_held_profile…[pandas]` pins the outcome; either clause\nalone keeps pandas out, so the test does not tell them apart | no |\n| postgres | no | opt-out: without ADBC, or for a session-local temp\ntable, streams fall back to a server-side psycopg cursor in\n`con.transaction()`; two interleaved streams nest transactions out of\norder | reasoned; `backends/postgres/tests/test_session_pool_opt_out.py`\n(postgres CI job) pins the attribute and that two profiles get two\nconnections | yes, to lift the opt-out |\n| redshift | no | inherits postgres | reasoned | yes, with postgres |\n| snowflake | yes | sharers use the connection itself; cursor per\nstatement (connector threadsafety 2) | measured live (see *Live\nresults*); `test_snowflake_shares` pins the attribute | done |\n| trino | yes | sharers use the connection itself; a dbapi cursor per\nquery, each its own HTTP query | reasoned | yes |\n| databricks | yes | sharers use the connection itself; a cursor per\nquery on one SQL session | reasoned | yes |\n| gizmosql | yes | sharers use the ADBC Flight SQL connection itself; a\ncursor per query | reasoned | yes |\n| bigquery | no | connection kept in `.client`, not `.con`: the pool\nconnects per profile | the no-`.con` arm is pinned by a sqlite stub\n(`test_a_backend_holding_its_connection_elsewhere_connects_per_profile`);\nbigquery itself reasoned | no |\n| pyiceberg | no | connection kept in `.catalog`: per profile | reasoned\n| no |\n| xorq_flight | no | records no profile | reasoned | no |\n\n#### Why opt-in for one release\nThe owner decided that it ships off by default. Several backend objects\non one connection is new for most drivers: only sqlite and duckdb are\nchecked offline, and Snowflake live. The desktop turns it on once the\nlive checklist passes, and it becomes default-on the release after.\n\n- **Turn on:** `--share-sessions`, or `XORQ_SESSION_POOL=1`.\n- **Turn off:** `--no-share-sessions` (which wins over the env var), or\n`XORQ_SESSION_POOL=0`.\n\nWith `XORQ_SESSION_POOL=1` set in the environment, a plain `catalog run\n<one bound entry>` (the archive fast path, which does not pool) prints\nthe one-line stderr warning described under *Known limits*.\n\nOn the default path, which re-invokes into the entry's pinned env, the\nchoice reaches the child only through the environment, never as a flag.\nThe child's environment is a copy of this process's with one override:\n`XORQ_SESSION_POOL=1` when the flag or variable turned the pool on,\n`XORQ_SESSION_POOL=0` when either turned it off (so\n`--no-share-sessions` wins over an inherited `XORQ_SESSION_POOL=1`), and\nno override when nothing was chosen. `os.environ` itself is never\nchanged. An entry pinned to a xorq without the option ignores the\nvariable and runs without the pool. The earlier version forwarded\n`--share-sessions`, and xorq 0.5.3 exited 2 on it with \"No such option\"\n(found in the live run).\n\n#### Privatise by role\nAs a load finishes, before deferred reads resolve, some backends move to\na connection of their own. This applies only to backends on the pooled\nconnection itself, and only when a leaf would create or register a table\nthere when it runs: a Read (Snowflake `read_parquet` does `CREATE TEMP\nTABLE` without replace), a RemoteTable target, a CachedNode, a TeeNode,\nor any leaf other than a plain `DatabaseTable` or `SQLQueryResult`. Two\nsuch leaves could otherwise create the same name on one session. This\ncovers the leaves a load reads; the `RemoteTable` that `catalog.bind`\nwraps a whole load in afterwards stays on the pooled connection, under a\nfreshly generated name.\n\nA sharer on a handle of its own, such as a duckdb cursor, keeps its TEMP\nobjects there and keeps sharing. Plain table reads stay pooled. The pool\ncloses the private connections too.\n\n#### The disconnect guard\nOn one shared connection, `disconnect()` on one backend used to close\nthe connection under every other backend sharing it (measured). Now\n`SQLBackend.disconnect` leaves the handle open when it is still the\npool's, which it recognises by a `_session_pool_con` marker on each\nsharer.\n\nOn exit the pool closes, once each: every handle `_on_share` took, every\npooled connection, every private connection and every host connection. A\nsharer that has called `reconnect()` holds its own connection, and\n`disconnect()` closes that one. What a forked child loads never uses its\nparent's connections (the pid is in the key), and the child's `close()`\nskips the parent's connections, handles, private connections and hosts.\nA backend handed out before the fork still uses the parent's connection,\nas without the pool.\n\n`SessionPool` compares equal only to itself and hashes by identity. A\nconnection `get_con` returns unpooled (session-held, opted out, lazy, or\nkept outside `.con`) is not the pool's to close: an in-memory duckdb\nload's own connection, for one, stays open after the block, as without a\n`con_cache`.\n\n#### Known limits\n- **Not covered by the pool:**\n- **Archive fast path:** a plain `catalog run <one entry>`, with no\nmodifications and no `--use-this-venv`, runs in `PackagedRunner`,\nunpooled. An explicit `--share-sessions` or `XORQ_SESSION_POOL=1` there\nprints a warning to stderr naming `--use-this-venv`.\n- **bind:** transform entries in `bind`; only the source entry is\npooled, as with `con_cache`.\n- **Old pinned xorq:** an entry pinned to a xorq without this option\n(0.5.3 and earlier) runs without the pool on the re-invoke path,\nsilently: there is no warning that the choice was ignored.\n- **Named memtables:** a memtable with an explicit name registers on the\npooled connection (or the sharer's cursor). Two different memtables with\none name, in two expressions run through one pool, would see one table.\nWithin one expression, #2803 raises.\n- **Unmeasured concurrency:** the trino, databricks and gizmosql rows\nabove are reasoned.\n- **Accepted unpinned clauses** (named in a comment beside\n`_SESSION_NEUTRAL_LEAVES`): `SQLQueryResult` counted neutral, the\nbackend class in the key, `is_sharing`'s pool-membership check, and\n`XORQ_SESSION_POOL` taking only click's boolean values.\n- **Postgres and redshift** stay opted out until a live two-stream test.\n- **Lazy loads** are not pooled.\n- **Fork safety** is tested by patching `os.getpid`, not with a real\nfork.\n\n#### Offline evidence (`python/xorq/catalog/tests/test_session_pool.py`)\nsqlite and duckdb take part as shipped, with `do_connect` counted:\n\n- **Connects:** on a 24-idx entry, `run-cached` drops from 24 connects\nto 1, on miss and hit, fused and `--no-fuse`.\n- **Same results:** rows and the snapshot cache file name equal the run\nwithout the pool.\n- **duckdb streams:** interleaved streams of two duckdb sharers both\nread to the end.\n- **Session-held backends never pool:** in-memory duckdb and sqlite,\nxorq-datafusion and pandas. In-memory duckdb runs match the runs without\nthe pool, fused and `--no-fuse`, for a composed entry and for a single\nentry; a pooled single-entry load streams, and the pool closes the host\nit was wrapped on.\n- **Opt-outs:** a backend with `supports_shared_sessions = False`\nconnects per profile (a patched sqlite), and so does one holding its\nconnection outside `.con` (a sqlite stub).\n- **Sessions:** profiles whose `${ENV}` resolves differently get two\nsessions, and two databases get two sessions.\n- **Privatise:** a sqlite Read gets a private connection; a duckdb Read\nkeeps sharing on its cursor.\n- **Closing:** exit closes each connection, handle and private\nconnection once, and a second `close()` closes nothing. `disconnect()`\non a sharer leaves the others working, and `reconnect()` gives it its\nown connection.\n- **Fork:** a child process (`os.getpid` patched) neither shares the\nparent's connection nor closes the parent's pooled connections, duckdb\nhandles, private connections or hosts.\n- **Key:** computing it never connects. A lazy load does not share.\n- **Toggles:** the flag and env var toggle the pool; on the archive fast\npath a choice to pool (`--share-sessions` or `XORQ_SESSION_POOL=1`)\nwarns, and the default and `XORQ_SESSION_POOL=0` do not.\n- **Wrap:** a pooled single-entry load of a file-backed sqlite entry\nconnects once and is wrapped on its pooled backend (file-backed duckdb\nreasoned).\n- **Re-invoke:** the re-invoke command never contains `--share-sessions`\nor `--no-share-sessions`. The child's environment override is `1` for\nthe flag on and for the env var alone, `0` for the flag off (also over\nan inherited `1`), and absent when nothing was chosen. `uv_tool_run`\nsets it on a copy of the environment and leaves `os.environ` unchanged.\nAn end-to-end `run-cached` without `--use-this-venv`, with the inner CLI\nrun from the overrides alone, connects once when the pool is on and 24\ntimes otherwise.\n\n`python -m pytest python/xorq/catalog/tests/test_session_pool.py\npython/xorq/catalog/tests/test_bind.py -n 8` at this head: 220 passed; a\nreviewer's independent re-run at the last reviewed head, two commits\nearlier, also gave 220. `python/xorq/catalog/tests` +\n`python/xorq/ibis_yaml` (`-m \"not slow\" -n 8`) after the in-memory\nduckdb fix: 3173 passed, 6 failed; the same 6 node IDs fail on this\nbranch before the fix (5 need a postgres server, 1 benchmark). That\nfigure was not independently re-run. The live postgres two-profile test\nwas not run locally (no server); it runs in the postgres CI job.\n\nRevert probes for the review fixes on this branch, each seen failing\nwith only that change reverted:\n- `case (SessionPool(), True)` removed from\n`catalog/bind.py:_wrapping_con` → 6 failed:\n`test_a_single_in_memory_duckdb_entry_runs_as_without_the_pool[*-no-fuse]`\nand\n`test_a_pooled_in_memory_duckdb_load_streams_and_the_pool_closes_its_host`\n(3 catalog kinds each).\n- the host dropped from `SessionPool.close` → 3 failed at `assert\nis_closed(host.con)`.\n- `case (False, True)` → `case (False, _)` in `SessionPool.get_con` →\n`test_a_backend_that_opts_out_connects_per_profile` failed (`first.con\nis not second.con`).\n- postgres `supports_shared_sessions = False` removed →\n`test_postgres_opts_out` failed (`True is False`).\n- `close()` pid filter on handles removed →\n`test_a_child_process_does_not_close_its_parents_handles` failed; on\nprivate connections →\n`test_a_child_process_does_not_close_its_parents_private_connections`\nfailed.\n- duckdb `_on_share` reader-state reset removed →\n`test_duckdb_sharers_keep_their_own_record_batch_reader_state` failed.\n- archive-path warning never shown → the `share` cases of\n`test_the_archive_path_says_it_does_not_pool` failed; always shown → the\n`default` cases failed; shown only for a command-line choice → the\n`env-on` cases failed.\n- `case (SessionPool(), True)` widened to `case (SessionPool(), _)` →\n`test_a_pooled_single_entry_load_wraps_on_its_pooled_backend` failed.\n- host pid filter removed from `close()` →\n`test_a_child_process_does_not_close_its_parents_host` failed.\n- `eq=False` dropped from `SessionPool` →\n`test_a_pool_is_equal_only_to_itself_and_hashable` failed.\n- the no-`.con` arm in `SessionPool._share` removed →\n`test_a_backend_holding_its_connection_elsewhere_connects_per_profile`\nfailed (`AttributeError`).\n\nUnpinned: duckdb `_on_share`'s `_connection_stream = None` reset, which\nno input reaches (the primary is never handed out, so never streams),\nand the clauses listed under *Known limits*.\n\n#### Live results (owner, Snowflake, key-pair auth)\nThe logins, cache, `--no-fuse`, deferred-read and switch steps ran on an\nearlier head of this branch, before the re-invoke fix; the switch step's\nre-invoke case was rerun after it.\n\n- **Logins:** `roc` 40 → 1, `leakage` 2 → 1.\n- **Cache key:** the snapshot parquet file names are identical with the\npool off and on.\n- **Warm hit:** 1 login, 0 new files.\n- **`--no-fuse`:** 1 login, no errors, about 23% slower than fused on\n`roc`.\n- **Deferred read:** 2 logins, net +1 against the pool off, because the\nRead is privatised onto its own connection.\n- **Switches:** the flag, the env var and `--no-share-sessions` over\n`XORQ_SESSION_POOL=1` all behave as listed.\n- **Re-invoke (the one failure):** without `--use-this-venv`, the\nforwarded `--share-sessions` made the entry's pinned xorq 0.5.3 exit 2\n(\"No such option\"). Fixed on this branch by sending the choice only\nthrough the environment (see above); the rerun exits 0 on both panels\nand runs without the pool in the 0.5.3 env (`leakage` 4 logins, `roc`\n79), rows equal the cache, no new files.\n- **Counter vs server:** `LOGIN_HISTORY` matches the client counter (225\nlogins).\n- **Sessions close:** `ACCOUNT_USAGE.SESSIONS` for the run window: 225\nsessions, 225 distinct login events, `CLOSED_REASON` `LOGOUT` for all\n225, none open; `LOGIN_HISTORY` 225 successful, 0 failed.\n\n#### Live checklist (owner, against real accounts)\n\nSetup:\n- For each backend under test, a catalog with a composed entry `E` that\njoins 24 source entries of one profile (24 same-content idxs).\n- Snowflake login counter: a `sitecustomize.py` on `PYTHONPATH` that\nwraps `snowflake.connector.connect` to count calls and prints the count\nat exit.\n- Other backends: count sessions server-side, as listed per backend\nbelow.\n\n```bash\nC=\"xorq catalog --path <catalog>\"\n```\n\n**Snowflake** (with the counter on `PYTHONPATH`):\n1. **Logins drop from 24 to 1, with the same rows.**\n   ```bash\n   unset XORQ_SESSION_POOL\n$C run E --use-this-venv -o off.csv -f csv # logins=24\n$C run E --use-this-venv --share-sessions -o on.csv -f csv # logins=1\ndiff <(sort off.csv) <(sort on.csv) # no diff\n   ```\n2. **Same run-cached key; the cache hit takes 1 login.**\n   ```bash\n$C run-cached E --use-this-venv --cache-type snapshot --cache-dir\n/tmp/c-off -o - -f csv > a.csv\n$C run-cached E --use-this-venv --cache-type snapshot --cache-dir\n/tmp/c-on --share-sessions -o - -f csv > b.csv # miss: logins=1\n$C run-cached E --use-this-venv --cache-type snapshot --cache-dir\n/tmp/c-on --share-sessions -o - -f csv > c.csv # hit: logins=1\ndiff <(cd /tmp/c-off && find . -name '*.parquet' | sort) <(cd /tmp/c-on\n&& find . -name '*.parquet' | sort) # same file name\n   diff <(sort a.csv) <(sort b.csv) && diff <(sort b.csv) <(sort c.csv)\n   ```\n3. **`--no-fuse`: 24 interleaved streams on one connection.**\n   ```bash\n$C run E --use-this-venv --share-sessions --no-fuse -o nf.csv -f csv #\nlogins=1, no cursor or \"statement in progress\" errors\n   diff <(sort off.csv) <(sort nf.csv)\n   ```\n   Note the wall time against step 1.\n4. **Deferred read onto Snowflake.** Use an entry `R` that joins a\n`deferred_read_parquet(..., con=<snowflake>)` with a Snowflake table of\nthe same profile.\n   ```bash\n$C run R --use-this-venv --share-sessions -o r.csv -f csv # logins=2\n(pooled + private for the Read), correct rows, no \"already exists\"\n   ```\n5. **Off switch and default path.**\n   ```bash\nXORQ_SESSION_POOL=1 $C run E --use-this-venv -o - -f csv > /dev/null #\nlogins=1\nXORQ_SESSION_POOL=1 $C run E --use-this-venv --no-share-sessions -o - -f\ncsv > /dev/null # logins=24\nXORQ_SESSION_POOL=0 $C run E --use-this-venv -o - -f csv > /dev/null #\nlogins=24\nXORQ_SESSION_POOL=1 $C run-cached E --cache-dir /tmp/c-re -o - -f csv >\n/dev/null # default re-invoke path: exit 0; logins=1 if the pinned xorq\nhas the pool, else 24 (0.5.3 ignores the variable)\n$C run-cached E --share-sessions --cache-dir /tmp/c-re3 -o - -f csv >\n/dev/null # flag on the re-invoke path: exit 0, never \"No such option\"\nXORQ_SESSION_POOL=1 $C run-cached E --no-share-sessions --cache-dir\n/tmp/c-re2 -o - -f csv > /dev/null # logins=24\n   ```\n6. **Sessions close.** Check `LOGIN_HISTORY` and `SESSIONS` (in\n`ACCOUNT_USAGE`): there should be no sessions left open by these runs,\nand one logout per login.\n\n**Trino, Databricks, gizmosql (each reasoned to share).** For each,\nbuild entry `E` on that backend and run:\n```bash\n$C run E --use-this-venv -o off.csv -f csv\n$C run E --use-this-venv --share-sessions -o on.csv -f csv\n$C run E --use-this-venv --share-sessions --no-fuse -o nf.csv -f csv\ndiff <(sort off.csv) <(sort on.csv) && diff <(sort off.csv) <(sort nf.csv)\n```\nThen repeat Snowflake step 2 (same cache file name, 1 session on the\nhit) and step 5 (off switch). Count sessions server-side:\n- **trino:** `system.runtime.queries`, grouped by the client session\n(each connection sends its own `X-Trino-Session`, which should appear\nonce with the pool).\n- **Databricks:** the SQL warehouse query history, grouped by session\nid.\n- **gizmosql:** the server log of Flight SQL handshakes.\n\nExpect 1 session with the pool and 24 without, and in `--no-fuse` no\nerrors such as \"operation in progress\" or a cancelled statement. **If\nany of these fails, set `supports_shared_sessions = False` on that\nbackend, with a test, before default-on.**\n\n**Postgres and Redshift (opted out; checking whether the opt-out can be\nlifted).** Temporarily set `supports_shared_sessions = True` on\n`xorq.backends.postgres.Backend` in a scratch checkout. Unset the ADBC\nURI so streams take the psycopg fallback, then run:\n```bash\n$C run E --use-this-venv --share-sessions --no-fuse -o nf.csv -f csv\n```\nOn main this is expected to raise `OutOfOrderTransactionNesting` or to\nreturn wrong rows. If it does, the opt-out stays. If it passes, both\nwith and without ADBC and on Redshift too, the opt-out can be removed in\na follow-up. With the opt-out in place, confirm `--share-sessions`\nchanges nothing: `pg_stat_activity` should show 24 backends with and\nwithout the flag.\n\n**BigQuery (not pooled by construction).** Confirm `--share-sessions`\nchanges nothing: same rows, same cache key, no errors.\n\nIf the Snowflake steps and every reasoned \"yes\" row pass, the desktop\ncan enable `XORQ_SESSION_POOL=1`; default-on follows in the next\nrelease.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-18T11:33:12-05:00",
+          "tree_id": "d1cbf2f2c59db92f35dd83b8b11be3e5faae09be",
+          "url": "https://github.com/xorq-labs/xorq/commit/72f7ad1afda974d938e2b626dd427b07c97a1ec9"
+        },
+        "date": 1797611895977,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 12.658900864403007,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0034076928088495485",
+            "extra": "mean: 78.99579992857143 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 4.325569976246328,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012109880249425893",
+            "extra": "mean: 231.18340600000806 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.179191447367073,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10083920747993212",
+            "extra": "mean: 848.0387151999992 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 4.409775273380438,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015017391741933313",
+            "extra": "mean: 226.76892540000608 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.5250515852700715,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07721028857817534",
+            "extra": "mean: 283.6837917999958 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 4.01298006427751,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012232675201127021",
+            "extra": "mean: 249.19136999999978 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 265.8082843525167,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01926832881395982",
+            "extra": "mean: 3.762109982523319 msec\nrounds: 515"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 7.433230967000192,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12688504968969722",
+            "extra": "mean: 134.53100064285601 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 38.557218054627704,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009176181218674858",
+            "extra": "mean: 25.935481096774257 msec\nrounds: 62"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 17.8545233553105,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08211988219324343",
+            "extra": "mean: 56.008215962963156 msec\nrounds: 27"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 47.40077858002614,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00510169073404989",
+            "extra": "mean: 21.096699884617138 msec\nrounds: 52"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 15.308158721650267,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009881272918829285",
+            "extra": "mean: 65.3246427727264 msec\nrounds: 22"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 13.437765555444395,
+            "unit": "iter/sec",
+            "range": "stddev: 0.016033613552485133",
+            "extra": "mean: 74.41713399999331 msec\nrounds: 17"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 11.040628596865043,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006815942963481916",
+            "extra": "mean: 90.5745529999938 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 7.028432671295695,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015222793200572198",
+            "extra": "mean: 142.27923162500034 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 6.534173481459542,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014693690468486646",
+            "extra": "mean: 153.04154425000505 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.485289375644387,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05366375845150525",
+            "extra": "mean: 286.92022159999624 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 4.381023068300491,
+            "unit": "iter/sec",
+            "range": "stddev: 0.040741758797856104",
+            "extra": "mean: 228.2571866000069 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.7777498258985682,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05199869506644425",
+            "extra": "mean: 360.0036225999986 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 3.1738235727018,
+            "unit": "iter/sec",
+            "range": "stddev: 0.018081931261648983",
+            "extra": "mean: 315.0773749999985 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 2.524509915160941,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04512666282895655",
+            "extra": "mean: 396.11648739999055 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 2.4112765791364628,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07964247196323289",
+            "extra": "mean: 414.7180827999932 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.955755189727198,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0998456234775425",
+            "extra": "mean: 511.31143880000997 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.6761465695023734,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11811350367240836",
+            "extra": "mean: 596.6065367999931 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.4293597637703537,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13525328331748215",
+            "extra": "mean: 699.6139287999881 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.8495397170705278,
+            "unit": "iter/sec",
+            "range": "stddev: 0.17508048019285077",
+            "extra": "mean: 1.1771080032000214 sec\nrounds: 5"
           }
         ]
       }
