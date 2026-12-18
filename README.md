@@ -260,6 +260,10 @@ cached rows travel inside the entry, so a fresh clone still runs
 DABStep is a benchmark of 450 data analysis questions about payments.
 [Xorq's experiment](https://xorq.dev/blog/orientation-over-reasoning/#reuse)
 tested Claude Haiku and Claude Sonnet, each with and without a prepared ledger.
+Accuracy rose from 50% to 84% for Haiku and from 75% to 91% for Sonnet.
+
+![DABStep: accuracy rose from 50% to 84% for Haiku and 75% to 91% for Sonnet with a Xorq ledger; on the 166 questions all four answered correctly, total agent turns fell from 1,994 to 886 for Haiku and 1,862 to 865 for Sonnet](docs/images/dabstep-ledger-light.svg#gh-light-mode-only)
+![DABStep: accuracy rose from 50% to 84% for Haiku and 75% to 91% for Sonnet with a Xorq ledger; on the 166 questions all four answered correctly, total agent turns fell from 1,994 to 886 for Haiku and 1,862 to 865 for Sonnet](docs/images/dabstep-ledger-dark.svg#gh-dark-mode-only)
 
 On the **166 questions all four configurations answered correctly**, both
 models went from a median of **11 agent turns to 4** with the ledger.
