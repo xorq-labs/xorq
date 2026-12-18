@@ -1,0 +1,239 @@
+---
+title: "Build on a dbt model in your warehouse"
+description: "Save a pipeline over a dbt model's output table, compose on it, and see what happens when the model changes"
+---
+
+dbt builds tables in your warehouse. Xorq starts from those tables: it reads a
+model's output, saves the analysis built on it in a **ledger** (the CLI calls
+it a catalog), and lets a teammate or an agent reuse that analysis by name.
+
+In this tutorial a dbt model, `disputes`, keeps every payment a customer
+disputed. You save a Xorq pipeline over it, compose an online-only report from
+a fresh clone, and then change the dbt model twice to see what the ledger
+does and doesn't protect.
+
+The tutorial uses PostgreSQL in Docker so it runs on a laptop. With your own
+warehouse, skip the container and point the connection settings at it.
+
+## Prerequisites
+
+- Docker, for the local PostgreSQL
+- [uv](https://docs.astral.sh/uv/), which runs dbt without installing it
+- Git, Bash or Zsh, and a Python 3.11 to 3.13 virtual environment with Xorq's
+  PostgreSQL extra:
+
+```bash
+python -m pip install "xorq[postgres]"
+```
+
+Commands that connect to the warehouse from your shell, such as
+`check-sources`, need the extra installed where `xorq` runs.
+
+## 1. Start PostgreSQL and set the connection
+
+```bash
+docker run -d --rm --name xorq-dbt-pg -e POSTGRES_PASSWORD=pw \
+  -p 127.0.0.1:5433:5432 postgres:17-alpine
+export POSTGRES_HOST=127.0.0.1 POSTGRES_PORT=5433 POSTGRES_DATABASE=postgres \
+  POSTGRES_USER=postgres POSTGRES_PASSWORD=pw
+```
+
+dbt and Xorq both read these variables.
+
+## 2. Build the dbt model
+
+Create a small dbt project. The seed stands in for a raw payments table, and
+the model keeps every dispute a customer filed.
+
+```bash
+mkdir -p shop/seeds shop/models
+cd shop
+cat > dbt_project.yml <<'EOF'
+name: shop
+version: "1.0.0"
+profile: shop
+EOF
+cat > profiles.yml <<'EOF'
+shop:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('POSTGRES_HOST') }}"
+      port: "{{ env_var('POSTGRES_PORT') | int }}"
+      dbname: "{{ env_var('POSTGRES_DATABASE') }}"
+      user: "{{ env_var('POSTGRES_USER') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD') }}"
+      schema: analytics
+      threads: 1
+EOF
+cat > seeds/raw_payments.csv <<'EOF'
+id,channel,status
+1,online,open
+2,store,none
+3,online,upheld
+4,store,dismissed
+5,online,none
+EOF
+cat > models/disputes.sql <<'EOF'
+{{ config(materialized="table") }}
+select id, channel, status
+from {{ ref('raw_payments') }}
+where status != 'none'
+EOF
+uvx --from dbt-core --with dbt-postgres dbt build --profiles-dir .
+cd ..
+```
+
+dbt ends with `Completed successfully` and creates the table
+`analytics.disputes`.
+
+## 3. Save a pipeline over the model
+
+Save this as `disputes.py`. It reads the model's table and selects the columns
+the pipeline relies on.
+
+```python
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["xorq[postgres]"]
+# ///
+import xorq.api as xo
+
+con = xo.postgres.connect_env()
+disputes = con.table("disputes", database="analytics")
+expr = disputes.select("id", "channel", "status")
+```
+
+Build it, add it to a new ledger and run it:
+
+```bash
+build=$(xorq uv build --pep723 disputes.py)
+xorq catalog -p ledger init
+xorq catalog -p ledger add "$build" -a disputes
+xorq catalog -p ledger run disputes -f csv -o -
+```
+
+```csv
+"id","channel","status"
+1,"online","open"
+3,"online","upheld"
+4,"store","dismissed"
+```
+
+The entry stores the table's name, its schema and how to connect. It doesn't
+store the rows: each run reads the table as it is. It also doesn't store your
+password. The build's `profiles.yaml` records the user and password as
+references to `$POSTGRES_USER` and `$POSTGRES_PASSWORD`, so whoever runs the
+entry needs them set.
+
+## 4. Compose a report from a clone
+
+A second analyst clones the ledger, checks the entry and adds a filter
+without copying `disputes.py`:
+
+```bash
+git clone -q ledger report
+cd report
+xorq catalog -p . schema disputes
+xorq catalog -p . compose disputes --no-sync -a online-disputes \
+  -c 'source.filter(source.channel == "online")'
+xorq catalog -p . run online-disputes -f csv -o -
+```
+
+The schema lists `id`, `channel` and `status`, and the report returns
+payments 1 and 3:
+
+```csv
+"id","channel","status"
+1,"online","open"
+3,"online","upheld"
+```
+
+## 5. Rebuild dbt with new data
+
+A new payment arrives and dbt runs again:
+
+```bash
+cd ..
+echo "6,online,upheld" >> shop/seeds/raw_payments.csv
+(cd shop && uvx --from dbt-core --with dbt-postgres dbt build --profiles-dir .)
+cd report
+xorq catalog -p . run online-disputes -f csv -o -
+```
+
+```csv
+"id","channel","status"
+1,"online","open"
+3,"online","upheld"
+6,"online","upheld"
+```
+
+Both entries read the table when they run, so new rows flow through without
+rebuilding anything in Xorq.
+
+## 6. Change the dbt model
+
+Two kinds of change reach the ledger differently.
+
+**The model's logic changes.** Suppose the dbt model starts keeping only
+upheld disputes:
+
+```bash
+cd ..
+sed -i.bak "s/where status != 'none'/where status = 'upheld'/" shop/models/disputes.sql
+(cd shop && uvx --from dbt-core --with dbt-postgres dbt build --profiles-dir .)
+cd report
+xorq catalog -p . run online-disputes -f csv -o -
+```
+
+```csv
+"id","channel","status"
+3,"online","upheld"
+6,"online","upheld"
+```
+
+The report changed, and neither entry did: their hashes and schemas are the
+same. Xorq records the table it reads, not the dbt SQL that produced it. A
+change to a model's logic is a change to your data, so review it in dbt.
+
+**The model's columns change.** Suppose the model gains a column:
+
+```bash
+cd ..
+sed -i.bak "s/select id, channel, status/select id, channel, status, 'usd' as currency/" \
+  shop/models/disputes.sql
+(cd shop && uvx --from dbt-core --with dbt-postgres dbt build --profiles-dir .)
+cd report
+xorq catalog -p . check-sources disputes
+```
+
+```text
+disputes
+  DatabaseTable analytics.disputes: changed
+    recorded: id int32, channel string, status string
+    live:     id int32, channel string, status string, currency string
+
+1 entries, 1 drifted, 0 missing
+```
+
+`check-sources` compares the schema recorded at build time with the table
+now and exits with code 3 when they differ, so you can run it in CI after
+`dbt build`. The entries keep running because `disputes.py` selects its
+columns. An entry built on the bare table, `con.table(...)` with no
+`select`, fails at run time once the table gains a column.
+
+## 7. Clean up
+
+```bash
+docker stop xorq-dbt-pg
+```
+
+## Next steps
+
+- [Check catalog entries for source drift](../../how_to/check_source_drift.qmd)
+  covers every verdict `check-sources` gives.
+- [Change a definition](../../how_to/change_a_definition.qmd) shows how to
+  publish a new version of an entry and move its alias.
+- [Connect to a backend](../../how_to/connect_to_backends.qmd) covers
+  Snowflake, Trino and the other warehouses.

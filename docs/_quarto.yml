@@ -106,6 +106,8 @@ website:
             - href: how_to/compose_catalog_entries.qmd
               text: "Inspect and compose entries"
             - href: how_to/change_a_definition.qmd
+            - href: tutorials/core_tutorials/build_on_a_dbt_model.qmd
+              text: "Build on a dbt model"
         - id: ledgers-share-section
           section: "Share and review"
           contents:

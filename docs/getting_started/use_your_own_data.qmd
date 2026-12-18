@@ -80,6 +80,9 @@ records the user and password as references to `$POSTGRES_USER` and
 two variables set. [Connect to a backend](../how_to/connect_to_backends.qmd)
 covers Snowflake, Trino and the other servers.
 
+[Build on a dbt model in your warehouse](../tutorials/core_tutorials/build_on_a_dbt_model.qmd)
+walks through this end to end, including what happens when the table changes.
+
 To keep the rows a server returned on a given day, pin them: see
 [Reproduce and pin results](../how_to/reproduce_and_pin_results.qmd).
 
