@@ -2661,6 +2661,21 @@ def _uv_reinvoke_xorq_cli(catalog, entries, *inner_args, **uv_kwargs):
         yield result, bundle
 
 
+def _pinned_xorq_has_pool(catalog: "Catalog", entries: tuple[str, ...]) -> bool:
+    """Whether the entries' pinned xorq takes ``--share-sessions`` on
+    ``catalog run``: one ``--help`` call in that env, as the packager probes
+    the inner ``xorq build``. A failed probe reads as no pool. The version
+    string cannot decide this: unreleased builds carry the last release's."""
+    with _uv_reinvoke_xorq_cli(
+        catalog,
+        entries,
+        *("xorq", "catalog", "run", "--help"),
+        capture_output=True,
+        check=False,
+    ) as (result, _):
+        return result.returncode == 0 and "--share-sessions" in result.stdout
+
+
 def _forward_ctx_params(ctx, *, exclude=frozenset()):
     """Serialize non-default Click params back to CLI args.
 
@@ -3333,13 +3348,16 @@ def run(
                 catalog = ctx.obj.make_catalog(init=False)
 
                 # Fast path: single unmodified entry run from archive. Not
-                # when the pool is chosen: ``xorq run <build dir>`` has no
-                # pool, so a pooled run re-invokes in the pinned env below.
+                # when the pool is chosen and the pinned xorq has it:
+                # ``xorq run <build dir>`` has no pool, so that run re-invokes
+                # in the pinned env below. A pinned xorq without the pool
+                # keeps the archive path, which runs the built expression
+                # unfused.
                 if (
                     not use_this_venv
-                    and not share_sessions
                     and len(entries) == 1
                     and not _has_expr_modifications(ctx)
+                    and not (share_sessions and _pinned_xorq_has_pool(catalog, entries))
                 ):
                     from xorq.catalog.zip_utils import (  # noqa: PLC0415
                         extract_build_zip_context,
@@ -3354,6 +3372,14 @@ def run(
                             catalog_entry.fetch()
                         span.set_attribute("kind", str(catalog_entry.kind))
                         span.set_attribute("path", "archive")
+                        if share_sessions:
+                            click.echo(
+                                "warning: --share-sessions / XORQ_SESSION_POOL "
+                                "has no effect: the entry's pinned xorq has no "
+                                "session pool; rebuild the entry on a xorq that "
+                                "has it, or pass --use-this-venv",
+                                err=True,
+                            )
                         with (
                             timed() as get_elapsed,
                             extract_build_zip_context(
