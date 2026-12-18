@@ -292,7 +292,7 @@ quartodoc:
   package: xorq.api
   title: Python API
   sidebar: reference/_sidebar.yml
-  render_interlinks: true
+  render_interlinks: false
   renderer: _renderer.py
   options:
     signature_name: short
