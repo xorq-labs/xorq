@@ -7,6 +7,8 @@ import pytest
 from attrs import frozen
 
 import xorq.api as xo
+import xorq.vendor.ibis.expr.operations as ops
+import xorq.vendor.ibis.expr.schema as sch
 from xorq.backends._lazy import LazyBackend
 from xorq.backends.sqlite import Backend as SqliteBackend
 from xorq.caching.strategy import SnapshotStrategy, snapshot_normalize_read
@@ -308,6 +310,22 @@ def test_find_backend_returns_the_default_for_no_backends_when_asked() -> None:
         default_backend(),
         False,
     )
+
+
+def test_find_backend_runs_over_profile_less_backends_of_one_database() -> None:
+    """Two flight backends with one config are one database and have no
+    profile: find_backend picks one of them rather than raising."""
+    schema = sch.Schema({"id": "int64"})
+    one, two = FlightBackend(), FlightBackend()
+    left, right = (
+        ops.DatabaseTable(
+            name=name, schema=schema, source=con, namespace=ops.Namespace()
+        ).to_expr()
+        for con, name in ((one, "l"), (two, "r"))
+    )
+    backend, has_unbound = find_backend(left.join(right, "id").op())
+    assert backend is one or backend is two
+    assert not has_unbound
 
 
 def test_profile_order_puts_a_profile_less_backend_last(sqlite_file: str) -> None:
