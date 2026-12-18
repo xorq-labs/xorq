@@ -1,0 +1,92 @@
+---
+title: "Change a definition"
+description: "Publish a new version of a shared entry and see which reports change with it"
+---
+
+This guide changes a shared definition and moves its alias to the new version.
+Reports already built on the old version keep it; reports you compose
+afterward get the new one. So you can change a shared definition without
+silently changing every analysis that depends on it.
+
+## Prerequisites
+
+Finish [Try Xorq in five minutes](../getting_started/five_minute_quickstart.qmd).
+You need its `disputes.py`, the `report` clone and the `online-disputes`
+entry. Start in the directory that contains `disputes.py`.
+
+## Steps
+
+### 1. Build the new definition
+
+The team decides a dispute counts only once the bank upholds it:
+
+```bash
+sed 's/!= "none"/== "upheld"/' disputes.py > disputes_upheld.py
+build=$(xorq uv build --pep723 disputes_upheld.py)
+```
+
+### 2. Add it under the same alias
+
+Adding a build with an alias that already exists moves the alias to the new
+entry. The original entry stays in the ledger.
+
+```bash
+cd report
+xorq catalog -p . add "../$build" -a disputes --no-sync
+xorq catalog -p . run disputes -f csv -o -
+```
+
+```csv
+"id","channel","status"
+3,"online","upheld"
+```
+
+### 3. Check the existing report
+
+`online-disputes` was composed on the original entry, so it keeps that
+definition:
+
+```bash
+xorq catalog -p . run online-disputes -f csv -o -
+```
+
+```csv
+"id","channel","status"
+1,"online","open"
+3,"online","upheld"
+```
+
+### 4. Compose a report on the new definition
+
+```bash
+xorq catalog -p . compose disputes --no-sync -a online-upheld \
+  -c 'source.filter(source.channel == "online")'
+xorq catalog -p . run online-upheld -f csv -o -
+```
+
+```csv
+"id","channel","status"
+3,"online","upheld"
+```
+
+## Result
+
+| Report | Definition | Payment IDs | Count |
+|---|---|---|---:|
+| `disputes`, after the change | Upheld only | 3 | 1 |
+| `online-disputes`, composed before the change | Every filing | 1, 3 | 2 |
+| `online-upheld`, composed after the change | Upheld only | 3 | 1 |
+
+To move an existing report onto the new rule, compose it again. To run the
+original definition, use its entry hash:
+
+```bash
+xorq catalog -p . run bdb9c7f99972 -f csv -o -
+```
+
+## See also
+
+- [Compose catalog entries](compose_catalog_entries.qmd) in Python
+- [Check catalog entries for source drift](check_source_drift.qmd)
+- [Content-addressed artifacts](../concepts/understanding_xorq/why_content_addressed_artifacts.qmd):
+  what moves an entry hash

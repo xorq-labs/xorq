@@ -64,12 +64,12 @@ website:
         text: "Book a demo"
 
     left:
-      - href: getting_started/quickstart.qmd
+      - href: getting_started/five_minute_quickstart.qmd
         text: "Get started"
-      - href: how_to/install_xorq.qmd
-        text: "How-to"
-      - href: tutorials/ml_tutorials/split_data_for_training.qmd
-        text: "Tutorials"
+      - href: tutorials/core_tutorials/your_first_build.qmd
+        text: "Ledgers"
+      - href: getting_started/your_first_expression.qmd
+        text: "Data and ML"
       - href: concepts/understanding_xorq/why_deferred_execution.qmd
         text: "Concepts"
       - href: reference/index.qmd
@@ -81,43 +81,76 @@ website:
       collapse-level: 1
       pinned: true
       contents:
-        - href: getting_started/quickstart.qmd
-        - href: getting_started/understand_deferred_execution.qmd
-        - href: getting_started/explore_caching.qmd
-        - href: getting_started/switch_backends.qmd
-        - href: getting_started/your_first_expression.qmd
-          text: "Your first expression"
+        - href: concepts/understanding_xorq/what_is_xorq.qmd
+          text: "What is Xorq?"
+        - href: getting_started/five_minute_quickstart.qmd
+          text: "Five-minute quickstart"
+        - href: getting_started/use_your_own_data.qmd
         - href: claude/index.qmd
-          text: "Claude Code plugin"
-
-    - id: how-to
-      title: "How-to guides"
-      collapse-level: 1
-      pinned: true
-      contents:
+          text: "Use Xorq with Claude Code"
         - href: how_to/install_xorq.qmd
-        - href: how_to/connect_to_backends.qmd
-        - href: how_to/cache_by_backend.qmd
-        - href: how_to/switch_backends.qmd
-        - href: how_to/compose_catalog_entries.qmd
-        - href: how_to/check_source_drift.qmd
-        - href: how_to/use_hosted_catalogs.qmd
+          text: "Installation"
 
-    - id: tutorials
-      title: "Tutorials"
+    - id: ledgers
+      title: "Working with ledgers"
       collapse-level: 2
       pinned: true
       contents:
-        - id: core-tutorials-section
-          section: "Core tutorials"
+        - id: ledgers-build-section
+          section: "Build and reuse"
           contents:
-            - href: tutorials/core_tutorials/get-started-with-xorq-init.qmd
             - href: tutorials/core_tutorials/your_first_build.qmd
-            - href: tutorials/core_tutorials/build_a_semantic_catalog.qmd
-            - href: tutorials/core_tutorials/working_with_the_catalog.qmd
-        - id: ml-tutorials-section
-          section: "ML tutorials"
+              text: "Build and publish an entry"
+            - href: tutorials/core_tutorials/get-started-with-xorq-init.qmd
+              text: "Start a project from a template"
+            - href: how_to/compose_catalog_entries.qmd
+              text: "Inspect and compose entries"
+            - href: how_to/change_a_definition.qmd
+        - id: ledgers-share-section
+          section: "Share and review"
           contents:
+            - href: tutorials/core_tutorials/working_with_the_catalog.qmd
+              text: "Share and review changes"
+            - href: how_to/use_hosted_catalogs.qmd
+        - id: ledgers-reproduce-section
+          section: "Reproduce"
+          contents:
+            - href: how_to/reproduce_and_pin_results.qmd
+            - href: how_to/check_source_drift.qmd
+        - id: ledgers-semantic-section
+          section: "Semantic models"
+          contents:
+            - href: tutorials/core_tutorials/build_a_semantic_catalog.qmd
+
+    - id: data-ml
+      title: "Data and ML pipelines"
+      collapse-level: 2
+      pinned: true
+      contents:
+        - id: pipelines-expressions-section
+          section: "Expressions"
+          contents:
+            - href: getting_started/your_first_expression.qmd
+              text: "Your first expression"
+            - href: getting_started/understand_deferred_execution.qmd
+        - id: pipelines-engines-section
+          section: "Data and engines"
+          contents:
+            - href: how_to/connect_to_backends.qmd
+              text: "Connect to your warehouse"
+            - href: getting_started/switch_backends.qmd
+              text: "Switch execution engines"
+            - href: how_to/switch_backends.qmd
+        - id: pipelines-caching-section
+          section: "Caching"
+          contents:
+            - href: getting_started/explore_caching.qmd
+              text: "Cache intermediate results"
+            - href: how_to/cache_by_backend.qmd
+        - id: pipelines-ml-section
+          section: "Train and serve models"
+          contents:
+            - href: getting_started/quickstart.qmd
             - href: tutorials/ml_tutorials/split_data_for_training.qmd
             - href: tutorials/ml_tutorials/train_your_first_model.qmd
             - href: tutorials/ml_tutorials/explore_model_evaluation.qmd
@@ -130,20 +163,19 @@ website:
         - id: fundamentals-section
           section: "Fundamentals"
           contents:
-            - concepts/understanding_xorq/what_is_xorq.qmd
             - concepts/understanding_xorq/why_deferred_execution.qmd
+            - concepts/understanding_xorq/expression_types.qmd
             - concepts/understanding_xorq/why_content_addressed_artifacts.qmd
             - concepts/understanding_xorq/catalog_as_executable_memory.qmd
-            - concepts/understanding_xorq/expression_types.qmd
         - id: execution-backends-section
           section: "Execution and backends"
           contents:
             - concepts/understanding_xorq/multi_engine_execution.qmd
             - concepts/understanding_xorq/intelligent_caching_system.qmd
-        - id: advanced-capabilities-section
-          section: "Advanced capabilities"
-          contents:
             - concepts/understanding_xorq/udf_system.qmd
+        - id: advanced-capabilities-section
+          section: "Example data"
+          contents:
             - concepts/core_concepts/pins.qmd
 
     - id: reference

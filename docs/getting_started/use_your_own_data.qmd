@@ -1,0 +1,102 @@
+---
+title: "Use your own data"
+description: "Replace the quickstart's five rows with a file or a database table"
+---
+
+The [five-minute quickstart](five_minute_quickstart.qmd) defines its rows in
+code. This guide swaps them for your own data. Only the line that creates
+`payments` changes; the filter, the build and every `xorq catalog` command stay
+the same.
+
+Where the rows come from decides what a rerun reads. Files and tables from
+embedded engines are copied into the build. Tables on a database server are
+read each time the entry runs.
+
+## A CSV or Parquet file
+
+Read a local file with
+[`deferred_read_csv`](../reference/deferred_read_csv.qmd) or
+[`deferred_read_parquet`](../reference/deferred_read_parquet.qmd):
+
+```python
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["xorq"]
+# ///
+import xorq.api as xo
+
+payments = xo.deferred_read_csv("payments.csv", table_name="payments")
+expr = payments.filter(payments.status != "none")
+```
+
+The build copies the file into its `reads/` directory, so the entry runs from
+a fresh clone that doesn't have `payments.csv`. The file's contents are part of
+the entry hash: edit the CSV and rebuild, and you get a new entry.
+
+## A DuckDB table
+
+Install the DuckDB extra and read a table from a database file:
+
+```python
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["xorq[duckdb]"]
+# ///
+import xorq.api as xo
+
+con = xo.duckdb.connect("payments.duckdb")
+payments = con.table("payments")
+expr = payments.filter(payments.status != "none")
+```
+
+The build saves the table as Parquet in its `database_tables/` directory.
+The entry returns those rows even after the table changes; rebuild to pick up
+new rows. Tables in Xorq's embedded engine, from `xo.connect()`, work the
+same way.
+
+## A table on a database server
+
+Tables on PostgreSQL, Snowflake, Trino and other servers aren't copied. The
+entry connects and reads the table when it runs, so a rerun sees the rows
+that exist at that moment. For PostgreSQL, set `POSTGRES_HOST`,
+`POSTGRES_PORT`, `POSTGRES_DATABASE`, `POSTGRES_USER` and `POSTGRES_PASSWORD`,
+then:
+
+```python
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["xorq[postgres]"]
+# ///
+import xorq.api as xo
+
+con = xo.postgres.connect_env()
+payments = con.table("payments")
+expr = payments.filter(payments.status != "none")
+```
+
+The build records the host, port and database in its `profiles.yaml`, and
+records the user and password as references to `$POSTGRES_USER` and
+`$POSTGRES_PASSWORD`, not their values. Whoever runs the entry needs those
+two variables set. [Connect to a backend](../how_to/connect_to_backends.qmd)
+covers Snowflake, Trino and the other servers.
+
+To keep the rows a server returned on a given day, pin them: see
+[Reproduce and pin results](../how_to/reproduce_and_pin_results.qmd).
+
+## Build and save it
+
+The commands are the same as in the quickstart:
+
+```bash
+build=$(xorq uv build --pep723 disputes.py)
+xorq catalog -p ledger init
+xorq catalog -p ledger add "$build" -a disputes
+xorq catalog -p ledger run disputes -f csv -o -
+```
+
+## See also
+
+- [Connect to a backend](../how_to/connect_to_backends.qmd)
+- [Route a step to a specific backend](../how_to/switch_backends.qmd)
+- [Start a project from a template](../tutorials/core_tutorials/get-started-with-xorq-init.qmd)
+  reads a folder of CSVs in a full project

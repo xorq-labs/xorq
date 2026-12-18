@@ -1,0 +1,157 @@
+---
+title: "Try Xorq in five minutes"
+description: "Define, save, inspect and reuse a calculation over five payments"
+icon: "lightning"
+headline: "Define, save, inspect and reuse a calculation"
+---
+
+Two reports disagree about the same five payments. One counts every dispute a
+customer filed; the other counts only disputes the bank upheld. Both
+definitions are reasonable. The hard part is knowing which definition each
+report used.
+
+In this quickstart you save one definition in a **ledger**, a Git repository
+of runnable pipelines. A second analyst then finds it, checks it and builds on
+it from a fresh clone, without copying the code. The command line and these
+docs call a ledger a **catalog**: every `xorq catalog` command works on one.
+
+## Before you start
+
+You need an empty directory, Git, Bash or Zsh, and a Python 3.11 to 3.13
+virtual environment. Installing Xorq also installs `uv`, which downloads
+dependencies for each build and run, so you need network access. You don't
+need a warehouse, API key or AI model.
+
+```bash
+python -m pip install xorq
+```
+
+## 1. Define the rule
+
+Save this as `disputes.py`. The [PEP 723](https://peps.python.org/pep-0723/)
+header declares the script's dependencies. Xorq expressions use the
+[Ibis](https://ibis-project.org/) dataframe API, and a **deferred expression**
+describes the work without running it. The build looks for a variable named
+`expr`.
+
+```python
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["xorq"]
+# ///
+import xorq.api as xo
+
+payments = xo.memtable({
+    "id": [1, 2, 3, 4, 5],
+    "channel": ["online", "store", "online", "store", "online"],
+    "status": ["open", "none", "upheld", "dismissed", "none"],
+})
+expr = payments.filter(payments.status != "none")
+```
+
+## 2. Save the pipeline in a ledger
+
+A **build** packages the expression, its lineage and its Python dependencies.
+Adding it to the ledger creates an **entry**. `-p ledger` names the ledger's
+directory; any name works.
+
+```bash
+build=$(xorq uv build --pep723 disputes.py)
+xorq catalog -p ledger init
+xorq catalog -p ledger add "$build" -a disputes
+xorq catalog -p ledger run disputes -f csv -o -
+```
+
+```csv
+"id","channel","status"
+1,"online","open"
+3,"online","upheld"
+4,"store","dismissed"
+```
+
+Payment 4 counts even though the dispute was dismissed: under this rule, a
+payment is disputed once the customer files. `-a disputes` gave the entry an
+**alias**, a readable name you can later move to a newer version. Each entry
+also has an **entry hash** that identifies its definition.
+
+## 3. Inspect the rule before reusing it
+
+A teammate or an agent can discover the available pipelines, check their
+output columns and trace their inputs before running anything. Try it in a
+fresh clone. `-p .` selects the current directory. Without `-p`, commands use
+your default catalog, which may be a different ledger.
+
+```bash
+git clone -q ledger report
+cd report
+xorq catalog -p . list-aliases
+xorq catalog -p . schema disputes
+xorq catalog -p . lineage disputes
+```
+
+`list-aliases` prints `disputes`, and the schema includes `channel`. The
+lineage shows a filter over the bundled table:
+
+```text
+Filter (3 cols)
+└── InMemoryTable (3 cols)
+```
+
+An agent can also read `xorq catalog -p . show disputes --json`. Under
+`expr_metadata`, `schema_out` lists the columns and `sql_queries` shows the
+rule as `status <> 'none'`.
+
+## 4. Add only the channel filter
+
+The second analyst wants to know which disputed payments were online. The
+clone contains no `disputes.py`. `-c` takes an Ibis expression in which
+`source` is the saved `disputes` entry, and `compose` saves the result as a new
+entry.
+
+```bash
+xorq catalog -p . compose disputes --no-sync -a online-disputes \
+  -c 'source.filter(source.channel == "online")'
+xorq catalog -p . run online-disputes -f csv -o -
+```
+
+```csv
+"id","channel","status"
+1,"online","open"
+3,"online","upheld"
+```
+
+Each `add` or `compose` is one Git commit. The new entry's metadata records
+what it was built on and what the second analyst added:
+
+```bash
+git log -2 --oneline
+git show HEAD -- metadata/ | grep -m3 -E 'entry_name:|alias:|code:'
+```
+
+```text
+dd0e05a add: 98096422c8de (aliases online-disputes)
+1fd55be add: bdb9c7f99972 (aliases disputes)
++    - entry_name: bdb9c7f99972
++      alias: disputes
++          code: source.filter(source.channel == "online")
+```
+
+Your commit IDs will differ. A reviewer reading the diff sees which upstream
+entry was used, its exact version and only the new filter. The second analyst
+never restated what a dispute is.
+
+`--no-sync` skips pushing: `ledger` is an ordinary repository with a
+checked-out branch, so Git rejects pushes to it. With a shared remote, such as
+a bare or hosted repository set with `xorq catalog set-remote`, `compose`
+pulls before writing and pushes afterward.
+
+## Next steps
+
+- [Change a definition](../how_to/change_a_definition.qmd): continue in the
+  same clone and see which reports change when `disputes` does.
+- [Use your own data](use_your_own_data.qmd): replace the five rows with a
+  file or a database table.
+- [Use Xorq with Claude Code](../claude/index.qmd): let an agent find and
+  extend entries.
+- [Share and review changes](../tutorials/core_tutorials/working_with_the_catalog.qmd):
+  push a ledger to GitHub and review changes in pull requests.
