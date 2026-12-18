@@ -38,7 +38,7 @@ dependencies for each build and run, so you need network access. You won't
 need a warehouse, API key or AI model.
 
 ```bash
-python -m pip install "xorq==0.5.3"
+python -m pip install xorq
 ```
 
 ### 1. Define the rule
@@ -52,7 +52,7 @@ run the pipeline.
 ```python
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["xorq==0.5.3"]
+# dependencies = ["xorq"]
 # ///
 import xorq.api as xo
 
@@ -201,7 +201,7 @@ another process can inspect and run it by name.
 | A semantic layer | Governed metric definitions | Query its metrics as inputs, or build the semantic layer on Xorq: define dimensions and measures with the [Boring Semantic Layer](https://xorq.dev/opensource/tutorials/core_tutorials/build_a_semantic_catalog.html) (`xorq[bsl]`) and save the model in a ledger. |
 
 A pipeline can span engines. For example, after
-`python -m pip install "xorq[duckdb]==0.5.3"`,
+`python -m pip install "xorq[duckdb]"`,
 `expr.into_backend(xo.duckdb.connect())` moves an intermediate result to
 DuckDB for the next step.
 [See how to route work between engines](https://xorq.dev/opensource/how_to/switch_backends.html).
@@ -225,7 +225,7 @@ Start in the `report` clone from step 4. The first command composes a
 version of the report with a cache on its result. `pin` then saves that
 cached data in a new entry.
 
-In Xorq 0.5.3, `pin` packages the current Python project into the new entry,
+`pin` packages the current Python project into the new entry,
 so it must run inside one. The `uv init` line creates a minimal installable
 project beside the clone. `--python 3.11` sets the project's minimum Python
 version, so the entry isn't tied to your interpreter. `-e` runs the pipeline to fill the cache first, which is needed
@@ -238,7 +238,7 @@ xorq catalog -p . compose online-disputes --no-sync \
 cd ..
 uv init --lib --build-backend hatch --vcs none --python 3.11 snapshot
 cd snapshot
-uv add --no-sync "xorq==0.5.3"
+uv add --no-sync xorq
 xorq catalog -p ../report pin cached-report -e --no-sync -a frozen-report
 xorq catalog -p ../report run frozen-report -f csv -o -
 ```
