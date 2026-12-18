@@ -117,7 +117,8 @@ referenced by hash, with schema, lineage, and inputs read straight off it. The
 wheel and `requirements.txt` next to it let the entry run in another sandbox, on
 your machine, or in production. When a build lacks them, `xorq catalog add`
 builds them from your project, which then needs a `pyproject.toml` and a
-`uv.lock` or `requirements.txt`. Identical computations get identical hashes, so
+`uv.lock` or `requirements.txt`. Identical computations get identical hashes,
+even when their environments differ, so
 an entry also works as a contract between teams: they find an existing
 computation by name and build on it.
 
