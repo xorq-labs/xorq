@@ -688,6 +688,7 @@ def test_a_child_process_does_not_close_its_parents_host(
 ) -> None:
     pool = SessionPool()
     host = memory_world.catalog.load("a", con_cache=pool)._find_backend()
+    assert any(host is pooled for pooled in pool._hosts.values())
     monkeypatch.setattr(compiler.os, "getpid", lambda: -1)
     pool.close()
     assert not is_closed(host.con)
