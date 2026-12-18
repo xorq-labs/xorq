@@ -373,17 +373,37 @@ def walk_nodes(
     to ``gen_children_of``); pass a variant to prune specific opaque edges
     (see ``find_all_sources``).
     """
+    return tuple(
+        node
+        for node in visit_order(expr, gen_children=gen_children)
+        if isinstance(node, node_types)
+    )
+
+
+def visit_order(
+    expr: Expr | Node,
+    *,
+    gen_children: Callable[[Node], Any] = gen_children_of,
+) -> Tuple[Node, ...]:
+    """Every node reachable from *expr*, in the order ``walk_nodes`` visits them.
+
+    The order depends only on the graph and ``gen_children``, never on the
+    types a caller wants, so filtering it by type gives exactly what
+    ``walk_nodes`` gives for those types. A caller that needs several types
+    from one graph walks it once and partitions the result (see
+    ``_decompose_expr``).
+    """
     visited = set()
     to_visit = [to_node(expr)]
-    result = ()
+    # a list, appended: ``tuple +=`` copied the whole result on every match
+    order = []
 
     while to_visit:
         node = to_visit.pop()
         if node in visited:
             continue
         visited.add(node)
-        if isinstance(node, node_types):
-            result += (node,)
+        order.append(node)
 
         to_visit += (
             child
@@ -391,7 +411,7 @@ def walk_nodes(
             if child not in visited
         )
 
-    return result
+    return tuple(order)
 
 
 def recreate_opaque(op: Node, kwargs: dict) -> Node:
