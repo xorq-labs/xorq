@@ -25,7 +25,9 @@ import collections
 import os
 import sys
 from collections import OrderedDict
+from collections.abc import Callable
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -45,6 +47,7 @@ from xorq.expr.relations import (
     TeeNode,
     pin_cache,
 )
+from xorq.vendor.ibis.expr.operations.core import Node
 from xorq.vendor.ibis.expr.operations.relations import DatabaseTable, InMemoryTable
 from xorq.vendor.ibis.expr.operations.udf import AggUDF, ScalarUDF
 from xorq.writes import ParquetWriteThrough
@@ -82,6 +85,24 @@ def _main_walk_nodes(node_types, expr, *, gen_children=graph_utils.gen_children_
     return result
 
 
+def _main_exclusively_pinned_leaves(expr: Node, leaf_types: tuple) -> frozenset:
+    """``exclusively_pinned_leaves`` restated over main's walk, so the oracle's
+    pinned-leaf pruning shares no walk with the code under test."""
+    under_pin = {
+        n
+        for ct in _main_walk_nodes((CacheTag,), expr)
+        for n in _main_walk_nodes(leaf_types, ct)
+    }
+    if not under_pin:
+        return frozenset()
+    live = set(
+        _main_walk_nodes(
+            leaf_types, expr, gen_children=graph_utils._gen_children_skip_pins
+        )
+    )
+    return frozenset(under_pin - live)
+
+
 def _main_decomposition(op):
     """The node collections main's ``_decompose_expr`` built, one walk per type."""
     reads = _main_walk_nodes(Read, op)
@@ -96,7 +117,7 @@ def _main_decomposition(op):
     tee_nodes = _main_walk_nodes(TeeNode, op)
     cache_tags = _main_walk_nodes(CacheTag, op)
     if cache_tags:
-        pinned = graph_utils.exclusively_pinned_leaves(
+        pinned = _main_exclusively_pinned_leaves(
             op,
             (
                 Read,
@@ -165,6 +186,15 @@ def _k_plus_v(df):
     return df["k"] + df["v0"]
 
 
+@xo.udf.agg.pandas_df(
+    schema=xo.schema({"v1": "int64"}),
+    return_type=dt.int64,
+    name="v1_sum",
+)
+def _v1_sum(df: pd.DataFrame) -> int:
+    return df["v1"].sum()
+
+
 def _corpus(tmp_path):
     """Varied exprs: reads, memtables, into_backend nesting, tees, caches, pins,
     params, hashing tags, UDFs."""
@@ -190,6 +220,10 @@ def _corpus(tmp_path):
             ensure_materialized=True,
         ),
         "udf": ts[0].mutate(w=_k_plus_v.on_expr(ts[0])).into_backend(cons[1]),
+        "agg_udf": ts[1]
+        .group_by("k")
+        .agg(s=_v1_sum.on_expr(ts[1]))
+        .into_backend(cons[2]),
         "memtable_join": ts[4].join(mem.into_backend(cons[1]), "k"),
         "nest3": lvl3.aggregate(n=lvl3.k.count()),
         "cached_root": lvl2.aggregate(n=lvl2.k.count()).cache(cache=snap),
@@ -208,14 +242,24 @@ def corpus(tmp_path):
     return _corpus(tmp_path)
 
 
-def test_walk_nodes_matches_main_per_type(corpus):
+@pytest.mark.parametrize(
+    "gen_children",
+    (
+        pytest.param(graph_utils.gen_children_of, id="default"),
+        pytest.param(graph_utils._gen_children_skip_pins, id="skip_pins"),
+    ),
+)
+def test_walk_nodes_matches_main_per_type(
+    corpus: tuple, gen_children: Callable
+) -> None:
     exprs, _ = corpus
     types = (*DECOMPOSED_TYPES, CachedNode, object)
     mismatches = tuple(
         (name, typ)
         for name, expr in exprs.items()
         for typ in types
-        if graph_utils.walk_nodes(typ, expr) != _main_walk_nodes(typ, expr)
+        if graph_utils.walk_nodes(typ, expr, gen_children=gen_children)
+        != _main_walk_nodes(typ, expr, gen_children=gen_children)
     )
     assert mismatches == ()
 
@@ -309,6 +353,15 @@ def test_every_decomposition_matches_main(corpus, tmp_path, monkeypatch, strateg
         )
     }
     assert all(reached.values()), reached
+    # a partition over several types is reached through each of them
+    udf_types = {
+        typ
+        for _, collections_ in seen
+        for node in collections_[2]
+        for typ in (AggUDF, ScalarUDF)
+        if isinstance(node, typ)
+    }
+    assert udf_types == {AggUDF, ScalarUDF}, udf_types
     assert any(graph_utils.walk_nodes(CachedNode, op) for op, _ in seen)
     mismatches = tuple(
         op for op, collections_ in seen if collections_ != _main_decomposition(op)
