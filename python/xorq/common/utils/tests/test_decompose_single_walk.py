@@ -219,6 +219,10 @@ def _corpus(tmp_path):
             read_cached.join(ts[5].into_backend(cons[2]), "k"),
             ensure_materialized=True,
         ),
+        # the pinned read's upstream also feeds a live branch, so it stays live
+        "pinned_shared": reads[2].join(
+            pin_cache(read_cached, ensure_materialized=True), "k"
+        )[["k"]],
         "udf": ts[0].mutate(w=_k_plus_v.on_expr(ts[0])).into_backend(cons[1]),
         "agg_udf": ts[1]
         .group_by("k")
