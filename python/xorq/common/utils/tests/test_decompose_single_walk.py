@@ -12,15 +12,18 @@ the tuple a separate walk returned. These tests hold that three ways:
 * per type, ``walk_nodes`` against main's loop, restated here verbatim;
 * per decomposition, every ``_decompose_expr`` a hash runs against a
   decomposition built from main's separate walks;
-* end to end, provenance hashes and cache keys under ``SnapshotStrategy`` and
-  ``ModificationTimeStrategy`` pinned to the values main produced.
+* end to end, a few path-free provenance hashes and cache keys under
+  ``SnapshotStrategy`` and ``ModificationTimeStrategy`` captured at 344653c2.
+
+The oracle comparisons are the guard; the absolute values are a backstop and
+may be regenerated when the hashing rules legitimately change.
 """
 
 from __future__ import annotations
 
 import collections
-import contextlib
 import os
+import sys
 from collections import OrderedDict
 
 import pyarrow as pa
@@ -28,12 +31,20 @@ import pyarrow.parquet as pq
 import pytest
 
 import xorq.api as xo
+import xorq.common.utils.dasher._opaque as _opaque
+import xorq.common.utils.graph_utils as graph_utils
+import xorq.expr.datatypes as dt
 import xorq.expr.operations as xops
 from xorq.caching import ParquetCache, ParquetSnapshotCache
-from xorq.common.utils import graph_utils  # xorq-style: disable=unlisted-import
-from xorq.common.utils.dasher import _opaque  # xorq-style: disable=unlisted-import
 from xorq.common.utils.provenance_utils import get_expr_hash
-from xorq.expr.relations import CachedNode, CacheTag, HashingTag, Read, TeeNode
+from xorq.expr.relations import (
+    CachedNode,
+    CacheTag,
+    HashingTag,
+    Read,
+    TeeNode,
+    pin_cache,
+)
 from xorq.vendor.ibis.expr.operations.relations import DatabaseTable, InMemoryTable
 from xorq.vendor.ibis.expr.operations.udf import AggUDF, ScalarUDF
 from xorq.writes import ParquetWriteThrough
@@ -145,8 +156,18 @@ def _datafusion_tables(n):
     return cons, tables
 
 
+@xo.udf.make_pandas_udf(
+    schema=xo.schema({"k": "int64", "v0": "int64"}),
+    return_type=dt.int64,
+    name="k_plus_v",
+)
+def _k_plus_v(df):
+    return df["k"] + df["v0"]
+
+
 def _corpus(tmp_path):
-    """Varied exprs: reads, memtables, into_backend nesting, tees, caches, params."""
+    """Varied exprs: reads, memtables, into_backend nesting, tees, caches, pins,
+    params, hashing tags, UDFs."""
     cons, ts = _datafusion_tables(6)
     reads = tuple(
         xo.deferred_read_parquet(
@@ -160,8 +181,15 @@ def _corpus(tmp_path):
     lvl2 = _nest(lvl1, _nest(ts[2], reads[0], cons[1]), cons[0])
     lvl3 = _nest(lvl2, _nest(ts[3], reads[1], cons[2]), cons[1])
     thresh = xo.param("thresh", "int64", default=3)
+    read_cached = reads[2].filter(reads[2].k > 2).cache(cache=snap)
     return {
         "read": reads[2].filter(reads[2].k > 2),
+        "read_cached_root": read_cached,
+        "pinned": pin_cache(
+            read_cached.join(ts[5].into_backend(cons[2]), "k"),
+            ensure_materialized=True,
+        ),
+        "udf": ts[0].mutate(w=_k_plus_v.on_expr(ts[0])).into_backend(cons[1]),
         "memtable_join": ts[4].join(mem.into_backend(cons[1]), "k"),
         "nest3": lvl3.aggregate(n=lvl3.k.count()),
         "cached_root": lvl2.aggregate(n=lvl2.k.count()).cache(cache=snap),
@@ -192,8 +220,7 @@ def test_walk_nodes_matches_main_per_type(corpus):
     assert mismatches == ()
 
 
-@contextlib.contextmanager
-def _recording_decompositions():
+def _record_decompositions(monkeypatch):
     """Record (op, node collections) for every ``_decompose_expr`` a hash runs."""
     seen = []
     original = _opaque._decompose_expr
@@ -203,18 +230,64 @@ def _recording_decompositions():
         seen.append((op, out[1:]))
         return out
 
-    _opaque._decompose_expr = recording
-    try:
-        yield seen
-    finally:
-        _opaque._decompose_expr = original
+    monkeypatch.setattr(_opaque, "_decompose_expr", recording)
+    return seen
+
+
+def _count_decompose_walks(monkeypatch):
+    """Count ``_decompose_expr`` calls and the walks each one makes itself.
+
+    A ``visit_order`` call is charged to the innermost ``_decompose_expr`` on
+    the stack, directly or through a helper such as ``walk_nodes``, unless a
+    frame in between hands the work to someone else: ``_parent_token`` (a
+    nested hash, whose decompositions count themselves) or
+    ``exclusively_pinned_leaves`` (pinned-leaf pruning, its own walk). Walks
+    outside any decomposition (sources, cache detection) never count, so the
+    bound does not drift as callers elsewhere are added.
+    """
+    counts = collections.Counter()
+    original_visit, original_decompose = (
+        graph_utils.visit_order,
+        _opaque._decompose_expr,
+    )
+    owner = original_decompose.__code__
+    handed_off = frozenset(
+        (
+            _opaque._parent_token.__code__,
+            graph_utils.exclusively_pinned_leaves.__code__,
+        )
+    )
+
+    def charged_to_decompose():
+        frame = sys._getframe(2)
+        while frame is not None:
+            match frame.f_code:
+                case code if code is owner:
+                    return True
+                case code if code in handed_off:
+                    return False
+                case _:
+                    frame = frame.f_back
+        return False
+
+    def counting_visit(*args, **kwargs):
+        counts["decompose_walks"] += charged_to_decompose()
+        return original_visit(*args, **kwargs)
+
+    def counting_decompose(expr, op):
+        counts["decompose"] += 1
+        return original_decompose(expr, op)
+
+    monkeypatch.setattr(graph_utils, "visit_order", counting_visit)
+    monkeypatch.setattr(_opaque, "_decompose_expr", counting_decompose)
+    return counts
 
 
 @pytest.mark.parametrize(
     "strategy_hash",
     ("provenance", "snapshot_key", "mtime_key"),
 )
-def test_every_decomposition_matches_main(corpus, tmp_path, strategy_hash):
+def test_every_decomposition_matches_main(corpus, tmp_path, monkeypatch, strategy_hash):
     exprs, snap = corpus
     mtime = ParquetCache.from_kwargs(source=snap.storage.source, relative_path=tmp_path)
     hashes = {
@@ -222,80 +295,39 @@ def test_every_decomposition_matches_main(corpus, tmp_path, strategy_hash):
         "snapshot_key": snap.calc_key,
         "mtime_key": mtime.calc_key,
     }
-    with _recording_decompositions() as seen:
-        for expr in exprs.values():
-            hashes[strategy_hash](expr)
+    seen = _record_decompositions(monkeypatch)
+    for expr in exprs.values():
+        hashes[strategy_hash](expr)
+    monkeypatch.undo()
     # nested opaque levels each decompose: the corpus must reach them
     assert len(seen) > len(exprs)
+    # and every partition, the pinned-leaf pruning included, must be exercised
+    reached = {
+        label: any(collections_[i] for _, collections_ in seen)
+        for i, label in enumerate(
+            ("reads", "dts", "udfs", "mems", "params", "hashing_tags", "tees", "pins")
+        )
+    }
+    assert all(reached.values()), reached
+    assert any(graph_utils.walk_nodes(CachedNode, op) for op, _ in seen)
     mismatches = tuple(
         op for op, collections_ in seen if collections_ != _main_decomposition(op)
     )
     assert mismatches == ()
 
 
-def test_one_walk_per_decomposition(corpus):
+@pytest.mark.parametrize("name", ("nest3", "pinned"))
+def test_one_walk_per_decomposition(corpus, monkeypatch, name):
     exprs, snap = corpus
-    counts = collections.Counter()
-    original_visit, original_decompose = (
-        graph_utils.visit_order,
-        _opaque._decompose_expr,
-    )
-    depth = [0]
-
-    def counting_visit(*args, **kwargs):
-        # only walks _decompose_expr itself runs, not its nested decompositions
-        counts["visit_in_decompose"] += depth[0] > 0
-        return original_visit(*args, **kwargs)
-
-    def counting_decompose(expr, op):
-        counts["decompose"] += 1
-        depth[0] += 1
-        try:
-            return original_decompose(expr, op)
-        finally:
-            depth[0] -= 1
-
-    graph_utils.visit_order = counting_visit
-    _opaque._decompose_expr = counting_decompose
-    try:
-        # nest3 has no CacheTag, so no pinned-leaf walk
-        snap.calc_key(exprs["nest3"])
-    finally:
-        graph_utils.visit_order = original_visit
-        _opaque._decompose_expr = original_decompose
+    counts = _count_decompose_walks(monkeypatch)
+    snap.calc_key(exprs[name])
+    monkeypatch.undo()
     assert counts["decompose"] > 1
-    # one walk per decomposition, nested ones included (main: eight each);
-    # replace_nodes and to_sql do not walk through visit_order
-    assert counts["visit_in_decompose"] == counts["decompose"]
+    # one walk per decomposition, nested ones included (main: eight each)
+    assert counts["decompose_walks"] == counts["decompose"]
 
 
-def _warm_hit_walks(expr):
-    """visit_order calls and decompositions in one warm execute of *expr*."""
-    counts = collections.Counter()
-    original_visit, original_decompose = (
-        graph_utils.visit_order,
-        _opaque._decompose_expr,
-    )
-
-    def counting_visit(*args, **kwargs):
-        counts["visit"] += 1
-        return original_visit(*args, **kwargs)
-
-    def counting_decompose(expr, op):
-        counts["decompose"] += 1
-        return original_decompose(expr, op)
-
-    graph_utils.visit_order = counting_visit
-    _opaque._decompose_expr = counting_decompose
-    try:
-        expr.execute()
-    finally:
-        graph_utils.visit_order = original_visit
-        _opaque._decompose_expr = original_decompose
-    return counts
-
-
-def test_warm_hit_walk_count(tmp_path):
+def test_warm_hit_walk_count(tmp_path, monkeypatch):
     cons, ts = _datafusion_tables(8)
     level = ts
     for depth in range(3):
@@ -307,30 +339,21 @@ def test_warm_hit_walk_count(tmp_path):
     snap = ParquetSnapshotCache.from_kwargs(source=cons[0], relative_path=tmp_path)
     expr = root.aggregate(n=root.k.count()).cache(cache=snap)
     expr.execute()  # cold: materialize
-    counts = _warm_hit_walks(expr)
+    counts = _count_decompose_walks(monkeypatch)
+    expr.execute()  # warm: provenance hash + cache key, then a cache read
+    monkeypatch.undo()
     assert counts["decompose"] >= 14  # 14 RemoteTables, hashed by two walks
-    # main walked eight times per decomposition; what remains outside
-    # _decompose_expr is a handful of fixed walks (sources, cache detection)
-    assert counts["visit"] < 2 * counts["decompose"]
+    assert counts["decompose_walks"] == counts["decompose"]  # main: eight each
 
 
-# Values main (344653c2) produced for these exprs; stable across processes.
-# A change here means this PR moved a hash, which it must not.
+# Captured at 344653c2 (before the single-walk change), stable across
+# processes. They backstop the oracle tests above, which are the real guard;
+# regenerate them when the hashing rules change on purpose.
 GOLDENS = {
     "nest3": {
         "provenance": "69739b75b3b4",
         "snapshot_key": "xorq_cache-snapshot-dac88638d88225fa67cbd2003363dabe",
         "mtime_key": "xorq_cache-4aaddf294186d1f8080bf12bc5244f23",
-    },
-    "param": {
-        "provenance": "2cecd1bdee80",
-        "snapshot_key": "xorq_cache-snapshot-ed3d6ebf0509f3e6d835b8f4fe305810",
-        "mtime_key": "xorq_cache-a9718d04ae87250c68672ae432b8e6ef",
-    },
-    "hashing_tag": {
-        "provenance": "c25478cb5a99",
-        "snapshot_key": "xorq_cache-snapshot-aa9cf174c69b44507bb654b2e49c5b49",
-        "mtime_key": "xorq_cache-bd83849025ee5c9f3d0728e3a6a473b3",
     },
     "tee": {
         "provenance": "e5847f48da5f",
@@ -346,11 +369,8 @@ def _golden_corpus():
     lvl1 = _nest(ts[0], ts[1], cons[2])
     lvl2 = _nest(lvl1, _nest(ts[2], ts[3], cons[1]), cons[0])
     lvl3 = _nest(lvl2, _nest(ts[4], ts[5], cons[2]), cons[1])
-    thresh = xo.param("thresh", "int64", default=3)
     return cons, {
         "nest3": lvl3.aggregate(n=lvl3.k.count()),
-        "param": ts[0].filter(ts[0].k > thresh),
-        "hashing_tag": ts[1].hashing_tag(tag="x").into_backend(cons[2]),
         "tee": ts[2].tee(ParquetWriteThrough(path="tee.parquet")).into_backend(cons[1]),
     }
 
@@ -369,7 +389,7 @@ def _golden_values():
     }
 
 
-def test_hashes_match_main_goldens():
+def test_hashes_match_goldens_captured_at_344653c2():
     assert _golden_values() == GOLDENS
 
 

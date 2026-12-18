@@ -54,9 +54,9 @@ if TYPE_CHECKING:
 
 # Per-outer-call memo for ``_databasetable_dispatcher``.  Cross-engine nested
 # expressions cause the same underlying ``DatabaseTable`` to be normalized
-# many times (``walk_nodes(DatabaseTable, op)`` descends through opaque
-# sub-expressions, so each recursive ``_normalize_expr_xorq`` invocation
-# returns the same deep DTs again).  Each call hits ``to_pyarrow_batches``
+# many times (``_decompose_expr``'s ``visit_order(op)`` walk descends through
+# opaque sub-expressions, so each recursive ``_normalize_expr_xorq``
+# invocation returns the same deep DTs again).  Each call hits ``to_pyarrow_batches``
 # on the underlying table — for an 8-level ``into_backend`` chain this is
 # 1280 conversions of the same data.  The memo collapses it back to one
 # per unique DT, per outer tokenize call.
