@@ -447,8 +447,8 @@ def test_udf_training_memtable_beside_a_cached_unit_on_another_backend_runs(
 
 
 def test_shared_training_expressions_are_searched_once(train_test_dir, monkeypatch):
-    # each level trains and predicts on the level below: without the memo the
-    # search doubles per level
+    # each level trains and predicts on the level below: without the memo each
+    # training expression is walked once per UDF holding it, doubling per level
     con = xo.connect()
     expr = deferred_read_parquet(
         str(train_test_dir / "test.parquet"), con, table_name="t"
@@ -456,17 +456,99 @@ def test_shared_training_expressions_are_searched_once(train_test_dir, monkeypat
     for _ in range(10):
         expr = _predict_with_trained_sum(expr, expr).select("v")
     calls = []
-    search = expr_api._registered_leaves
+    nested_units = expr_api._nested_units
     monkeypatch.setattr(
         expr_api,
-        "_registered_leaves",
-        lambda unit, memo: calls.append(unit) or search(unit, memo),
+        "_nested_units",
+        lambda unit, memo: calls.append(unit) or nested_units(unit, memo),
     )
 
     expr_api._raise_on_registered_name_collision(expr_api._execution_units(expr))
 
-    # 56 calls with the memo (hits included); about 2**10 without it
+    # 56 calls with the memo (hits included), 1024 without it
     assert len(calls) <= 100
+
+
+def test_udf_training_read_reached_through_another_backend_raises(train_test_dir):
+    # the middle training expression runs on another connection, but its own
+    # training read runs nested on the outer connection, during the outer
+    # query's compile
+    con, other = xo.connect(), xo.connect()
+    train = deferred_read_parquet(
+        str(train_test_dir / "train.parquet"), con, table_name="t"
+    )
+    middle = _predict_with_trained_sum(
+        train,
+        deferred_read_parquet(
+            str(train_test_dir / "train.parquet"), other, table_name="m"
+        ),
+    )
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="t"
+    )
+
+    with pytest.raises(RegisteredNameCollisionError, match="'t'"):
+        _predict_with_trained_sum(middle, test).execute()
+
+
+def test_training_expression_whose_own_payload_shares_its_name_runs(train_test_dir):
+    # the cached payload runs to completion in the training expression's own
+    # cache pass before the training read named like it registers, and the
+    # outer read is named otherwise: nothing is read in place of anything
+    con = xo.connect()
+    pd.DataFrame({"v": [100.0, 200.0]}).to_parquet(train_test_dir / "other.parquet")
+    train = (
+        deferred_read_parquet(
+            str(train_test_dir / "train.parquet"), con, table_name="t"
+        )
+        .cache(
+            ParquetCache.from_kwargs(
+                source=con, relative_path=str(train_test_dir / "c")
+            )
+        )
+        .union(
+            deferred_read_parquet(
+                str(train_test_dir / "other.parquet"), con, table_name="t"
+            )
+        )
+    )
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="u"
+    )
+
+    result = _predict_with_trained_sum(train, test).execute()
+
+    assert result.values.tolist() == [[1.0, 331.0], [2.0, 332.0]]
+
+
+def test_udf_training_read_moved_onto_the_outer_backend_runs(train_test_dir):
+    # the training read registers on its own connection; only the moved copy
+    # lands on the outer one, under a generated name
+    con = xo.connect()
+    train = deferred_read_parquet(
+        str(train_test_dir / "train.parquet"), xo.connect(), table_name="t"
+    ).into_backend(con)
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="t"
+    )
+
+    result = _predict_with_trained_sum(train, test).execute()
+
+    assert result.values.tolist() == TRAINED
+
+
+def test_udf_training_read_moved_off_the_outer_backend_raises(train_test_dir):
+    # the training read registers on the outer connection before it is moved
+    con = xo.connect()
+    train = deferred_read_parquet(
+        str(train_test_dir / "train.parquet"), con, table_name="t"
+    ).into_backend(xo.connect())
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="t"
+    )
+
+    with pytest.raises(RegisteredNameCollisionError, match="'t'"):
+        _predict_with_trained_sum(train, test).execute()
 
 
 def test_same_name_under_a_tee_and_outside_runs(parquet_dir):

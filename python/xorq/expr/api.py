@@ -538,8 +538,8 @@ def _execution_units(expr: ir.Expr) -> tuple[ir.Expr, ...]:
     """``expr`` and each payload in it of a kind ``_EXECUTED_PAYLOADS`` lists:
     expressions that execute at a boundary of their own. An
     ``ExprScalarUDF``'s ``computed_kwargs_expr``, which the backend executes
-    nested while compiling, is not among them: :func:`_registered_leaves`
-    searches it with the unit that holds it."""
+    nested while compiling, is not among them: :func:`_registration_groups`
+    checks it with the unit that holds it."""
     return (
         expr,
         *(
@@ -663,20 +663,17 @@ def _differing_read_kwargs(nodes: tuple[ops.PhysicalTable, ...]) -> frozenset[st
 
 
 # stands for the default backend that a unit with no bound table executes on
-_DEFAULT_BACKEND = object()
-
-
 def _backends(expr: ir.Expr) -> frozenset:
     """The backends ``expr``'s bound tables name (those Expr._find_backends
     reads; a ``Read``, a cache, a remote table and a Flight node are each a
-    ``DatabaseTable``), else the one it executes on: the
-    default backend, the object a ``con=None`` read is bound to, or a stand-in
-    while no default backend exists (then no bound table can name it)."""
+    ``DatabaseTable``), else the default backend, which ``.execute()`` runs
+    it on and a ``con=None`` read is bound to (``None`` while none exists, a
+    value no bound table names)."""
     from xorq.config import options  # noqa: PLC0415
 
     tables = expr.op().find((ops.DatabaseTable, ops.SQLQueryResult))
     return frozenset(table.source for table in tables) or frozenset(
-        (options.default_backend or _DEFAULT_BACKEND,)
+        (options.default_backend,)
     )
 
 
@@ -692,33 +689,54 @@ def _is_searched(node: ops.Node) -> bool:
     return not isinstance(node, (TeeNode, CacheTag))
 
 
-def _registered_leaves(
-    unit: ir.Expr, memo: dict[ops.Node, tuple[ops.PhysicalTable, ...]]
-) -> tuple[ops.PhysicalTable, ...]:
-    """The leaves registered by name in the session ``unit`` executes in.
+def _own_leaves(unit: ir.Expr) -> tuple[ops.PhysicalTable, ...]:
+    # stops at opaque nodes like every BOUNDARY pass, and where _is_searched says
+    return tuple(
+        dict.fromkeys(unit.op().find((Read, ops.InMemoryTable), filter=_is_searched))
+    )
 
-    Stops at opaque nodes like every BOUNDARY pass, and where
-    :func:`_is_searched` says. An ``ExprScalarUDF``'s ``computed_kwargs_expr``
-    is executed by the backend nested, while it compiles ``unit``, and so is
-    every payload inside it (a training expression behind ``.cache()`` or
-    ``into_backend``): each of those units that runs on ``unit``'s backend
-    registers its leaves in ``unit``'s session, so they are searched with
-    ``unit``'s. ``memo`` holds each searched unit's leaves for one check: a
-    training expression shared by several UDFs is searched once.
-    """
+
+def _nested_units(
+    unit: ir.Expr, memo: dict[ops.Node, tuple[ir.Expr, ...]]
+) -> tuple[ir.Expr, ...]:
+    """Every unit the backend executes nested while it compiles ``unit``:
+    each ``ExprScalarUDF``'s ``computed_kwargs_expr``, every payload inside it
+    (a training expression behind ``.cache()`` or ``into_backend``), and
+    theirs in turn, whatever backend each runs on. ``memo`` holds each unit's
+    answer for one check: a training expression shared by several UDFs is
+    walked once."""
     if (node := unit.op()) in memo:
         return memo[node]
-    backends = _backends(unit)
-    own = node.find((Read, ops.InMemoryTable), filter=_is_searched)
-    nested = (
-        leaf
-        for udf_node in node.find(expr_udf.ExprScalarUDF, filter=_is_searched)
-        for training in _execution_units(udf_node.computed_kwargs_expr)
-        if _backends(training) & backends
-        for leaf in _registered_leaves(training, memo)
+    memo[node] = nested = tuple(
+        dict.fromkeys(
+            each
+            for udf_node in node.find(expr_udf.ExprScalarUDF, filter=_is_searched)
+            for training in _execution_units(udf_node.computed_kwargs_expr)
+            for each in (training, *_nested_units(training, memo))
+        )
     )
-    memo[node] = leaves = tuple(dict.fromkeys((*own, *nested)))
-    return leaves
+    return nested
+
+
+def _registration_groups(
+    unit: ir.Expr, memo: dict[ops.Node, tuple[ir.Expr, ...]]
+) -> tuple[tuple[ops.PhysicalTable, ...], ...]:
+    """The sets of leaves registered by name in ``unit``'s session at one
+    time: ``unit``'s own, and ``unit``'s own with those of each nested unit
+    that runs on ``unit``'s backend (:func:`_nested_units`), which registers
+    them after ``unit``'s and before ``unit``'s query reads its own. A nested
+    unit runs to completion before the next starts, so two nested units never
+    meet, and a nested unit's own collisions are refused when it executes."""
+    own = _own_leaves(unit)
+    backends = _backends(unit)
+    return (
+        own,
+        *(
+            (*own, *_own_leaves(nested))
+            for nested in _nested_units(unit, memo)
+            if _backends(nested) & backends
+        ),
+    )
 
 
 def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
@@ -744,7 +762,7 @@ def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
     :func:`_execution_units`, ``units[0]`` being the root; each unit and each
     ``TeeNode`` parent is checked on its own: they register at separate
     boundaries. An ``ExprScalarUDF``'s ``computed_kwargs_expr`` on the same
-    backend is checked with the unit that holds it (:func:`_registered_leaves`).
+    backend is checked with the unit that holds it (:func:`_registration_groups`).
     It moves no key, hash or lineage.
     """
     from xorq.common.utils.dasher import tokenize  # noqa: PLC0415
@@ -752,16 +770,15 @@ def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
     # one walk from the root: walk_nodes already descends every nested payload
     tee_parents = tuple(node.parent.to_expr() for node in walk_nodes(TeeNode, units[0]))
     memo = {}
+    # a leaf can sit in several groups; it is tokenized once
+    token_of = functools.cache(lambda node: tokenize(node.to_expr()))
     collisions = tuple(
         (name, distinct)
         for unit in dict.fromkeys((*units, *tee_parents))
-        for name, nodes in toolz.groupby(
-            lambda node: node.name, _registered_leaves(unit, memo)
-        ).items()
+        for group in _registration_groups(unit, memo)
+        for name, nodes in toolz.groupby(lambda node: node.name, group).items()
         if len(nodes) > 1
-        for distinct in (
-            tuple({tokenize(node.to_expr()): node for node in nodes}.items()),
-        )
+        for distinct in (tuple({token_of(node): node for node in nodes}.items()),)
         if len(distinct) > 1
     )
     match collisions:
