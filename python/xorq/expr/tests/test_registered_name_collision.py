@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 
 import xorq.api as xo
+import xorq.expr.api as expr_api
 from xorq.caching import ParquetCache, ParquetSnapshotCache
 from xorq.common.exceptions import RegisteredNameCollisionError
 from xorq.common.utils.defer_utils import deferred_read_parquet
@@ -221,6 +222,53 @@ def test_collision_beside_an_inner_cache_raises_and_writes_nothing(parquet_dir):
         _join(a, b).join(side, "id").execute()
 
     assert not tuple(cache_dir.rglob("*.parquet"))
+
+
+def test_collision_in_a_cached_payload_raises_on_a_cache_hit(parquet_dir, monkeypatch):
+    # payloads are checked up front, not when they execute: a cache written
+    # before this check existed holds wrong rows, and a hit must not serve them
+    con = xo.connect()
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
+    b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="t")
+    cached = _join(a, b).cache(
+        ParquetCache.from_kwargs(source=con, relative_path=str(parquet_dir / "c"))
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            expr_api, "_raise_on_registered_name_collision", lambda units: None
+        )
+        cached.execute()
+
+    with pytest.raises(RegisteredNameCollisionError):
+        cached.execute()
+
+
+def test_collision_in_a_tee_parent_raises_and_writes_nothing(parquet_dir):
+    # a tee parent is checked before any pass runs, so a sibling inner cache is
+    # not written for a run that refuses
+    con = xo.connect()
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
+    b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="t")
+    teed = _join(a, b).tee(ParquetWriteThrough(path=parquet_dir / "teed.parquet"))
+    cache_dir = parquet_dir / "inner"
+    side = xo.memtable(pd.DataFrame({"id": [1], "z": [7]}), name="side").cache(
+        ParquetCache.from_kwargs(source=con, relative_path=str(cache_dir))
+    )
+
+    with pytest.raises(RegisteredNameCollisionError):
+        teed.join(side, "id").execute()
+
+    assert not tuple(cache_dir.rglob("*.parquet"))
+
+
+def test_collision_under_plain_tags_raises(parquet_dir):
+    # only a pin (CacheTag) stops the leaf search; a plain tag's leaves execute
+    con = xo.connect()
+    a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
+    b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="t")
+
+    with pytest.raises(RegisteredNameCollisionError):
+        _join(a.tag("x"), b.tag("y")).execute()
 
 
 def test_same_name_under_a_tee_and_outside_runs(parquet_dir):
