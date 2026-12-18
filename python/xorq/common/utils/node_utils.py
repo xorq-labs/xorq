@@ -108,8 +108,7 @@ def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None, as_stored
     *as_stored*, given for a loaded build (``LoadedBuild.stored_nodes``),
     maps each node of *expr* to the node the build's expr.yaml stores for
     it. Loading replaces a bundled read with a memtable or a backend table,
-    and re-points parquet caches, so such a node and every node above it
-    hash differently from the ``node_hash`` the build recorded; under
+    so such a node and every node above it hash differently from the ``node_hash`` the build recorded; under
     ``SnapshotStrategy`` each node is hashed as its stored counterpart, so a
     hash copied from the build's expr.yaml or lineage finds it.
     """

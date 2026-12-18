@@ -1186,7 +1186,7 @@ class ExprLoader:
         lazy: bool = False,
         read_only_parquet_metadata: bool = False,
     ) -> LoadedBuild:
-        """Load the build, recording the nodes the load replaced.
+        """Load the build, recording the bundled reads the load rehydrated.
 
         See :class:`LoadedBuild`: a lookup by a ``node_hash`` the build
         recorded (``--to_unbind_hash``) needs them.
@@ -1207,12 +1207,9 @@ class ExprLoader:
         expr, rehydrated = self.rehydrate_bundled_reads(
             expr, self.expr_path, read_only_parquet_metadata=read_only_parquet_metadata
         )
-        (expr, relocated) = (
-            self.relocate_caches(expr, base_path=Path(self.cache_dir))
-            if self.cache_dir
-            else (expr, ())
-        )
-        return LoadedBuild(expr=expr, rehydrated=rehydrated, relocated=relocated)
+        if self.cache_dir:
+            expr = self.replace_base_path(expr, base_path=Path(self.cache_dir))
+        return LoadedBuild(expr=expr, rehydrated=rehydrated)
 
     def load_expr(
         self,
@@ -1289,25 +1286,11 @@ class ExprLoader:
 
     @staticmethod
     def replace_base_path(expr, base_path):
-        (relocated, _) = ExprLoader.relocate_caches(expr, base_path)
-        return relocated
-
-    @staticmethod
-    def relocate_caches(
-        expr, base_path
-    ) -> tuple[ir.Expr, tuple[tuple[Node, Any], ...]]:
-        """Re-point every parquet cache at *base_path*.
-
-        Returns the expression and, for each ``CachedNode`` relocated, the
-        node made and the cache it had (pinned ``CacheTag``s are not listed:
-        a hash lookup skips tags).
-        """
         parquet_cache_types = (
             ParquetCache,
             ParquetSnapshotCache,
             ParquetTTLSnapshotCache,
         )
-        relocated: dict[Node, Any] = {}
 
         # replace_nodes (not op.replace) so the rewrite reaches CachedNodes
         # nested inside opaque sub-exprs like RemoteTable.remote_expr.
@@ -1322,42 +1305,29 @@ class ExprLoader:
                     # independent), so a pinned build is portable across cache dirs.
                     return relocate_cache_tag(node, base_path)
                 evolved = relocate_cache(cache, base_path)
-                made = recreate(node, **((kwargs or {}) | {"cache": evolved}))
-                relocated[made] = cache
-                return made
+                return recreate(node, **((kwargs or {}) | {"cache": evolved}))
             return node.__recreate__(kwargs) if kwargs else node
 
-        def recreate_recording(op, kwargs):
-            # an opaque op is rebuilt after the replacer returns it: list the
-            # rebuilt node, which is the one the loaded expression holds
-            made = recreate_opaque(op, kwargs)
-            if op in relocated:
-                relocated[made] = relocated.pop(op)
-            return made
-
-        made = replace_nodes(replacer, expr, recreate=recreate_recording).to_expr()
-        return made, tuple(relocated.items())
+        return replace_nodes(replacer, expr).to_expr()
 
 
 @frozen
 class LoadedBuild:
-    """A loaded build, and the nodes its load replaced.
+    """A loaded build, and the bundled reads its load rehydrated.
 
-    expr.yaml stores each bundled table as a ``Read`` and each parquet cache
-    where the build found it; loading rehydrates the reads (a memtable, or a
-    table on the read's backend) and re-points the caches at ``cache_dir``.
-    The ``node_hash`` values expr.yaml and the build's lineage record are
-    the stored nodes' hashes, so a node the load replaced, and every node
-    above it, hashes differently on :attr:`expr`. :meth:`stored_nodes` maps
-    each node back to the node expr.yaml stores for it, so a lookup by
-    ``node_hash`` (``find_by_expr_hash``'s *as_stored*) finds it.
+    expr.yaml stores each bundled table as a ``Read`` of its parquet; loading
+    rehydrates the read (a memtable, or a table on the read's backend). The
+    ``node_hash`` values expr.yaml and the build's lineage record are the
+    stored nodes' hashes, so a rehydrated node, and every node above it,
+    hashes differently on :attr:`expr`. :meth:`stored_nodes` maps each node
+    back to the node expr.yaml stores for it, so a lookup by ``node_hash``
+    (``find_by_expr_hash``'s *as_stored*) finds it. (Re-pointing parquet
+    caches at ``cache_dir`` changes no ``node_hash``.)
     """
 
     expr = field(validator=instance_of(ir.Expr))
     # rehydrated node -> the bundled Read it replaced, hash_path resolved
     rehydrated = field(validator=instance_of(tuple), default=())
-    # relocated CachedNode -> the cache expr.yaml stores for it
-    relocated = field(validator=instance_of(tuple), default=())
 
     def stored_nodes(self, expr: ir.Expr | None = None) -> dict[Node, Node]:
         """Map each node of *expr* to the node expr.yaml stores for it.
@@ -1367,22 +1337,22 @@ class LoadedBuild:
         loaded nodes. A node maps to itself where nothing under it was
         replaced.
         """
-        (rehydrated, relocated) = (dict(self.rehydrated), dict(self.relocated))
+        rehydrated = dict(self.rehydrated)
         replaced: dict[Node, Node] = {}
         rebuilt: dict[Node, Node] = {}
 
         def replacer(op, kwargs):
-            match (rehydrated.get(op), relocated.get(op)):
-                case (Read() as read, _):
+            match rehydrated.get(op):
+                case Read() as read:
                     made = read
-                case (None, cache) if cache is not None:
-                    made = recreate(op, **((kwargs or {}) | {"cache": cache}))
                 case _:
                     made = op.__recreate__(kwargs) if kwargs else op
             replaced[op] = made
             return made
 
         def recreate_recording(op, kwargs):
+            # an opaque op (RemoteTable, CachedNode) is rebuilt after the
+            # replacer returns it, its sub-expressions rewritten
             made = recreate_opaque(op, kwargs)
             rebuilt[op] = made
             return made

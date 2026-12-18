@@ -3,9 +3,8 @@
 A build stores each in-memory table, in-memory backend table and local
 duckdb table as a ``Read`` of a bundled parquet, and its lineage hashes that
 stored graph. Loading rehydrates the reads (a memtable, or a table on the
-read's backend) and re-points parquet caches at the cache dir, so the
-loaded nodes hash differently; ``--to-unbind-hash`` must still find them,
-and every node above them.
+read's backend), so the loaded nodes hash differently; ``--to-unbind-hash``
+must still find them, and every node above them.
 """
 
 from __future__ import annotations
@@ -88,7 +87,8 @@ def test_every_lineage_relation_hash_finds_its_loaded_node(
     case_build: tuple[str, Path], tmp_path: Path
 ) -> None:
     (name, build) = case_build
-    # a cache dir, as the CLI always passes: parquet caches are re-pointed
+    # a cache dir, as the CLI always passes: parquet caches are re-pointed,
+    # which changes no node_hash
     loaded = load_build(build, cache_dir=tmp_path / "cache")
     relations = _lineage_relations(build)
     leaves = tuple(n for n in relations if n["type"] == "Read")
