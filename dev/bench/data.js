@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797582796320,
+  "lastUpdate": 1797584169420,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -111734,6 +111734,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.13127758149809016",
             "extra": "mean: 1.2978063006000184 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a8a17f9077a1fb4430877528ac43dddc182f1593",
+          "message": "fix(expr): raise when registered leaves share a name but not content (#2803)\n\n## Summary\nTake two deferred reads (`table_name=`) or memtables (`name=`) in one\nexpression that share an explicit name but hold different content. Both\nregistered under that name on the executing backend. A later Read\nreplaced the earlier one. A later memtable replaced the earlier one on\nxorq-datafusion, and was skipped because its name already existed\nelsewhere (duckdb). The query then silently read one source in place of\nthe other, returning `1,-1,-1` instead of `1,100,-1` with exit 0. This\nhappened in plain xorq, in fused catalog runs, and in `run-cached`,\nwhich persisted the wrong rows.\n\nThe expression is now refused with `RegisteredNameCollisionError` (a\n`XorqError`). The error names both sources and asks for distinct\n`table_name=` / `name=` values.\n- The check runs in `_transform_expr`, next to\n`_refuse_before_transform`, on the expression as written. That is before\nany step with side effects, so a refused run writes no inner cache and\nuploads nothing.\n- Each execution unit is checked on its own: the expression, each opaque\npayload (`RemoteTable.remote_expr`, `CachedNode.parent`, Flight inputs)\nand each tee parent. An expression UDF's training expression\n(`computed_kwargs_expr`) is executed by the backend nested, while it\ncompiles the outer query; so are the payloads and tee parents inside it\n(a training expression behind `.cache()` or `into_backend`) and the\ntraining expressions nested in those, whatever backend each runs on.\nEach nested unit that runs on the outer unit's backend is checked\nagainst the outer unit's tables, one nested unit at a time: a nested\nunit runs to completion before the next starts, so two nested units\nnever meet, and a nested unit's own collisions are refused when it\nexecutes. Each unit is walked and each table tokenized once per check. A\nside with no bound table counts as the default backend, the one a\n`con=None` read is bound to. The leaf search stops at pins (`CacheTag`)\nand tees. The unit list still descends a pin's upstream, so a pin whose\nupstream holds a collision inside an `into_backend` payload or a tee is\nrefused. Such a pin was written before this check and already holds\nwrong rows. Units that share one session can still collide; see Limits.\n- Content is compared by the leaf's token. A Read's token includes its\nlocation, so two byte-identical files at different paths (a copy, a\nsymlink) under one name are refused. The same leaf used twice, two reads\nof one path, and equal-content memtables still run.\n- The token is computed only for names that more than one distinct leaf\nholds, once per leaf per check and on every execution: nothing carries\nit across executions. A large memtable shared by name is hashed in full\non each run (3M rows: about 0.4 s added, measured by the reviewer), and\na colliding local read is hashed in full before the error.\n- No cache key, hash or lineage moves. The check only reads the\nexpression and raises or returns. Read snapshot keys, compared with\nfixed paths on main and on this branch in the author's run, are\nidentical; review did not re-run that comparison.\n- The message strips URL userinfo for any scheme. For http(s) only, the\nquery string and fragment are replaced by `<redacted>`; `?` and `#` in\ns3/gs object keys are kept. Signed query strings on other schemes are\nredacted by #2805. When two reads share a location, the message names\nthe read kwargs that differ (scalar values only) and a differing\n`schema=`.\n\n## Behaviour\n- Plain xorq: raises.\n- Fused catalog `run` / `run-cached`: raises (by design) and persists\nnothing.\n- Catalog `--no-fuse`: unchanged from main. Each source runs at its own\nboundary, so the names never meet. On duckdb, reads over a shared\nconnection still fail there with \"DuckDB streams one result per\nconnection\", as on main.\n- A collision inside a cached payload now raises even when that cache\nwould hit, because payloads are checked up front.\n- An expression UDF trained on a read or memtable named like the outer\none, with different content, on the same backend: raises. On main a\ntraining read replaced the test read and the test rows came back as the\ntraining rows; two memtables happened to return correct rows, and are\nrefused now too. The same holds when the training side is cached (a\n`Pipeline.fit(..., cache=...)`), moved off the outer connection with\n`into_backend`, behind a `.tee()`, or reached through a training\nexpression on another connection, and when one side is a memtable and\nthe other a `con=None` read. A cached training side raises on a warm\ncache too, where it returned correct rows before; a cold run returned\nthe training rows, and the check runs before it can know which. A\nsame-named training read on another connection, or moved onto the outer\none with `into_backend`, still runs; so does a training expression whose\nown cached payload shares its read's name.\n\n## Limits\nThe check covers deferred reads (`deferred_read_*`, `table_name=`) and\nmemtables (`name=`) that meet in one execution unit. It does not cover:\n- **Case.** Names match exactly. DuckDB folds identifier case, so\n`table_name=\"T\"` and `table_name=\"t\"` share one table there and still\ncollide silently. On xorq-datafusion they are distinct.\n- **Eager tables.** `con.read_parquet(path, table_name=\"t\")` registers\n`t` at once. A deferred Read named `t` on the same connection then\nreplaces that session table when the expression runs, so the join\nreturns wrong rows and `con.table(\"t\")` afterwards reads the wrong data.\n- **Direct registration paths.** `con.create_table(...)` /\n`insert(...)`, and the xorq-datafusion registration of another backend's\nmemtables, call `_register_in_memory_tables` without going through\n`_transform_expr`. So `con.create_table(\"out\", a.join(b))` with two\nmemtables named `t` still writes wrong rows.\n- **Across executions.** Each execution is checked on its own. A name\nreused on a shared connection by a later execution with different\ncontent is not detected.\n- **Same name across execution units on one duckdb session.** On duckdb\na memtable is skipped when its name already exists. So\n`base.join(memtable(name=\"t\", ...)).cache(...)` joined with\n`base.join(memtable(name=\"t\", <other content>))` on the same duckdb\nconnection returns the cached side's rows on both sides: `(1,100,100)`\ninstead of `(1,100,-1)`. The same holds with `SourceCache`. On\nxorq-datafusion the later memtable replaces the earlier one, and these\ncases return correct rows.\n- **Backends compared as objects.** The expression-UDF part of the check\ngroups two sides when they name the same backend object, not the same\nsession. A clone of a backend sharing its connection counts as another\nbackend. None of the paths probed in review puts such a clone on only\none side of an expression UDF: `normalize_profiles` maps a backend to\none clone across the whole graph, and building and loading, or loading\nwith one `con_cache`, gives one backend object per session.\n- **`ParquetSnapshotCache` in two locations.** A snapshot key doesn't\nchange when the source changes, and its read is named by the key. The\nsame expression snapshotted in two locations at different times can\ntherefore hold different rows under one name, and joining them returns\none file's rows for both sides (same on main). Cache-produced reads are\ndeliberately not checked.\n\nThe eager-table, direct-registration, cross-unit duckdb and\nsnapshot-location cases are tracked as one follow-up.\n\n## Tests\n- `expr/tests/test_registered_name_collision.py`:\n- raises for Reads on xorq-datafusion and duckdb (through `execute` /\n`to_pyarrow` / batches), for memtables, for a Read and a memtable\nsharing a name, inside an `into_backend` payload, inside a cached\npayload whose cache would hit, inside a tee parent, under plain\n`.tag()`s, and between an expression UDF's training read or memtable and\nthe outer one (nested two deep, reached through a training expression on\nanother connection, behind a cache, behind `into_backend` both ways\nround and moved off the outer connection, behind a `.tee()`, and a\nmemtable beside a `con=None` read), and a training expression on another\nconnection that collides with itself, before the outer run's inner cache\nis written;\n- runs for: one expression cached or pinned in two locations\n(`ParquetCache` and `ParquetSnapshotCache`); the tee boundary; a UDF\ntrained on a same-named read on another connection, on the test read\nitself, a memtable-only training expression beside a unit whose only\nbound table is a cache on another connection, a training read moved onto\nthe outer connection, and a training expression whose own cached payload\nshares its read's name; the non-colliding cases;\n- shared training expressions are walked once: 10 levels that each train\nand predict on the level below make 56 calls (memo hits included)\nagainst 1024 without the memo;\n- a refused run leaves no parquet in an inner `.cache(ParquetCache(d))`,\nwith the collision beside it or inside a tee parent;\n- redaction unit cases, an end-to-end message test against a local http\nserver, and the differing-kwargs and differing-schema messages.\n- `catalog/tests/test_registered_name_collision.py`: fused in-process,\nCLI `run` and `run-cached` raise and persist nothing; `--no-fuse` and\ndistinct names return `1,100,-1`.\n- duckdb is resolved inside the tests with `importorskip`, so collection\nworks without it.\n- Both files, `pytest\npython/xorq/expr/tests/test_registered_name_collision.py\npython/xorq/catalog/tests/test_registered_name_collision.py -n 8`: `74\npassed`. With the `_raise_on_registered_name_collision(units)` call\ndeleted, on the 57 tests before the expression-UDF ones: `29 failed, 28\npassed`.\n- Revert probes, each run on the test it names with one clause of\n`api.py` replaced:\n- payload units checked up front (`(*units, *tee_parents)` replaced by\n`(units[0], *tee_parents)`):\n`test_collision_in_a_cached_payload_raises_on_a_cache_hit` caught, `DID\nNOT RAISE`;\n- tee parents checked as units (`tee_parents = ()`):\n`test_collision_in_a_tee_parent_raises_and_writes_nothing` caught, a\ncache parquet written;\n- the leaf search stopping at `CacheTag` only (`(TeeNode, CacheTag)`\nreplaced by `(TeeNode, Tag)`): `test_collision_under_plain_tags_raises`\ncaught, `DID NOT RAISE`.\n  - each probe below run on the whole expr file (56 tests):\n- nested units enumerated through other backends (`(nested_unit,\n*_nested_units(nested_unit, memo))` replaced by `(nested_unit,)`): `2\nfailed`:\n`test_udf_training_read_reached_through_another_backend_raises`,\n`test_nested_udf_training_read_sharing_the_test_read_name_raises`;\n- one group per nested unit (all nested leaves pooled with the unit's in\none group): `1 failed`:\n`test_training_expression_whose_own_payload_shares_its_name_runs`;\n- the same-backend filter always true: `3 failed`: the\nanother-connection, cached-unit-on-another-connection and\nmoved-onto-the-outer-backend run tests; never true: `8 failed`: every\nexpression-UDF raise test;\n- payloads inside the training expression (`_execution_units(...)`\nreplaced by the training expression alone): `3 failed`: the cache,\n`into_backend` round-trip and moved-off-the-outer-backend raise tests;\n- the default backend (`options.default_backend` replaced by a fresh\nobject): `2 failed`:\n`test_udf_training_memtable_beside_a_default_backend_read_raises`,\n`test_udf_training_memtable_sharing_the_test_memtable_name_raises`;\n- the memo (its lookup deleted):\n`test_shared_training_expressions_are_searched_once` fails, `1024` calls\nagainst `56` with it;\n- tee parents inside a training expression (their line deleted): `1\nfailed`: `test_udf_training_read_behind_a_tee_raises`;\n- each nested unit's own group (deleted): `1 failed`:\n`test_training_collision_on_another_backend_raises_and_writes_nothing`,\na cache parquet written;\n- the per-check token cache (a plain lambda): `1 failed`:\n`test_each_leaf_is_tokenized_once_per_check`, `assert 4 == 3`.\n- Earlier probes, on the 54 tests before those three were added, re-run\nby an independent reviewer: with the check removed, 26 fail. With the\ncheck moved back into the deferred-reads pass, the 5 two-location and\nwrites-nothing cases fail. Removing only the `CacheTag` stop fails the 2\npinned cases; removing only the `TeeNode` stop fails the tee test.\n- The ML and UDF suites (`python/xorq/expr/ml/tests` and every test file\nnaming `make_pandas_expr_udf` or `computed_kwargs_expr`), `-n 8`, in\nthis worktree, with this branch's `api.py` and with the one before the\nexpression-UDF change: the same 18 failing ids on both, none a\n`RegisteredNameCollisionError`. A reviewer's run of the same files from\na `git archive` copy, which lacks the data files, gave 58 failing ids,\nidentical between this branch and the round-1 head. Other suites are\nleft to PR CI.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-18T03:49:34-05:00",
+          "tree_id": "41177d9a78db48fde8aa951c29fae9f35d2d8051",
+          "url": "https://github.com/xorq-labs/xorq/commit/a8a17f9077a1fb4430877528ac43dddc182f1593"
+        },
+        "date": 1797584162757,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 8.81951796642411,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0065389608291102005",
+            "extra": "mean: 113.38488155554514 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.5384723507915843,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05840381882900503",
+            "extra": "mean: 393.9377160000049 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8939803301656115,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1578082416471418",
+            "extra": "mean: 1.1185928439999884 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.7127611371011837,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05384348403096226",
+            "extra": "mean: 368.6281059999942 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.926211372925089,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04498859155957159",
+            "extra": "mean: 341.7388125999878 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.2058226294649805,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006820787387224998",
+            "extra": "mean: 311.93241660000695 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 205.79426491072923,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005432931085833456",
+            "extra": "mean: 4.859221905108903 msec\nrounds: 274"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 4.312538487653996,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12641761110018493",
+            "extra": "mean: 231.881988500002 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 17.105549690177163,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004684964344590137",
+            "extra": "mean: 58.46055918181037 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 15.627723892162509,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005364989698321612",
+            "extra": "mean: 63.98884488236396 msec\nrounds: 17"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 21.155704269812777,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010319035638717786",
+            "extra": "mean: 47.268575285716544 msec\nrounds: 21"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 14.244566819516221,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0022081424373283265",
+            "extra": "mean: 70.20220500000872 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.903341230334789,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006753910305613729",
+            "extra": "mean: 91.71500541667399 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.232310681378372,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007785875840329351",
+            "extra": "mean: 138.268396375004 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 5.011393428015729,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01858194527156039",
+            "extra": "mean: 199.5452989999933 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.93965425278643,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01385437379154933",
+            "extra": "mean: 202.44331866666698 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.406779454490766,
+            "unit": "iter/sec",
+            "range": "stddev: 0.037266087975452895",
+            "extra": "mean: 415.49299340000516 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.399061657078359,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014029090547061545",
+            "extra": "mean: 294.1988410000022 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.7978362576797657,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07091974448116385",
+            "extra": "mean: 556.2241809999819 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.7631936554593615,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07920553018436731",
+            "extra": "mean: 567.1526760000006 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.640486683236768,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08570137670168142",
+            "extra": "mean: 609.5752012000162 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.719670884295895,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06965593449146033",
+            "extra": "mean: 581.5066180000144 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.252360268921177,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15270220036721419",
+            "extra": "mean: 798.4922747999917 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1867442293991735,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10884947287733528",
+            "extra": "mean: 842.6415525999914 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.0316085584433061,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12129653728609167",
+            "extra": "mean: 969.359929999996 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.6267723321148714,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1673039255661611",
+            "extra": "mean: 1.5954756595999924 sec\nrounds: 5"
           }
         ]
       }
