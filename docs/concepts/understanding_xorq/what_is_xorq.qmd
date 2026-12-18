@@ -164,7 +164,7 @@ changelog marks them.
 
 ## Next steps
 
-- [Quickstart](/getting_started/quickstart.qmd) to build your first pipeline
+- [Try Xorq in five minutes](/getting_started/five_minute_quickstart.qmd) to save and reuse your first pipeline
 - [The catalog as executable memory](catalog_as_executable_memory.qmd) for more
   on the ledger
 - [Content-addressed artifacts](why_content_addressed_artifacts.qmd) for why

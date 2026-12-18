@@ -20,7 +20,7 @@ You need:
 
 - Xorq installed: `pip install xorq`
 - Basic familiarity with Xorq expressions
-- Completed the [Quickstart](../../getting_started/quickstart.qmd) recommended
+- Completed [Try Xorq in five minutes](../../getting_started/five_minute_quickstart.qmd) recommended
 
 ## What's a build?
 
