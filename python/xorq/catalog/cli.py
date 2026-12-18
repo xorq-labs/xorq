@@ -3101,24 +3101,24 @@ def _log_run_metrics(rl, span, prefix, elapsed, output_format, output_path):
         rl.log_span_event(span, f"{prefix}.output_written", file_metrics)
 
 
-def _share_sessions_args(ctx) -> tuple[str, ...]:
-    """``--share-sessions`` for the re-invoked process, only where it would
-    not resolve the same choice on its own.
+def _share_sessions_env(ctx) -> tuple[tuple[str, str], ...]:
+    """The ``--share-sessions`` choice for a re-invoked process, as an
+    environment override: ``XORQ_SESSION_POOL=1`` or ``=0`` when the flag or
+    the variable chose, nothing when neither did.
 
-    It inherits ``XORQ_SESSION_POOL``, so a choice read from the variable
-    needs no flag, and an explicit ``--no-share-sessions`` needs one only
-    while the variable is set. Passing no flag otherwise keeps an entry
-    pinned to a xorq without the option runnable.
+    Never a flag: the entry's pinned xorq may predate the option and would
+    exit on it, while it ignores the variable (and runs without the pool).
     """
-    params = {param.name: param for param in ctx.command.params}
-    source = ctx.get_parameter_source("share_sessions")
-    match (source, ctx.params.get("share_sessions")):
-        case (click.core.ParameterSource.COMMANDLINE, True):
-            return ("--share-sessions",)
-        case (click.core.ParameterSource.COMMANDLINE, False) if (
-            params["share_sessions"].resolve_envvar_value(ctx) is not None
+    match (
+        ctx.get_parameter_source("share_sessions"),
+        ctx.params.get("share_sessions"),
+    ):
+        case (
+            click.core.ParameterSource.COMMANDLINE
+            | click.core.ParameterSource.ENVIRONMENT,
+            bool(chosen),
         ):
-            return ("--no-share-sessions",)
+            return (("XORQ_SESSION_POOL", "1" if chosen else "0"),)
         case _:
             return ()
 
@@ -3137,10 +3137,14 @@ def _reinvoke_and_log(ctx, catalog, entries, span, rl):
         ctx.info_name,
         *entries,
         *forwarded,
-        *_share_sessions_args(ctx),
         "--use-this-venv",
     )
-    with timed() as get_elapsed, _uv_reinvoke_xorq_cli(catalog, entries, *inner_cmd):
+    with (
+        timed() as get_elapsed,
+        _uv_reinvoke_xorq_cli(
+            catalog, entries, *inner_cmd, env_overrides=_share_sessions_env(ctx)
+        ),
+    ):
         pass
 
     span_prefix = f"catalog_{ctx.info_name.replace('-', '_')}"

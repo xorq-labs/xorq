@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import os
 import sqlite3
 import uuid
 from functools import reduce
@@ -24,9 +25,10 @@ from click.testing import CliRunner, Result
 
 import xorq.api as xo
 import xorq.ibis_yaml.compiler as compiler
+import xorq.ibis_yaml.packager as packager
 from xorq.backends.sqlite import Backend as SqliteBackend
 from xorq.catalog.catalog import Catalog
-from xorq.catalog.cli import _share_sessions_args, cli
+from xorq.catalog.cli import _share_sessions_env, cli
 from xorq.cli_options import share_sessions_option
 from xorq.common.utils.graph_utils import find_all_sources, walk_nodes
 from xorq.expr.relations import Read
@@ -562,27 +564,27 @@ def test_a_backend_used_by_a_read_gets_a_connection_of_its_own(
     assert is_closed(private)
 
 
-@pytest.mark.parametrize(
+REINVOKE_CHOICES = pytest.mark.parametrize(
     ("env", "flags", "expected"),
     (
         ({}, (), ()),
-        ({"XORQ_SESSION_POOL": "1"}, (), ()),
+        ({"XORQ_SESSION_POOL": "1"}, (), (("XORQ_SESSION_POOL", "1"),)),
         (
             {"XORQ_SESSION_POOL": "1"},
             ("--no-share-sessions",),
-            ("--no-share-sessions",),
+            (("XORQ_SESSION_POOL", "0"),),
         ),
-        ({}, ("--no-share-sessions",), ()),
-        ({}, ("--share-sessions",), ("--share-sessions",)),
+        ({}, ("--no-share-sessions",), (("XORQ_SESSION_POOL", "0"),)),
+        ({}, ("--share-sessions",), (("XORQ_SESSION_POOL", "1"),)),
     ),
-    ids=("default", "env-on", "flag-off-over-env", "flag-off", "flag-on"),
+    ids=("nothing", "env-on", "flag-off-over-env", "flag-off", "flag-on"),
 )
-def test_the_reinvoked_run_resolves_the_choice_the_outer_one_did(
+
+
+@REINVOKE_CHOICES
+def test_the_choice_reaches_a_reinvoked_run_as_an_environment_override(
     env, flags, expected, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The re-invoked process inherits ``XORQ_SESSION_POOL``: a flag is
-    passed only where it would otherwise resolve differently, so an explicit
-    off sticks and a pinned xorq without the option is not handed it."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     captured = {}
@@ -591,11 +593,82 @@ def test_the_reinvoked_run_resolves_the_choice_the_outer_one_did(
     @share_sessions_option
     @click.pass_context
     def cmd(ctx, share_sessions):
-        captured["args"] = _share_sessions_args(ctx)
+        captured["env"] = _share_sessions_env(ctx)
 
     result = CliRunner().invoke(cmd, list(flags))
     assert result.exit_code == 0, result.output
-    assert captured["args"] == expected
+    assert captured["env"] == expected
+
+
+@pytest.mark.parametrize("nix", (False, True), ids=("plain", "nix"))
+def test_uv_tool_run_sets_overrides_on_a_copy_of_the_environment(
+    nix: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(packager, "in_nix_shell", lambda: nix)
+    monkeypatch.setenv("XORQ_SESSION_POOL", "1")
+    monkeypatch.setenv("T9JG_KEPT", "yes")
+    seen = {}
+
+    def fake_run(args, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(packager.subprocess, "run", fake_run)
+    packager.uv_tool_run("xorq", env_overrides=(("XORQ_SESSION_POOL", "0"),))
+    assert seen["env"]["XORQ_SESSION_POOL"] == "0"
+    assert seen["env"]["T9JG_KEPT"] == "yes"
+    assert os.environ["XORQ_SESSION_POOL"] == "1"  # xorq-style: disable=os-environ
+
+
+@pytest.mark.parametrize("world", ("sqlite",), indirect=True)
+@REINVOKE_CHOICES
+def test_a_reinvoked_run_cached_pools_by_the_environment_alone(
+    world, connects, env, flags, expected, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without --use-this-venv, run-cached re-invokes the entry's pinned
+    xorq. The re-invoked command never carries the flag, which a pinned
+    xorq older than the option would refuse; the choice travels in the
+    environment, and an inner process of this xorq (run here in-process,
+    in the environment it would get) pools by it alone."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    inner = []
+
+    def run_inner(*args, env_overrides=(), **kwargs):
+        assert args[:2] == ("xorq", "catalog")
+        del connects[:]
+        result = CliRunner().invoke(cli, list(args[2:]), env=dict(env_overrides))
+        inner.append(SimpleNamespace(args=args, env=env_overrides, result=result))
+        inner[-1].connects = tuple(connects)
+        return SimpleNamespace(returncode=result.exit_code, stdout="", stderr="")
+
+    monkeypatch.setattr(packager, "uv_tool_run", run_inner)
+    # no --use-this-venv: the re-invoke path
+    outer = CliRunner().invoke(
+        cli,
+        [
+            "--path",
+            str(world.catalog.repo_path),
+            "run-cached",
+            "composed",
+            "--cache-type",
+            "snapshot",
+            "--cache-dir",
+            str(world.tmp_path / "cache"),
+            *flags,
+            "-o",
+            "-",
+            "-f",
+            "csv",
+        ],
+    )
+    assert outer.exit_code == 0, outer.output
+    (ran,) = inner
+    assert ran.result.exit_code == 0, ran.result.output
+    assert not {"--share-sessions", "--no-share-sessions"} & set(ran.args)
+    assert ran.env == expected
+    pooled = expected == (("XORQ_SESSION_POOL", "1"),)
+    assert len(ran.connects) == (1 if pooled else N_TABLES)
 
 
 @needs_duckdb
