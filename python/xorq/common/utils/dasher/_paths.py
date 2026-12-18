@@ -9,6 +9,7 @@ HTTP and cloud paths use ``HEAD`` / object-metadata calls.
 
 from __future__ import annotations
 
+import functools
 import http.client
 import itertools
 import pathlib
@@ -45,38 +46,60 @@ def _canonicalize_catalog_path(s: str) -> tuple[str, bool]:
     return canonical, canonical != s
 
 
+def _describe_head_failure(path: str, exc: Exception) -> str:
+    """``exc``'s text with every URL it names shown redacted."""
+    urls = (path, getattr(exc, "url", None), getattr(exc, "filename", None))
+    return functools.reduce(
+        lambda text, url: text.replace(url, redact_location(url)),
+        (url for url in urls if isinstance(url, str) and url),
+        str(exc),
+    )
+
+
+def _head(path: str):
+    """The HEAD response for ``path``, or why it failed, with no URL in the
+    reason."""
+    req = urllib.request.Request(
+        path, method="HEAD", headers={"User-Agent": "xorq-cache"}
+    )
+    try:
+        return urllib.request.urlopen(req, timeout=10)
+    except (ValueError, http.client.HTTPException):
+        # http.client.InvalidURL quotes the netloc (a password split at an
+        # unencoded / reads as a port) and urllib's own ValueErrors quote the
+        # whole URL: name the kind only
+        return "invalid URL"
+    except (urllib.error.URLError, OSError) as exc:
+        return _describe_head_failure(path, exc)
+
+
 def _normalize_path_stat(path: str, **kwargs) -> tuple:
     """Stable metadata for a path: HTTP HEAD, cloud metadata, or local stat."""
 
     if isinstance(path, str) and path.startswith(HTTP_SCHEMES):
-        req = urllib.request.Request(
-            path, method="HEAD", headers={"User-Agent": "xorq-cache"}
-        )
-        try:
-            resp = urllib.request.urlopen(req, timeout=10)
-        except (urllib.error.URLError, OSError) as exc:
-            # URLError/OSError text names a status or a socket error, never
-            # the URL; the URL itself is shown redacted
-            raise OSError(
-                f"failed to HEAD {redact_location(path)!r} for cache-key "
-                f"metadata: {exc}"
-            ) from exc
-        except http.client.InvalidURL:
-            # its text quotes the URL's netloc -- a password split at an
-            # unencoded / reads as a port -- so neither it nor the chained
-            # exception is shown
-            raise OSError(
-                f"failed to HEAD {redact_location(path)!r} for cache-key "
-                f"metadata: invalid URL"
-            ) from None
-        headers = resp.info()
-        return (
-            ("url", path),
-            *(
-                (k, headers.get(k))
-                for k in ("ETag", "Last-Modified", "Content-Length", "Content-Type")
-            ),
-        )
+        match _head(path):
+            case str() as reason:
+                # raised outside any except block: the urllib exception (whose
+                # .url/.filename hold the URL, or a redirect target carrying an
+                # X-Amz-Signature) is neither __cause__ nor __context__
+                raise OSError(
+                    f"failed to HEAD {redact_location(path)!r} for cache-key "
+                    f"metadata: {reason}"
+                )
+            case resp:
+                headers = resp.info()
+                return (
+                    ("url", path),
+                    *(
+                        (k, headers.get(k))
+                        for k in (
+                            "ETag",
+                            "Last-Modified",
+                            "Content-Length",
+                            "Content-Type",
+                        )
+                    ),
+                )
     if isinstance(path, str) and path.startswith(CLOUD_SCHEMES):
         from xorq.expr import api  # noqa: PLC0415
 
@@ -88,7 +111,7 @@ def _normalize_path_stat(path: str, **kwargs) -> tuple:
     p = pathlib.Path(path)
     if p.exists():
         return normalize_read_path_stat(p)
-    raise FileNotFoundError(f"local path does not exist: {path!r}")
+    raise FileNotFoundError(f"local path does not exist: {redact_location(path)!r}")
 
 
 def _stat_or_canonical(path: str) -> tuple:

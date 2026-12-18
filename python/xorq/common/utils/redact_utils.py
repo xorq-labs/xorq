@@ -1,64 +1,73 @@
 """Redact credentials from a source location before it is printed.
 
 A location (a path or URL) lands in error messages, logs and anything that
-captures exceptions, so the credentials a URL can carry are removed first:
+captures exceptions, so the credentials it can carry are replaced by
+``<redacted:XXXXXXXX>`` -- the first 8 hex digits of the value's SHA-256, so
+two different secrets (or two over-redacted object keys) still print apart
+without the value being recoverable from a strong secret. The rule fails
+closed: when a part *may* be a credential, it is redacted.
 
-- **userinfo** (``scheme://user:password@host``): dropped on every scheme. The
-  password may hold an unencoded ``/``, ``?``, ``#`` or ``@``, which ends
-  ``urlsplit``'s netloc early and would print the rest of the password as the
-  path; so once ``user:`` is seen (and is not ``host:port``) everything up to the
-  *last* ``@`` is userinfo. A userinfo without a password (``token@host``) is
-  dropped too -- a bearer token is often passed as the user -- except on the
-  Azure filesystem schemes (``abfs``, ``abfss``, ``wasb``, ``wasbs``), where
-  ``container@account`` names a container, not a credential.
-- **http(s) query and fragment**: replaced whole by ``<redacted>``; on the web a
-  query is always a query (a presigned ``X-Amz-Signature``).
+- **userinfo** (``scheme://user:password@host``), on every scheme including
+  ``jdbc:postgresql://``: everything from the start of the authority to the
+  *last* ``@`` that is followed by a host (``name``, ``[v6]``, an optional
+  ``:port``, then ``/``, ``\\``, ``?``, ``#`` or the end). A password or a token
+  used as the user may hold an unencoded ``/ ? # @``, so the authority's usual
+  end is not trusted. Not userinfo: an empty authority (``file:///home/me@x/``),
+  a Windows drive (``file://C:/Users/me@corp/``), and on the Azure schemes
+  (``az``, ``adl``, ``abfs``, ``abfss``, ``wasb``, ``wasbs``) a bare
+  ``container@account``. Without a scheme, a UNC ``\\\\user:pw@server\\...`` or a
+  ``user:pw@host:5432/db`` counts only in that ``user:password`` shape.
+- **http(s) query and fragment**: replaced whole; on the web a query is always
+  a query (a presigned ``X-Amz-Signature``).
 - **every other scheme, and bare paths**: ``?`` and ``#`` may be object-key or
-  file-name characters (``s3://bucket/a?b.parquet``), so a tail after a ``?`` (or
-  ``#``) is read as a query only if it parses as ``&``-separated ``key=value``
-  pairs and at least one key is a credential key (:func:`_is_credential_key`);
-  then only the credential keys' values are replaced by ``<redacted>``. Any other
-  tail is kept verbatim, so two distinct keys never print alike.
+  file-name characters (``s3://bucket/a?b.parquet``), so nothing is cut at them.
+  Instead every ``key=value`` piece that follows a ``?``, ``&``, ``;`` or ``#``
+  (``&amp;`` included, ``%3D`` read as ``=``) and whose key -- percent-decoded,
+  whitespace stripped -- is a credential key (:func:`is_credential_key`) has its
+  value redacted, whatever its neighbours are. A ``?`` tail with no credential
+  key prints as it is.
 
-Known limits, each erring toward over-redaction rather than a leak:
+Out of scope: secrets embedded in an http(s) *path* (``/a;sig=X``, webhook
+paths such as ``/hooks/T000/B000/XXXX``) and secrets in a ``key=value`` piece
+whose key is not a credential key.
 
-- a userinfo password that starts with digits and then a ``/``
-  (``user:123/x@host``) reads as ``host:port`` and is not recognized;
-- with a password userinfo, an ``@`` later in the path or query
-  (``s3://K:S@bucket/u@x.com/f``) also counts as the userinfo's end, so the path
-  up to it is dropped;
-- a non-credential ``key=value`` tail that sits next to a credential key
-  (``a?st=1&sig=X``) is read as a query even if it was part of an object key.
+Known limits:
+
+- over-redaction: an ``@`` followed by a host-like segment inside an object
+  key (``s3://bucket/dir/user@example.com/f``,
+  ``https://host/users/@me/x``) reads as the end of a userinfo, so everything
+  before it prints as one ``<redacted:...>``; a credential-looking key in an
+  object key (``s3://bucket/a?token=1.parquet``) has its value redacted;
+- the 8-hex-digit hash of a *weak* password can be confirmed by guessing.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote
 
 
-REDACTED = "<redacted>"
+# Credential words matched as substrings of a key or kwarg name; shared with
+# the lineage sidecar's read-kwarg redaction (lineage_utils), which must keep
+# exactly this list so committed sidecars do not change.
+SECRET_HINTS = ("password", "passwd", "secret", "token", "credential", "api_key")
 
-# schemes whose password-less userinfo is a container, not a credential
-_CONTAINER_USERINFO_SCHEMES = frozenset(("abfs", "abfss", "wasb", "wasbs"))
-
-_HTTP_SCHEMES = frozenset(("http", "https"))
-
-# two or more characters, so a Windows drive (``C:\``) is never a scheme
-_SCHEME_RE = re.compile(
-    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]+)://(?P<rest>.*)", re.DOTALL
+# further substrings for location query keys
+_LOCATION_SECRET_HINTS = SECRET_HINTS + (
+    "passw",
+    "passphrase",
+    "pwd",
+    "auth",
+    "session",
+    "signature",
+    "jwt",
+    "bearer",
+    "hmac",
 )
 
-# ``user:`` at the start of the authority (not an IPv6 literal)
-_USER_COLON_RE = re.compile(r"(?!\[)[^/?#@:]*:")
-
-# ``host:port`` -- digits up to the end of the authority
-_PORT_RE = re.compile(r"[^/?#@:]*:\d+(?:[/?#]|$)")
-
-_QUERY_PAIR_RE = re.compile(r"(?P<key>[A-Za-z0-9_.~%\-]+)=(?P<value>.*)", re.DOTALL)
-
-# exact names (lowercased): Azure SAS fields, AWS query auth, common tokens
+# exact names (lowercased): Azure SAS fields and short generic names
 _CREDENTIAL_KEYS = frozenset(
     (
         # Azure SAS: the signature, and the fields that make up the grant
@@ -82,118 +91,136 @@ _CREDENTIAL_KEYS = frozenset(
         "saoid",
         "suoid",
         "scid",
-        # AWS query auth (v2) and generic names
-        "signature",
+        # AWS query auth (v2) and generic short names
         "awsaccesskeyid",
         "sas",
-        "key",
-        "token",
-        "pwd",
+        "pass",
         "code",
     )
 )
 
-# name patterns (case-insensitive): vendor auth prefixes and credential words
-_CREDENTIAL_KEY_RE = re.compile(
-    r"^(?:x-amz-|x-goog-|x-ms-)"
-    r"|(?:token|secret|passw(?:or)?d|signature|credentials?|api[-_]?key"
-    r"|access[-_]?key(?:[-_]?id)?|private[-_]?key|client[-_]?secret)$",
-    re.IGNORECASE,
+_CREDENTIAL_KEY_PREFIXES = ("x-amz-", "x-goog-", "x-ms-")
+
+# schemes whose password-less userinfo is a container, not a credential
+_CONTAINER_USERINFO_SCHEMES = frozenset(("az", "adl", "abfs", "abfss", "wasb", "wasbs"))
+
+_HTTP_SCHEMES = frozenset(("http", "https"))
+
+# ``jdbc:postgresql``-style prefixes allowed; two or more characters, so a
+# Windows drive (``C://``) is never a scheme
+_SCHEME_RE = re.compile(
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*(?::[A-Za-z][A-Za-z0-9+.\-]*)*)://"
+    r"(?P<rest>.*)",
+    re.DOTALL,
+)
+
+# an ``@`` followed by a host, an optional port, then a delimiter or the end
+_AT_BEFORE_HOST_RE = re.compile(
+    r"@(?=(?:\[[0-9A-Fa-f:.]*\]|[A-Za-z0-9._~%\-]+)(?::\d*)?(?:[/\\?#]|$))"
+)
+
+_DRIVE_RE = re.compile(r"[A-Za-z]:[/\\]")
+
+_USER_PASSWORD_RE = re.compile(r"[^/\\?#@:\s]+:")
+
+_CONTAINER_RE = re.compile(r"[^:/\\?#@\s]+")
+
+# a key=value piece after a query separator; ``%3D`` reads as ``=``
+_QUERY_PIECE_RE = re.compile(
+    r"(?<=[?&;#])(?P<key>[^=&;#?]+?)(?P<eq>=|%3[dD])(?P<value>[^&;#]*)"
 )
 
 
-def _is_credential_key(key: str) -> bool:
-    lowered = key.lower()
-    return lowered in _CREDENTIAL_KEYS or bool(_CREDENTIAL_KEY_RE.search(lowered))
-
-
-def _redact_query(tail: str) -> str | None:
-    """``tail`` with credential values redacted, or ``None`` if ``tail`` is not
-    a credential-bearing query (not all ``key=value`` pairs, or no credential
-    key among them)."""
-    pieces = tuple(
-        (piece, _QUERY_PAIR_RE.fullmatch(piece)) for piece in tail.split("&")
+def is_credential_key(key: str) -> bool:
+    """Whether a query parameter named ``key`` may carry a credential."""
+    lowered = unquote(key).strip().lower()
+    return (
+        lowered in _CREDENTIAL_KEYS
+        or lowered.startswith(_CREDENTIAL_KEY_PREFIXES)
+        or lowered.endswith("key")
+        or any(hint in lowered for hint in _LOCATION_SECRET_HINTS)
     )
-    pairs = tuple(pair for piece, pair in pieces if piece)
-    match pairs:
-        case ():
-            return None
-        case _ if None in pairs:
-            return None
-        case _ if not any(_is_credential_key(pair["key"]) for pair in pairs):
-            return None
+
+
+def _marker(value: str) -> str:
+    digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"<redacted:{digest[:8]}>"
+
+
+def _redact_piece(matched: re.Match) -> str:
+    match is_credential_key(matched["key"]):
+        case True:
+            return f"{matched['key']}{matched['eq']}{_marker(matched['value'])}"
         case _:
-            return "&".join(
-                f"{pair['key']}={REDACTED}"
-                if pair and _is_credential_key(pair["key"])
-                else piece
-                for piece, pair in pieces
-            )
+            return matched[0]
 
 
-def _split_tail(text: str, position: int, separator: str) -> tuple[str, str, str]:
-    """``text`` around ``position`` as (head through the separator, the tail to
-    read as a query, what follows it): a ``?`` query ends at a ``#``."""
-    head, tail = text[: position + 1], text[position + 1 :]
-    query, hash_, fragment = tail.partition("#") if separator == "?" else (tail, "", "")
-    return head, query, hash_ + fragment
+def _redact_query_pieces(text: str) -> str:
+    return _QUERY_PIECE_RE.sub(_redact_piece, text)
 
 
-def _redact_key_tail(text: str, separator: str) -> str:
-    """Redact the first ``separator``-introduced tail of ``text`` that reads as
-    a credential query; ``text`` unchanged if none does."""
-    splits = (
-        _split_tail(text, position, separator)
-        for position, char in enumerate(text)
-        if char == separator
-    )
-    return next(
+def _strip_userinfo(rest: str, *, password_only: bool, container: bool) -> str:
+    """``rest`` (the text from the start of the authority) with its userinfo
+    replaced by a marker."""
+    ats = tuple(_AT_BEFORE_HOST_RE.finditer(rest))
+    at = ats[-1].start() if ats else None
+    userinfo = rest[:at] if at is not None else ""
+    match at:
+        case None:
+            return rest
+        case _ if not userinfo or rest.startswith(("/", "\\")):
+            return rest
+        case _ if _DRIVE_RE.match(rest):
+            return rest
+        case _ if password_only and not _USER_PASSWORD_RE.match(userinfo):
+            return rest
+        case _ if container and _CONTAINER_RE.fullmatch(userinfo):
+            return rest
+        case _:
+            return f"{_marker(userinfo)}{rest[at:]}"
+
+
+def _redact_http(scheme: str, rest: str) -> str:
+    authority_and_path = _strip_userinfo(rest, password_only=False, container=False)
+    before_fragment, hash_, fragment = authority_and_path.partition("#")
+    path, question, query = before_fragment.partition("?")
+    return "".join(
         (
-            head + redacted + after
-            for head, query, after in splits
-            if (redacted := _redact_query(query)) is not None
-        ),
-        text,
+            f"{scheme}://{path}",
+            f"?{_marker(query)}" if question else "",
+            f"#{_marker(fragment)}" if hash_ else "",
+        )
     )
 
 
-def _strip_userinfo(scheme: str, rest: str) -> str:
-    """``rest`` (what follows ``scheme://``) without its userinfo."""
-    authority = re.match(r"[^/?#]*", rest).group()
-    match rest:
-        case _ if (
-            _USER_COLON_RE.match(rest) and not _PORT_RE.match(rest) and ("@" in rest)
-        ):
-            # a password may hold / ? # @: the userinfo ends at the last @
-            return rest.rpartition("@")[2]
-        case _ if "@" in authority and scheme.lower() in _CONTAINER_USERINFO_SCHEMES:
-            return rest
-        case _ if "@" in authority:
-            return rest[len(authority.rpartition("@")[0]) + 1 :]
+def _redact_text(text: str) -> str:
+    match _SCHEME_RE.fullmatch(text):
+        case matched if matched and matched["scheme"].lower() in _HTTP_SCHEMES:
+            return _redact_http(matched["scheme"], matched["rest"])
+        case matched if matched:
+            scheme = matched["scheme"]
+            rest = _strip_userinfo(
+                matched["rest"],
+                password_only=False,
+                container=scheme.lower() in _CONTAINER_USERINFO_SCHEMES,
+            )
+            return f"{scheme}://{_redact_query_pieces(rest)}"
+        case _ if text.startswith("\\\\"):
+            rest = _strip_userinfo(text[2:], password_only=True, container=False)
+            return f"\\\\{_redact_query_pieces(rest)}"
         case _:
-            return rest
+            rest = _strip_userinfo(text, password_only=True, container=False)
+            return _redact_query_pieces(rest)
 
 
 def redact_location(location: Any) -> str:
-    """``str(location)`` without the credentials it may carry; see the module
-    docstring for the rule and its limits."""
-    text = str(location)
-    match _SCHEME_RE.fullmatch(text):
-        case None:
-            return _redact_key_tail(_redact_key_tail(text, "?"), "#")
-        case matched if matched["scheme"].lower() in _HTTP_SCHEMES:
-            scheme = matched["scheme"]
-            parts = urlsplit(f"{scheme}://{_strip_userinfo(scheme, matched['rest'])}")
-            return urlunsplit(
-                (
-                    parts.scheme,
-                    parts.netloc,
-                    parts.path,
-                    REDACTED if parts.query else "",
-                    REDACTED if parts.fragment else "",
-                )
-            )
-        case matched:
-            scheme = matched["scheme"]
-            rest = _strip_userinfo(scheme, matched["rest"])
-            return f"{scheme}://{_redact_key_tail(_redact_key_tail(rest, '?'), '#')}"
+    """``location`` as printable text without the credentials it may carry; a
+    list or tuple of locations prints as one, each element redacted. See the
+    module docstring for the rule and its limits."""
+    match location:
+        case list():
+            return repr([_redact_text(str(item).strip()) for item in location])
+        case tuple():
+            return repr(tuple(_redact_text(str(item).strip()) for item in location))
+        case _:
+            return _redact_text(str(location).strip())
