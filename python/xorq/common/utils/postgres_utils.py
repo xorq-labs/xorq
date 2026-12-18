@@ -183,10 +183,11 @@ def get_postgres_schema(dt):
     ``con.table(name, database="analytics")`` and
     ``con.table(name, database=("db", "analytics"))`` both put ``"analytics"``
     there (the catalog is the postgres database, which a statement cannot
-    cross). An unqualified table resolves against ``current_schema()``, as
-    ``get_schema`` does when ``table`` builds it.
+    cross). An unqualified table gives ``None`` and stays unqualified, so
+    ``ANALYZE`` and ``to_regclass`` resolve it through ``search_path`` exactly
+    as the compiled query does, not only against ``current_schema()``.
     """
-    return dt.namespace.database or dt.source.current_database
+    return dt.namespace.database
 
 
 def qualified_table_sql(name, database=None):

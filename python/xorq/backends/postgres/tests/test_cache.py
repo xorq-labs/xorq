@@ -260,3 +260,34 @@ def test_postgres_cache_non_default_schema(
     assert sorted(public_cached.execute()["x"]) == [1, 2, 3, 4, 5]
     assert cached.ls.get_key() != public_cached.ls.get_key()
     assert cached.ls.cache_exists()
+
+
+@pytest.fixture
+def search_path_table(pg):
+    """A table only in public, read unqualified while ``search_path`` starts
+    at an existing schema that lacks it, so ``current_schema()`` is not
+    where the table lives."""
+    (schema, name) = (ibis.util.gen_name("schema"), ibis.util.gen_name("t"))
+    pg.raw_sql(f'CREATE SCHEMA "{schema}"').close()
+    pg.raw_sql(
+        f'CREATE TABLE public."{name}" AS SELECT generate_series(1, 4) AS x'
+    ).close()
+    pg.con.commit()
+    t = pg.table(name)
+    pg.raw_sql(f'SET search_path TO "{schema}", public').close()
+    yield (schema, t)
+    pg.raw_sql("SET search_path TO DEFAULT").close()
+    pg.raw_sql(f'DROP SCHEMA "{schema}" CASCADE').close()
+    pg.raw_sql(f'DROP TABLE IF EXISTS public."{name}"').close()
+    pg.con.commit()
+
+
+def test_postgres_cache_unqualified_follows_search_path(pg, search_path_table):
+    (schema, t) = search_path_table
+    dt = t.op()
+
+    assert dt.namespace.database is None
+    assert pg.current_database == schema
+    assert get_postgres_n_reltuples(dt) == 4
+    assert get_postgres_n_scans(dt) >= 0
+    assert get_postgres_n_changes(dt) >= 0
