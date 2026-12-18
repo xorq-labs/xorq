@@ -448,6 +448,13 @@ def test_catalog_load_duckdb_executes_unfused(duckdb_catalog: Catalog) -> None:
     assert list(loaded.execute().itertuples(index=False, name=None)) == [(1, 100)]
 
 
+def test_catalog_load_without_con_cache_does_not_warn(duckdb_catalog: Catalog) -> None:
+    """The unshared-duckdb warning is for a caller who passed ``con_cache``."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConCacheDuckDBWarning)
+        duckdb_catalog.load("a")
+
+
 def test_catalog_load_con_cache_gives_duckdb_loads_their_own_connections(
     duckdb_catalog: Catalog,
 ) -> None:

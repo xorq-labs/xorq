@@ -814,9 +814,12 @@ class Catalog:
         ``con_cache`` share that host, so they still compose. N such loads of
         one profile without ``con`` thus hold N + 1 connections, not 1 (N with
         ``con``); all of them are in ``con_cache`` for its owner to close. A
-        named in-memory database (``":memory:<name>"``), a connection the
-        caller put in ``con_cache`` itself, and a file-backed duckdb entry
-        share through ``con_cache`` like any other backend.
+        named in-memory database (``":memory:<name>"``) and a file-backed
+        duckdb entry share through ``con_cache`` like any other backend. An
+        unnamed in-memory connection the caller put in ``con_cache`` itself is
+        used as every such load's payload connection, so those loads share it
+        and fail unfused, as on main; the host connection and the warning
+        still apply to them.
         """
         from xorq.catalog.bind import _make_source_expr  # noqa: PLC0415
 

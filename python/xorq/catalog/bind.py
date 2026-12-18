@@ -153,7 +153,13 @@ def _warn_unshared_duckdb(loaded: Expr, con_cache: dict | None) -> None:
     Warned here, on the ``Catalog.load`` / ``bind`` path, not in
     ``hydrate_cons``: internal callers (``catalog join``/``union``,
     ``join_builds``/``union_builds``, rebase) pass a ``con_cache`` of their own,
-    and a user of those never asked to share.
+    and their users did not ask to share. ``load_expr(con_cache=)`` called
+    directly does not warn either.
+
+    The check reads the loaded sources' profiles, not what ``hydrate_cons``
+    did: an in-memory duckdb connection the caller put in ``con_cache`` itself
+    is shared, yet still warned about. Detection through a source below the
+    root backend is not pinned by a test. Both are accepted limits.
     """
     from xorq.common.utils.session_utils import is_in_memory_duckdb  # noqa: PLC0415
     from xorq.ibis_yaml.compiler import (  # noqa: PLC0415

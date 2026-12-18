@@ -610,8 +610,9 @@ def hydrate_cons(
         (``":memory:<name>"``) and a connection the caller placed under a
         profile's content key itself. A file-backed duckdb profile shares like
         any other. ``Catalog.load`` / ``bind`` warn (`ConCacheDuckDBWarning`);
-        this function does not, since its internal callers never asked to
-        share.
+        this function does not, so neither does ``load_expr(con_cache=)``:
+        its internal callers (catalog join/union, join_builds/union_builds,
+        rebase) did not ask to share.
     """
 
     def kwargs_to_con(kwargs):
