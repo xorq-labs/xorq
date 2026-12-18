@@ -176,34 +176,59 @@ def do_checkpoint(con):
     con.raw_sql("CHECKPOINT")
 
 
-def do_analyze(con, name):
-    con.raw_sql(f'ANALYZE "{name}"')
+def get_postgres_schema(dt):
+    """The postgres schema ``dt`` lives in.
+
+    ibis keeps a postgres schema in ``Namespace.database``:
+    ``con.table(name, database="analytics")`` and
+    ``con.table(name, database=("db", "analytics"))`` both put ``"analytics"``
+    there (the catalog is the postgres database, which a statement cannot
+    cross). An unqualified table gives ``None`` and stays unqualified, so
+    ``ANALYZE`` and ``to_regclass`` resolve it through ``search_path`` exactly
+    as the compiled query does, not only against ``current_schema()``.
+    """
+    return dt.namespace.database
+
+
+def qualified_table_sql(name, database=None):
+    return sg.table(name, db=database, quoted=True).sql(dialect="postgres")
+
+
+def regclass_oid_sql(name, database):
+    # to_regclass parses its argument as an identifier, so it takes the quoted,
+    # qualified name as a string literal; sqlglot escapes the literal.
+    literal = sge.convert(qualified_table_sql(name, database))
+    return sg.func("to_regclass", literal).sql(dialect="postgres")
+
+
+def do_analyze(con, name, database=None):
+    con.raw_sql(f"ANALYZE {qualified_table_sql(name, database)}").close()
 
 
 def get_postgres_n_changes(dt):
-    (con, name, schemaname) = (dt.source, dt.name, dt.namespace.catalog or "public")
+    (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
     sql = f"""
         SELECT n_tup_upd + n_tup_ins + n_tup_del AS n_changes FROM pg_stat_user_tables
-        WHERE relname = '{name}' AND schemaname = '{schemaname}';
+        WHERE relid = {regclass_oid_sql(name, schema)};
     """
     do_checkpoint(con)
-    do_analyze(con, name)
+    do_analyze(con, name, schema)
     ((n_changes,),) = con.sql(sql).execute().values
     return n_changes
 
 
 def get_postgres_n_reltuples(dt):
     # FIXME: determine how to track "temporary" tables
-    (con, name) = (dt.source, dt.name)
+    (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
     which = "reltuples"
     sql = f"""
         SELECT {which}
         FROM pg_class
-        WHERE relname = '{name}'
+        WHERE oid = {regclass_oid_sql(name, schema)}
         AND relpersistence = 'p'
     """
     do_checkpoint(con)
-    do_analyze(con, name)
+    do_analyze(con, name, schema)
     (n_reltuples, *rest) = con.sql(sql).execute()[which]
     if rest:
         raise ValueError(str((n_reltuples, rest)))
@@ -211,10 +236,10 @@ def get_postgres_n_reltuples(dt):
 
 
 def get_postgres_n_scans(dt):
-    (con, name, schemaname) = (dt.source, dt.name, dt.namespace.catalog or "public")
+    (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
     sql = f"""
         SELECT seq_scan FROM pg_stat_user_tables
-        WHERE relname = '{name}' AND schemaname = '{schemaname}';
+        WHERE relid = {regclass_oid_sql(name, schema)};
     """
     ((n_scans,),) = con.sql(sql).execute().values
     return n_scans
