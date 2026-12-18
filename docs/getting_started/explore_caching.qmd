@@ -8,6 +8,19 @@ This tutorial shows you how Xorq's caching system works through hands-on example
 
 After completing this tutorial, you'll know how to use caching to speed up your workflows.
 
+:::{.callout-note}
+### Prerequisites
+This tutorial loads its data from Xorq's example datasets, which need the
+`examples` extra:
+
+```bash
+python -m pip install "xorq[examples]"
+```
+
+Without it, `xo.examples` fails with `ModuleNotFoundError: No module named
+'pins'`. See [Install Xorq](../how_to/install_xorq.qmd) for other options.
+:::
+
 ## Why caching matters
 
 Running the same query twice shouldn't mean doing the work twice. Xorq caches expression results so repeated queries return instantly from the cache instead of recomputing.
