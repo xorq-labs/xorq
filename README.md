@@ -269,8 +269,8 @@ without a prepared ledger, the ledger cut the median from **11 agent turns to
 has already done.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dabstep-median-turns-dark.svg">
-  <img width="100%" src="docs/images/dabstep-median-turns-light.svg" alt="DABStep median agent turns per question on the 166 questions all four configurations answered correctly: 11 without Xorq and 4 with a Xorq ledger, for both Haiku and Sonnet">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dabstep-total-turns-dark.svg">
+  <img width="100%" src="docs/images/dabstep-total-turns-light.svg" alt="DABStep total agent turns on the 166 questions all four configurations answered correctly: Haiku fell from 1,994 to 886 with a Xorq ledger (56% fewer), Sonnet from 1,862 to 865 (54% fewer)">
 </picture>
 
 DABStep has 450 data analysis questions about payments. Limiting the
