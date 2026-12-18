@@ -3330,9 +3330,12 @@ def run(
 
                 catalog = ctx.obj.make_catalog(init=False)
 
-                # Fast path: single unmodified entry run from archive.
+                # Fast path: single unmodified entry run from archive. Not
+                # when the pool is chosen: ``xorq run <build dir>`` has no
+                # pool, so a pooled run re-invokes in the pinned env below.
                 if (
                     not use_this_venv
+                    and not share_sessions
                     and len(entries) == 1
                     and not _has_expr_modifications(ctx)
                 ):
@@ -3349,13 +3352,6 @@ def run(
                             catalog_entry.fetch()
                         span.set_attribute("kind", str(catalog_entry.kind))
                         span.set_attribute("path", "archive")
-                        if share_sessions:
-                            click.echo(
-                                "warning: --share-sessions / XORQ_SESSION_POOL "
-                                "has no effect on a single unmodified entry run "
-                                "from its archive; pass --use-this-venv to pool",
-                                err=True,
-                            )
                         with (
                             timed() as get_elapsed,
                             extract_build_zip_context(
