@@ -4,6 +4,7 @@ from functools import reduce
 from typing import TYPE_CHECKING
 
 from xorq.catalog.enums import CatalogTag
+from xorq.common.utils.caching_utils import database_key
 from xorq.common.utils.graph_utils import replace_nodes, replace_unbound, walk_nodes
 from xorq.expr.relations import HashingTag, Read, RemoteTable, gen_name
 from xorq.ibis_yaml.enums import ExprKind
@@ -258,9 +259,17 @@ def _make_source_expr(source, con=None, alias=None, cache_dir=None, con_cache=No
 
 
 def _reads_span_backends(expr: Expr) -> bool:
-    """Whether ``expr``'s own payload (not behind a RemoteTable) reads on several backends."""
+    """Whether ``expr``'s own payload (not behind a RemoteTable) needs rows moved
+    between its backends to run.
+
+    It does when it spans several backends and either holds a deferred read
+    (each registers on its own connection) or reads tables from more than one
+    database (see ``database_key``). Separate connections to one database do not.
+    """
     backends, _ = expr._find_backends()  # xorq-style: disable=protected-access
-    return len(backends) > 1 and bool(expr.op().find(Read))
+    return len(backends) > 1 and (
+        bool(expr.op().find(Read)) or len(frozenset(map(database_key, backends))) > 1
+    )
 
 
 def fuse_catalog_source(expr):
