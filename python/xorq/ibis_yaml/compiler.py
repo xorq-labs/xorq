@@ -1338,6 +1338,9 @@ class LoadedBuild:
         replaced.
         """
         rehydrated = dict(self.rehydrated)
+        if not rehydrated:
+            # nothing was rehydrated: every node is as expr.yaml stores it
+            return {}
         replaced: dict[Node, Node] = {}
         rebuilt: dict[Node, Node] = {}
 

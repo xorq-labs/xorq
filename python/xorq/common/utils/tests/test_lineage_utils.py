@@ -1801,6 +1801,8 @@ def test_a_sidecar_written_before_node_hash_resolves_by_its_old_key() -> None:
         # names a user gave, even under the ibis_ prefix
         ("ibis_orders", False),
         ("ibis_orders_2024", False),
+        ("ibis_raw_customer_orders_2024", False),
+        ("ibis_x_customer_transactions", False),
         ("people", False),
         (None, False),
     ],

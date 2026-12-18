@@ -21,6 +21,7 @@ from click.testing import CliRunner
 
 import xorq.api as xo
 import xorq.expr.relations as xrel
+import xorq.flight.metrics as flight_metrics
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching import ParquetCache
 from xorq.caching.strategy import SnapshotStrategy
@@ -234,8 +235,15 @@ class _NoServer:
 
 @pytest.fixture
 def served(monkeypatch) -> list:
-    """Unbound expressions serve-unbound would serve; no server starts."""
+    """Unbound expressions serve-unbound would serve; no server starts.
+
+    The console metrics reader is stubbed too: it is process-global and
+    prints every 2 s, which breaks later exact-output CLI tests.
+    """
     served = []
+    monkeypatch.setattr(
+        flight_metrics, "setup_console_metrics", lambda prometheus_port=None: None
+    )
 
     def record(unbound_expr, make_server):
         served.append(unbound_expr)
