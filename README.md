@@ -29,28 +29,30 @@ changed each definition and when. The CLI and docs call a ledger a
 
 ## Try it with five payments
 
-Use the first definition. Once you've saved it, a second analyst can answer
+Use the first definition, which counts every filing. Once you've saved it, a second analyst can answer
 **“Which disputed payments were online?”** from a fresh Git clone.
 
 Start in an empty directory with Git, Bash or Zsh, and a Python 3.11–3.13
 virtual environment. Installing Xorq also installs `uv`, which downloads
-dependencies for the build. You won't need a warehouse, API key or AI model.
+dependencies for each build and run, so you need network access. You won't
+need a warehouse, API key or AI model.
 
 ```bash
-python -m pip install "xorq==0.5.2"
+python -m pip install "xorq==0.5.3"
 ```
 
 ### 1. Define the rule
 
 Save this as `disputes.py`. The [PEP 723](https://peps.python.org/pep-0723/)
 header declares the script's dependencies. Xorq expressions use the
-[Ibis](https://ibis-project.org/) dataframe API. The last line describes the
-filter. Xorq applies it when you run the pipeline.
+[Ibis](https://ibis-project.org/) dataframe API. The build looks for a
+variable named `expr`. It describes the filter, and Xorq applies it when you
+run the pipeline.
 
 ```python
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["xorq==0.5.2"]
+# dependencies = ["xorq==0.5.3"]
 # ///
 import xorq.api as xo
 
@@ -87,15 +89,18 @@ xorq catalog -p ledger run disputes -f csv -o -
 Payment 4 counts even though the dispute was dismissed: under this rule, a
 payment is disputed once the customer files.
 
-`-a disputes` gave the entry an **alias**, a readable name you can later move
-to a newer version. Each entry also has an **entry hash**, which always
-identifies that exact version.
+`-a disputes` gave the entry an **alias**, a readable name that
+`xorq catalog add-alias <entry-hash> disputes` can later move to a newer
+version. Each entry also has an **entry hash**, which identifies its pipeline
+definition. The hash doesn't cover dependency versions: the same script
+pinned to two Xorq releases gets the same hash.
 
 ### 3. Inspect the rule before reusing it
 
 A teammate or an agent can discover the available pipelines, check their
 output columns and trace their inputs before running a query. Try it in a fresh clone.
-`-p .` selects the current directory.
+`-p .` selects the current directory. Without `-p`, commands use your default
+catalog, which may be a different ledger.
 
 ```bash
 git clone -q ledger report
@@ -139,7 +144,7 @@ xorq catalog -p . run online-disputes -f csv -o -
 Inspect the new entry's lineage and the two commits.
 
 ```bash
-xorq catalog -p . lineage online-disputes
+xorq catalog -p . lineage online-disputes --upstreams
 git log -2 --oneline
 ```
 
@@ -150,10 +155,13 @@ Tag[catalog-code] (3 cols)
         └── InMemoryTable (3 cols)   via [Filter]
 ```
 
-Each `via [Filter]` marks a filter. The lower one, inside the saved
-`disputes` entry (`Tag[catalog-source]`), defines a dispute. The upper one,
-from your `-c` expression (`Tag[catalog-code]`), selects online payments.
-A reviewer can check the new filter separately from the original rule.
+Each `via [Filter]` marks a filter between a node and its parent. The upper
+one, between `Tag[catalog-code]` and `Tag[catalog-source]`, is your `-c`
+expression and selects online payments. The lower one, below the hand-off to
+Xorq's built-in DataFusion engine (`→ xorq_datafusion`), is the saved
+`disputes` rule. `--upstreams` joins that saved entry's lineage in; without
+it, the tree stops at `Tag[catalog-source]`. A reviewer can check the new
+filter separately from the original rule.
 
 ```text
 dd0e05a add: 98096422c8de (aliases online-disputes)
@@ -161,16 +169,22 @@ dd0e05a add: 98096422c8de (aliases online-disputes)
 ```
 
 Each commit adds one entry, shown by its entry hash and alias. Your commit
-IDs will differ. To select an exact version even after an alias moves, run
-the entry by hash: `xorq catalog -p . run <entry-hash> -f csv -o -`.
+IDs will differ. To select an exact definition even after an alias moves,
+run the entry by hash: `xorq catalog -p . run <entry-hash> -f csv -o -`.
 
 The second analyst never restated what a dispute is. An upheld-only copy of
 the rule would have returned payment 3 alone. Building on `disputes`
 returns payments 1 and 3, and the lineage shows which rule produced them.
 
-`--no-sync` keeps the new commit in this clone. With a
-writable shared remote, `compose` normally pulls before writing and pushes the
-new commit afterward. Teammates can fetch it with `xorq catalog -p . pull`.
+`--no-sync` is required here. `ledger` is an ordinary repository with a
+checked-out branch, so Git rejects pushes to it, and without the flag
+`compose` reports a failed push after it has already committed locally. With
+a shared remote that accepts pushes, such as a bare or hosted repository set
+with `xorq catalog set-remote`, `compose` pulls before writing and pushes
+afterward. Teammates fetch with `xorq catalog -p . pull`.
+[Working with the catalog](https://xorq.dev/opensource/tutorials/core_tutorials/working_with_the_catalog.html)
+sets one up. `compose` also leaves a `builds/` directory in the clone,
+which isn't part of the ledger.
 
 ## How Xorq fits your stack
 
@@ -182,23 +196,27 @@ another process can inspect and run it by name.
 |---|---|---|
 | Git and scripts | Git history, branches and code review | Replace copies of a shared rule with one runnable ledger entry. |
 | dbt | Models that build warehouse tables | Read a model's output table and save the downstream analysis as a pipeline. |
-| [Airflow](https://airflow.apache.org/docs/apache-airflow/stable/) or [Dagster](https://dagster.io/docs) | Scheduling, retries and monitoring | Run a named entry from a task. Use its hash to select a specific version. |
-| [MLflow](https://mlflow.org/docs/latest/ml/tracking/) | Experiment tracking and model metrics | Save the feature and training pipeline in Xorq ([quickstart](https://xorq.dev/opensource/getting_started/quickstart.html)). Log its entry hash with the MLflow run. |
+| [Airflow](https://airflow.apache.org/docs/apache-airflow/stable/) or [Dagster](https://dagster.io/docs) | Scheduling, retries and monitoring | Run a named entry from a task. Use its hash to select a specific pipeline definition. |
+| [MLflow](https://mlflow.org/docs/latest/ml/tracking/) | Experiment tracking and model metrics | Define the feature and training pipeline in Xorq ([train a model](https://xorq.dev/opensource/tutorials/ml_tutorials/train_your_first_model.html)) and save it in a ledger. Log its entry hash with the MLflow run. |
 | A semantic layer | Governed metric definitions | Query its metrics as inputs, or build the semantic layer on Xorq: define dimensions and measures with the [Boring Semantic Layer](https://xorq.dev/opensource/tutorials/core_tutorials/build_a_semantic_catalog.html) (`xorq[bsl]`) and save the model in a ledger. |
 
-A pipeline can span engines. For example, `expr.into_backend(xo.duckdb.connect())`
-moves an intermediate result to DuckDB for the next step.
+A pipeline can span engines. For example, after
+`python -m pip install "xorq[duckdb]==0.5.3"`,
+`expr.into_backend(xo.duckdb.connect())` moves an intermediate result to
+DuckDB for the next step.
 [See how to route work between engines](https://xorq.dev/opensource/how_to/switch_backends.html).
 
 ## What a rerun reproduces
 
 **The entry hash identifies the pipeline definition.** This example bundles
-its five rows. A live warehouse query reads the rows available when it runs,
-so the same pipeline can produce a new total tomorrow.
+its five rows, and by default a build also bundles any local files it reads.
+A live warehouse query reads the rows available when it runs, so the same
+pipeline can produce a new total tomorrow.
 
 To preserve the result for a report, add a cache at the step you want to
 freeze. [Pinning](https://xorq.dev/opensource/api_reference/cli/catalog/pin.html)
-saves the cached data in a new entry and leaves the original available.
+saves the cached data as Parquet inside a new entry, so it is committed to
+the ledger's Git history. The original entry stays available.
 
 <details>
 <summary>Try it with the online disputes report</summary>
@@ -207,11 +225,10 @@ Start in the `report` clone from step 4. The first command composes a
 version of the report with a cache on its result. `pin` then saves that
 cached data in a new entry.
 
-In Xorq 0.5.2, `pin` packages the current Python project into the new entry,
+In Xorq 0.5.3, `pin` packages the current Python project into the new entry,
 so it must run inside one. The `uv init` line creates a minimal installable
-project beside the clone. `--python 3.11` sets the project's minimum to the
-oldest Python version Xorq supports, so the entry isn't tied to your
-interpreter. `-e` runs the pipeline to fill the cache first, which is needed
+project beside the clone. `--python 3.11` sets the project's minimum Python
+version, so the entry isn't tied to your interpreter. `-e` runs the pipeline to fill the cache first, which is needed
 here because `cached-report` hasn't run yet.
 
 ```bash
@@ -221,7 +238,7 @@ xorq catalog -p . compose online-disputes --no-sync \
 cd ..
 uv init --lib --build-backend hatch --vcs none --python 3.11 snapshot
 cd snapshot
-uv add --no-sync "xorq==0.5.2"
+uv add --no-sync "xorq==0.5.3"
 xorq catalog -p ../report pin cached-report -e --no-sync -a frozen-report
 xorq catalog -p ../report run frozen-report -f csv -o -
 ```
@@ -232,6 +249,9 @@ because this example bundles its five rows. Against a live table,
 while `online-disputes` reads the table each time it runs. Both entries
 remain in the ledger. The two `--no-sync` options on Xorq commands keep the
 changes local. On `uv add`, the flag skips updating the project's environment.
+`pin` may print a `LocalReadPathWarning` about the cache's local path. The
+cached rows travel inside the entry, so a fresh clone still runs
+`frozen-report`.
 
 </details>
 
@@ -245,7 +265,8 @@ On the **166 questions all four configurations answered correctly**, both
 models went from a median of **11 agent turns to 4** with the ledger.
 Limiting the comparison to those questions means the turn counts compare
 like with like. The count covers the runs and excludes the work of preparing
-the ledger. The agents found entries with `list-aliases` and `schema`, as in
+the ledger, which was written by people who knew the benchmark's recurring
+questions. The agents found entries with `list-aliases` and `schema`, as in
 step 3.
 
 [Inspect the benchmark](https://github.com/xorq-labs/bench-dabstep) ·
