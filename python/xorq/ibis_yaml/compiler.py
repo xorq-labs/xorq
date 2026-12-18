@@ -38,7 +38,6 @@ from xorq.caching import (
 )
 from xorq.common.compat import StrEnum
 from xorq.common.constants import REMOTE_SCHEMES
-from xorq.common.enums import BackendName
 from xorq.common.exceptions import (
     UnboundExpressionError,
     XorqError,
@@ -68,6 +67,7 @@ from xorq.common.utils.node_utils import (
     recreate,
     update_read_kwargs,
 )
+from xorq.common.utils.session_utils import is_in_memory_duckdb
 from xorq.config import default_backend
 from xorq.expr.api import deferred_read_parquet
 from xorq.expr.relations import (
@@ -545,14 +545,14 @@ def _refuse_bytes_profile_kwargs(profiles: dict) -> None:
 
 
 class ConCacheDuckDBWarning(UserWarning):
-    """`hydrate_cons` gave a duckdb profile its own connection instead of
-    sharing it through ``con_cache``."""
+    """`hydrate_cons` gave an in-memory duckdb profile its own connection
+    instead of sharing it through ``con_cache``."""
 
 
 _CON_CACHE_DUCKDB_MESSAGE = (
-    "con_cache does not share duckdb connections: duckdb streams one result "
-    "per connection, so two loads reading through one connection would cut "
-    "each other's streams; each duckdb load gets its own connection"
+    "con_cache does not share in-memory duckdb connections: duckdb streams "
+    "one result per connection, so two loads reading through one connection "
+    "would cut each other's streams; each such load gets its own connection"
 )
 
 
@@ -572,12 +572,13 @@ def hydrate_cons(
         the *same* dict across those calls; leave it `None` (the default) for
         an unrelated single load, which keeps today's per-call behavior.
 
-        A duckdb connection is never shared through ``con_cache``: each load
-        connects its own (and a `ConCacheDuckDBWarning` says so, once), since
-        two loads' remote streams on one duckdb connection cannot both be open
-        -- duckdb streams one result per connection. Each is still held in
-        ``con_cache``, under a key of its own that no load reads, so the
-        dict's owner closes it with the rest. An entry the caller placed under
+        An in-memory duckdb connection is never shared through ``con_cache``:
+        each load connects its own (and a `ConCacheDuckDBWarning` says so,
+        once), since two loads' remote streams on one duckdb connection cannot
+        both be open -- duckdb streams one result per connection. Each is
+        still held in ``con_cache``, under a key of its own that no
+        load reads, so the dict's owner closes it with the rest. A file-backed
+        duckdb profile shares like any other. An entry the caller placed under
         a profile's content key itself is still used.
     """
 
@@ -591,8 +592,8 @@ def hydrate_cons(
         if con_cache is None:
             return profile.get_con(lazy=lazy)
         key = profile_content_key(profile)
-        match (key in con_cache, profile.con_name):
-            case (False, BackendName.DUCKDB):
+        match (key in con_cache, is_in_memory_duckdb(profile)):
+            case (False, True):
                 # stacklevel=1: the warning's location is this line, so the
                 # default filter shows it once per process, not once per caller
                 warnings.warn(
@@ -602,7 +603,7 @@ def hydrate_cons(
                 # held for the dict's owner to close, under a key no load reads
                 con_cache[f"unshared:{key}:{id(con)}"] = con
                 return con
-            case (False, _):
+            case (False, False):
                 con_cache[key] = profile.get_con(lazy=lazy)
             case _:
                 pass

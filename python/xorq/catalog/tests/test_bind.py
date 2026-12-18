@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -478,6 +479,34 @@ def test_catalog_load_con_cache_gives_duckdb_loads_their_own_connections(
         list(expr.execute().itertuples(index=False, name=None))
         for expr in (joined, joined.ls.fused)
     ] == [[(1, 100, -1)], [(1, 100, -1)]]
+
+
+def test_catalog_load_con_cache_shares_file_duckdb_and_fuses(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    """w4c7 leaves file-backed duckdb as it was: entries reading persistent
+    tables of one file share one connection through ``con_cache``, wrap on it,
+    and the fused join runs as one query."""
+    db_path = str(tmp_path / "shared.duckdb")
+    seed = xo.duckdb.connect(db_path)
+    seed.create_table("l", pd.DataFrame({"id": [1], "v": [100]}))
+    seed.create_table("r", pd.DataFrame({"id": [1], "w": [-1]}))
+    seed.disconnect()
+    for name in ("l", "r"):
+        catalog.add(xo.duckdb.connect(db_path).table(name), aliases=(name,))
+    con_cache = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConCacheDuckDBWarning)
+        left, right = (catalog.load(name, con_cache=con_cache) for name in ("l", "r"))
+    (con,) = con_cache.values()
+    assert all(
+        rt.source is con
+        for expr in (left, right)
+        for rt in catalog_source_remote_tables(expr)
+    )
+    fused = left.join(right, "id").ls.fused
+    assert not walk_nodes(RemoteTable, fused)
+    assert list(fused.execute().itertuples(index=False, name=None)) == [(1, 100, -1)]
 
 
 def test_catalog_source_tag_enters_the_build_hash(

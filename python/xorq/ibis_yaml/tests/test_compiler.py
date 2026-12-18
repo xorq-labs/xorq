@@ -2046,19 +2046,20 @@ def test_load_expr_con_cache_shares_same_profile_connections(
     ("make_con", "shared"),
     (
         (lambda tmp_path: xo.duckdb.connect(), False),
-        (lambda tmp_path: xo.duckdb.connect(str(tmp_path / "f.duckdb")), False),
+        (lambda tmp_path: xo.duckdb.connect(str(tmp_path / "f.duckdb")), True),
         (lambda tmp_path: xo.sqlite.connect(str(tmp_path / "f.sqlite")), True),
         (lambda tmp_path: xo.connect(), True),
     ),
     ids=("duckdb-memory", "duckdb-file", "sqlite", "xorq"),
 )
-def test_hydrate_cons_con_cache_shares_every_backend_but_duckdb(
+def test_hydrate_cons_con_cache_shares_every_backend_but_in_memory_duckdb(
     tmp_path: pathlib.Path, make_con, shared: bool
 ) -> None:
     """w4c7: duckdb streams one result per connection, so ``con_cache`` never
-    shares a duckdb connection -- two hydrations of one duckdb profile get two
-    connections, both held in ``con_cache`` for its owner to close, and a
-    warning says why -- while every other backend shares one."""
+    shares an in-memory duckdb connection -- two hydrations of one such profile
+    get two connections, both held in ``con_cache`` for its owner to close, and
+    a warning says why -- while every other backend, file-backed duckdb
+    included, shares one."""
     profiles = dehydrate_cons((make_con(tmp_path),))
     con_cache: dict = {}
     with warnings.catch_warnings(record=True) as caught:
