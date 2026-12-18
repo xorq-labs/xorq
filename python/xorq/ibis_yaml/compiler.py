@@ -68,6 +68,7 @@ from xorq.common.utils.node_utils import (
     recreate,
     update_read_kwargs,
 )
+from xorq.common.utils.session_utils import is_in_memory_duckdb
 from xorq.config import default_backend
 from xorq.expr.api import deferred_read_parquet
 from xorq.expr.relations import (
@@ -570,6 +571,19 @@ def _refuse_bytes_profile_kwargs(profiles: dict) -> None:
                 )
 
 
+class ConCacheDuckDBWarning(UserWarning):
+    """A ``Catalog.load`` / ``bind`` caller passed ``con_cache`` and
+    `hydrate_cons` gave an in-memory duckdb profile its own connection
+    instead of sharing it."""
+
+
+_CON_CACHE_DUCKDB_MESSAGE = (
+    "con_cache does not share in-memory duckdb connections: duckdb streams "
+    "one result per connection, so two loads reading through one connection "
+    "would cut each other's streams; each such load gets its own connection"
+)
+
+
 def hydrate_cons(
     hash_to_profile_kwargs: dict, lazy: bool = False, con_cache: dict | None = None
 ) -> dict:
@@ -585,6 +599,20 @@ def hydrate_cons(
         already shares one connection across every read in that build. Pass
         the *same* dict across those calls; leave it `None` (the default) for
         an unrelated single load, which keeps today's per-call behavior.
+
+        An unnamed in-memory duckdb connection (``database=":memory:"``, see
+        `is_in_memory_duckdb`) is not shared through ``con_cache``: each load
+        connects its own, since two loads' remote streams on one duckdb
+        connection cannot both be open -- duckdb streams one result per
+        connection. Each is still held in ``con_cache``, under a key of its
+        own that no load reads, so the dict's owner closes it with the rest.
+        Two exceptions share as before: a named in-memory database
+        (``":memory:<name>"``) and a connection the caller placed under a
+        profile's content key itself. A file-backed duckdb profile shares like
+        any other. ``Catalog.load`` / ``bind`` warn (`ConCacheDuckDBWarning`);
+        this function does not, so neither does ``load_expr(con_cache=)``:
+        its internal callers (catalog join/union, join_builds/union_builds,
+        rebase) did not ask to share.
     """
 
     def kwargs_to_con(kwargs):
@@ -597,8 +625,16 @@ def hydrate_cons(
         if con_cache is None:
             return profile.get_con(lazy=lazy)
         key = profile_content_key(profile)
-        if key not in con_cache:
-            con_cache[key] = profile.get_con(lazy=lazy)
+        match (key in con_cache, is_in_memory_duckdb(profile)):
+            case (False, True):
+                con = profile.get_con(lazy=lazy)
+                # held for the dict's owner to close, under a key no load reads
+                con_cache[f"unshared:{key}:{id(con)}"] = con
+                return con
+            case (False, False):
+                con_cache[key] = profile.get_con(lazy=lazy)
+            case _:
+                pass
         return con_cache[key]
 
     profiles = toolz.valmap(
