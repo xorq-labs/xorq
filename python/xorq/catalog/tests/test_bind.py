@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -21,9 +22,10 @@ from xorq.catalog.bind import (
 from xorq.catalog.catalog import Catalog, CatalogEntry
 from xorq.catalog.composer import ExprComposer
 from xorq.common.utils.defer_utils import deferred_read_parquet
-from xorq.common.utils.graph_utils import walk_nodes
+from xorq.common.utils.graph_utils import find_all_sources, walk_nodes
 from xorq.common.utils.lineage_utils import catalog_source_remote_tables
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable
+from xorq.ibis_yaml.compiler import ConCacheDuckDBWarning
 from xorq.ibis_yaml.enums import ExprKind
 from xorq.vendor.ibis import Schema
 from xorq.vendor.ibis.expr import operations as ops
@@ -422,6 +424,123 @@ def test_catalog_bind_con_cache_shares_connections(
 
     (con,) = con_cache.values()
     assert bound.join(right, "id")._find_backend() is con
+
+
+@pytest.fixture
+def duckdb_catalog(catalog: Catalog, tmp_path: Path) -> Catalog:
+    """Two source entries, each a deferred parquet read on its own in-memory
+    duckdb connection: one profile, so ``con_cache`` would share it."""
+    for name, v in (("a", 100), ("b", -1)):
+        path = tmp_path / f"{name}.parquet"
+        pd.DataFrame({"id": [1], "v": [v]}).to_parquet(path)
+        catalog.add(
+            deferred_read_parquet(str(path), xo.duckdb.connect()), aliases=(name,)
+        )
+    return catalog
+
+
+def test_catalog_load_duckdb_executes_unfused(duckdb_catalog: Catalog) -> None:
+    """w4c7: the RemoteTable around a duckdb load is not put on the connection
+    its payload streams from (duckdb streams one result per connection)."""
+    loaded = duckdb_catalog.load("a")
+    (rt,) = catalog_source_remote_tables(loaded)
+    assert rt.source is not rt.remote_expr._find_backend()
+    assert list(loaded.execute().itertuples(index=False, name=None)) == [(1, 100)]
+
+
+def test_catalog_load_without_con_cache_does_not_warn(duckdb_catalog: Catalog) -> None:
+    """The unshared-duckdb warning is for a caller who passed ``con_cache``."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConCacheDuckDBWarning)
+        duckdb_catalog.load("a")
+
+
+def test_catalog_load_con_cache_gives_duckdb_loads_their_own_connections(
+    duckdb_catalog: Catalog,
+) -> None:
+    """w4c7: ``con_cache`` does not share a duckdb connection between loads; the
+    loads wrap on one host connection instead, so they still compose, and the
+    join runs unfused and fused."""
+    con_cache = {}
+    with pytest.warns(ConCacheDuckDBWarning, match="duckdb streams one result"):
+        left, right = (
+            duckdb_catalog.load(name, con_cache=con_cache) for name in ("a", "b")
+        )
+    (left_rt,), (right_rt,) = map(catalog_source_remote_tables, (left, right))
+    (host,) = (
+        con for key, con in con_cache.items() if key.startswith("remote-table-host:")
+    )
+    payloads = (
+        left_rt.remote_expr._find_backend(),
+        right_rt.remote_expr._find_backend(),
+    )
+    assert left_rt.source is right_rt.source is host
+    assert sorted(map(id, con_cache.values())) == sorted(map(id, (host, *payloads)))
+    assert len(con_cache) == 3
+    joined = left.join(right.rename(w="v"), "id")
+    # the dict's owner can close every connection the join runs on
+    assert {id(con) for con in find_all_sources(joined)} == set(
+        map(id, con_cache.values())
+    )
+    assert [
+        list(expr.execute().itertuples(index=False, name=None))
+        for expr in (joined, joined.ls.fused)
+    ] == [[(1, 100, -1)], [(1, 100, -1)]]
+
+
+def test_catalog_load_con_wins_over_the_duckdb_host(duckdb_catalog: Catalog) -> None:
+    """An explicit ``con`` wraps an in-memory duckdb load, not a host
+    connection: with ``con_cache`` no host is created, so N loads hold N
+    connections."""
+    con = xo.connect()
+    con_cache = {}
+    with pytest.warns(ConCacheDuckDBWarning):
+        loaded = duckdb_catalog.load("a", con=con, con_cache=con_cache)
+    (rt,) = catalog_source_remote_tables(loaded)
+    assert (rt.source is con, len(con_cache)) == (True, 1)
+
+
+def test_catalog_load_file_duckdb_wraps_on_its_own_connection(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    """Without ``con_cache``, a file-backed duckdb entry's ``RemoteTable`` goes
+    on the connection its payload hydrated onto, as on main: only unnamed
+    in-memory duckdb gets a host connection."""
+    db_path = str(tmp_path / "own.duckdb")
+    seed = xo.duckdb.connect(db_path)
+    seed.create_table("l", pd.DataFrame({"id": [1], "v": [100]}))
+    seed.disconnect()
+    catalog.add(xo.duckdb.connect(db_path).table("l"), aliases=("l",))
+    (rt,) = catalog_source_remote_tables(catalog.load("l"))
+    assert rt.source is rt.remote_expr._find_backend()
+
+
+def test_catalog_load_con_cache_shares_file_duckdb_and_fuses(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    """w4c7 leaves file-backed duckdb as it was: entries reading persistent
+    tables of one file share one connection through ``con_cache``, wrap on it,
+    and the fused join runs as one query."""
+    db_path = str(tmp_path / "shared.duckdb")
+    seed = xo.duckdb.connect(db_path)
+    seed.create_table("l", pd.DataFrame({"id": [1], "v": [100]}))
+    seed.create_table("r", pd.DataFrame({"id": [1], "w": [-1]}))
+    seed.disconnect()
+    for name in ("l", "r"):
+        catalog.add(xo.duckdb.connect(db_path).table(name), aliases=(name,))
+    con_cache = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConCacheDuckDBWarning)
+        left, right = (catalog.load(name, con_cache=con_cache) for name in ("l", "r"))
+    (con,) = con_cache.values()
+    assert all(
+        rt.source is con
+        for expr in (left, right)
+        for rt in catalog_source_remote_tables(expr)
+    )
+    fused = left.join(right, "id").ls.fused
+    assert not walk_nodes(RemoteTable, fused)
+    assert list(fused.execute().itertuples(index=False, name=None)) == [(1, 100, -1)]
 
 
 def test_catalog_source_tag_enters_the_build_hash(

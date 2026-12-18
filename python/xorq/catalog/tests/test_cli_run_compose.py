@@ -1710,3 +1710,66 @@ def test_source_and_transform_catalog_sits_beside_catalog_path(
 
     assert path != catalog_path
     assert {source_name, transform_name} <= set(Catalog.from_kwargs(path=path).list())
+
+
+def _duckdb_read_source(tmp_path: Path, name: str, frame: pd.DataFrame) -> xo.Table:
+    path = tmp_path / f"{name}.parquet"
+    frame.to_parquet(path)
+    return deferred_read_parquet(str(path), xo.duckdb.connect())
+
+
+def _duckdb_table_source(tmp_path: Path, name: str, frame: pd.DataFrame) -> xo.Table:
+    con = xo.duckdb.connect()
+    con.create_table(name, frame)
+    return con.table(name)
+
+
+@pytest.fixture(
+    params=(_duckdb_read_source, _duckdb_table_source), ids=("read", "table")
+)
+def duckdb_con_cache_join(
+    request: pytest.FixtureRequest, catalog: Catalog, tmp_path: Path
+) -> str:
+    """w4c7's scenario: two in-memory duckdb entries (deferred reads, or
+    tables) loaded through one ``con_cache``, joined, and cataloged as
+    ``j_cc``."""
+    for name, v in (("a", 100), ("b", -1)):
+        source = request.param(tmp_path, name, pd.DataFrame({"id": [1], "v": [v]}))
+        catalog.add(source, aliases=(name,))
+    con_cache = {}
+    left, right = (catalog.load(name, con_cache=con_cache) for name in ("a", "b"))
+    catalog.add(left.join(right.rename(w="v"), "id"), aliases=("j_cc",))
+    return str(catalog.repo_path)
+
+
+@pytest.mark.filterwarnings("ignore::xorq.ibis_yaml.compiler.ConCacheDuckDBWarning")
+@pytest.mark.parametrize(
+    "command",
+    (("run",), ("run", "--no-fuse"), ("run-cached",)),
+    ids=("run", "run-no-fuse", "run-cached"),
+)
+def test_run_duckdb_con_cache_join(runner, duckdb_con_cache_join, tmp_path, command):
+    """w4c7: the duckdb loads do not share a connection, so no remote stream is
+    cut by another statement on its connection, and every run path returns the
+    joined row."""
+    verb, *flags = command
+    cache_flags = (
+        ("--cache-dir", str(tmp_path / "cache")) if verb == "run-cached" else ()
+    )
+    result = runner.invoke(
+        cli,
+        [
+            "--path",
+            duckdb_con_cache_join,
+            verb,
+            "j_cc",
+            *flags,
+            *cache_flags,
+            "-o",
+            "-",
+            "-f",
+            "csv",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[-2:] == ['"id","v","w"', "1,100,-1"]

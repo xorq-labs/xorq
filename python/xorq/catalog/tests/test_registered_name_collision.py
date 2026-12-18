@@ -30,11 +30,22 @@ def _cwd_in_tmp_path(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
 
-def _connect_duckdb():
+def _connect_xorq(tmp_path: Path):
+    return xo.connect()
+
+
+def _connect_duckdb(tmp_path: Path):
     # resolved inside the test: collection must not import duckdb, an optional
     # dependency, and its cases skip where it is not installed
     pytest.importorskip("duckdb")
     return xo.duckdb.connect()
+
+
+def _connect_file_duckdb(tmp_path: Path):
+    # con_cache does not share an unnamed in-memory duckdb connection, so
+    # same-named in-memory sources never meet; a file-backed one is shared
+    pytest.importorskip("duckdb")
+    return xo.duckdb.connect(str(tmp_path / "shared.duckdb"))
 
 
 def _frame(value: int) -> pd.DataFrame:
@@ -52,7 +63,7 @@ def _read_sources(connect):
         paths = tuple(tmp_path / f"{label}.parquet" for label in ("a", "b"))
         for path, value in zip(paths, (100, -1)):
             _frame(value).to_parquet(path)
-        con = connect()
+        con = connect(tmp_path)
         return tuple(
             deferred_read_parquet(str(path), con, table_name=name)
             for path, name in zip(paths, names)
@@ -63,8 +74,8 @@ def _read_sources(connect):
 
 SOURCES = (
     pytest.param(_memtable_sources, id="memtable"),
-    pytest.param(_read_sources(xo.connect), id="read-xorq-datafusion"),
-    pytest.param(_read_sources(_connect_duckdb), id="read-duckdb"),
+    pytest.param(_read_sources(_connect_xorq), id="read-xorq-datafusion"),
+    pytest.param(_read_sources(_connect_file_duckdb), id="read-duckdb-file"),
 )
 
 
@@ -139,9 +150,9 @@ def test_cli_no_fuse_run_of_same_named_sources_returns_right_rows(
 def test_cli_no_fuse_run_of_same_named_duckdb_sources_refuses_on_stream(
     runner, catalog_path, tmp_path
 ):
-    # unfused on one shared duckdb connection the sources stream concurrently,
-    # which duckdb refuses (as on main); what matters here is no wrong rows
-    _add_joined(catalog_path, tmp_path, _read_sources(_connect_duckdb))
+    # unfused on one shared (file-backed) duckdb connection the sources stream
+    # concurrently, which duckdb refuses; what matters here is no wrong rows
+    _add_joined(catalog_path, tmp_path, _read_sources(_connect_file_duckdb))
 
     result = _run(runner, catalog_path, "run", "--no-fuse")
 
@@ -157,6 +168,30 @@ def test_cli_fused_run_of_distinct_named_sources_returns_right_rows(
     _add_joined(catalog_path, tmp_path, make_sources, names=("ta", "tb"))
 
     result = _run(runner, catalog_path, "run")
+
+    assert result.exit_code == 0, result.output
+    assert _rows(result.output) == ["1,100,-1"]
+
+
+@pytest.mark.filterwarnings("ignore::xorq.ibis_yaml.compiler.ConCacheDuckDBWarning")
+@pytest.mark.parametrize(
+    "command",
+    (
+        pytest.param(("run",), id="run"),
+        pytest.param(("run", "--no-fuse"), id="run-no-fuse"),
+        pytest.param(("run-cached",), id="run-cached"),
+    ),
+)
+def test_cli_run_of_same_named_in_memory_duckdb_sources_returns_right_rows(
+    runner, catalog_path, tmp_path, command
+):
+    # each in-memory duckdb load gets its own connection, so the names never
+    # meet on one connection, fused or not
+    _add_joined(catalog_path, tmp_path, _read_sources(_connect_duckdb))
+
+    result = _run(
+        runner, catalog_path, *command, "--cache-dir", str(tmp_path / "cache")
+    )
 
     assert result.exit_code == 0, result.output
     assert _rows(result.output) == ["1,100,-1"]
