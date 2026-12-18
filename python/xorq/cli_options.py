@@ -301,9 +301,10 @@ share_sessions_option = click.option(
         "--use-this-venv a pooled run re-invokes in the entries' pinned env "
         "and passes the choice as XORQ_SESSION_POOL, which an entry pinned "
         "to a xorq without the pool ignores (it then connects per profile). "
-        "A single unmodified entry re-invokes only when its pinned xorq has "
-        "the pool (then, as with --limit, that xorq fuses it unless "
-        "--no-fuse); otherwise it runs from its archive with a warning."
+        "A single unmodified bound entry re-invokes only when its pinned xorq "
+        "has the pool (then, as with --limit, that xorq fuses it unless "
+        "--no-fuse); otherwise it runs from its archive with a warning. An "
+        "unbound entry always re-invokes."
     ),
 )
 

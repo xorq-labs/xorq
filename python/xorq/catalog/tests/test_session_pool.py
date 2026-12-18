@@ -35,6 +35,7 @@ from xorq.cli_options import share_sessions_option
 from xorq.common.utils.graph_utils import find_all_sources, walk_nodes
 from xorq.expr.relations import Read
 from xorq.ibis_yaml.compiler import SessionPool
+from xorq.ibis_yaml.enums import ExprKind
 from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.backends.profiles import Profile
 
@@ -680,9 +681,9 @@ def test_a_pooled_single_entry_run_reinvokes_instead_of_the_archive_path(
     has no pool; once the pool is chosen and the entry's pinned xorq has it,
     it re-invokes in the pinned env with the choice as
     ``XORQ_SESSION_POOL=1`` and its output options forwarded (a plain
-    ``CliRunner``: the ``runner`` fixture adds --use-this-venv). A pinned
-    xorq without the pool keeps the archive path and warns. The pinned env
-    is probed only when the pool is chosen. That the re-invoked
+    ``CliRunner``: the ``runner`` fixture adds --use-this-venv).
+    Otherwise it keeps the archive path and warns with the probe's reason.
+    The pinned env is probed only when the pool is chosen. That the re-invoked
     ``run --use-this-venv`` then connects once is
     ``test_the_flag_and_env_var_toggle_the_pool``."""
     ran, reinvoked, probed = [], [], []
@@ -690,9 +691,9 @@ def test_a_pooled_single_entry_run_reinvokes_instead_of_the_archive_path(
 
     def fake_probe(catalog, entries):
         probed.append(entries)
-        return has_pool
+        return None if has_pool else "REASON"
 
-    monkeypatch.setattr(catalog_cli, "_pinned_xorq_has_pool", fake_probe)
+    monkeypatch.setattr(catalog_cli, "_pinned_xorq_pool_absence", fake_probe)
 
     @contextlib.contextmanager
     def fake_reinvoke(catalog, entries, *inner_args, **uv_kwargs):
@@ -722,7 +723,7 @@ def test_a_pooled_single_entry_run_reinvokes_instead_of_the_archive_path(
             assert pairs & {("-f", "csv"), ("--format", "csv")}
         case "archive-warns":
             assert probed == [("composed",)]
-            assert "pinned xorq has no session pool" in result.stderr
+            assert "has no effect: REASON" in result.stderr
             assert len(ran) == 1
             assert reinvoked == []
         case "archive":
@@ -733,28 +734,47 @@ def test_a_pooled_single_entry_run_reinvokes_instead_of_the_archive_path(
 
 
 @pytest.mark.parametrize(
-    ("returncode", "stdout", "expected"),
+    ("returncode", "stdout", "stderr", "expected"),
     (
-        pytest.param(0, "  --share-sessions / --no-share-sessions", True, id="has"),
-        pytest.param(0, "  --limit INTEGER", False, id="lacks"),
-        pytest.param(2, "  --share-sessions", False, id="failed"),
+        pytest.param(0, "  --share-sessions / --no-share-sessions", "", None, id="has"),
+        pytest.param(0, "  --limit INTEGER", "", "has no session pool", id="lacks"),
+        pytest.param(
+            2,
+            "  --share-sessions",
+            "resolving\nerror: no xorq==9.9",
+            "exited 2: error: no xorq==9.9); it runs",
+            id="failed",
+        ),
+        pytest.param(1, "", "", "could not tell", id="failed-rc1-no-stderr"),
     ),
 )
 def test_the_pinned_pool_probe_reads_the_inner_run_help(
-    monkeypatch: pytest.MonkeyPatch, returncode: int, stdout: str, expected: bool
+    monkeypatch: pytest.MonkeyPatch,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    expected: str | None,
 ) -> None:
     """The probe runs ``xorq catalog run --help`` in the entries' pinned env,
-    captured and unchecked, and reads the pool from the flag's presence; a
-    failed probe reads as no pool."""
+    captured and unchecked, and finds the pool from the flag's presence; a
+    failed probe says it could not tell, with uv's last stderr line, rather
+    than reading as no pool."""
     calls = []
 
     @contextlib.contextmanager
     def fake_reinvoke(catalog, entries, *inner_args, **uv_kwargs):
         calls.append((entries, inner_args, uv_kwargs))
-        yield SimpleNamespace(returncode=returncode, stdout=stdout), None
+        result = SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+        yield result, None
 
     monkeypatch.setattr(catalog_cli, "_uv_reinvoke_xorq_cli", fake_reinvoke)
-    assert catalog_cli._pinned_xorq_has_pool(None, ("e",)) is expected
+    absence = catalog_cli._pinned_xorq_pool_absence(None, ("e",))
+    match expected:
+        case None:
+            assert absence is None
+        case _:
+            assert expected in absence
+            assert ("could not tell" in absence) == (returncode != 0)
     assert calls == [
         (
             ("e",),
@@ -762,6 +782,37 @@ def test_the_pinned_pool_probe_reads_the_inner_run_help(
             {"capture_output": True, "check": False},
         )
     ]
+
+
+@pytest.mark.parametrize("world", (pytest.param("sqlite", id="sqlite"),), indirect=True)
+def test_a_pooled_unbound_entry_reinvokes_without_a_probe(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unbound entry always re-invokes, so the pool choice does not probe
+    its pinned env first."""
+    probed, reinvoked = [], []
+    monkeypatch.setattr(
+        catalog_cli,
+        "_get_catalog_entry",
+        lambda catalog, entry: SimpleNamespace(kind=ExprKind.UnboundExpr),
+    )
+    monkeypatch.setattr(
+        catalog_cli,
+        "_pinned_xorq_pool_absence",
+        lambda catalog, entries: probed.append(entries),
+    )
+
+    @contextlib.contextmanager
+    def fake_reinvoke(catalog, entries, *inner_args, **uv_kwargs):
+        reinvoked.append(inner_args)
+        yield None, None
+
+    monkeypatch.setattr(catalog_cli, "_uv_reinvoke_xorq_cli", fake_reinvoke)
+    args = ("--path", str(world.catalog.repo_path), "run", "t0", "--share-sessions")
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert probed == []
+    assert len(reinvoked) == 1
 
 
 @pytest.mark.parametrize("world", (pytest.param("sqlite", id="sqlite"),), indirect=True)

@@ -2661,11 +2661,16 @@ def _uv_reinvoke_xorq_cli(catalog, entries, *inner_args, **uv_kwargs):
         yield result, bundle
 
 
-def _pinned_xorq_has_pool(catalog: "Catalog", entries: tuple[str, ...]) -> bool:
-    """Whether the entries' pinned xorq takes ``--share-sessions`` on
-    ``catalog run``: one ``--help`` call in that env, as the packager probes
-    the inner ``xorq build``. A failed probe reads as no pool. The version
-    string cannot decide this: unreleased builds carry the last release's."""
+def _pinned_xorq_pool_absence(
+    catalog: "Catalog", entries: tuple[str, ...]
+) -> str | None:
+    """Why the entries' pinned xorq cannot pool, or ``None`` when it can.
+
+    One ``xorq catalog run --help`` call in that env, as the packager probes
+    the inner ``xorq build``: the pool is there when the help lists
+    ``--share-sessions``. A probe that fails says so rather than reading as
+    no pool. The version string cannot decide this: unreleased builds carry
+    the last release's."""
     with _uv_reinvoke_xorq_cli(
         catalog,
         entries,
@@ -2673,7 +2678,22 @@ def _pinned_xorq_has_pool(catalog: "Catalog", entries: tuple[str, ...]) -> bool:
         capture_output=True,
         check=False,
     ) as (result, _):
-        return result.returncode == 0 and "--share-sessions" in result.stdout
+        match result.returncode:
+            case 0 if "--share-sessions" in result.stdout:
+                return None
+            case 0:
+                return (
+                    "the entry's pinned xorq has no session pool; rebuild the "
+                    "entry on a xorq that has it, or pass --use-this-venv"
+                )
+            case rc:
+                detail = (result.stderr or "").strip().splitlines()[-1:]
+                return (
+                    "could not tell whether the entry's pinned xorq has a "
+                    f"session pool (its `xorq catalog run --help` exited {rc}"
+                    + "".join(f": {line}" for line in detail)
+                    + "); it runs from its archive without the pool"
+                )
 
 
 def _forward_ctx_params(ctx, *, exclude=frozenset()):
@@ -3350,14 +3370,13 @@ def run(
                 # Fast path: single unmodified entry run from archive. Not
                 # when the pool is chosen and the pinned xorq has it:
                 # ``xorq run <build dir>`` has no pool, so that run re-invokes
-                # in the pinned env below. A pinned xorq without the pool
-                # keeps the archive path, which runs the built expression
-                # unfused.
+                # in the pinned env below. Otherwise the archive path runs the
+                # built expression unfused, and warns why it did not pool. An
+                # unbound entry always re-invokes, so it is not probed.
                 if (
                     not use_this_venv
                     and len(entries) == 1
                     and not _has_expr_modifications(ctx)
-                    and not (share_sessions and _pinned_xorq_has_pool(catalog, entries))
                 ):
                     from xorq.catalog.zip_utils import (  # noqa: PLC0415
                         extract_build_zip_context,
@@ -3367,7 +3386,13 @@ def run(
                     )
 
                     catalog_entry = _get_catalog_entry(catalog, entries[0])
-                    if catalog_entry.kind is not ExprKind.UnboundExpr:
+                    is_bound = catalog_entry.kind is not ExprKind.UnboundExpr
+                    pool_absence = (
+                        _pinned_xorq_pool_absence(catalog, entries)
+                        if is_bound and share_sessions
+                        else None
+                    )
+                    if is_bound and not (share_sessions and pool_absence is None):
                         if not catalog_entry.is_content_local:
                             catalog_entry.fetch()
                         span.set_attribute("kind", str(catalog_entry.kind))
@@ -3375,9 +3400,7 @@ def run(
                         if share_sessions:
                             click.echo(
                                 "warning: --share-sessions / XORQ_SESSION_POOL "
-                                "has no effect: the entry's pinned xorq has no "
-                                "session pool; rebuild the entry on a xorq that "
-                                "has it, or pass --use-this-venv",
+                                f"has no effect: {pool_absence}",
                                 err=True,
                             )
                         with (
