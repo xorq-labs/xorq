@@ -22,6 +22,7 @@ import xorq.api as xo
 from xorq.caching import ParquetCache
 from xorq.catalog.catalog import Catalog
 from xorq.catalog.cli import USE_THIS_VENV_ENVVAR, cli
+from xorq.catalog.tests.conftest import alias_target_hash
 
 
 COMMANDS = ("pin", "unpin", "rebase")
@@ -202,3 +203,79 @@ def test_pin_in_this_venv_runs_in_process(
 
     assert result.exit_code == 0, result.output
     assert len(Catalog.from_kwargs(path=catalog_path, init=False).list()) == 2
+
+
+def test_pin_alias_round_trips_through_the_rerun(
+    bare_runner: CliRunner,
+    catalog: Catalog,
+    catalog_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The forwarded command parses, and does what the outer one was asked."""
+    name = _add_cached_entry(catalog)
+    captured: dict = {}
+    monkeypatch.setattr(
+        "xorq.ibis_yaml.packager.uv_tool_run", _fake_uv_tool_run(captured)
+    )
+    outer = ["pin", name, "-e", "--cache-dir", str(tmp_path / "c"), "--no-sync"]
+
+    result = bare_runner.invoke(
+        cli, ["--path", catalog_path, *outer, "--alias", "pinned"]
+    )
+    assert result.exit_code == 0, result.output
+    (xorq, group, *inner) = captured["args"]
+    assert (xorq, group) == ("xorq", "catalog")
+    assert inner[inner.index("--alias") + 1] == "pinned"
+
+    monkeypatch.setenv(USE_THIS_VENV_ENVVAR, "1")
+    rerun = bare_runner.invoke(cli, inner)
+
+    assert rerun.exit_code == 0, rerun.output
+    new_name = rerun.output.strip().splitlines()[-1]
+    assert new_name != name
+    reloaded = Catalog.from_kwargs(path=catalog_path, init=False)
+    assert alias_target_hash(reloaded, "pinned") == new_name
+
+
+def test_unknown_entry_is_refused_before_the_rerun(
+    bare_runner: CliRunner,
+    catalog: Catalog,
+    catalog_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("xorq.ibis_yaml.packager.uv_tool_run", _must_not_call)
+
+    result = bare_runner.invoke(cli, ["--path", catalog_path, "pin", "nope"])
+
+    assert result.exit_code != 0
+    assert "nope" in result.output
+    assert "--use-this-venv" not in result.output
+
+
+@pytest.mark.parametrize(
+    "returncode, exit_code, hinted",
+    (
+        pytest.param(2, 2, True, id="usage-error"),
+        pytest.param(-9, 137, False, id="killed"),
+    ),
+)
+def test_rerun_exit_status(
+    returncode: int,
+    exit_code: int,
+    hinted: bool,
+    bare_runner: CliRunner,
+    catalog: Catalog,
+    catalog_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = _add_cached_entry(catalog)
+    monkeypatch.setattr(
+        "xorq.ibis_yaml.packager.uv_tool_run",
+        _fake_uv_tool_run({}, returncode=returncode),
+    )
+
+    result = bare_runner.invoke(cli, ["--path", catalog_path, "pin", name])
+
+    assert result.exit_code == exit_code
+    assert ("--use-this-venv" in result.stderr) is hinted

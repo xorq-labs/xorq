@@ -708,6 +708,9 @@ def _run_in_entry_env(ctx: click.Context, entry: str) -> None:
 
     with click_context_catalog(ctx):
         catalog = ctx.obj.make_catalog(init=False)
+        # Resolve ENTRY first, so an unknown name is refused as such; past
+        # this, an error means the entry carries no environment to run in.
+        _get_catalog_entry(catalog, entry)
         inner_cmd = (
             "xorq",
             "catalog",
@@ -734,7 +737,18 @@ def _run_in_entry_env(ctx: click.Context, entry: str) -> None:
             raise click.ClickException(
                 f"{e.message}; pass --use-this-venv to run in this environment"
             ) from e
-    ctx.exit(result.returncode)
+    code = result.returncode
+    if code == 2:
+        # This process accepted the arguments, so a usage error there most
+        # likely means the entry's Xorq predates this command or an option.
+        click.echo(
+            "hint: the entry's environment refused these arguments; its Xorq "
+            "may predate this command or one of its options. Pass "
+            "--use-this-venv to run in this environment.",
+            err=True,
+        )
+    # A child killed by signal N reports -N; exit as a shell would, 128 + N.
+    ctx.exit(code if code >= 0 else 128 - code)
 
 
 @cli.command("pin")
@@ -2772,7 +2786,10 @@ def _forward_ctx_params(ctx, *, exclude=frozenset()):
         if value == param.default:
             return
         opt = next((o for o in param.opts if o.startswith("--")), param.opts[0])
-        for v in value if param.multiple else (value,):
+        # A multiple option whose callback collapses it to one value (such as
+        # --alias, which takes one) is forwarded as that one value.
+        many = param.multiple and isinstance(value, (tuple, list))
+        for v in value if many else (value,):
             yield opt
             yield from (map(str, v) if param.nargs > 1 else (str(v),))
 
