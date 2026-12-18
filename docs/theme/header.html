@@ -7,3 +7,18 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=Geist+Mono:wght@400;500&family=Mynerve&display=swap">
 <link rel="apple-touch-icon" href="https://xorq.dev/opensource/apple-touch-icon.png">
+<!-- Phone header: xorq.dev keeps "Book a demo" in the bar beside its menu button.
+     Quarto renders that item inside the collapsed menu, so copy it into the bar;
+     theme/xorq.scss (.xq-bar-demo) shows the copy only below the lg breakpoint. -->
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+  const demo = document.querySelector('#navbarCollapse .nav-link[href="https://xorq.dev/demo/"]');
+  const toggler = document.querySelector("#quarto-header .navbar-toggler");
+  if (!demo || !toggler) return;
+  const bar = document.createElement("a");
+  bar.className = "xq-bar-demo";
+  bar.href = demo.href;
+  bar.textContent = "Book a demo";
+  toggler.before(bar);
+});
+</script>
