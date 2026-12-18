@@ -412,9 +412,9 @@ def _clone_backend_with_profile(backend, profile):
             vars(cloned).update(vars(backend))
         case _:
             cloned = copy(backend)
-            # reached only by a ``con`` outside the instance dict (a class
+            # true only for a ``con`` outside the instance dict (a class
             # attribute or property); no in-tree backend has one, so no test
-            # reaches this line
+            # reaches the assignment
             if hasattr(backend, "con"):
                 cloned.con = backend.con
     cloned._profile = profile

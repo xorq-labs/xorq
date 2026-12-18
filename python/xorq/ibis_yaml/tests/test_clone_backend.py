@@ -183,7 +183,8 @@ def test_snowflake_clone_does_not_log_in(monkeypatch: pytest.MonkeyPatch) -> Non
     """Snowflake's ``do_connect`` is the login. A backend that never connected
     stands in for a live one: the clone must not reach ``do_connect`` at all."""
     # The module imports without the snowflake extra (it imports the connector
-    # only for type checking), so this test runs there too; nothing here
+    # inside functions, not at module level), so this test runs there too;
+    # nothing here
     # connects. importorskip covers an install that cannot import it at all.
     SnowflakeBackend = pytest.importorskip("xorq.backends.snowflake").Backend
 
