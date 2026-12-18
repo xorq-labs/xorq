@@ -3438,7 +3438,7 @@ def test_lineage_refresh_closes_upstreams_when_entries_change(
 @pytest.fixture
 def version_3_catalog(tmp_path, monkeypatch) -> Catalog:
     """`old` is a version 3 entry over `base`, uncut as xorq 0.5.2 wrote it;
-    `top` (version 4) reads `old`."""
+    `top` (the current version) reads `old`."""
     catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
     catalog.add(xo.memtable({"k": [1, 2]}, name="base_data"), aliases=("base",))
     with monkeypatch.context() as patched:

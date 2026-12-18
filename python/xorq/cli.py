@@ -655,7 +655,12 @@ def arbitrate_output_format(expr, output_path, output_format, batch_size=None):
 
 
 def _expr_to_unbound_snapshot_first(
-    expr: Expr, *, hash: str | None, tag: str | None, typs: str | None
+    expr: Expr,
+    *,
+    hash: str | None,
+    tag: str | None,
+    typs: str | None,
+    as_stored=None,
 ) -> Node:
     """Return ``expr`` with its node to unbind replaced, as ``expr_to_unbound`` does.
 
@@ -663,13 +668,20 @@ def _expr_to_unbound_snapshot_first(
     (that lookup also accepts the strategy token, see ``find_by_expr_hash``). Only if
     no node matches it is the hash looked up again as ``expr.ls.tokenized``,
     the one hash run-unbound matched before. A tag lookup is not retried.
+    *as_stored* (``LoadedBuild.stored_nodes``) lets the first lookup find a
+    node a loaded build's expr.yaml or lineage names by ``node_hash``.
     """
     from xorq.caching.strategy import SnapshotStrategy  # noqa: PLC0415
     from xorq.common.utils.node_utils import expr_to_unbound  # noqa: PLC0415
 
     try:
         return expr_to_unbound(
-            expr, hash=hash, tag=tag, typs=typs, strategy=SnapshotStrategy()
+            expr,
+            hash=hash,
+            tag=tag,
+            typs=typs,
+            strategy=SnapshotStrategy(),
+            as_stored=as_stored,
         )
     except ValueError as e:
         # Any other ValueError (several nodes match, no connections) re-raises
@@ -723,7 +735,7 @@ def run_unbound_command(
     from xorq.common.utils.otel_utils import get_current_span  # noqa: PLC0415
     from xorq.expr.api import read_pyarrow_stream  # noqa: PLC0415
     from xorq.flight.exchanger import replace_one_unbound  # noqa: PLC0415
-    from xorq.ibis_yaml.compiler import load_expr  # noqa: PLC0415
+    from xorq.ibis_yaml.compiler import load_build  # noqa: PLC0415
 
     cache_dir = _get_cache_dir(cache_dir)
 
@@ -744,9 +756,13 @@ def run_unbound_command(
     print(f"[run-unbound] Loading expression from {expr_path}", file=sys.stderr)
 
     # Load the expression and make it unbound
-    expr = load_expr(expr_path, cache_dir=cache_dir)
+    loaded = load_build(expr_path, cache_dir=cache_dir)
     unbound_expr = _expr_to_unbound_snapshot_first(
-        expr, hash=to_unbind_hash, tag=to_unbind_tag, typs=typ
+        loaded.expr,
+        hash=to_unbind_hash,
+        tag=to_unbind_tag,
+        typs=typ,
+        as_stored=loaded.stored_nodes,
     ).to_expr()
 
     # Read Arrow IPC from instream
@@ -779,7 +795,7 @@ def unbind_and_serve_command(
     from xorq.caching.strategy import SnapshotStrategy  # noqa: PLC0415
     from xorq.common.utils.logging_utils import get_print_logger  # noqa: PLC0415
     from xorq.common.utils.node_utils import expr_to_unbound  # noqa: PLC0415
-    from xorq.ibis_yaml.compiler import load_expr  # noqa: PLC0415
+    from xorq.ibis_yaml.compiler import load_build  # noqa: PLC0415
 
     logger = get_print_logger()
     cache_dir = _get_cache_dir(cache_dir)
@@ -797,13 +813,14 @@ def unbind_and_serve_command(
             "Metrics support requires 'opentelemetry-sdk' and console exporter"
         )
 
-    expr = load_expr(expr_path, cache_dir=cache_dir)
+    loaded = load_build(expr_path, cache_dir=cache_dir)
     unbound_expr = expr_to_unbound(
-        expr,
+        loaded.expr,
         hash=to_unbind_hash,
         tag=to_unbind_tag,
         typs=typ,
         strategy=SnapshotStrategy(),
+        as_stored=loaded.stored_nodes,
     )
     flight_url = xorq.flight.FlightUrl(host=host, port=port)
     make_server = partial(

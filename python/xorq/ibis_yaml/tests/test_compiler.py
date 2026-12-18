@@ -25,6 +25,7 @@ from attr import evolve
 from toolz import identity
 
 import xorq.api as xo
+import xorq.common.utils.lineage_utils as lineage_utils
 import xorq.expr.datatypes as dt
 import xorq.expr.relations
 import xorq.vendor.ibis as ibis
@@ -1093,6 +1094,100 @@ def test_build_lineage_hashes_relations_as_expr_yaml_does(tmp_path: Path) -> Non
     assert not Path(relative).is_absolute()
     assert read["path_or_uri"] == read["read_kwargs"]["hash_path"] == relative
     assert str(tmp_path) not in (build_dir / DumpFiles.expr_metadata).read_text()
+
+
+def _lineage_nodes(build_dir: Path) -> list[dict]:
+    meta = json.loads((build_dir / DumpFiles.expr_metadata).read_text())
+    return meta["lineage"]["nodes"]
+
+
+def test_build_lineage_reuses_the_expr_yaml_translation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The build translates its graph once, for expr.yaml, and lineage hashes
+    # relations out of that same TranslationContext. Translating again in a
+    # fresh context is the cost this avoids, and the context is what makes
+    # lineage's node_hash expr.yaml's.
+    yaml_contexts = []
+    lineage_contexts = []
+    to_yaml = YamlExpressionTranslator.to_yaml
+    extract = lineage_utils.extract_lineage_dag
+
+    def recording_to_yaml(expr, profiles=(), cache_dir=None, context=None):
+        yaml_contexts.append(context)
+        return to_yaml(expr, profiles, cache_dir, context)
+
+    def recording_extract(expr, context=None, **kwargs):
+        lineage_contexts.append(context)
+        return extract(expr, context=context, **kwargs)
+
+    monkeypatch.setattr(
+        YamlExpressionTranslator, "to_yaml", staticmethod(recording_to_yaml)
+    )
+    monkeypatch.setattr(lineage_utils, "extract_lineage_dag", recording_extract)
+
+    build_expr(xo.memtable({"a": [1, 2]}).filter(xo._.a > 1), builds_dir=tmp_path)
+
+    [yaml_context] = yaml_contexts
+    [lineage_context] = lineage_contexts
+    assert isinstance(yaml_context, TranslationContext)
+    assert lineage_context is yaml_context
+
+
+def test_build_lineage_names_a_bundled_file_by_its_original_location(
+    tmp_path: Path,
+) -> None:
+    # A relocated local read is stored as a Read of its bundled copy under
+    # reads/; lineage shows that bundled path, and the file's original
+    # location beside it.
+    parquet_path = tmp_path / "source.parquet"
+    pd.DataFrame({"a": [1, 2, 3]}).to_parquet(parquet_path)
+    t = deferred_read_parquet(parquet_path, xo.connect(), table_name="src")
+    build_dir = build_expr(
+        t.filter(t.a > 1), builds_dir=tmp_path / "builds", relocate_reads=True
+    )
+
+    [read] = [n for n in _lineage_nodes(build_dir) if n["type"] == "Read"]
+
+    assert read["path_or_uri"].startswith("reads/")
+    assert read["read_kwargs"]["hash_path"] == read["path_or_uri"]
+    assert read["original_location"] == str(parquet_path)
+    assert read["table_name"] == "src"
+
+
+def test_build_lineage_of_a_bundled_memtable_names_no_original_location(
+    tmp_path: Path,
+) -> None:
+    build_dir = build_expr(
+        xo.memtable({"a": [1, 2]}, name="people").filter(xo._.a > 1),
+        builds_dir=tmp_path,
+    )
+
+    [read] = [n for n in _lineage_nodes(build_dir) if n["type"] == "Read"]
+
+    assert read["path_or_uri"].startswith("memtables/")
+    assert "original_location" not in read
+    assert read["table_name"] == "people"
+
+
+def test_build_lineage_collapses_twin_tables_as_expr_yaml_does(
+    tmp_path: Path,
+) -> None:
+    # Two in-memory tables with the same name and contents, on two
+    # connections, bundle to one parquet, and expr.yaml stores them as one
+    # Read. Lineage is that stored graph, so it shows one leaf and one
+    # RemoteTable where the expression has two of each.
+    con = xo.connect()
+    left = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
+    right = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
+    expr = left.into_backend(con).join(right.into_backend(con), "k")
+    assert len(walk_nodes(RemoteTable, expr)) == 2
+
+    build_dir = build_expr(expr, builds_dir=tmp_path)
+
+    types = [n["type"] for n in _lineage_nodes(build_dir)]
+    assert types.count("Read") == 1
+    assert types.count("RemoteTable") == 1
 
 
 def test_build_expr_kind_partial(tmp_path):

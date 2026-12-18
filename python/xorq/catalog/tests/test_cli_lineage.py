@@ -134,7 +134,7 @@ def test_lineage_raw_is_the_stored_dag_as_json(
     assert result.exit_code == 0, result.output
     raw = json.loads(result.output)
 
-    assert raw["version"] == 4
+    assert raw["version"] == lineage_utils.LINEAGE_VERSION == 5
     assert raw["root"].startswith("@")
     # every node, not just the boundaries the compact view keeps
     assert len(raw["nodes"]) > len([n for n in raw["nodes"] if n.get("is_boundary")])
@@ -789,7 +789,7 @@ def test_upstreams_names_an_unreadable_upstream_and_prints_the_rest(
 @pytest.fixture
 def version_3_catalog(tmp_path, monkeypatch) -> Catalog:
     """`old` is a version 3 entry over `base`, written uncut as xorq 0.5.2 wrote
-    it; `top` (version 4) reads `old`."""
+    it; `top` (the current version) reads `old`."""
     catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
     catalog.add(xo.memtable({"k": [1, 2]}, name="base_data"), aliases=("base",))
     with monkeypatch.context() as patched:
@@ -820,6 +820,42 @@ def test_upstreams_splices_a_version_3_upstream_as_written(runner, version_3_cat
     assert result.stderr == ""
     compact = _lineage(runner, catalog.repo_path, "top", "-u")
     assert compact.stdout.count("Read[") == 1
+
+
+@pytest.fixture
+def version_4_catalog(tmp_path, monkeypatch) -> Catalog:
+    """`old` is a version 4 entry over `base`, as xorq wrote it before
+    version 5; `top` (version 5) reads `old`."""
+    catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
+    catalog.add(xo.memtable({"k": [1, 2]}, name="base_data"), aliases=("base",))
+    with monkeypatch.context() as patched:
+        patched.setattr(lineage_utils, "LINEAGE_VERSION", 4)
+        base = catalog.load("base")
+        catalog.add(base.filter(base.k > 1), aliases=("old",))
+    old = catalog.load("old")
+    catalog.add(old.filter(old.k > 0), aliases=("top",))
+    return catalog
+
+
+def test_upstreams_joins_a_version_4_upstream_like_a_version_5_one(
+    runner, version_4_catalog
+):
+    # version 5 changes leaves and hashes, not the cut at catalog sources:
+    # a version 4 upstream is joined, and its own upstream joined in turn
+    catalog = version_4_catalog
+    old = catalog.get_catalog_entry("old", maybe_alias=True)
+    base = catalog.get_catalog_entry("base", maybe_alias=True)
+    top = catalog.get_catalog_entry("top", maybe_alias=True)
+    assert old.metadata.lineage.version == 4
+    assert top.metadata.lineage.version == 5
+
+    result = _lineage(runner, catalog.repo_path, "top", "-u", "--level", "raw")
+    dag = LineageDAG.from_dict(json.loads(result.stdout))
+
+    assert result.stderr == ""
+    assert any(i.startswith(f"{old.name}:{base.name}:") for i in dag.by_id)
+    assert _lineage(runner, catalog.repo_path, "old").stdout.count("Read[") == 0
+    assert _lineage(runner, catalog.repo_path, "old", "-u").stderr == ""
 
 
 def test_upstreams_on_a_version_3_entry_prints_it_as_today(runner, version_3_catalog):

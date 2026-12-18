@@ -18,6 +18,7 @@ from xorq.common.utils.logging_utils import get_logger
 
 if TYPE_CHECKING:
     from xorq.api import Expr
+    from xorq.ibis_yaml.compiler import LoadedBuild
 
 
 logger = get_logger(__name__)
@@ -122,18 +123,39 @@ def load_expr_from_zip(
     cache_dir: str | None = None,
     con_cache: dict | None = None,
 ) -> "Expr":
-    from xorq.ibis_yaml.compiler import load_expr  # noqa: PLC0415
+    return load_build_from_zip(
+        zip_path,
+        lazy=lazy,
+        read_only_parquet_metadata=read_only_parquet_metadata,
+        cache_dir=cache_dir,
+        con_cache=con_cache,
+    ).expr
+
+
+def load_build_from_zip(
+    zip_path: Path | str,
+    lazy: bool = False,
+    read_only_parquet_metadata: bool = False,
+    cache_dir: str | None = None,
+    con_cache: dict | None = None,
+) -> "LoadedBuild":
+    """:func:`load_expr_from_zip`, returning the ``LoadedBuild``.
+
+    The extract dir lives as long as the loaded expression, which the
+    ``LoadedBuild`` holds: its stored reads hash files there.
+    """
+    from xorq.ibis_yaml.compiler import load_build  # noqa: PLC0415
 
     td = tempfile.mkdtemp(prefix="xorq-catalog-")
     _live_extract_dirs.add(td)
     try:
         build_dir = extract_build_zip_to(zip_path, td)
-        # Invariant: `load_expr` must eagerly materialize all IO from
+        # Invariant: `load_build` must eagerly materialize all IO from
         # `build_dir`. The extract dir's lifetime is anchored to the loaded
         # expr's backends (see `_pin_extract_dir_lifetime`), so any lazy
         # reference to files under `build_dir` breaks only once every expression
         # derived from `expr` -- including a fused one -- is gone.
-        expr = load_expr(
+        loaded = load_build(
             build_dir,
             lazy=lazy,
             read_only_parquet_metadata=read_only_parquet_metadata,
@@ -144,5 +166,5 @@ def load_expr_from_zip(
         _cleanup_one(td)
         raise
 
-    _pin_extract_dir_lifetime(expr, td)
-    return expr
+    _pin_extract_dir_lifetime(loaded.expr, td)
+    return loaded

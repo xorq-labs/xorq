@@ -27,6 +27,7 @@ from xorq.common.utils.graph_utils import (
     to_node,
     walk_nodes,
 )
+from xorq.common.utils.name_utils import is_generated_name
 from xorq.common.utils.session_utils import is_in_memory_sqlite
 from xorq.ibis_yaml.common import TranslationContext, tuplify
 from xorq.ibis_yaml.utils import to_profile_name
@@ -735,7 +736,11 @@ def _(node: ops.Literal) -> str:
 
 # 4: an entry's lineage stops at its catalog sources: the
 # RemoteTable under each catalog-source tag is written with no children.
-LINEAGE_VERSION = 4
+# 5: a build's lineage is the graph its expr.yaml stores: each bundled table
+# is a ``Read`` (boundary kind ``ingestion``) with a build-relative path, and
+# every relation's ``node_hash`` is expr.yaml's. Readers treat 5 as 4: the
+# graph is still cut at catalog sources (every ``version < 4`` check holds).
+LINEAGE_VERSION = 5
 ROOT_SCOPE = "root"
 
 
@@ -1099,7 +1104,24 @@ def make_node_hasher(
     return node_hash
 
 
-def _node_dict(node: Node, label: str, node_hash: str) -> dict:
+def _original_location(original: Node | None) -> Any:
+    """Where a bundled read's file came from: the read the build replaced.
+
+    A build bundles a local file it reads (``relocate_reads``) under
+    ``reads/``; its lineage node then shows that bundled path, and this the
+    path or URI the expression read. A bundled memtable or backend table
+    has no file to name.
+    """
+    match original:
+        case rel.Read():
+            return _read_path_or_uri(dict(original.read_kwargs or ()))
+        case _:
+            return None
+
+
+def _node_dict(
+    node: Node, label: str, node_hash: str, original: Node | None = None
+) -> dict:
     d: dict[str, Any] = {
         "id": label,
         "node_hash": node_hash,
@@ -1113,6 +1135,8 @@ def _node_dict(node: Node, label: str, node_hash: str) -> dict:
         for k, v in _boundary_extras(node).items():
             if v is not None:
                 d[k] = v
+        if (location := _original_location(original)) is not None:
+            d["original_location"] = location
     else:
         d["is_boundary"] = False
     schema = _schema_dict(getattr(node, "schema", None))
@@ -1435,6 +1459,7 @@ def extract_lineage_dag(
     expr: Any,
     context: TranslationContext | None = None,
     warmed: set[Node] | None = None,
+    bundled_from: tuple[tuple[Node, Node], ...] = (),
 ) -> LineageDAG:
     """Extract a compact, self-contained lineage DAG from an expression.
 
@@ -1455,8 +1480,13 @@ def extract_lineage_dag(
     build makes one for expr.yaml: hashing reads relations out of it instead
     of translating the graph again, and each relation's ``node_hash`` is then
     the one expr.yaml records. Without them a fresh translation is made.
+
+    *bundled_from* pairs each read the build bundled into *expr* with the
+    node it replaced; a bundled local file's node records the replaced
+    read's path or URI as ``original_location``.
     """
     root = to_node(expr)
+    originals = dict(bundled_from)
     sources = catalog_source_remote_tables(expr)
 
     def stop_at_sources(node: Node) -> tuple[Node, ...]:
@@ -1476,7 +1506,7 @@ def extract_lineage_dag(
         if label is None:
             label = f"@{_op_slug(node)}_{next(counter)}"
             hash_to_label[h] = label
-            nodes[label] = _node_dict(node, label, h)
+            nodes[label] = _node_dict(node, label, h, originals.get(node))
         return label
 
     def add_edge(frm: str, to: str, scope: str) -> None:
@@ -1653,9 +1683,9 @@ def _kind_label(node: dict, kind: str | None) -> str:
         backend = node.get("backend")
         label = f"Read[{backend}]" if backend else "Read"
         # a build stores each table as a Read under the table's name; keep a
-        # name someone gave, not one ibis generated (``ibis_<namespace>_...``)
+        # name someone gave, not one ibis or xorq generated
         name = node.get("table_name")
-        given = name and not name.startswith("ibis_")
+        given = name and not is_generated_name(name)
         return f"{label} {name}" if given else label
     if kind in ("table", "unbound"):
         backend = node.get("backend")

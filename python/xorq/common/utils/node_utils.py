@@ -102,7 +102,18 @@ def only_match(matches, description):
             raise ValueError(f"found multiple nodes with {description}")
 
 
-def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None):
+def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None, as_stored=None):
+    """Return the one node of *expr* among *typs* whose hash is *to_replace_hash*.
+
+    *as_stored*, given for a loaded build (``LoadedBuild.stored_nodes``),
+    maps each node of *expr* to the node the build's expr.yaml stores for
+    it. Loading replaces a bundled read with a memtable or a backend table,
+    and re-points parquet caches, so such a node and every node above it
+    hash differently from the ``node_hash`` the build recorded; under
+    ``SnapshotStrategy`` each node is hashed as its stored counterpart, so a
+    hash copied from the build's expr.yaml or lineage finds it.
+    """
+
     def matching(hash_of):
         nodes = walk_nodes(typs, expr)
         # two matches already prove ambiguity: stop before hashing the rest
@@ -110,7 +121,12 @@ def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None):
         return tuple(itertools.islice(found, 2))
 
     typs = get_typs(typs)
-    matches = matching(lambda node: compute_expr_hash(node, strategy))
+    stored = (
+        as_stored(expr)
+        if as_stored is not None and isinstance(strategy, SnapshotStrategy)
+        else {}
+    )
+    matches = matching(lambda node: compute_expr_hash(stored.get(node, node), strategy))
     if not matches and isinstance(strategy, SnapshotStrategy):
         # a hash from a build made before node_hash: the strategy's own
         # token, which this finder matched then and pinned hashes carry. A
@@ -127,7 +143,7 @@ def find_by_expr_tag(expr, tag):
     yield from (node for node in walk_nodes(rel.Tag, expr) if node.tag == tag)
 
 
-def find_node(expr, hash, tag, typs=None, strategy=None):
+def find_node(expr, hash, tag, typs=None, strategy=None, as_stored=None):
     match [hash, tag]:
         case [None, None]:
             raise ValueError("at least one of hash or tag must be provided")
@@ -135,7 +151,9 @@ def find_node(expr, hash, tag, typs=None, strategy=None):
             typs = get_typs(typs)
             if rel.Tag in typs:
                 raise ValueError("typs must not include Tag when searching by hash")
-            return find_by_expr_hash(expr, hash, typs=typs, strategy=strategy)
+            return find_by_expr_hash(
+                expr, hash, typs=typs, strategy=strategy, as_stored=as_stored
+            )
         case [None, _]:
             return only_match(find_by_expr_tag(expr, tag), f"tag {tag!r}")
         case _:
@@ -200,10 +218,15 @@ def elide_downstream_cached_node(expr, downstream_of):
     return elide_cached_node
 
 
-def expr_to_unbound(expr, hash, tag, typs, strategy=None):
-    """create an unbound expr that only needs to have a source of record batches fed in"""
+def expr_to_unbound(expr, hash, tag, typs, strategy=None, as_stored=None):
+    """create an unbound expr that only needs to have a source of record batches fed in
 
-    found = find_node(expr, hash=hash, tag=tag, typs=typs, strategy=strategy)
+    *as_stored*: see ``find_by_expr_hash``.
+    """
+
+    found = find_node(
+        expr, hash=hash, tag=tag, typs=typs, strategy=strategy, as_stored=as_stored
+    )
     found_expr = found.to_expr()
     found_con = None
     # execution_only: don't let a pin's discarded ``uncached`` upstream drive

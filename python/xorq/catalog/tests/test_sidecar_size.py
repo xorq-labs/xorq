@@ -89,8 +89,8 @@ def _source_remote_names(lineage):
     )
 
 
-def test_lineage_version_is_4(composed):
-    assert _lineage(composed)["version"] == 4
+def test_lineage_version_is_5(composed):
+    assert _lineage(composed)["version"] == 5
 
 
 def test_each_direct_source_is_a_tag_over_a_leaf_remote_table(composed):

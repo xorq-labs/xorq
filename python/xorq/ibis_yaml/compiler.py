@@ -57,6 +57,7 @@ from xorq.common.utils.graph_utils import (
     exclusively_pinned_leaves,
     find_all_sources,
     opaque_ops,
+    recreate_opaque,
     replace_nodes,
     replace_sources,
     walk_nodes,
@@ -108,6 +109,7 @@ from xorq.ibis_yaml.utils import freeze
 from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
+from xorq.vendor.ibis.common.graph import Node
 from xorq.vendor.ibis.expr.operations import DatabaseTable, InMemoryTable
 from xorq.vendor.ibis.expr.types.core import ExprMetadata, SqlQueries
 
@@ -958,13 +960,16 @@ class ExprDumper:
         expr,
         lineage_expr: ir.Expr | None = None,
         context: TranslationContext | None = None,
+        bundled_from: tuple[tuple[Node, Node], ...] = (),
     ) -> Dict[str, Any]:
         """The expr_metadata.json payload for *expr*.
 
         Lineage is extracted from *lineage_expr* when given, else *expr*. The
         build passes the graph it serialized to expr.yaml and that
         translation's *context*, so lineage reuses the translation and its
-        relation hashes are expr.yaml's ``node_hash`` values.
+        relation hashes are expr.yaml's ``node_hash`` values. *bundled_from*
+        pairs each bundled read in that graph with the node it replaced, so
+        lineage can still name a bundled file's original location.
         """
         from xorq.common.utils.lineage_utils import (  # noqa: PLC0415
             extract_lineage_dag,
@@ -980,7 +985,9 @@ class ExprDumper:
             )
             sql_queries = ()
         lineage = extract_lineage_dag(
-            expr if lineage_expr is None else lineage_expr, context=context
+            expr if lineage_expr is None else lineage_expr,
+            context=context,
+            bundled_from=bundled_from,
         )
         metadata = evolve(metadata, sql_queries=sql_queries, lineage=lineage)
         return metadata.to_dict()
@@ -990,6 +997,7 @@ class ExprDumper:
         expr: ir.Expr,
         lineage_expr: ir.Expr | None = None,
         context: TranslationContext | None = None,
+        bundled_from: tuple[tuple[Node, Node], ...] = (),
     ) -> WritePlan:
         if context is None:
             return WritePlan.build(
@@ -1004,7 +1012,7 @@ class ExprDumper:
 
         def write() -> Path:
             return self.artifact_store.write_json(
-                self._make_expr_metadata(expr, lineage_expr, context),
+                self._make_expr_metadata(expr, lineage_expr, context, bundled_from),
                 DumpFiles.expr_metadata,
             )
 
@@ -1034,6 +1042,9 @@ class ExprDumper:
         Combines what were previously two separate walk_nodes + replace_nodes
         calls (_memtables_to_deferred_reads and _replace_inmemory_backend_tables)
         into one graph traversal and one replacement pass.
+
+        Returns the expression, the data write plans, and each bundled read
+        paired with the node it replaced.
         """
         plans = []
         replacements = {}
@@ -1094,7 +1105,10 @@ class ExprDumper:
         op = expr.op()
         if replacements:
             op = replace_nodes(replace_from_mapping(replacements), op)
-        return op.to_expr(), tuple(plans)
+        bundled_from = tuple(
+            (bundled, original) for (original, bundled) in replacements.items()
+        )
+        return op.to_expr(), tuple(plans), bundled_from
 
     @staticmethod
     def _execute_write_plans(plans: tuple[WritePlan, ...]) -> None:
@@ -1125,7 +1139,7 @@ class ExprDumper:
         expr = self.expr
 
         # write in-memory data to build dir (single walk + single replacement pass)
-        expr, data_plans = self._replace_tables(expr)
+        expr, data_plans, bundled_from = self._replace_tables(expr)
 
         profiles = dehydrate_cons(find_all_sources(expr))
         # expr.yaml and the lineage in expr_metadata.json share one translation
@@ -1135,7 +1149,7 @@ class ExprDumper:
         )
         plans = (
             *data_plans,
-            self._prepare_expr_metadata_file(self.expr, expr, context),
+            self._prepare_expr_metadata_file(self.expr, expr, context, bundled_from),
             self._prepare_build_metadata_file(),
             self._prepare_profiles_file(profiles),
             # phase ordering guarantees this runs after the DATA parquets exist
@@ -1166,12 +1180,17 @@ class ExprLoader:
     def artifact_store(self):
         return ArtifactStore(self.expr_path)
 
-    def load_expr(
+    def load_build(
         self,
         raise_on_unbound: bool = True,
         lazy: bool = False,
         read_only_parquet_metadata: bool = False,
-    ):
+    ) -> LoadedBuild:
+        """Load the build, recording the nodes the load replaced.
+
+        See :class:`LoadedBuild`: a lookup by a ``node_hash`` the build
+        recorded (``--to_unbind_hash``) needs them.
+        """
         check_build_format_version(read_build_format_version(self.artifact_store))
         profiles = hydrate_cons(
             self.artifact_store.load_yaml(DumpFiles.profiles),
@@ -1185,57 +1204,110 @@ class ExprLoader:
                 "expression is unbound; pass raise_on_unbound=False to load anyway"
             )
         expr = YamlExpressionTranslator.from_yaml(yaml_dict, profiles=profiles)
-        expr = self.deferred_reads_to_memtables(
+        expr, rehydrated = self.rehydrate_bundled_reads(
             expr, self.expr_path, read_only_parquet_metadata=read_only_parquet_metadata
         )
-        if self.cache_dir:
-            expr = self.replace_base_path(expr, base_path=Path(self.cache_dir))
-        return expr
+        (expr, relocated) = (
+            self.relocate_caches(expr, base_path=Path(self.cache_dir))
+            if self.cache_dir
+            else (expr, ())
+        )
+        return LoadedBuild(expr=expr, rehydrated=rehydrated, relocated=relocated)
+
+    def load_expr(
+        self,
+        raise_on_unbound: bool = True,
+        lazy: bool = False,
+        read_only_parquet_metadata: bool = False,
+    ):
+        return self.load_build(
+            raise_on_unbound=raise_on_unbound,
+            lazy=lazy,
+            read_only_parquet_metadata=read_only_parquet_metadata,
+        ).expr
 
     @staticmethod
     def deferred_reads_to_memtables(
         loaded, expr_path, read_only_parquet_metadata=False
     ):
-        def resolve_read(dr):
+        (expr, _) = ExprLoader.rehydrate_bundled_reads(
+            loaded, expr_path, read_only_parquet_metadata=read_only_parquet_metadata
+        )
+        return expr
+
+    @staticmethod
+    def rehydrate_bundled_reads(
+        loaded, expr_path, read_only_parquet_metadata=False
+    ) -> tuple[ir.Expr, tuple[tuple[Node, Read], ...]]:
+        """Replace each bundled ``Read`` with what it stands for.
+
+        Returns the expression and, for each read replaced by another node
+        (a memtable, or a table on the read's backend), that node and the
+        read as the build hashed it: its ``hash_path`` resolved under
+        *expr_path*.
+        """
+
+        def resolved(dr):
+            path = expr_path.joinpath(dict(dr.read_kwargs)[ReadKwarg.read_path])
+            args = dict(zip(dr.__argnames__, dr.__args__)) | {
+                "read_kwargs": update_read_kwargs(
+                    dr.read_kwargs, ((ReadKwarg.hash_path, path),)
+                )
+            }
+            return dr.__recreate__(args)
+
+        def rehydrate(dr, node):
             kw = dict(dr.read_kwargs)
-            path = expr_path.joinpath(kw[ReadKwarg.read_path])
             if BundledSourceTypes.inmemory in kw:
                 import pyarrow.parquet as pq  # noqa: PLC0415
 
+                path = expr_path.joinpath(kw[ReadKwarg.read_path])
                 df = (
                     pq.read_schema(path).empty_table().to_pandas()
                     if read_only_parquet_metadata
                     else default_backend().read_parquet(path).execute()
                 )
                 return ibis.memtable(df, schema=dr.schema, name=dr.name).op()
-            resolved_kwargs = update_read_kwargs(
-                dr.read_kwargs, ((ReadKwarg.hash_path, path),)
-            )
             relocatable = kw.get(ReadKwarg.relocatable, False)
-            args = dict(zip(dr.__argnames__, dr.__args__)) | {
-                "read_kwargs": resolved_kwargs
-            }
-            node = dr.__recreate__(args)
             return node if relocatable else node.make_dt()
 
-        drs = tuple(
-            dr
+        resolved_reads = tuple(
+            (dr, resolved(dr))
             for dr in walk_nodes(Read, loaded)
             if ReadKwarg.read_path in dict(dr.read_kwargs)
         )
-        replacements = {dr: resolve_read(dr) for dr in drs}
+        replacements = {dr: rehydrate(dr, node) for (dr, node) in resolved_reads}
         op = loaded.op()
         if replacements:
             op = replace_nodes(replace_from_mapping(replacements), op)
-        return op.to_expr()
+        rehydrated = tuple(
+            (replacements[dr], node)
+            for (dr, node) in resolved_reads
+            if replacements[dr] != node
+        )
+        return op.to_expr(), rehydrated
 
     @staticmethod
     def replace_base_path(expr, base_path):
+        (relocated, _) = ExprLoader.relocate_caches(expr, base_path)
+        return relocated
+
+    @staticmethod
+    def relocate_caches(
+        expr, base_path
+    ) -> tuple[ir.Expr, tuple[tuple[Node, Any], ...]]:
+        """Re-point every parquet cache at *base_path*.
+
+        Returns the expression and, for each ``CachedNode`` relocated, the
+        node made and the cache it had (pinned ``CacheTag``s are not listed:
+        a hash lookup skips tags).
+        """
         parquet_cache_types = (
             ParquetCache,
             ParquetSnapshotCache,
             ParquetTTLSnapshotCache,
         )
+        relocated: dict[Node, Any] = {}
 
         # replace_nodes (not op.replace) so the rewrite reaches CachedNodes
         # nested inside opaque sub-exprs like RemoteTable.remote_expr.
@@ -1250,10 +1322,77 @@ class ExprLoader:
                     # independent), so a pinned build is portable across cache dirs.
                     return relocate_cache_tag(node, base_path)
                 evolved = relocate_cache(cache, base_path)
-                return recreate(node, **((kwargs or {}) | {"cache": evolved}))
+                made = recreate(node, **((kwargs or {}) | {"cache": evolved}))
+                relocated[made] = cache
+                return made
             return node.__recreate__(kwargs) if kwargs else node
 
-        return replace_nodes(replacer, expr).to_expr()
+        def recreate_recording(op, kwargs):
+            # an opaque op is rebuilt after the replacer returns it: list the
+            # rebuilt node, which is the one the loaded expression holds
+            made = recreate_opaque(op, kwargs)
+            if op in relocated:
+                relocated[made] = relocated.pop(op)
+            return made
+
+        made = replace_nodes(replacer, expr, recreate=recreate_recording).to_expr()
+        return made, tuple(relocated.items())
+
+
+@frozen
+class LoadedBuild:
+    """A loaded build, and the nodes its load replaced.
+
+    expr.yaml stores each bundled table as a ``Read`` and each parquet cache
+    where the build found it; loading rehydrates the reads (a memtable, or a
+    table on the read's backend) and re-points the caches at ``cache_dir``.
+    The ``node_hash`` values expr.yaml and the build's lineage record are
+    the stored nodes' hashes, so a node the load replaced, and every node
+    above it, hashes differently on :attr:`expr`. :meth:`stored_nodes` maps
+    each node back to the node expr.yaml stores for it, so a lookup by
+    ``node_hash`` (``find_by_expr_hash``'s *as_stored*) finds it.
+    """
+
+    expr = field(validator=instance_of(ir.Expr))
+    # rehydrated node -> the bundled Read it replaced, hash_path resolved
+    rehydrated = field(validator=instance_of(tuple), default=())
+    # relocated CachedNode -> the cache expr.yaml stores for it
+    relocated = field(validator=instance_of(tuple), default=())
+
+    def stored_nodes(self, expr: ir.Expr | None = None) -> dict[Node, Node]:
+        """Map each node of *expr* to the node expr.yaml stores for it.
+
+        *expr* defaults to :attr:`expr`; an expression derived from it (code
+        applied, params bound, fused) works too, as far as it keeps the
+        loaded nodes. A node maps to itself where nothing under it was
+        replaced.
+        """
+        (rehydrated, relocated) = (dict(self.rehydrated), dict(self.relocated))
+        replaced: dict[Node, Node] = {}
+        rebuilt: dict[Node, Node] = {}
+
+        def replacer(op, kwargs):
+            match (rehydrated.get(op), relocated.get(op)):
+                case (Read() as read, _):
+                    made = read
+                case (None, cache) if cache is not None:
+                    made = recreate(op, **((kwargs or {}) | {"cache": cache}))
+                case _:
+                    made = op.__recreate__(kwargs) if kwargs else op
+            replaced[op] = made
+            return made
+
+        def recreate_recording(op, kwargs):
+            made = recreate_opaque(op, kwargs)
+            rebuilt[op] = made
+            return made
+
+        replace_nodes(
+            replacer,
+            self.expr if expr is None else expr,
+            recreate=recreate_recording,
+        )
+        return {op: rebuilt.get(made, made) for (op, made) in replaced.items()}
 
 
 @functools.wraps(ExprLoader)
@@ -1263,6 +1402,18 @@ def load_expr(expr_path, **kwargs):
     read_only_parquet_metadata = kwargs.pop("read_only_parquet_metadata", False)
     expr_loader = ExprLoader(expr_path, **kwargs)
     return expr_loader.load_expr(
+        raise_on_unbound=raise_on_unbound,
+        lazy=lazy,
+        read_only_parquet_metadata=read_only_parquet_metadata,
+    )
+
+
+def load_build(expr_path, **kwargs) -> LoadedBuild:
+    """:func:`load_expr`, returning the :class:`LoadedBuild`."""
+    raise_on_unbound = kwargs.pop("raise_on_unbound", False)
+    lazy = kwargs.pop("lazy", False)
+    read_only_parquet_metadata = kwargs.pop("read_only_parquet_metadata", False)
+    return ExprLoader(expr_path, **kwargs).load_build(
         raise_on_unbound=raise_on_unbound,
         lazy=lazy,
         read_only_parquet_metadata=read_only_parquet_metadata,
