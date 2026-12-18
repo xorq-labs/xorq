@@ -219,13 +219,13 @@ class JSONValue(Value):
 
         See Also
         --------
-        [`JSONValue.str`](#ibis.expr.types.json.JSONValue.str)
-        [`JSONValue.int`](#ibis.expr.types.json.JSONValue.int)
-        [`JSONValue.float`](#ibis.expr.types.json.JSONValue.float)
-        [`JSONValue.bool`](#ibis.expr.types.json.JSONValue.bool)
-        [`JSONValue.map`](#ibis.expr.types.json.JSONValue.map)
-        [`JSONValue.array`](#ibis.expr.types.json.JSONValue.array)
-        [`Value.cast`](#ibis.expr.types.generic.Value.cast)
+        `JSONValue.str`
+        `JSONValue.int`
+        `JSONValue.float`
+        `JSONValue.bool`
+        `JSONValue.map`
+        `JSONValue.array`
+        `Value.cast`
         """
         dtype = dt.dtype(dtype)
         if dtype.is_string():
