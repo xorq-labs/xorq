@@ -147,11 +147,11 @@ pulls before writing and pushes afterward.
 
 ## Next steps
 
+- [Share a ledger](../how_to/share_a_ledger.qmd): push `ledger` to a shared
+  remote, let a teammate build on `disputes`, and pull their entry back.
 - [Change a definition](../how_to/change_a_definition.qmd): continue in the
   same clone and see which reports change when `disputes` does.
 - [Use your own data](use_your_own_data.qmd): replace the five rows with a
   file or a database table.
 - [Use Xorq with Claude Code](../claude/index.qmd): let an agent find and
   extend entries.
-- [Share and review changes](../tutorials/core_tutorials/working_with_the_catalog.qmd):
-  push a ledger to GitHub and review changes in pull requests.
