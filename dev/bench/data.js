@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797580333878,
+  "lastUpdate": 1797582796320,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -111528,6 +111528,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.0946063387818322",
             "extra": "mean: 1.1455430943999887 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "055cde5bbb1b855e1cf4056033d3023872fe20fd",
+          "message": "fix(catalog): don't fuse or pick a backend across two databases (#2804)\n\n## Summary\nFuse refused only payloads that held a deferred Read spread across\nseveral backend objects. So catalog sources that were tables in two\ndifferent databases were stripped into one query, and `find_backend`\npicked an arbitrary backend with `set.pop()`. A two-file sqlite entry\njoining same-named tables returned `1,100,100` or `1,-1,-1` depending on\n`PYTHONHASHSEED` (seen by running `xorq catalog run` by hand under seeds\n0 and 2), with exit 0, and `run-cached` persisted the wrong rows. With\ndifferent table names it raised \"no such table\".\n\n- **`caching_utils.database_key(backend)`:** `(\"session\", id(con))` for\na session-held profile, or a backend that can't reconnect (built with\n`from_connection`). Otherwise `(\"db\", _ConnectConfig)`: the backend\nclass plus its normalised, resolved connect arguments.\n- The arguments are bound to `do_connect`'s signature with defaults\napplied; arguments `do_connect` rejects are keyed as passed.\n- `**kwargs` flattening and the string-to-int port cast go through one\nshared normaliser, `profiles.normalize_connect_arguments`, which\n`Profile.from_con` also uses. So a string port (`connect_env`,\n`connect_examples`) and an int port (catalog-loaded profiles) share a\nkey.\n- `${ENV}` references are resolved the way `BaseBackend.__init__`\nresolves them, in a lazy backend's positional arguments as well as its\nkeywords.\n- sqlite and duckdb file paths are made absolute with symlinks resolved;\n`:memory:`, an empty name and URIs are left as written, so in-memory\ndatabases stay session-keyed.\n  - Values are put in a canonical order.\n- One file reached positionally, by keyword, by relative path, through a\nsymlink or via `profile.get_con()` is therefore one database.\n- A missing `${ENV}` variable raises `XorqError` naming the variable,\nnever its value.\n- `_ConnectConfig`'s repr leaves out the resolved arguments, so the\nkey's repr shows no secrets. pytest's field-by-field diff of two unequal\nconfigs (not keys) still prints them.\n- Computing the key reads the arguments the backend stored and the\nenvironment variables they reference. The lazy-backend tests that check\nit (`test_database_key_leaves_a_lazy_backend_unconnected`, the `${ENV}`,\nstring-port, hashing, role/warehouse and positional-argument tests)\nassert the backend stays unconnected; the repr and missing-variable\ntests do not check.\n- A different role, warehouse or user is still a different key, so those\nnever fuse.\n- **`Path(\":memory:\")`** counts as in-memory for sqlite and duckdb.\n- **`fuse_catalog_source`** keeps the `RemoteTable`s when a payload\nspans more than one `database_key`. Separate connections to one database\nstill fuse, so `test_run_entry_joining_tables_of_one_database` keeps\npassing. Fuse stays all-or-nothing.\n- **`find_backend`:**\n- raises `XorqError` when the expression spans more than one\n`database_key`;\n- otherwise picks the lowest profile idx deterministically, a\nprofile-less backend (`Profile.from_con` records none for `xorq_flight`)\nlast;\n  - returns a single source directly, without computing keys;\n- with no tables and no default, raises `XorqError(\"Expression depends\non no backends\")` instead of `KeyError`.\n\n## Behaviour changes for callers of `find_backend`\n- `to_pyarrow_batches` and `get_plans`: an expression that still spans\ntwo databases raises instead of running on an arbitrary one.\n- `tee`: it uses the backend only for a warning, so a two-database tee\nnow fails earlier.\n- `Expr._find_backend` (used by `.execute()`) is unchanged and still\nrejects several connections to one database. Aligning it is possible\nfollow-up work.\n\n## Known limits\n**What still splits a key.** Any other difference in the arguments gives\na different key, even when both connections reach the same database:\n- a default spelled differently (postgres `host=None` vs `\"localhost\"`);\n- a client-side option (`autocommit`, sqlite `type_map`, duckdb\n`threads`);\n- a sqlite `file:` URI vs the plain path;\n- a relative name that parses as a URI (`\"data:x.sqlite\"`), which keeps\nits spelling.\n\nThis is the safe direction. Fuse keeps such sources as separate\n`RemoteTable`s, which still give correct rows, and `find_backend` raises\n\"Expression reads tables from 2 different databases ... Move tables into\none backend with into_backend() first\" instead of guessing. A different\nrole, warehouse or user splits the key on purpose.\n\n**What can join two databases under one key.** Arguments whose meaning\nambient state fixes at connect time are keyed as spelled:\n- a relative sqlite or duckdb path resolves against the working\ndirectory when the key is computed, not when the backend connected;\n- pyiceberg's relative `warehouse_path` is made absolute inside\n`do_connect` (`Path(warehouse_path).absolute()`), and not by the key;\n- postgres `host`/`database` left `None` are passed to `psycopg.connect`\nas `None`; psycopg drops them (`psycopg/conninfo.py`, `make_conninfo`:\n\"Drop the None arguments\"), and libpq then takes `PGHOST`/`PGDATABASE`\n(PostgreSQL docs, libpq \"Environment Variables\": they \"select default\nconnection parameter values ... if no value is directly specified by the\ncalling code\").\n\nIf that state changes between opening two such connections in one\nprocess, two databases get one key and a fused query can read the wrong\none. main behaves the same.\n\n**Malformed lazy values.** A lazy connection value that is not a valid\n`${ENV}` reference (a bare `\"$\"`) or a non-numeric string port raises\nwhat connecting would raise (`TypeError`, `ValueError`), not\n`XorqError`.\n\n**Not covered.** One key means the same persistent tables. Objects local\nto one connection (temporary tables, files registered with\n`read_parquet`/`read_csv` on one connection, `ATTACH` or `USE` issued\nafter connecting) are not covered.\n\n## Known, not changed here\n- On main, `xo.sqlite.connect(Path(...))` together with a second\nconnection fails in the hasher (\"No normalizer registered for\nPosixPath\").\n- The min-idx tie-break reads `backend._profile`, which connects a\n`LazyBackend` built with `get_con(lazy=True, **overrides)`. This only\nhappens when one expression has several sources.\n\n## Overlaps\n- #2807 also edits `catalog/bind.py`'s imports. The two merge with main\ncleanly on their own but conflict in that import block; resolve by\nkeeping both imports.\n- #2806 contains this PR's first three commits (it was built on them);\nafter this PR squash-merges, it needs main merged in, taking this PR's\n`database_key` and `_profile_order`.\n\n## Tests\n-\n`test_cli_run_compose.py::test_run_entry_joining_tables_of_two_databases`:\nsame-named and different-named tables, through `run` and `run-cached`,\nexpecting exactly `1,100,-1`. The test runs in-process under pytest's\nhash seed; the seed dependence it guards was shown by hand (above).\n-\n`test_bind.py::test_fuse_strips_remote_tables_only_within_one_database`.\n-\n`test_bind.py::test_fuse_joins_a_source_with_a_live_connection_to_its_database`:\na catalog source joined with the user's own live connection to the same\nfile (positional, keyword, relative) fuses and returns the right rows.\n- `test_caching_utils.py`:\n- one sqlite file reached by every spelling (positional, keyword,\n`Path`, relative, `profile.get_con()`, lazy) gets one key; every\nspelling but `Path` also runs the join (a `Path` in a profile does not\ntokenize, see above);\n  - a symlink keys as its target;\n- in-memory sqlite (default, `\"\"`, `\":memory:\"`, `file::memory:` URI)\nand duckdb (default, `\":memory:\"`) connections get distinct session\nkeys;\n  - a duckdb `Path(\":memory:\")` profile is in memory;\n  - a lazy backend stays unconnected;\n- `${ENV}` profiles key by the file they resolve to, positional `${ENV}`\narguments of a `LazyBackend` too;\n- `from_connection` backends get distinct session keys, and a clone\nsharing its original's `con` shares its key;\n- lazy snowflake profiles: the same config shares a key, a different\nrole or warehouse gets a different one, and nothing connects;\n- a string port shares a key with its own profile, and with an int port\n(trino);\n  - arguments `do_connect` rejects are keyed as passed;\n  - a value that claims to be hashable but isn't still keys;\n  - a missing env variable is named without its value;\n  - neither the config's repr nor the key's shows resolved secrets;\n- `find_backend` raises on two databases, returns the min idx for all 6\norderings, raises \"Expression depends on no backends\" with no tables,\nand returns the default backend for no tables when asked;\n- a profile-less (flight) backend sorts after a profiled one, and\n`find_backend` over two same-config flight backends returns one of them.\n- `test_lineage_utils.py`: a sqlite `Path(\":memory:\")` param.\n\n**Which tests pin the fix.** With main's fuse condition put back,\n`test_fuse_strips_remote_tables_only_within_one_database[two-databases]`\nand every `test_run_entry_joining_tables_of_two_databases` param fail.\nWith main's `set.pop()` `find_backend` put back,\n`test_find_backend_raises_on_two_databases` fails. The one-database and\nlive-connection tests (`test_fuse_strips…[one-database*]`,\n`test_fuse_joins_a_source_with_a_live_connection_to_its_database`,\n`test_run_entry_joining_tables_of_one_database`) are positive twins:\nthey pass on main's logic and fail when the fuse guard refuses\neverything. This was checked by swapping main's two clauses into this\nbranch in memory, not on a main checkout. On main itself\n`test_caching_utils.py` fails at import, as `_ConnectConfig` does not\nexist there.\n\n**Revert probes for the clauses the review's tests pin.** Rows marked *\nrevert code the review changed; the others revert clauses that predate\nthe review and that its new tests now pin. Each was reverted alone, its\ntest kept, and the test seen failing:\n\n| fix reverted | test | failing line |\n|---|---|---|\n| key returned as a plain tuple * |\n`test_database_key_repr_hides_resolved_secrets` | `assert 's3cret-value'\nnot in \"('db', (<cl...er', 'u'))))\"` |\n| `text.startswith(\":\")` dropped |\n`test_database_key_keeps_in_memory_databases_apart` | `AssertionError:\nassert 'db' == 'session'` |\n| `not text` dropped | same | `AssertionError: assert 'db' == 'session'`\n|\n| `_has_uri_scheme(text)` dropped | same | `AssertionError: assert 'db'\n== 'session'` |\n| duckdb `str(...)` reverted |\n`test_is_in_memory_duckdb_reads_a_path_by_its_string` | `AssertionError:\nassert False` |\n| no-backend arm deleted |\n`test_find_backend_raises_on_no_backends_without_a_default` |\n`ValueError: min() iterable argument is empty` |\n| old \"and found no default\" message * | same | `XorqError: Expression\ndepends on no backends, and found no default` |\n| port cast deleted | `test_database_key_reads_a_string_port_as_an_int`\n| key tuples unequal |\n| `_session_id` keyed on the backend, not its `con` |\n`test_database_key_shared_by_a_clone_of_a_session` | `('session',\n125694094535344) == ('session', 125694069909952)` |\n| `TypeError` fallback removed |\n`test_bind_connect_arguments_keeps_arguments_do_connect_rejects` |\n`TypeError: got an unexpected keyword argument 'bogus'` |\n| lazy positional args left unresolved |\n`test_database_key_resolves_env_references_in_positional_arguments` |\nkey tuples unequal |\n| `.resolve()` replaced by `.absolute()` |\n`test_database_key_follows_a_symlink_to_the_file` | key tuples unequal |\n| profile-less sort arm deleted * |\n`test_profile_order_puts_a_profile_less_backend_last` | `AttributeError:\n'NoneType' object has no attribute 'idx'` |\n| profile-less backend sorted first | same | `assert (-1, 0) > (0, 2)` |\n| `use_default` arm deleted |\n`test_find_backend_returns_the_default_for_no_backends_when_asked` |\n`XorqError: Expression depends on no backends` |\n| `find_backend` sorting by `b._profile.idx` instead of `_profile_order`\n| `test_find_backend_runs_over_profile_less_backends_of_one_database` |\n`AttributeError: 'NoneType' object has no attribute 'idx'` |\n| profile-less sort arm deleted * | same | `AttributeError: 'NoneType'\nobject has no attribute 'idx'` |\n\nEach probe ran `pytest -x` on its one test with a single exact\nreplacement in the source (seen matching once), then restored the file.\n\n**Runs.** After merging main (which brought in #2802), the four touched\ntest files plus #2802's `test_clone_backend.py` and\n`test_run_connections.py`, run locally with `pytest -n 8`: `528 passed`.\nPR CI on this head: every check's latest run succeeded (1 skipped,\nautolabel), the `core`, catalog `git`/`annex`, `lowest-direct` and slow\njobs included; codecov patch 96.61% of the diff, project +0.03%. On an\nearlier head, ci-test-slow `linux (1, 3.12)` failed once in\n`test_remote_reconnect[env]`: an `ibis_rbr-placeholder_*` table was\nlisted before pickling and gone after, most likely another test's on the\nshared postgres. It passed on rerun. The full `python/xorq` suite was\nnot re-run locally after the review's fixes. Each probe row was re-run\nby a later reviewer (a separate agent) with the same failure, except the\nlast two rows, which were not independently re-run.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-18T03:28:04-05:00",
+          "tree_id": "0237c4f1ec25ea7e3ccf26ae6907f8857bba1bf5",
+          "url": "https://github.com/xorq-labs/xorq/commit/055cde5bbb1b855e1cf4056033d3023872fe20fd"
+        },
+        "date": 1797582791384,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 12.502012329111745,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007637518332865724",
+            "extra": "mean: 79.98712316667896 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.8181081996412733,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03616701692916073",
+            "extra": "mean: 261.90981179997834 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.1629486098684363,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15982935413622915",
+            "extra": "mean: 859.8832240000092 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.514582232238274,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04582465366609555",
+            "extra": "mean: 284.52883839999004 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 4.454349393117276,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0058710016451673334",
+            "extra": "mean: 224.4996770000057 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.6787080812777098,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04908615137453698",
+            "extra": "mean: 271.83456200000364 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 305.38783561746556,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015029037637147694",
+            "extra": "mean: 3.27452466460589 msec\nrounds: 486"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.312329904545511,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12083124005324514",
+            "extra": "mean: 188.24132122222815 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 19.795326073792413,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01486782322464598",
+            "extra": "mean: 50.51697538460495 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 17.953778332820583,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07871240874335708",
+            "extra": "mean: 55.69858229629248 msec\nrounds: 27"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 33.871689158595366,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0047972405905470205",
+            "extra": "mean: 29.52318071052673 msec\nrounds: 38"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 15.21910249391566,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012116523803518672",
+            "extra": "mean: 65.70689699998952 msec\nrounds: 21"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 13.74078684889486,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012969018227013041",
+            "extra": "mean: 72.77603611764253 msec\nrounds: 17"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 10.689204069573675,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0064178113796090905",
+            "extra": "mean: 93.55233499998879 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 7.2721874979159935,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009431407040208511",
+            "extra": "mean: 137.51020587499596 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 7.0143938237157055,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006284024557586002",
+            "extra": "mean: 142.5639941428715 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.904024468151489,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03371314533780699",
+            "extra": "mean: 256.1459356000114 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 4.520793701434487,
+            "unit": "iter/sec",
+            "range": "stddev: 0.046403068357056036",
+            "extra": "mean: 221.2000958333249 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.635471113753789,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05567915695640528",
+            "extra": "mean: 379.4388012000127 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 3.068866000583943,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02134055234875816",
+            "extra": "mean: 325.8532629999877 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 2.201962435604198,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07118056749968119",
+            "extra": "mean: 454.1403540000033 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 2.29147882727285,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06564325866364096",
+            "extra": "mean: 436.3994063999826 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.7039679780550463,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0900411957074105",
+            "extra": "mean: 586.8654885999831 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.6238809707538229,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0882688531833067",
+            "extra": "mean: 615.8086817999902 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.3170970970404574,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11463026586229091",
+            "extra": "mean: 759.2454666000094 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.7705310103192342,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13127758149809016",
+            "extra": "mean: 1.2978063006000184 sec\nrounds: 5"
           }
         ]
       }
