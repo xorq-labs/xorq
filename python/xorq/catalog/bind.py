@@ -118,12 +118,13 @@ def _make_source_tag(expr, entry, alias):
 def _wrapping_con(loaded, con_cache):
     """The backend the ``RemoteTable`` around a loaded entry is put on.
 
-    The entry's own backend, except for in-memory duckdb: duckdb streams one
-    result per connection, and the query over the ``RemoteTable`` cannot run
-    on the connection its payload streams from. Such a load wraps instead on a
-    host connection of the same profile: a fresh one, or with ``con_cache`` one
-    kept there under a key no load hydrates from, so every in-memory duckdb
-    load through that dict wraps on it and they compose (``hydrate_cons`` gives
+    Called only when the caller passed no ``con``. The entry's own backend,
+    except for unnamed in-memory duckdb (`is_in_memory_duckdb`): duckdb
+    streams one result per connection, and the query over the ``RemoteTable``
+    cannot run on the connection its payload streams from. Such a load wraps
+    instead on a host connection of the same profile: a fresh one, or with
+    ``con_cache`` one kept there under a key no load hydrates from, so such
+    loads through that dict wrap on it and compose (``hydrate_cons`` gives
     each its own payload connection).
     """
     from xorq.common.utils.session_utils import is_in_memory_duckdb  # noqa: PLC0415
