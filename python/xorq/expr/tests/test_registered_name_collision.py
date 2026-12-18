@@ -16,6 +16,7 @@ import pytest
 
 import xorq.api as xo
 import xorq.expr.api as expr_api
+import xorq.expr.datatypes as dt
 from xorq.caching import ParquetCache, ParquetSnapshotCache
 from xorq.common.exceptions import RegisteredNameCollisionError
 from xorq.common.utils.defer_utils import deferred_read_parquet
@@ -269,6 +270,114 @@ def test_collision_under_plain_tags_raises(parquet_dir):
 
     with pytest.raises(RegisteredNameCollisionError):
         _join(a.tag("x"), b.tag("y")).execute()
+
+
+def _fit_sum(frame: pd.DataFrame) -> float:
+    return float(frame["v"].sum())
+
+
+def _add_sum(value: float, frame: pd.DataFrame, **kwargs) -> pd.Series:
+    return (frame["v"] + value).astype(float)
+
+
+def _predict_with_trained_sum(train, test):
+    # an expr UDF: the backend executes its computed_kwargs_expr (fit on
+    # ``train``) nested, while it compiles the outer query over ``test``
+    fitted = (
+        xo.udf.agg.pandas_df(
+            fn=_fit_sum, schema=train.schema(), return_type=dt.float64, name="fit_sum"
+        )
+        .on_expr(train)
+        .name("fit_sum")
+        .as_table()
+    )
+    predict = xo.udf.make_pandas_expr_udf(
+        computed_kwargs_expr=fitted,
+        fn=_add_sum,
+        schema=test.schema(),
+        name="add_sum",
+        return_type=dt.float64,
+        post_process_fn=lambda value: value,
+    )
+    return test.mutate(out=predict.on_expr(test))
+
+
+@pytest.fixture
+def train_test_dir(tmp_path: Path) -> Path:
+    for name, values in (("train", [10.0, 20.0]), ("test", [1.0, 2.0])):
+        pd.DataFrame({"v": values}).to_parquet(tmp_path / f"{name}.parquet")
+    return tmp_path
+
+
+# the test rows plus the training sum, 30
+TRAINED = [[1.0, 31.0], [2.0, 32.0]]
+
+
+def test_udf_training_read_sharing_the_test_read_name_raises(train_test_dir):
+    # the nested training read used to replace the test read: the training
+    # rows came back as the test rows
+    con = xo.connect()
+    train = deferred_read_parquet(
+        str(train_test_dir / "train.parquet"), con, table_name="t"
+    )
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="t"
+    )
+
+    with pytest.raises(RegisteredNameCollisionError, match="'t'"):
+        _predict_with_trained_sum(train, test).execute()
+
+
+def test_nested_udf_training_read_sharing_the_test_read_name_raises(train_test_dir):
+    # the training expression is itself a prediction whose own training read
+    # is named like the outer test read; its executions nest two deep
+    con = xo.connect()
+    train = deferred_read_parquet(
+        str(train_test_dir / "train.parquet"), con, table_name="t"
+    )
+    middle = deferred_read_parquet(
+        str(train_test_dir / "train.parquet"), con, table_name="m"
+    )
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="t"
+    )
+    inner = _predict_with_trained_sum(train, middle)
+
+    with pytest.raises(RegisteredNameCollisionError, match="'t'"):
+        _predict_with_trained_sum(inner, test).execute()
+
+
+def test_udf_training_memtable_sharing_the_test_memtable_name_raises():
+    train = xo.memtable(pd.DataFrame({"v": [10.0, 20.0]}), name="t")
+    test = xo.memtable(pd.DataFrame({"v": [1.0, 2.0]}), name="t")
+
+    with pytest.raises(RegisteredNameCollisionError, match="memtable"):
+        _predict_with_trained_sum(train, test).execute()
+
+
+def test_udf_training_read_on_another_backend_runs(train_test_dir):
+    # each connection holds its own "t": the training read is registered in
+    # a session the test read is not in
+    train = deferred_read_parquet(
+        str(train_test_dir / "train.parquet"), xo.connect(), table_name="t"
+    )
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), xo.connect(), table_name="t"
+    )
+
+    result = _predict_with_trained_sum(train, test).execute()
+
+    assert result.values.tolist() == TRAINED
+
+
+def test_udf_trained_on_the_test_read_itself_runs(train_test_dir):
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), xo.connect(), table_name="t"
+    )
+
+    result = _predict_with_trained_sum(test, test).execute()
+
+    assert result.values.tolist() == [[1.0, 4.0], [2.0, 5.0]]
 
 
 def test_same_name_under_a_tee_and_outside_runs(parquet_dir):

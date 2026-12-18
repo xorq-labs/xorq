@@ -12,6 +12,7 @@ from urllib.parse import SplitResult, urlsplit, urlunsplit
 import pyarrow as pa
 import toolz
 
+import xorq.expr.udf as expr_udf
 import xorq.vendor.ibis.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.schema as sch
@@ -537,7 +538,8 @@ def _execution_units(expr: ir.Expr) -> tuple[ir.Expr, ...]:
     """``expr`` and each payload in it of a kind ``_EXECUTED_PAYLOADS`` lists:
     expressions that execute at a boundary of their own. An
     ``ExprScalarUDF``'s ``computed_kwargs_expr``, which the backend executes
-    nested while compiling, is not among them."""
+    nested while compiling, is not among them: :func:`_registered_leaves`
+    searches it with the unit that holds it."""
     return (
         expr,
         *(
@@ -660,23 +662,42 @@ def _differing_read_kwargs(nodes: tuple[ops.PhysicalTable, ...]) -> frozenset[st
     )
 
 
+# stands for the default backend that a unit with no bound table executes on
+_DEFAULT_BACKEND = object()
+
+
+def _backends(expr: ir.Expr) -> frozenset:
+    # the bound tables Expr._find_backends reads, or the default backend
+    tables = expr.op().find((ops.DatabaseTable, ops.SQLQueryResult, CachedNode, Read))
+    return frozenset(table.source for table in tables) or frozenset((_DEFAULT_BACKEND,))
+
+
+def _is_searched(node: ops.Node) -> bool:
+    # the leaf search stops at TeeNode, whose parent streams from a boundary
+    # of its own, and at CacheTag, a pin, whose parent is the cache's own read
+    # (named for its key, like the cache pass's reads) and whose upstream
+    # never executes. The units and tee parents handed to the check come from
+    # walk_nodes, which does descend a pin's upstream: a collision inside an
+    # into_backend payload or a tee there still refuses the pin. Accepted:
+    # such a pin was written before this check existed and already holds one
+    # leaf's rows in place of the other's.
+    return not isinstance(node, (TeeNode, CacheTag))
+
+
 def _registered_leaves(unit: ir.Expr) -> tuple[ops.PhysicalTable, ...]:
-    # stops at opaque nodes like every BOUNDARY pass; at TeeNode, whose parent
-    # streams from a boundary of its own; and at CacheTag, a pin, whose parent
-    # is the cache's own read (named for its key, like the cache pass's reads)
-    # and whose upstream never executes. The units and tee parents handed to
-    # the check come from walk_nodes, which does descend a pin's upstream: a
-    # collision inside an into_backend payload or a tee there still refuses
-    # the pin. Accepted: such a pin was written before this check existed and
-    # already holds one leaf's rows in place of the other's.
-    return tuple(
-        dict.fromkeys(
-            unit.op().find(
-                (Read, ops.InMemoryTable),
-                filter=lambda node: not isinstance(node, (TeeNode, CacheTag)),
-            )
-        )
+    # stops at opaque nodes like every BOUNDARY pass, and where _is_searched
+    # says. An ExprScalarUDF's computed_kwargs_expr is executed by the backend
+    # nested, while it compiles ``unit``: on ``unit``'s backend its leaves
+    # register in the session ``unit``'s leaves are registered in, so they are
+    # searched with them.
+    own = unit.op().find((Read, ops.InMemoryTable), filter=_is_searched)
+    nested = (
+        leaf
+        for udf_node in unit.op().find(expr_udf.ExprScalarUDF, filter=_is_searched)
+        if _backends(udf_node.computed_kwargs_expr) & _backends(unit)
+        for leaf in _registered_leaves(udf_node.computed_kwargs_expr)
     )
+    return tuple(dict.fromkeys((*own, *nested)))
 
 
 def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
@@ -701,7 +722,9 @@ def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
     never mistaken for user leaves. ``units`` comes from
     :func:`_execution_units`, ``units[0]`` being the root; each unit and each
     ``TeeNode`` parent is checked on its own: they register at separate
-    boundaries. It moves no key, hash or lineage.
+    boundaries. An ``ExprScalarUDF``'s ``computed_kwargs_expr`` on the same
+    backend is checked with the unit that holds it (:func:`_registered_leaves`).
+    It moves no key, hash or lineage.
     """
     from xorq.common.utils.dasher import tokenize  # noqa: PLC0415
 
