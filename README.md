@@ -11,10 +11,10 @@
 
 </div>
 
-Two reports disagree about the same five payments. One counts **3 disputes**
-because it counts every filing. The other counts **1** because it counts only
-disputes the bank upheld. Somewhere along the way, someone copied the
-definition and changed what counted.
+Two reports disagree about the same five payments. One counts **3 disputes**.
+The other counts **1**. One counts every filing, the other only disputes the
+bank upheld. Both definitions are reasonable. The hard part is knowing which
+definition each report used, when it changed and what else depends on it.
 
 Xorq is an open-source Python library and CLI for saving, inspecting and
 composing versioned data and ML pipelines. Git versions your code. Xorq makes
@@ -22,7 +22,8 @@ the computation itself reusable.
 
 A **ledger** is a Git repository of runnable pipelines. A teammate or an AI
 agent can check a pipeline's inputs and logic, then build on a specific
-version without copying it:
+version without copying it. Given a ledger with a pipeline named `disputes`,
+another analyst builds on it with one command:
 
 ```bash
 xorq catalog -p . compose disputes -a online-disputes \
@@ -30,15 +31,16 @@ xorq catalog -p . compose disputes -a online-disputes \
 ```
 
 The second analyst writes only what's new, and the ledger records which
-version of `disputes` it was built on. The CLI and docs call a ledger a
-**catalog**: every `xorq catalog` command works on one.
+version of `disputes` it was built on. When the original definition changes,
+existing pipelines keep the version they were built on. The CLI and docs call
+a ledger a **catalog**: every `xorq catalog` command works on one.
+
+[Try it](#try-it-with-five-payments) · [Compare with your stack](#how-xorq-fits-your-stack) · [Documentation](https://xorq.dev/opensource/) · [PyPI](https://pypi.org/project/xorq/) · [Website](https://xorq.dev/)
 
 ![Xorq terminal interface showing a scored test set, its three fitted models, source tables and Git history](https://raw.githubusercontent.com/xorq-labs/xorq/main/docs/images/ledger-tui.png)
 
 At scale, `xorq catalog tui` browses a ledger. Here, three fitted models feed an
 [insurance pricing pipeline](https://xorq.dev/blog/commit-vs-ledger-entry/).
-
-[Try it](#try-it-with-five-payments) · [Compare with your stack](#how-xorq-fits-your-stack) · [Documentation](https://xorq.dev/opensource/) · [PyPI](https://pypi.org/project/xorq/) · [Website](https://xorq.dev/)
 
 ## Try it with five payments
 
@@ -153,20 +155,18 @@ what it was built on and what the second analyst added:
 
 ```bash
 git log -2 --oneline
-grep -A2 composed_from metadata/98096422c8de.zip.metadata.yaml
-grep -m1 'code:' metadata/98096422c8de.zip.metadata.yaml
+git show HEAD -- metadata/ | grep -m3 -E 'entry_name:|alias:|code:'
 ```
 
 ```text
 dd0e05a add: 98096422c8de (aliases online-disputes)
 1fd55be add: bdb9c7f99972 (aliases disputes)
-  composed_from:
-    - entry_name: bdb9c7f99972
-      alias: disputes
-          code: source.filter(source.channel == "online")
++    - entry_name: bdb9c7f99972
++      alias: disputes
++          code: source.filter(source.channel == "online")
 ```
 
-Your commit IDs will differ; entry hashes won't. A reviewer reading the diff
+Your commit IDs will differ. A reviewer reading the diff
 sees which upstream entry was used, the exact version, and only the new
 filter. The second analyst never restated what a dispute is.
 
@@ -211,11 +211,11 @@ isn't part of the ledger.
 A month later, the team changes `disputes` to count only disputes the bank
 upheld, and moves the alias to the new entry.
 
-| Report | Built on | Payments |
-|---|---|---|
-| `disputes`, after the change | upheld-only rule | 3 |
-| `online-disputes`, from step 4 | every-filing rule | 1, 3 |
-| `online-upheld`, composed after the change | upheld-only rule | 3 |
+| Report | Definition | Payment IDs | Count |
+|---|---|---|---:|
+| `disputes`, after the change | Upheld only | 3 | 1 |
+| `online-disputes`, from step 4 | Every filing | 1, 3 | 2 |
+| `online-upheld`, composed after the change | Upheld only | 3 | 1 |
 
 The existing report keeps the definition it was built on. A new report built
 from `disputes` picks up the change. You can change a shared definition
@@ -269,8 +269,8 @@ without a prepared ledger, the ledger cut the median from **11 agent turns to
 has already done.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dabstep-agent-turns-dark.svg">
-  <img width="100%" src="docs/images/dabstep-agent-turns-light.svg" alt="DABStep agent turns on the 166 questions all four configurations answered correctly: Haiku fell from 1,994 to 886 with a Xorq ledger, Sonnet from 1,862 to 865">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dabstep-median-turns-dark.svg">
+  <img width="100%" src="docs/images/dabstep-median-turns-light.svg" alt="DABStep median agent turns per question on the 166 questions all four configurations answered correctly: 11 without Xorq and 4 with a Xorq ledger, for both Haiku and Sonnet">
 </picture>
 
 DABStep has 450 data analysis questions about payments. Limiting the
