@@ -30,8 +30,10 @@ import numbers
 import operator
 import pathlib
 import pickle
+import re
 import tempfile
 import threading
+import traceback
 import types
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -718,6 +720,85 @@ def test_http_modification_time_key_tracks_etag(head_server):
 
     assert key_for('"v1"') == key_for('"v1"')
     assert key_for('"v1"') != key_for('"v2"')
+
+
+class _NotFoundHandler(BaseHTTPRequestHandler):
+    """404 everything, after redirecting ``/redirect.csv`` to a presigned-looking
+    URL (whose signature an HTTPError would hold in ``.url``)."""
+
+    def do_HEAD(self):
+        match self.path:
+            case "/redirect.csv":
+                self.send_response(302)
+                self.send_header("Location", "/data.csv?X-Amz-Signature=REDIRECTSIG")
+            case _:
+                self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def not_found_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NotFoundHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+_HEAD_SECRETS = frozenset(
+    ("USERNAME", "PASSWORD", "PASS", "WORD", "SIGNATURE", "FRAGMENT", "REDIRECTSIG")
+)
+
+
+@pytest.mark.parametrize(
+    ("userinfo", "file_and_tail"),
+    (
+        pytest.param(
+            "", "data.csv?X-Amz-Signature=SIGNATURE#FRAGMENT", id="query-fragment"
+        ),
+        pytest.param("USERNAME:PASSWORD@", "data.csv", id="userinfo"),
+        # urllib reads PASS as a port and quotes it in InvalidURL
+        pytest.param(
+            "USERNAME:PASS/WORD@", "data.csv", id="userinfo-password-with-slash"
+        ),
+        # the 404 comes from the redirect target, carrying REDIRECTSIG
+        pytest.param("", "redirect.csv", id="redirect-to-presigned"),
+    ),
+)
+def test_http_head_failure_message_carries_no_credentials(
+    not_found_server, userinfo, file_and_tail
+):
+    """A failed HEAD, issued while tokenizing an http read, names the URL
+    without its query, fragment or userinfo; no urllib exception (whose
+    ``.url`` holds the URL) is chained to it."""
+    host, port = not_found_server.server_address
+    expr = xo.deferred_read_csv(
+        f"http://{userinfo}{host}:{port}/{file_and_tail}",
+        con=xo.connect(),
+        schema=xo.schema({"a": "int64"}),
+    )
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        ModificationTimeStrategy().calc_key(expr)
+
+    exc = excinfo.value
+    assert f"{host}:{port}/{file_and_tail.partition('?')[0]}" in str(exc)
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    shown = (
+        "".join(traceback.format_exception(exc)),
+        repr((exc.args, exc.filename, exc.filename2, vars(exc))),
+    )
+    assert not _HEAD_SECRETS & {
+        word for text in shown for word in re.findall(r"\w+", text)
+    }
 
 
 def test_dasher_tokenize_dunder_is_invoked():
