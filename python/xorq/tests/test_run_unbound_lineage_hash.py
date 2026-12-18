@@ -165,6 +165,7 @@ def test_stored_nodes_hold_for_an_expression_derived_from_the_loaded_one(
     assert isinstance(node, ops.InMemoryTable)
 
 
+@pytest.mark.uv_export
 def test_a_catalog_entry_finds_its_lineage_hashes(tmp_path: Path) -> None:
     # serve-unbound's path: the entry's zip, extracted and loaded
     catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
@@ -275,6 +276,7 @@ def test_serve_unbound_takes_a_lineage_hash(served, tmp_path: Path) -> None:
     assert len(_unbound_tables(unbound_expr)) == 1
 
 
+@pytest.mark.uv_export
 def test_catalog_serve_unbound_takes_a_lineage_hash(served, tmp_path: Path) -> None:
     catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
     entry = catalog.add(_datafusion_table().filter(xo._.a > 1))
