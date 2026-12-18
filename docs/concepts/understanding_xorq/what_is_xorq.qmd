@@ -41,7 +41,7 @@ ledger, the ledger cut the median from 11 agent turns to 4 for both models.
 The answers were already right; the ledger removed the work of re-deriving
 them. A more capable model still benefits from work someone has already done.
 
-![](/images/dabstep-total-turns-light.svg){fig-alt="DABStep total agent turns on the 166 questions all four configurations answered correctly: Haiku fell from 1,994 to 886 with a Xorq ledger (56% fewer), Sonnet from 1,862 to 865 (54% fewer)"}
+![](/images/dabstep-total-turns-light.svg){fig-alt="DABStep total agent turns on the 166 questions all four configurations answered correctly. Haiku fell from 1,994 to 886 with a Xorq ledger (56% fewer), Sonnet from 1,862 to 865 (54% fewer)"}
 
 Limiting the comparison to questions every configuration answered correctly
 isolates the work saved. The count excludes preparing the ledger, which people
