@@ -662,13 +662,19 @@ def _differing_read_kwargs(nodes: tuple[ops.PhysicalTable, ...]) -> frozenset[st
     )
 
 
-# stands for the default backend that a unit with no bound table executes on
 def _backends(expr: ir.Expr) -> frozenset:
     """The backends ``expr``'s bound tables name (those Expr._find_backends
     reads; a ``Read``, a cache, a remote table and a Flight node are each a
     ``DatabaseTable``), else the default backend, which ``.execute()`` runs
     it on and a ``con=None`` read is bound to (``None`` while none exists, a
-    value no bound table names)."""
+    value no bound table names).
+
+    Backends are compared as objects (by profile), not by session: a clone
+    sharing another backend's ``con`` counts as another backend, so leaves
+    registered through it are not grouped with the original's. Accepted: no
+    executing path puts such a clone on only one side of an expression UDF
+    (``normalize_profiles`` maps a backend to one clone across the whole
+    graph)."""
     from xorq.config import options  # noqa: PLC0415
 
     tables = expr.op().find((ops.DatabaseTable, ops.SQLQueryResult))
@@ -701,8 +707,9 @@ def _nested_units(
 ) -> tuple[ir.Expr, ...]:
     """Every unit the backend executes nested while it compiles ``unit``:
     each ``ExprScalarUDF``'s ``computed_kwargs_expr``, every payload inside it
-    (a training expression behind ``.cache()`` or ``into_backend``), and
-    theirs in turn, whatever backend each runs on. ``memo`` holds each unit's
+    (a training expression behind ``.cache()`` or ``into_backend``) and every
+    tee parent inside those, and theirs in turn, whatever backend each runs
+    on. ``memo`` holds each unit's
     answer for one check: a training expression shared by several UDFs is
     walked once."""
     if (node := unit.op()) in memo:
@@ -712,7 +719,11 @@ def _nested_units(
             each
             for udf_node in node.find(expr_udf.ExprScalarUDF, filter=_is_searched)
             for training in _execution_units(udf_node.computed_kwargs_expr)
-            for each in (training, *_nested_units(training, memo))
+            for nested_unit in (
+                training,
+                *(tee.parent.to_expr() for tee in walk_nodes(TeeNode, training)),
+            )
+            for each in (nested_unit, *_nested_units(nested_unit, memo))
         )
     )
     return nested
@@ -721,19 +732,24 @@ def _nested_units(
 def _registration_groups(
     unit: ir.Expr, memo: dict[ops.Node, tuple[ir.Expr, ...]]
 ) -> tuple[tuple[ops.PhysicalTable, ...], ...]:
-    """The sets of leaves registered by name in ``unit``'s session at one
-    time: ``unit``'s own, and ``unit``'s own with those of each nested unit
-    that runs on ``unit``'s backend (:func:`_nested_units`), which registers
-    them after ``unit``'s and before ``unit``'s query reads its own. A nested
+    """The sets of leaves registered by name in one session at one time:
+    ``unit``'s own; each nested unit's own (:func:`_nested_units`), so its
+    collisions refuse here, before any pass has side effects, and not only
+    when it executes; and ``unit``'s own with those of each nested unit that
+    runs on ``unit``'s backend. Those nested units execute while the backend
+    compiles ``unit``'s query: after ``unit``'s reads register and before the
+    query reads them (``unit``'s memtables register after them). A nested
     unit runs to completion before the next starts, so two nested units never
-    meet, and a nested unit's own collisions are refused when it executes."""
+    meet."""
     own = _own_leaves(unit)
     backends = _backends(unit)
+    nested_units = _nested_units(unit, memo)
     return (
         own,
+        *(_own_leaves(nested) for nested in nested_units),
         *(
             (*own, *_own_leaves(nested))
-            for nested in _nested_units(unit, memo)
+            for nested in nested_units
             if _backends(nested) & backends
         ),
     )
@@ -751,9 +767,10 @@ def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
     Content is the leaf's token (what the cache keys it by). A ``Read``'s token
     includes its location, so two reads of byte-identical files at different
     paths (a copy, a symlink) under one name refuse. The token is computed
-    only for names held by more than one distinct leaf, on every execution and
-    with no memo: a large memtable shared by name is hashed in full each run,
-    and a local read is hashed in full before the error.
+    only for names held by more than one distinct leaf, once per leaf per
+    check, and on every execution (nothing carries it across executions): a
+    large memtable shared by name is hashed in full each run, and a local
+    read is hashed in full before the error.
 
     Runs on the expression as written, before any effectful pass, so nothing
     (an inner cache, a remote upload) is written for a run that refuses, and

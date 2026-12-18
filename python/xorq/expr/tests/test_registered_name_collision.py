@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 
 import xorq.api as xo
+import xorq.common.utils.dasher as dasher
 import xorq.expr.api as expr_api
 import xorq.expr.datatypes as dt
 from xorq.caching import ParquetCache, ParquetSnapshotCache
@@ -549,6 +550,66 @@ def test_udf_training_read_moved_off_the_outer_backend_raises(train_test_dir):
 
     with pytest.raises(RegisteredNameCollisionError, match="'t'"):
         _predict_with_trained_sum(train, test).execute()
+
+
+def test_udf_training_read_behind_a_tee_raises(train_test_dir):
+    # the training expression's tee opens its parent's stream while the outer
+    # query compiles, after the test read registered
+    con = xo.connect()
+    train = deferred_read_parquet(
+        str(train_test_dir / "train.parquet"), con, table_name="t"
+    ).tee(ParquetWriteThrough(path=train_test_dir / "teed.parquet"))
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="t"
+    )
+
+    with pytest.raises(RegisteredNameCollisionError, match="'t'"):
+        _predict_with_trained_sum(train, test).execute()
+
+
+def test_training_collision_on_another_backend_raises_and_writes_nothing(
+    train_test_dir,
+):
+    # the training expression's own collision is refused up front, before the
+    # outer run's inner cache is written, not when the training executes
+    con, other = xo.connect(), xo.connect()
+    pd.DataFrame({"v": [100.0, 200.0]}).to_parquet(train_test_dir / "other.parquet")
+    train = deferred_read_parquet(
+        str(train_test_dir / "train.parquet"), other, table_name="t"
+    ).union(
+        deferred_read_parquet(
+            str(train_test_dir / "other.parquet"), other, table_name="t"
+        )
+    )
+    cache_dir = train_test_dir / "inner"
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="u"
+    ).cache(ParquetCache.from_kwargs(source=con, relative_path=str(cache_dir)))
+
+    with pytest.raises(RegisteredNameCollisionError, match="'t'"):
+        _predict_with_trained_sum(train, test).execute()
+
+    assert not tuple(cache_dir.rglob("*.parquet"))
+
+
+def test_each_leaf_is_tokenized_once_per_check(monkeypatch):
+    # the outer memtable sits in one group with each training memtable: equal
+    # content, so nothing refuses, and each of the three is hashed once
+    outer, first, second = (
+        xo.memtable(pd.DataFrame({"v": [1.0, 2.0]}), name="t") for _ in range(3)
+    )
+    expr = _predict_with_trained_sum(first, outer).union(
+        _predict_with_trained_sum(second, outer)
+    )
+    tokenized = []
+    tokenize = dasher.tokenize
+    monkeypatch.setattr(
+        dasher, "tokenize", lambda expr: tokenized.append(expr) or tokenize(expr)
+    )
+
+    expr_api._raise_on_registered_name_collision(expr_api._execution_units(expr))
+
+    assert len(tokenized) == 3
 
 
 def test_same_name_under_a_tee_and_outside_runs(parquet_dir):
