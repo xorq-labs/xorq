@@ -108,11 +108,21 @@ With Xorq installed, the next step is to create your first project.
 
 Create a new Xorq project using the built-in penguins template. This template demonstrates a complete ML workflow with the Palmer Penguins dataset:
 ```bash
-xorq init -t penguins -p penguins_example # <1>
+xorq init -t penguins -p penguins_example \
+  -b 21fa34da3458b6a6fe949f276c05e9d75cacc458 # <1>
 cd penguins_example # <2>
 ```
 1. Creates a new project called penguins_example using the penguins template.
+   `-b` selects the template version that works with scikit-learn 1.10.
 2. Moves into the project directory.
+
+:::{.callout-note}
+### Why `-b`
+Xorq 0.5.3 and earlier default to an older penguins template that passes a
+`penalty` argument scikit-learn 1.10 removed, and that doesn't tag the input
+the serving step needs. The next Xorq release defaults to the fixed template,
+so you can then drop `-b`.
+:::
 
 The template generates an `expr.py` file. This file contains a complete ML pipeline with data loading, train/test splitting, model training, and prediction.
 
