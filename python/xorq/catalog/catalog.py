@@ -787,19 +787,54 @@ class Catalog:
         catalog_entry = CatalogEntry(name, self)
         return catalog_entry
 
-    def load(self, name_or_alias, con=None):
-        """Return a tagged RemoteTable expression for a catalog entry (by hash or alias)."""
+    def load(self, name_or_alias, con=None, *, con_cache=None):
+        """Return a tagged RemoteTable expression for a catalog entry (by hash or alias).
+
+        Pass the same ``con_cache`` dict to every ``load`` in a script that
+        composes several entries: entries on one profile then hydrate onto one
+        connection (keyed by profile content, as ``CatalogEntry.load_expr``
+        does), so they join without "Multiple backends found", and each still
+        sits under its ``catalog-source`` tag. ``None`` (the default) hydrates
+        fresh connections per load. Each load's extract dir is anchored on the
+        connection it hydrated onto, so none is swept before that connection
+        is released or the process exits. ``load`` never closes the
+        connections in ``con_cache``: whoever owns the dict calls
+        ``disconnect()`` on them.
+
+        ``con`` and ``con_cache`` are independent: ``con_cache`` hydrates the
+        entry's own connections, ``con`` picks the backend of the wrapping
+        ``RemoteTable`` (default: the hydrated entry's backend, except for
+        in-memory duckdb, below). Passing both does both.
+
+        duckdb streams one result per connection, so an unnamed in-memory
+        duckdb entry (``database=":memory:"``) is not shared through
+        ``con_cache`` (a ``ConCacheDuckDBWarning`` says so), and without
+        ``con`` its ``RemoteTable`` goes on a host connection of the same
+        profile, not the one its payload streams from; such loads through one
+        ``con_cache`` share that host, so they still compose. N such loads of
+        one profile without ``con`` thus hold N + 1 connections, not 1 (N with
+        ``con``); all of them are in ``con_cache`` for its owner to close. A
+        named in-memory database (``":memory:<name>"``) and a file-backed
+        duckdb entry share through ``con_cache`` like any other backend. An
+        unnamed in-memory connection the caller put in ``con_cache`` itself is
+        used as every such load's payload connection, so those loads share it
+        and fail unfused, as on main; the host connection and the warning
+        still apply to them.
+        """
         from xorq.catalog.bind import _make_source_expr  # noqa: PLC0415
 
         entry = self.get_catalog_entry(name_or_alias, maybe_alias=True)
         alias = name_or_alias if name_or_alias in self.list_aliases() else None
-        return _make_source_expr(entry, con=con, alias=alias)
+        return _make_source_expr(entry, con=con, alias=alias, con_cache=con_cache)
 
-    def bind(self, source_entry, *transforms, con=None):
-        """Bind a source entry through one or more transform entries."""
+    def bind(self, source_entry, *transforms, con=None, con_cache=None):
+        """Bind a source entry through one or more transform entries.
+
+        ``con_cache`` shares connections across loads, as in ``load``.
+        """
         from xorq.catalog.bind import bind  # noqa: PLC0415
 
-        return bind(source_entry, *transforms, con=con)
+        return bind(source_entry, *transforms, con=con, con_cache=con_cache)
 
     def get_zip(self, name, dir_path=None):
         """Export an entry's archive to *dir_path* (default: cwd).  Returns the output path."""

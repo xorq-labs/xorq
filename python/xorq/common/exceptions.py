@@ -68,6 +68,15 @@ class SessionTableCollisionError(TranslationError):
     """Two connections' session-held tables share one expr.yaml ref."""
 
 
+class RegisteredNameCollisionError(ExpressionError):
+    """Two registered leaves (a deferred read, a memtable) of one expression
+    share a table name but not content.
+
+    Both register under that name on the backend that runs the expression, so
+    one would silently be served in place of the other.
+    """
+
+
 class UnsupportedBackendType(TranslationError):
     """UnsupportedBackendType."""
 

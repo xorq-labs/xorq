@@ -74,6 +74,33 @@ def make_put_descriptor(
     return pa.flight.FlightDescriptor.for_command(dumps(command))
 
 
+def abandon_exchange(
+    writer: pa.flight.FlightStreamWriter, reader: pa.flight.FlightStreamReader
+) -> None:
+    """End an exchange that failed part way, without waiting on it.
+
+    Closing the writer alone would wait for the call to finish, but the server
+    is still waiting for input that will never come, and a read of its output
+    is still in progress: under load the two block each other for good. So
+    the call is cancelled first, which ends both, and then the writer is
+    closed; its close now reports the cancel, which is dropped so the caller
+    sees the input's own error.
+
+    Contract
+    --------
+    Silences
+        - Any ``pyarrow.ArrowException`` from closing the cancelled writer:
+          the cancel's own error, or the server's if the call had already
+          failed. The caller re-raises the error that made it abandon the
+          exchange.
+    """
+    reader.cancel()
+    with contextlib.suppress(pa.ArrowException):
+        # no test pins this close: without it the writer's destructor closes
+        # it, printing "Close() failed: Cancelled"
+        writer.close()
+
+
 def write_unless_closed(
     write: Callable[..., None], *args: Any
 ) -> pa.ArrowInvalid | None:
@@ -430,14 +457,19 @@ class FlightClient:
             try:
                 descriptor = pa.flight.FlightDescriptor.for_command(command)
                 writer, _reader = self._client.do_exchange(descriptor, self._options)
-                # `with writer` must happen inside a future
-                # # so its context remains alive during enclosed writes and reads
-                with writer:
+                # the writer is opened and closed inside this future, so it
+                # stays alive during the writes and reads it encloses
+                try:
                     # reads start first: the server may not take more input
                     # until its output is drained
                     do_reads_fut = submit(do_reads, _reader, queue)
                     (n_writes, write_error) = do_writes(writer, reader)
                     n_reads = do_reads_fut.result()
+                except BaseException:
+                    # a close here would wait on a call nobody can finish
+                    abandon_exchange(writer, _reader)
+                    raise
+                writer.close()
             except BaseException as e:
                 queue.put(e)
                 raise

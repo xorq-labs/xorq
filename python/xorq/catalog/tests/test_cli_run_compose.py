@@ -229,6 +229,50 @@ def test_run_entry_joining_tables_of_one_database(
     assert sorted(result.output.strip().splitlines()[1:]) == ['1,"a","x"', '2,"b","y"']
 
 
+@pytest.mark.parametrize("command", ("run", "run-cached"))
+@pytest.mark.parametrize(
+    "table_names",
+    (("t", "t"), ("only_a", "only_b")),
+    ids=("same-name", "different-names"),
+)
+def test_run_entry_joining_tables_of_two_databases(
+    runner: CliRunner,
+    catalog_path: str,
+    tmp_path: Path,
+    command: str,
+    table_names: tuple[str, str],
+) -> None:
+    """Tables in two database files are not fused into one query.
+
+    Fused, a same-named table resolved on whichever file find_backend popped
+    (rows depended on PYTHONHASHSEED); different names raised "no such table".
+    """
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    for alias, table_name, v in zip(("a", "b"), table_names, (100, -1)):
+        db_path = str(tmp_path / f"{alias}.sqlite")
+        xo.sqlite.connect(db_path).create_table(
+            table_name, pd.DataFrame({"id": [1], "v": [v]})
+        )
+        catalog.add(xo.sqlite.connect(db_path).table(table_name), aliases=(alias,))
+    local = xo.connect()
+    joined = catalog.load("a", con=local).join(
+        catalog.load("b", con=local).rename(w="v"), "id"
+    )
+    catalog.add(joined, aliases=("joined",))
+    cache_args = (
+        ("--cache-dir", str(tmp_path / "cache")) if command == "run-cached" else ()
+    )
+
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, command, "joined", *cache_args]
+        + ["-o", "-", "-f", "csv"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip().splitlines() == ['"id","v","w"', "1,100,-1"]
+
+
 def test_run_no_entries(runner, catalog_with_source_and_transform):
     catalog_path, _, _ = catalog_with_source_and_transform
     result = runner.invoke(
@@ -1666,3 +1710,66 @@ def test_source_and_transform_catalog_sits_beside_catalog_path(
 
     assert path != catalog_path
     assert {source_name, transform_name} <= set(Catalog.from_kwargs(path=path).list())
+
+
+def _duckdb_read_source(tmp_path: Path, name: str, frame: pd.DataFrame) -> xo.Table:
+    path = tmp_path / f"{name}.parquet"
+    frame.to_parquet(path)
+    return deferred_read_parquet(str(path), xo.duckdb.connect())
+
+
+def _duckdb_table_source(tmp_path: Path, name: str, frame: pd.DataFrame) -> xo.Table:
+    con = xo.duckdb.connect()
+    con.create_table(name, frame)
+    return con.table(name)
+
+
+@pytest.fixture(
+    params=(_duckdb_read_source, _duckdb_table_source), ids=("read", "table")
+)
+def duckdb_con_cache_join(
+    request: pytest.FixtureRequest, catalog: Catalog, tmp_path: Path
+) -> str:
+    """w4c7's scenario: two in-memory duckdb entries (deferred reads, or
+    tables) loaded through one ``con_cache``, joined, and cataloged as
+    ``j_cc``."""
+    for name, v in (("a", 100), ("b", -1)):
+        source = request.param(tmp_path, name, pd.DataFrame({"id": [1], "v": [v]}))
+        catalog.add(source, aliases=(name,))
+    con_cache = {}
+    left, right = (catalog.load(name, con_cache=con_cache) for name in ("a", "b"))
+    catalog.add(left.join(right.rename(w="v"), "id"), aliases=("j_cc",))
+    return str(catalog.repo_path)
+
+
+@pytest.mark.filterwarnings("ignore::xorq.ibis_yaml.compiler.ConCacheDuckDBWarning")
+@pytest.mark.parametrize(
+    "command",
+    (("run",), ("run", "--no-fuse"), ("run-cached",)),
+    ids=("run", "run-no-fuse", "run-cached"),
+)
+def test_run_duckdb_con_cache_join(runner, duckdb_con_cache_join, tmp_path, command):
+    """w4c7: the duckdb loads do not share a connection, so no remote stream is
+    cut by another statement on its connection, and every run path returns the
+    joined row."""
+    verb, *flags = command
+    cache_flags = (
+        ("--cache-dir", str(tmp_path / "cache")) if verb == "run-cached" else ()
+    )
+    result = runner.invoke(
+        cli,
+        [
+            "--path",
+            duckdb_con_cache_join,
+            verb,
+            "j_cc",
+            *flags,
+            *cache_flags,
+            "-o",
+            "-",
+            "-f",
+            "csv",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[-2:] == ['"id","v","w"', "1,100,-1"]

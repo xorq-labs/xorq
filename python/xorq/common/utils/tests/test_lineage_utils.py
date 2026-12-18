@@ -1699,6 +1699,7 @@ def test_lineage_keeps_apart_queries_on_two_sqlite_connections() -> None:
         (None, {}),
         ("", {}),
         (":memory:", {}),
+        (Path(":memory:"), {}),
         ("t.db", {}),
         ("file::memory:", {}),
         ("file::memory:", {"uri": True}),

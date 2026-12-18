@@ -75,7 +75,12 @@ def _pin_extract_dir_lifetime(expr: "Expr", td: str) -> None:
     while those paths are still live (#2133). The reads' ``.source`` backend
     survives rewrapping, so pin ``expr`` onto each backend it reads from; ``td``
     is then swept only once every expression derived from ``expr`` is gone.
-    Backends are fresh per load (``Profile.get_con`` connects anew).
+    Backends are fresh per load (``Profile.get_con`` connects anew) unless the
+    load passed a ``con_cache``: then the loads that hydrate onto one shared
+    backend through that dict are all anchored on it, and none of their dirs
+    is swept before it is released (or ``atexit``). An unnamed in-memory
+    duckdb load is not shared through ``con_cache``, so its own connection
+    anchors it.
 
     Note: anchoring makes ``expr``/``backend`` mutually referential, so ``td`` is
     reclaimed by cyclic GC (or ``atexit``) rather than promptly at refcount-zero;
