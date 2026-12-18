@@ -13,12 +13,27 @@ You talk to Claude in plain language. It picks the matching skill and runs the
 
 ## Install
 
+The skills run the `xorq` command, so it must be on your `PATH`. They need
+Xorq 0.5.3 or later and [uv](https://docs.astral.sh/uv/), which runs each
+build and entry in its own environment:
+
+```bash
+uv tool install 'xorq[examples]>=0.5.3'
+```
+
+If `xorq` isn't on your `PATH`, the skills offer to create a project virtual
+environment instead. Then add the plugin from inside Claude Code:
+
 ```
 /plugin marketplace add xorq-labs/claude-plugins
 /plugin install xorq@xorq-plugins
 ```
 
-A SessionStart hook loads the [essentials.md](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/_shared/essentials.md) once per session, so each skill has access to the same information in context without duplication.
+A SessionStart hook loads [essentials.md](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/_shared/essentials.md)
+once per session: the environment, how a catalog is resolved, and the build,
+add, recover, and verify idioms. Every skill relies on it rather than
+restating it. The plugin needs no MCP server; Claude runs the command-line
+tool directly.
 
 ## Try it on the payments ledger
 
@@ -47,6 +62,9 @@ show which reports are affected.
 
 ## Skills
 
+Claude picks a skill from what you ask. To call one directly, type its name
+with the plugin prefix, for example `/xorq:ledger`.
+
 <!-- vale Google.WordList = NO -->
 <!-- `ingest` is the name of a skill, not a verb choice: it has to match
      the SKILL.md it links to and what the user types. Scoped to the table
@@ -55,12 +73,14 @@ show which reports are affected.
 
 | Skill | What it does |
 |-------|--------------|
-| [**ingest**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/ingest/SKILL.md) | Bring data not yet catalogued (csv, parquet, or a DuckDB / SQLite / Postgres table) into a `source`. |
-| [**composer**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/composer/SKILL.md) | Shape catalogued data into a new `composed` entry with inline code, reusable transforms, or both. |
-| [**catalog-explore**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/catalog-explore/SKILL.md) | Read-only list, schema, row preview, and history. Also how a build is verified. |
+| [**conventions**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/conventions/SKILL.md) | Plan before building: split a task into source, conformed, metric, and answer entries, place caches and params, and name aliases. |
+| [**ingest**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/ingest/SKILL.md) | Bring data not yet catalogued into a `source`: a local or remote CSV or Parquet file, or a DuckDB / SQLite / Postgres table. |
+| [**composer**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/composer/SKILL.md) | Shape catalogued data into a new entry: inline code or reusable transforms over one entry, or a `catalog join` / `union` of several. |
+| [**catalog-explore**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/catalog-explore/SKILL.md) | Read-only: entries, aliases, schemas, lineage, source drift, row preview, and history. Also how a build is verified. |
+| [**ledger**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/ledger/SKILL.md) | Set up and share a ledger as a git repository, and keep entries current: `check-sources`, `rebase`, alias moves, and `pin`. |
 | [**ml**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/ml/SKILL.md) | Fit an sklearn pipeline over an expression, save it as an `expr_builder`, run it on new data. |
 | [**builder**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/builder/SKILL.md) | Round-trip tagged objects (semantic models, fitted pipelines, your own) through the catalog. |
-| [**diagnose**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/diagnose/SKILL.md) | Failed, slow, or stale runs, and caching. |
+| [**diagnose**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/diagnose/SKILL.md) | Failed, slow, or stale runs: read run logs, confirm cache hits, and add or invalidate caches. |
 
 <!-- vale Google.WordList = YES -->
 
@@ -78,6 +98,7 @@ Claude reaches for.
 | "Build an online-only report from that exact version." | composer |
 | "Which definition did you use?" | catalog-explore |
 | "Bring in `refunds.csv` as `refunds`." | ingest |
+| "The payments file changed. Are the entries still current?" | ledger |
 | "That run was slow, what happened?" | diagnose |
 
 <!-- vale Google.WordList = YES -->
