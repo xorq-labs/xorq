@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797584169420,
+  "lastUpdate": 1797601583335,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -111940,6 +111940,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.1673039255661611",
             "extra": "mean: 1.5954756595999924 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "494973346fbb1004ffa45d8879a1617109858c32",
+          "message": "fix(catalog): don't share an in-memory duckdb connection through con_cache (#2807)\n\n## Summary\n\nduckdb streams one result per connection. Since #2800, an entry built\nfrom `Catalog.load(..., con_cache=cc)` loads of **unnamed in-memory**\nduckdb entries (`database=\":memory:\"`) puts two RemoteTable streams on\none shared connection. Once cataloged, `catalog run --no-fuse` exits 1\nwith \"DuckDB streams one result per connection…\". Plain `run` and\n`run-cached` return the right rows on main as well; a review run\nmeasured that through `CliRunner`, at #2800 and at two later mains.\n\nThis PR stops `con_cache` from sharing an unnamed in-memory duckdb\nconnection. Those loads now wrap on a separate host connection, so they\nstill compose. File-backed duckdb is unchanged.\n\n## Behaviour\n\n- **`hydrate_cons`**\n- An unnamed in-memory duckdb profile\n(`session_utils.is_in_memory_duckdb`) is not shared through `con_cache`.\nEach load connects its own.\n- Each of those connections is still held in `con_cache`, under an\n`unshared:<hash>:<id>` key that no load reads, so the dict's owner\ncloses it with the rest.\n  - These still share, as on main:\n- a connection the caller put under a profile's content key. Its loads\nstill wrap on a host, and they fail unfused, as on main;\n- a named in-memory database (`\":memory:<name>\"`), which\n`is_in_memory_duckdb` deliberately reads as shared data;\n- file-backed duckdb, sqlite, xorq/datafusion and the other backends.\n- `hydrate_cons` does not warn. Its internal callers (`catalog\njoin`/`union`, `join_builds`/`union_builds`, rebase) pass a `con_cache`\nof their own, and their users never asked to share.\n- **`Catalog.load` / the `bind` source**\n- A load that passed `con_cache` and hydrated an unnamed in-memory\nduckdb connection raises a `ConCacheDuckDBWarning` saying why it was not\nshared. Python's default warning filter shows it once per warning\nlocation, until the filters change.\n- The check reads the loaded sources' profiles, not what `hydrate_cons`\ndid. So a connection the caller seeded in `con_cache`, which was shared,\nis warned about too.\n- `load_expr(con_cache=)` called directly (`xo.load_expr`,\n`CatalogEntry.load_expr`) does not warn.\n- Without `con`, such an entry's RemoteTable defaults to a host\nconnection of the same profile, not the connection its payload streams\nfrom.\n- With `con_cache`, every such load through that dict shares one host\n(`remote-table-host:<hash>`), one host per profile per dict.\n- Without `con_cache`, each load gets a fresh host, freed with the\nexpression.\n  - With `con`, the RemoteTable goes on `con` and no host is created.\n- This also fixes a single unnamed in-memory duckdb entry failing\nunfused (`xorq catalog run <entry> --no-fuse`, or\n`catalog.load(<entry>).execute()`).\n- Every other entry, file-backed duckdb included, wraps on its own\nconnection, as on main.\n- **For callers who passed `con_cache` with unnamed in-memory duckdb:**\nN loads of one profile now hold N + 1 connections instead of 1 (N\npayloads and one host), or N when `con` is passed. All of them are in\n`con_cache`.\n\n## Trade-offs\n\n- A fused in-memory `con_cache` duckdb join no longer runs as one duckdb\nquery. Each side streams into the host. Rows are correct; single-load\nfusion is unchanged.\n- **Unchanged from main:**\n- File-backed and named in-memory duckdb `con_cache` joins still fail\nunder `--no-fuse` / unfused, because the streams share one connection.\nThey still work fused.\n  - `Catalog.bind` with a transform on duckdb still fails unfused.\n- `xorq catalog join` of an entry built from in-memory duckdb\n`con_cache` loads with another entry runs fused, but exits 1 under\n`--no-fuse`. That was measured. The combine step's same-profile rebind\nmaps the host and payload connections back onto one. The source entry\nitself failed on main.\n- `union`, `join_builds` and `union_builds` go through the same rebind.\nThat is reasoned from the code, not run.\n\n## Overlaps\n\n`git merge-tree` of this head with each open PR finds two PRs with\nconflicts this PR adds:\n\n- **#2806** conflicts in `catalog/bind.py` and\n`catalog/tests/test_registered_name_collision.py`. Its SessionPool\nshares connections per profile, so whichever PR lands second must check\nthat an unnamed in-memory duckdb connection is still not shared.\n- **#2805** conflicts in\n`catalog/tests/test_registered_name_collision.py`.\n\nBoth carry #2803's pre-squash copy of that test file, so they need\nrebuilding on main anyway. That rebuild should keep this PR's\nfile-backed duckdb collision cases.\n\n#2804, which conflicted in `bind.py`'s imports, has merged and is merged\nin here.\n\n**#2803 is merged in here too, with its catalog collision tests\nadapted.**\n\n- Its `read-duckdb` cases loaded same-named in-memory duckdb sources\nthrough one `con_cache`, which shared a connection. On this branch those\nsources no longer share, so they never collide.\n- The collision cases (fused raises; unfused is refused on the stream)\nnow use a file-backed duckdb database (`read-duckdb-file`), which still\nshares through `con_cache`.\n- A new test pins the in-memory case:\n`test_cli_run_of_same_named_in_memory_duckdb_sources_returns_right_rows[run|run-no-fuse|run-cached]`\nreturns `1,100,-1`. Its 3 params fail with in-memory sharing restored in\n`hydrate_cons`.\n\n## Tests\n\n- `test_run_duckdb_con_cache_join[git|annex|pointer × read|table ×\nrun|run-no-fuse|run-cached]`: in-memory duckdb entries composed with\n`con_cache`, then cataloged, return `1,100,-1` on every run path.\n  - The entries are deferred reads or tables.\n- On main the `read` × `run` and `run-cached` params pass, and `read` ×\n`run-no-fuse` fails. The `table` params were not run on main.\n- The `table` params run fused only because each unshared payload\nconnection keys as its own database (#2804's `database_key`).\n-\n`test_catalog_load_con_cache_gives_duckdb_loads_their_own_connections`:\n  - payloads on their own connections, one shared host;\n  - every connection the join runs on is in `con_cache`;\n  - the warning fires;\n  - the join runs unfused and fused.\n- `test_catalog_load_duckdb_executes_unfused`: a single in-memory duckdb\nentry runs unfused.\n- `test_catalog_load_without_con_cache_does_not_warn`: a load without\n`con_cache` raises no warning.\n- `test_catalog_load_con_wins_over_the_duckdb_host`: with `con` and\n`con_cache`, the RemoteTable is on `con` and `con_cache` holds one\nconnection.\n- `test_catalog_load_file_duckdb_wraps_on_its_own_connection`: without\n`con_cache`, a file-backed duckdb entry's RemoteTable is on its\npayload's connection.\n- `test_catalog_load_con_cache_shares_file_duckdb_and_fuses`:\nfile-backed duckdb shares one connection, raises no warning, and the\nfused join is one query returning `[(1, 100, -1)]`.\n-\n`test_hydrate_cons_con_cache_shares_every_backend_but_in_memory_duckdb[duckdb-memory|duckdb-file|sqlite|xorq]`:\nsharing per backend, and no warning from `hydrate_cons`.\n-\n`test_hydrate_cons_uses_a_duckdb_connection_the_caller_put_in_con_cache[duckdb-memory|duckdb-file]`\n- `test_load_expr_con_cache_shares_same_profile_connections` now uses\n`xo.connect()`, since in-memory duckdb no longer shares.\n\n**New test IDs.** `pytest --collect-only` over `test_bind.py`,\n`test_cli_run_compose.py`, `test_compiler.py` and\n`catalog/tests/test_registered_name_collision.py`: 477 on origin/main,\n510 on this head. That is 37 new and 4 removed. The 4 removed are the\nrenamed `read-duckdb` params of the collision file, now\n`read-duckdb-file`.\n\n**Targeted suites at this head.** Run locally with git-annex installed,\nxdist `-n 8`, `-m \"not slow\"`. The suites are catalog `test_bind`,\n`test_catalog`, `test_catalog_compose`, `test_cli_run_compose`,\n`test_cross_backend_guard`, `test_rebase`,\n`test_registered_name_collision`, plus\n`expr/tests/test_registered_name_collision.py` and all of\n`ibis_yaml/tests`.\n\n- Result: `6 failed, 1830 passed, 19 skipped, 3 xfailed`.\n- All 6 failures are `psycopg.OperationalError ... port 5432 failed:\nConnection refused`, because no local postgres was running.\n- An origin/main baseline was not re-run on the same environment.\n\n**Warning sites.** `test_cli_run_compose.py` and\n`ibis_yaml/tests/test_combine.py` were run whole with `-W\nerror::xorq.ibis_yaml.compiler.ConCacheDuckDBWarning`: `277 passed` at\nthis head. Before the warning moved off `hydrate_cons`, the catalog join\nand rebind tests among them failed on it.\n\n**Revert probes and mutants**, each run against its named tests, then\nrestored:\n\n| Probe | Replaced | Result |\n|---|---|---|\n| Revert the warning move | `compiler.py` restored to the previous head;\nthe `_warn_unshared_duckdb(loaded, con_cache)` call removed |\n`test_hydrate_cons_…_in_memory_duckdb[duckdb-memory]` failed |\n| Drop the user-path warning | the `_warn_unshared_duckdb(loaded,\ncon_cache)` call removed |\n`test_catalog_load_con_cache_gives_duckdb_loads_their_own_connections`\nand `test_catalog_load_con_wins_over_the_duckdb_host` failed |\n| Ignore a caller-seeded in-memory connection | `match (key in\ncon_cache, …)` → `match (False if is_in_memory_duckdb(profile) else key\nin con_cache, …)` | `test_hydrate_cons_uses_…_con_cache[duckdb-memory]`\nfailed |\n| No-`con_cache` arm hosts all duckdb | `if con_cache is None and\nprofile.con_name == 'duckdb': return profile.get_con()` inserted before\nthe `match` |\n`test_catalog_load_file_duckdb_wraps_on_its_own_connection` failed |\n| No-`con_cache` arm hosts every backend | the same insertion with\n`True` | `test_catalog_load_file_duckdb_wraps_on_its_own_connection`\nfailed |\n| Warn without `con_cache` | `if con_cache is not None and any(` → `if\nany(` | `test_catalog_load_without_con_cache_does_not_warn` failed |\n| Drop #2804's `database_key` clause | `bool(expr.op().find(Read)) or\nlen(frozenset(map(database_key, backends))) > 1` →\n`bool(expr.op().find(Read))` | the 6\n`test_run_duckdb_con_cache_join[*-table-run|*-table-run-cached]` params\nfailed |\n| Share in-memory duckdb again | `match (key in con_cache,\nis_in_memory_duckdb(profile)):` → `match (key in con_cache, False):` |\n`test_cli_run_of_same_named_in_memory_duckdb_sources_returns_right_rows[run|run-no-fuse|run-cached]`\nfailed |\n| `con` ignored for in-memory duckdb | `resolved_con = con if con is not\nNone else …` → host whenever in-memory |\n`test_catalog_load_con_wins_over_the_duckdb_host` failed |\n\n**Clauses a review run found caught.**\n\nRe-run at the previous head (merge of #2804) and caught:\n\n- never refuse in `hydrate_cons`;\n- refuse all duckdb;\n- drop the unshared hold;\n- either host arm deleted;\n- a fresh host per load with `con_cache`.\n\nCaught in an earlier run, before the first round of fixes, and not\nre-run since:\n\n- refuse every backend;\n- unshared key without `id`;\n- unshared connection stored under the content key;\n- never host;\n- host under the content key.\n\n**Unpinned:**\n\n- Detecting an in-memory duckdb source below the root backend. A\nroot-only check survived. This is accepted, and the docstring names it.\n- The profile part of the `remote-table-host:` key. A constant key\nsurvived. This is accepted, and a code comment at the key names it.\n- The `(dict(), True)` arm still runs when the dict is non-empty. That\nmutant survived but is equivalent, because `hydrate_cons` has always\nfilled the dict by then.\n\nNot independently re-run.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-18T08:40:36-05:00",
+          "tree_id": "0b1b00c358d8747d3b629fb3fc75e03817112056",
+          "url": "https://github.com/xorq-labs/xorq/commit/494973346fbb1004ffa45d8879a1617109858c32"
+        },
+        "date": 1797601576795,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 9.04703924096865,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00453562334089645",
+            "extra": "mean: 110.53339919999416 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.7759319526694948,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05488113925732571",
+            "extra": "mean: 360.2393780000057 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.9823756995680433,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10356536660806483",
+            "extra": "mean: 1.0179404889999888 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.291699498927356,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01536616687726082",
+            "extra": "mean: 303.79443820004326 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.1953329365904097,
+            "unit": "iter/sec",
+            "range": "stddev: 0.019588055468692182",
+            "extra": "mean: 312.95643360001577 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.6514900340704526,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05379392185314569",
+            "extra": "mean: 377.14642980001827 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 225.90825933137634,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004837965890530264",
+            "extra": "mean: 4.4265756504862335 msec\nrounds: 309"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 3.7267567700507676,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09587545735621053",
+            "extra": "mean: 268.32982716668613 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 13.541672089748896,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01561516713171092",
+            "extra": "mean: 73.84612427271846 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 16.203375887487926,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005920033620174703",
+            "extra": "mean: 61.715534277779064 msec\nrounds: 18"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 22.13870518683309,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007315608414057967",
+            "extra": "mean: 45.169759999999734 msec\nrounds: 26"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 13.78166750374221,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008546362898009563",
+            "extra": "mean: 72.56016006252253 msec\nrounds: 16"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 11.481280562163285,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005432268583158139",
+            "extra": "mean: 87.09829836364365 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.984391751705228,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008478856173316925",
+            "extra": "mean: 125.24435562501424 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 5.348346326882701,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010751324715353854",
+            "extra": "mean: 186.97368099998357 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 5.314923662325146,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005020642529547703",
+            "extra": "mean: 188.14945680001074 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.6064897576801394,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04652383591558808",
+            "extra": "mean: 383.6577516000034 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.559829507746823,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03085815466733264",
+            "extra": "mean: 280.91232960000525 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.962991107558965,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04447926710965894",
+            "extra": "mean: 509.42665819995915 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.9640729999188695,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04935248034012853",
+            "extra": "mean: 509.1460450000114 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.6807685467197375,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07825277663338003",
+            "extra": "mean: 594.9659171999883 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.6974048690297912,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08665458849710914",
+            "extra": "mean: 589.1346362000149 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.4255045609957555,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09620356229739718",
+            "extra": "mean: 701.5059982000139 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.2799728054315487,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12650674066505885",
+            "extra": "mean: 781.2665985999956 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.1319111457927322,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1359496044900527",
+            "extra": "mean: 883.4615718000123 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.7118184332309234,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1279731791856565",
+            "extra": "mean: 1.4048526327999524 sec\nrounds: 5"
           }
         ]
       }
