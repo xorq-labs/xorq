@@ -380,6 +380,95 @@ def test_udf_trained_on_the_test_read_itself_runs(train_test_dir):
     assert result.values.tolist() == [[1.0, 4.0], [2.0, 5.0]]
 
 
+def test_udf_training_memtable_beside_a_default_backend_read_raises(train_test_dir):
+    # a con=None read is bound to the default backend, where a memtable-only
+    # training expression also executes
+    train = xo.memtable(pd.DataFrame({"v": [10.0, 20.0]}), name="t")
+    test = deferred_read_parquet(str(train_test_dir / "test.parquet"), table_name="t")
+
+    with pytest.raises(RegisteredNameCollisionError, match="'t'"):
+        _predict_with_trained_sum(train, test).execute()
+
+
+def test_udf_training_read_behind_a_cache_raises(train_test_dir):
+    # the cached training expression's parent executes nested at compile
+    # time, after the test read registered, and used to replace it
+    con = xo.connect()
+    train = deferred_read_parquet(
+        str(train_test_dir / "train.parquet"), con, table_name="t"
+    ).cache(
+        ParquetCache.from_kwargs(source=con, relative_path=str(train_test_dir / "c"))
+    )
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="t"
+    )
+
+    with pytest.raises(RegisteredNameCollisionError, match="'t'"):
+        _predict_with_trained_sum(train, test).execute()
+
+
+def test_udf_training_read_behind_into_backend_raises(train_test_dir):
+    con = xo.connect()
+    train = (
+        deferred_read_parquet(
+            str(train_test_dir / "train.parquet"), con, table_name="t"
+        )
+        .into_backend(xo.connect())
+        .into_backend(con)
+    )
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="t"
+    )
+
+    with pytest.raises(RegisteredNameCollisionError, match="'t'"):
+        _predict_with_trained_sum(train, test).execute()
+
+
+def test_udf_training_memtable_beside_a_cached_unit_on_another_backend_runs(
+    train_test_dir,
+):
+    # the outer unit's only bound table is a cache on its own connection, so
+    # its memtable registers there; the memtable-only training expression runs
+    # on the default backend
+    con = xo.connect()
+    base = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="base"
+    ).cache(
+        ParquetCache.from_kwargs(source=con, relative_path=str(train_test_dir / "c"))
+    )
+    test = base.join(
+        xo.memtable(pd.DataFrame({"v": [1.0, 2.0], "w": [0, 0]}), name="t"), "v"
+    ).select("v")
+    train = xo.memtable(pd.DataFrame({"v": [10.0, 20.0]}), name="t")
+
+    result = _predict_with_trained_sum(train, test).execute()
+
+    assert sorted(result.values.tolist()) == TRAINED
+
+
+def test_shared_training_expressions_are_searched_once(train_test_dir, monkeypatch):
+    # each level trains and predicts on the level below: without the memo the
+    # search doubles per level
+    con = xo.connect()
+    expr = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="t"
+    )
+    for _ in range(10):
+        expr = _predict_with_trained_sum(expr, expr).select("v")
+    calls = []
+    search = expr_api._registered_leaves
+    monkeypatch.setattr(
+        expr_api,
+        "_registered_leaves",
+        lambda unit, memo: calls.append(unit) or search(unit, memo),
+    )
+
+    expr_api._raise_on_registered_name_collision(expr_api._execution_units(expr))
+
+    # 56 calls with the memo (hits included); about 2**10 without it
+    assert len(calls) <= 100
+
+
 def test_same_name_under_a_tee_and_outside_runs(parquet_dir):
     # a tee's parent streams from a boundary of its own, so its leaves do not
     # meet the outer ones (xorq-datafusion only: duckdb cannot tee re-entrantly)

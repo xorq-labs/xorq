@@ -667,9 +667,17 @@ _DEFAULT_BACKEND = object()
 
 
 def _backends(expr: ir.Expr) -> frozenset:
-    # the bound tables Expr._find_backends reads, or the default backend
-    tables = expr.op().find((ops.DatabaseTable, ops.SQLQueryResult, CachedNode, Read))
-    return frozenset(table.source for table in tables) or frozenset((_DEFAULT_BACKEND,))
+    """The backends ``expr``'s bound tables name (those Expr._find_backends
+    reads; a ``Read``, a cache, a remote table and a Flight node are each a
+    ``DatabaseTable``), else the one it executes on: the
+    default backend, the object a ``con=None`` read is bound to, or a stand-in
+    while no default backend exists (then no bound table can name it)."""
+    from xorq.config import options  # noqa: PLC0415
+
+    tables = expr.op().find((ops.DatabaseTable, ops.SQLQueryResult))
+    return frozenset(table.source for table in tables) or frozenset(
+        (options.default_backend or _DEFAULT_BACKEND,)
+    )
 
 
 def _is_searched(node: ops.Node) -> bool:
@@ -684,20 +692,33 @@ def _is_searched(node: ops.Node) -> bool:
     return not isinstance(node, (TeeNode, CacheTag))
 
 
-def _registered_leaves(unit: ir.Expr) -> tuple[ops.PhysicalTable, ...]:
-    # stops at opaque nodes like every BOUNDARY pass, and where _is_searched
-    # says. An ExprScalarUDF's computed_kwargs_expr is executed by the backend
-    # nested, while it compiles ``unit``: on ``unit``'s backend its leaves
-    # register in the session ``unit``'s leaves are registered in, so they are
-    # searched with them.
-    own = unit.op().find((Read, ops.InMemoryTable), filter=_is_searched)
+def _registered_leaves(
+    unit: ir.Expr, memo: dict[ops.Node, tuple[ops.PhysicalTable, ...]]
+) -> tuple[ops.PhysicalTable, ...]:
+    """The leaves registered by name in the session ``unit`` executes in.
+
+    Stops at opaque nodes like every BOUNDARY pass, and where
+    :func:`_is_searched` says. An ``ExprScalarUDF``'s ``computed_kwargs_expr``
+    is executed by the backend nested, while it compiles ``unit``, and so is
+    every payload inside it (a training expression behind ``.cache()`` or
+    ``into_backend``): each of those units that runs on ``unit``'s backend
+    registers its leaves in ``unit``'s session, so they are searched with
+    ``unit``'s. ``memo`` holds each searched unit's leaves for one check: a
+    training expression shared by several UDFs is searched once.
+    """
+    if (node := unit.op()) in memo:
+        return memo[node]
+    backends = _backends(unit)
+    own = node.find((Read, ops.InMemoryTable), filter=_is_searched)
     nested = (
         leaf
-        for udf_node in unit.op().find(expr_udf.ExprScalarUDF, filter=_is_searched)
-        if _backends(udf_node.computed_kwargs_expr) & _backends(unit)
-        for leaf in _registered_leaves(udf_node.computed_kwargs_expr)
+        for udf_node in node.find(expr_udf.ExprScalarUDF, filter=_is_searched)
+        for training in _execution_units(udf_node.computed_kwargs_expr)
+        if _backends(training) & backends
+        for leaf in _registered_leaves(training, memo)
     )
-    return tuple(dict.fromkeys((*own, *nested)))
+    memo[node] = leaves = tuple(dict.fromkeys((*own, *nested)))
+    return leaves
 
 
 def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
@@ -730,11 +751,12 @@ def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
 
     # one walk from the root: walk_nodes already descends every nested payload
     tee_parents = tuple(node.parent.to_expr() for node in walk_nodes(TeeNode, units[0]))
+    memo = {}
     collisions = tuple(
         (name, distinct)
         for unit in dict.fromkeys((*units, *tee_parents))
         for name, nodes in toolz.groupby(
-            lambda node: node.name, _registered_leaves(unit)
+            lambda node: node.name, _registered_leaves(unit, memo)
         ).items()
         if len(nodes) > 1
         for distinct in (
