@@ -602,9 +602,10 @@ class SessionPool:
     connection, so fuse and streaming see as many backends as without the
     pool. Profiles are matched by what they connect with (``_ConnectConfig``:
     the connect arguments bound, normalised and ``${ENV}``-resolved, without
-    connecting) and by process, so a forked child never uses its parent's
-    connection and two profiles reading different environment values never
-    share.
+    connecting) and by process, so what a forked child loads never uses its
+    parent's connection (a backend handed out before the fork still does, as
+    without the pool) and two profiles reading different environment values
+    never share.
 
     Every backend shares unless:
 
@@ -637,8 +638,8 @@ class SessionPool:
     one expression the registered-name check raises).
 
     The pool owns what it opened: leaving the ``with`` block closes each
-    pooled connection, each per-sharer handle, and each private connection
-    ``privatise`` opened, once. ``disconnect()`` on a sharer leaves the
+    pooled connection, each per-sharer handle, each private connection
+    ``privatise`` opened and each ``host``, once. ``disconnect()`` on a sharer leaves the
     session open for the others; ``reconnect()`` on one gives it a
     connection of its own, which its caller closes. A backend used after the
     block has a closed connection.

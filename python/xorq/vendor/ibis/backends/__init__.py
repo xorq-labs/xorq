@@ -856,9 +856,10 @@ class BaseBackend(abc.ABC, _FileIOHandler, CacheHandler):
     supports_python_udfs = False
     supports_in_memory_tables = True
     # Whether a `SessionPool` (xorq.ibis_yaml.compiler) may hand several
-    # backend objects one connection. A backend opts out only where several
+    # backend objects one connection. A backend opts out where several
     # backends interleaving result streams on one connection (``--no-fuse``)
-    # is shown unsafe and ``_on_share`` cannot make it safe.
+    # is unsafe and ``_on_share`` cannot make it safe: shown by a test, or for
+    # postgres reasoned until a live check (see its ``Backend``).
     supports_shared_sessions = True
 
     def __init__(self, *args, **kwargs):
