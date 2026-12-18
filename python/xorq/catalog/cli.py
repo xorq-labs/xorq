@@ -3127,9 +3127,8 @@ def _reinvoke_and_log(ctx, catalog, entries, span, rl):
     """Reinvoke the current Click command in the entries' pinned env and log metrics."""
     from xorq.common.utils.profile_utils import timed  # noqa: PLC0415
 
-    # The outer span gets no ``kind``: only the re-invoked process resolves
-    # the entry to an expression, and its span carries ``kind`` for a
-    # single entry.
+    # The outer span sets no ``kind`` on this path; the re-invoked process's
+    # span carries it for a single entry.
     span.set_attribute("path", "uv-reinvoke")
     forwarded = _forward_ctx_params(ctx, exclude={"use_this_venv", "share_sessions"})
     inner_cmd = (
