@@ -534,8 +534,10 @@ _EXECUTED_PAYLOADS = {
 
 
 def _execution_units(expr: ir.Expr) -> tuple[ir.Expr, ...]:
-    """``expr`` and each opaque payload in it: every expression that will
-    execute at a boundary of its own."""
+    """``expr`` and each payload in it of a kind ``_EXECUTED_PAYLOADS`` lists:
+    expressions that execute at a boundary of their own. An
+    ``ExprScalarUDF``'s ``computed_kwargs_expr``, which the backend executes
+    nested while compiling, is not among them."""
     return (
         expr,
         *(
@@ -555,9 +557,9 @@ def _refuse_before_transform(units: tuple[ir.Expr, ...]) -> None:
     build caches and start upstream readers. A refusal raised from inside a
     backend's own read path therefore lands after that work, which is then
     thrown away -- a whole upstream uploaded for nothing, and a placeholder
-    leaked if the process dies before the scope closes. So every expression
-    that will execute -- each of the ``units`` from :func:`_execution_units` --
-    is offered to each backend it reads from first.
+    leaked if the process dies before the scope closes. So each of the
+    ``units`` from :func:`_execution_units` is offered to each backend it
+    reads from first.
     """
     for unit in units:
         tables = unit.op().find((ops.DatabaseTable, ops.SQLQueryResult))
