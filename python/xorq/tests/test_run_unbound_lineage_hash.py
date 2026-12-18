@@ -17,6 +17,7 @@ import pyarrow as pa
 import pyarrow.ipc
 import pyarrow.parquet as pq
 import pytest
+from click.testing import CliRunner
 
 import xorq.api as xo
 import xorq.expr.relations as xrel
@@ -24,6 +25,9 @@ import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching import ParquetCache
 from xorq.caching.strategy import SnapshotStrategy
 from xorq.catalog.catalog import Catalog
+from xorq.catalog.cli import cli as catalog_cli
+from xorq.cli import unbind_and_serve_command
+from xorq.common.utils.graph_utils import walk_nodes
 from xorq.common.utils.node_utils import find_by_expr_hash
 from xorq.common.utils.process_utils import subprocess_run
 from xorq.ibis_yaml.compiler import build_expr, load_build
@@ -221,3 +225,67 @@ def test_run_unbound_takes_a_lineage_hash(name: str, tmp_path: Path) -> None:
         # DATA fed in for the unbound node; a filter above it still applies
         expected = [1, 2, 3] if type_name == "RemoteTable" else [2, 3]
         assert sorted(df["a"]) == expected, (name, type_name)
+
+
+class _NoServer:
+    def wait(self) -> None:
+        pass
+
+
+@pytest.fixture
+def served(monkeypatch) -> list:
+    """Unbound expressions serve-unbound would serve; no server starts."""
+    served = []
+
+    def record(unbound_expr, make_server):
+        served.append(unbound_expr)
+        return _NoServer(), None
+
+    monkeypatch.setattr(xrel, "flight_serve_unbound", record)
+    return served
+
+
+def _unbound_tables(unbound) -> tuple:
+    # under the RemoteTable expr_to_unbound puts in the leaf's place
+    return walk_nodes(ops.UnboundTable, unbound)
+
+
+def test_serve_unbound_takes_a_lineage_hash(served, tmp_path: Path) -> None:
+    build = build_expr(
+        _datafusion_table().filter(xo._.a > 1), builds_dir=tmp_path / "builds"
+    )
+    (leaf,) = (n for n in _lineage_relations(build) if n["type"] == "Read")
+
+    unbind_and_serve_command(
+        build,
+        to_unbind_hash=leaf["node_hash"],
+        host="localhost",
+        cache_dir=tmp_path / "cache",
+    )
+
+    [unbound_expr] = served
+    assert len(_unbound_tables(unbound_expr)) == 1
+
+
+def test_catalog_serve_unbound_takes_a_lineage_hash(served, tmp_path: Path) -> None:
+    catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
+    entry = catalog.add(_datafusion_table().filter(xo._.a > 1))
+    (leaf,) = (n for n in entry.metadata.lineage.nodes if n["type"] == "Read")
+
+    result = CliRunner().invoke(
+        catalog_cli,
+        [
+            "--path",
+            str(tmp_path / "catalog"),
+            "serve-unbound",
+            entry.name,
+            "--to-unbind-hash",
+            leaf["node_hash"],
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    [unbound_expr] = served
+    assert len(_unbound_tables(unbound_expr)) == 1
