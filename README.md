@@ -261,8 +261,10 @@ DABStep is a benchmark of 450 data analysis questions about payments.
 [Xorq's experiment](https://xorq.dev/blog/orientation-over-reasoning/#reuse)
 tested Claude Haiku and Claude Sonnet, each with and without a prepared ledger.
 
-![DABStep agent turns on the 166 questions all four configurations answered correctly: Haiku fell from 1,994 to 886 with a Xorq ledger, Sonnet from 1,862 to 865](docs/images/dabstep-turns-light.svg#gh-light-mode-only)
-![DABStep agent turns on the 166 questions all four configurations answered correctly: Haiku fell from 1,994 to 886 with a Xorq ledger, Sonnet from 1,862 to 865](docs/images/dabstep-turns-dark.svg#gh-dark-mode-only)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dabstep-agent-turns-dark.svg">
+  <img width="100%" src="docs/images/dabstep-agent-turns-light.svg" alt="DABStep agent turns on the 166 questions all four configurations answered correctly: Haiku fell from 1,994 to 886 with a Xorq ledger, Sonnet from 1,862 to 865">
+</picture>
 
 On the **166 questions all four configurations answered correctly**, both
 models went from a median of **11 agent turns to 4** with the ledger.
