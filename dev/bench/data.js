@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797538458782,
+  "lastUpdate": 1797580333878,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -111322,6 +111322,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.08051906067864607",
             "extra": "mean: 2.015424420599993 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3941d888b044958bae3423be63e31818aaf32cd7",
+          "message": "fix(compiler): clone a backend for a profile without reconnecting (#2802)\n\n## Summary\n`normalize_profiles` clones every backend whose profile idx isn't\ncanonical. `_clone_backend_with_profile` used `copy(backend)`. That\nrebuilds the backend from its profile (`BaseBackend.__reduce__` →\n`Profile.get_con`), which opens a new connection — a login on Snowflake.\nThe next line then overwrote `.con`, dropping that connection without\nclosing it.\n\nNow a backend that holds its connection in `.con` is copied attribute by\nattribute. The clone shares the original's connection and session state\nas of clone time (attributes rebound later diverge), so nothing\nconnects. This covers sqlite, duckdb, datafusion/xorq, postgres,\nredshift, snowflake, trino, gizmosql, databricks and flight.\n\nA `LazyBackend` gets a new wrapper via `LazyBackend.clone_with_profile`.\nIf it's connected, the wrapper holds a clone of the inner backend made\nthe same way: one that shares the connection when the inner backend\nholds `.con`, and a `copy()` otherwise. If it isn't connected, the\nwrapper stays unconnected and reports the new profile. The clone neither\nconnects nor mutates the original.\n\nOne trade: a connected lazy backend over pandas, bigquery or pyiceberg\n(no `.con`) now connects once per clone, through `copy()` of the inner\nbackend. Main's `copy()` of the wrapper shared the inner backend, so it\nconnected nothing, but it moved the original's profile. Measured for\npandas in review (1 connect on this branch, 0 on main); bigquery and\npyiceberg are reasoned from where they keep their connection.\n\nBackends without a `con` in their instance state still use `copy()`:\npandas (`.dictionary`), bigquery (`.client`), pyiceberg (`.catalog`),\nand most backends that haven't connected yet.\n\nThis is the clone half of closed #2801, without the `con_cache` change\nin `_eval_entry` (that one shared one backend object across profiles and\ncould return wrong rows).\n\n## Effect\nMeasured with sqlite `do_connect`, on a composed entry over 3 loads of\none profile content:\n\n| | main, miss / hit | this PR, miss / hit |\n|---|---|---|\n| one database, fused and `--no-fuse` | 6 / 6 | 3 / 3 |\n| two databases, `--no-fuse` | 4 + 2 | 2 + 1 |\n\nThat is one connect per loaded profile. On a real 24-idx Snowflake entry\nthis should roughly halve its ~47 logins per `run-cached`; not measured\nlive.\n\nThe snapshot cache file name is unchanged on file-backed sqlite, fused\nand `--no-fuse` (`test_run_connections.py`). The build hash of a\nnormalized expression equals the one main's reconnecting clone gives, on\nsqlite-file, sqlite-memory, duckdb and xorq (`test_clone_backend.py`; no\nfuse dimension there).\n\n## Tests\n- `ibis_yaml/tests/test_clone_backend.py`: the clone shares `.con` and\nnever calls `do_connect` (sqlite, duckdb, xorq, Snowflake stub); hashes\nmatch the old reconnecting clone; pandas still uses `copy()`; a\nconnected `LazyBackend` over sqlite is no longer `copy()`d (over a\nbackend without `.con` its inner backend still is, per the trade above).\n- `catalog/tests/test_run_connections.py`: connect counts for\n`run-cached` on cache miss and hit, plus a guard test that patches the\nold clone back in and expects 6/6.\n- Lazy clones: a connected lazy clone over sqlite wraps a clone sharing\nthe connection, with no `do_connect` and the original's profile\nunchanged. An unconnected lazy clone stays unconnected until used.\n- A table created on the clone is visible on the original;\n`disconnect()` on a clone closes the shared connection.\n- Optional backends: duckdb is imported inside its tests with\n`importorskip`, so collection works without the extra.\n`xorq.backends.snowflake` imports its connector inside functions, not at\nmodule level, so the snowflake test is expected to run without the extra\ntoo (checked in review with the extra's modules blocked, not in a venv\nwithout it); it connects nothing.\n- Revert probes, on a copy of this branch's tree with\n`python/xorq/ibis_yaml/compiler.py` from `origin/main`, running `pytest\n-n 8 python/xorq/ibis_yaml/tests/test_clone_backend.py\npython/xorq/catalog/tests/test_run_connections.py`: 17 failed, 33 passed\n(50 passed unreverted). Reverting `_lazy.py` as well gives the same 17.\nDropping the `LazyBackend` case fails both lazy tests. The\n`hasattr(backend, \"con\")` carry in the `copy` arm predates this PR. No\nin-tree backend reaches it, so no test pins it, and a comment beside it\nsays so.\n- Targeted suites (ibis_yaml, catalog run/compose, caching), as the\nauthor ran them: no new failures vs main, and the local failures fail\nthe same way on main, from missing test data or modules. Not re-run in\nreview.\n\n## Fixed along the way\n- On Python 3.10, main's clone of a connected `LazyBackend` raised\n`AttributeError: '_backend'` (the author's run; not re-run in review,\nand where it raises is not pinned). On 3.11+ it worked, but moved the\noriginal's `_profile` (reproduced in review). The new `LazyBackend` path\nno longer copies the wrapper, so neither applies.\n- An unconnected `LazyBackend` was forced to connect by the clone, and\nthen silently dropped the new profile. Now the clone itself stays\nunconnected and reports the new profile. In `normalize_profiles`,\nthough, the later table probe (`_is_rebind_clone`) still connects both\nwrappers. That is the same count as main, so lazy sources save no logins\nyet (follow-up).\n\n## Out of scope\n- `LazyBackend.__setattr__` still silently drops assignments while\nunconnected; the clone no longer relies on it.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-18T02:47:17-05:00",
+          "tree_id": "35df2d7e174724e0a2f3ddfd0a0ab81494c8ed35",
+          "url": "https://github.com/xorq-labs/xorq/commit/3941d888b044958bae3423be63e31818aaf32cd7"
+        },
+        "date": 1797580329577,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 13.78397908786595,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005876657612950536",
+            "extra": "mean: 72.5479916666662 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 4.2818725126222485,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05192039861477926",
+            "extra": "mean: 233.5426842000004 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.4222196513547662,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09590779377369396",
+            "extra": "mean: 703.1262710000021 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 5.073930010104515,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011129044509816383",
+            "extra": "mean: 197.08588766666915 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 4.344218625773761,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04828995921009803",
+            "extra": "mean: 230.19099316666805 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 4.83650252077184,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01489897473991144",
+            "extra": "mean: 206.76097980000918 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 278.6635369076687,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014673364136058138",
+            "extra": "mean: 3.5885570501867856 msec\nrounds: 538"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 6.5483266905939725,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08435126926681018",
+            "extra": "mean: 152.7107682999997 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 27.082113754288205,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004898599324863589",
+            "extra": "mean: 36.92473966666133 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 21.03357235282959,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008717370599296262",
+            "extra": "mean: 47.5430413448276 msec\nrounds: 29"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 37.240429697553196,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004184015903253822",
+            "extra": "mean: 26.852536560975903 msec\nrounds: 41"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 22.314765853877542,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0028209152959516796",
+            "extra": "mean: 44.81337633333196 msec\nrounds: 21"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 17.05538371824997,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004388255232832664",
+            "extra": "mean: 58.63251255554916 msec\nrounds: 18"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 10.683106396171697,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01593550342851111",
+            "extra": "mean: 93.60573253846383 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 5.683734985559924,
+            "unit": "iter/sec",
+            "range": "stddev: 0.030882605454766506",
+            "extra": "mean: 175.94064511111026 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 7.247689927281211,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0077614429877389405",
+            "extra": "mean: 137.9749975555487 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 5.00190741069886,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015778752319833916",
+            "extra": "mean: 199.9237326666711 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 4.305130899636009,
+            "unit": "iter/sec",
+            "range": "stddev: 0.037052819548644124",
+            "extra": "mean: 232.28097433333517 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 3.3592607708569617,
+            "unit": "iter/sec",
+            "range": "stddev: 0.016739143604919324",
+            "extra": "mean: 297.6845407999974 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.907350365753214,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07326247847910933",
+            "extra": "mean: 343.95579279999424 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 2.3130152653798346,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0935782825685883",
+            "extra": "mean: 432.33610040000485 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 2.3978089481708458,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06818668443042167",
+            "extra": "mean: 417.04740520000314 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.9847217036226834,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07278151742302444",
+            "extra": "mean: 503.848977000007 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.9082566671212535,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06677288031972604",
+            "extra": "mean: 524.038520199997 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.396511438567954,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10899996087692734",
+            "extra": "mean: 716.0700388000009 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.8729483900592836,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0946063387818322",
+            "extra": "mean: 1.1455430943999887 sec\nrounds: 5"
           }
         ]
       }
