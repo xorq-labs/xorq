@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797618287055,
+  "lastUpdate": 1797625554927,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -113176,6 +113176,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.17595254179333186",
             "extra": "mean: 1.3533911648000412 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cd7365d7955f1160173bd276da03d19410509a68",
+          "message": "fix(catalog): a pooled single-entry catalog run re-invokes when its pinned xorq has the pool (#2809)\n\nFollow-up to #2806, from Dan's post-merge review (option a).\n\n## Problem\n`xorq catalog run E`, with one entry and no modifications, takes the\narchive fast path: it runs `xorq run <build dir>` in the entry's pinned\nenv (`_BasePackagedRunner._run`). `xorq run` has no SessionPool, so with\n`--share-sessions` or `XORQ_SESSION_POOL=1` that path only printed a\nwarning. A composed entry run this way still logged in once per idx, for\nexample 24 times for a 24-table join.\n\nAgents in the desktop run exactly this shape from the shell. The\ndesktop's own calls don't: Refresh uses `run-cached`, and the Table view\npasses `--limit`, so it already re-invokes.\n\n## Change\nWhen the pool is chosen **and the entry's pinned xorq has the pool**,\nskip the fast path. The run then falls through to `_reinvoke_and_log`,\nthe path that already pools for `run-cached`. That path:\n- runs `uv tool run … xorq catalog run E --use-this-venv` in the entry's\npinned env;\n- passes the choice only as `XORQ_SESSION_POOL=1`.\n\n**How \"has the pool\" is decided.** `_pinned_xorq_pool_absence` runs\n`xorq catalog run --help` once in the entry's pinned env and looks for\n`--share-sessions`, the way the packager already probes the inner `xorq\nbuild --help` for options. The version string can't decide this: main\nstill reports `0.5.3` (`pyproject.toml`), the version of the last\nrelease, which has no pool. The probe runs only when the pool is chosen,\nand not for an unbound entry, which re-invokes either way.\n\nIf the probe itself fails (non-zero exit), the run doesn't read that as\n\"no pool\". It keeps the archive path and warns that it could not tell,\nnaming the exit code and uv's last stderr line. This differs from the\npackager, which raises when its probe fails.\n\n**An entry pinned to a xorq without the pool** keeps the archive path,\nas before this PR. That is every entry built on a release so far. The\nwarning now says why: `warning: --share-sessions / XORQ_SESSION_POOL has\nno effect: the entry's pinned xorq has no session pool; rebuild the\nentry on a xorq that has it, or pass --use-this-venv`. The\n`--share-sessions` help says the same.\n\nThe other re-invoke routes still print nothing when the pinned xorq\nignores the pool: an unbound entry, multi-entry runs, modified runs and\n`run-cached`. That predates this PR, and the help says such an entry\n\"ignores\" the choice.\n\n**The pooled run takes a different route through the expression.** The\narchive path runs the built expression as is. The re-invoke path's inner\n`_resolve_and_execute` wraps the entry, as RemoteTable plus HashingTag,\nand fuses it, because `--fuse` is the default. `--limit` and multi-entry\nruns already take that route. Any xorq with the pool also has #2804's\nfuse-correctness fixes, because #2804 is an ancestor of #2806. But with\nthe pool on, an entry that misbehaves under fuse now does so on a plain\nrun too.\n\nWith the pool off (the default, `XORQ_SESSION_POOL=0`, or\n`--no-share-sessions`), nothing changes: the archive fast path runs and\nnothing is probed.\n\nThis reverses the choice made in #2806's review, which was to warn\nrather than pool on the archive path, but only for entries whose pinned\nxorq can pool. The pinned-env concern behind that choice doesn't apply,\nbecause re-invoke still runs in the entry's uv tool env.\n\nThe outer `catalog.run` span of a re-invoked run carries no `kind`. This\nwas already true for `--limit` and multi-entry runs. The re-invoked\nprocess's own span carries it for a single entry, and a code comment in\n`_reinvoke_and_log` says so.\n\n## Tests\n- `test_a_pooled_single_entry_run_reinvokes_instead_of_the_archive_path`\nreplaces `test_the_archive_path_says_it_does_not_pool`. It has seven\ncases: share, default, env-on, env-off and flag-overrides-env, plus\nshare and env-on with a pinned xorq that lacks the pool\n(`share-old-pin`, `env-on-old-pin`). Each runs on every catalog storage\nbackend: git and pointer, plus annex where git-annex is installed. The\nprobe is faked in this test.\n- With the pool on and a pinned pool, the test checks three things. The\narchive runner isn't called. The run re-invokes with `env_overrides ==\n((\"XORQ_SESSION_POOL\", \"1\"),)`. The re-invoked command has\n`--use-this-venv` and no `--share-sessions`, and carries `-o <file>` and\n`-f csv`.\n- With the pool on and no usable pool, the archive path runs, nothing\nre-invokes, and the warning carries the probe's reason.\n- With the pool off, the archive path runs, nothing re-invokes and\nnothing is probed. This includes `--no-share-sessions` over an ambient\n`XORQ_SESSION_POOL=1`.\n- `test_the_pinned_pool_probe_reads_the_inner_run_help` checks the\nprobe's command and four readings: the flag present; the flag absent; a\nfailure with exit 2 that names uv's last stderr line; and a failure with\nexit 1 and no stderr. A failure reads as \"could not tell\", never as \"no\npool\".\n- `test_a_pooled_unbound_entry_reinvokes_without_a_probe`: an unbound\nentry with the pool on re-invokes and isn't probed.\n- That the re-invoked `run composed --use-this-venv` then connects once\n(versus once per table) is the existing\n`test_the_flag_and_env_var_toggle_the_pool`.\n- **Revert probes.** Each was run on a scratch copy of 4fc62b41 with\ngit-annex installed, as `pytest test_session_pool.py -k\n\"reinvokes_instead or pinned_pool_probe or without_a_probe\"`:\n- Pool-chosen clause dropped, giving `not (pool_absence is None)`: `9\nfailed, 19 passed`. These are the default, env-off and\nflag-overrides-env cases × 3 backends.\n- Probe clause dropped, giving `not share_sessions`: `6 failed, 22\npassed`. These are the two old-pin cases × 3 backends, with\n`AssertionError: assert 'has no effect: REASON' in ''`.\n- Failed probe returning nothing instead of its reason: `2 failed, 26\npassed` (`failed`, `failed-rc1-no-stderr`).\n- Probe run for unbound entries too: `3 failed, 25 passed`, with\n`AssertionError: assert [('t0',)] == []`.\n- uv's stderr line dropped from the reason: `1 failed, 27 passed`\n(`failed`).\n- `test_session_pool.py` at 4fc62b41, with git-annex installed: `145\npassed`.\n- The probe's premise, checked against the real tools:\n- `uv tool run --isolated --python 3.12 --from 'xorq==0.5.3' xorq\ncatalog run --help` exits 0, with no `--share-sessions` and with\n`--limit`.\n  - This branch's `xorq catalog run --help` has `--share-sessions`.\n\n## Not verified\n- No test runs the probe and the reroute end to end, through a real `uv\ntool run`, against an entry pinned to xorq 0.5.3 or to a xorq with the\npool. It also isn't checked that `run` returns the same rows on the\narchive path and the pooled path that way. The round-1 reviewer's\noffline probe got equal rows: an in-process `xorq run` of the extracted\narchive versus `catalog run --use-this-venv` with the pool on, for\nsqlite and duckdb.\n- The probe adds one `uv tool run` to a pooled single-entry run, before\nthe run's own. Its cost was not measured here. The round-4 reviewer\ntimed one real probe against `xorq==0.5.3` at 0.55s warm.\n- Not run live on Snowflake, and no pooled re-invoke has run live.\n#2806's live results ran the re-invoke path (its checklist's\n`run-cached` step), but unpooled: the entries on both panels were pinned\nto xorq 0.5.3, which has no pool.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-18T15:19:41-05:00",
+          "tree_id": "a85b4a591dce3d512fbae8d619862c9c75dd18aa",
+          "url": "https://github.com/xorq-labs/xorq/commit/cd7365d7955f1160173bd276da03d19410509a68"
+        },
+        "date": 1797625547907,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 6.429253025830571,
+            "unit": "iter/sec",
+            "range": "stddev: 0.020629506176685224",
+            "extra": "mean: 155.5390643333428 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.568361424968689,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06995960394444499",
+            "extra": "mean: 389.3533014000127 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8113830687192644,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12630411867884353",
+            "extra": "mean: 1.2324634794000076 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.169842905929689,
+            "unit": "iter/sec",
+            "range": "stddev: 0.056640308243088425",
+            "extra": "mean: 460.8628565999993 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.595734741418244,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06385707979355001",
+            "extra": "mean: 385.24737679999816 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.9263357139387183,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02312726608732167",
+            "extra": "mean: 341.72429199999215 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 144.3520380799697,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01691117667926386",
+            "extra": "mean: 6.927508702343429 msec\nrounds: 299"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.599338078728014,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09792105653697859",
+            "extra": "mean: 178.5925382500153 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 28.446911014721685,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009950362295478379",
+            "extra": "mean: 35.15320167741537 msec\nrounds: 31"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 9.379968064491099,
+            "unit": "iter/sec",
+            "range": "stddev: 0.031144331264957536",
+            "extra": "mean: 106.61017107143574 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 19.253430465531537,
+            "unit": "iter/sec",
+            "range": "stddev: 0.018110933462135517",
+            "extra": "mean: 51.93879614286142 msec\nrounds: 28"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 10.921904129572411,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01738527867267495",
+            "extra": "mean: 91.55912633332643 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 9.015757350767378,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02268632235527092",
+            "extra": "mean: 110.91691591665172 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 6.470251438249904,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03519168446977458",
+            "extra": "mean: 154.55349912498662 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.8226168034958325,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02754789995731304",
+            "extra": "mean: 207.35630483332557 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.775422934396803,
+            "unit": "iter/sec",
+            "range": "stddev: 0.016789368477868164",
+            "extra": "mean: 209.4055361666752 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.288948405006253,
+            "unit": "iter/sec",
+            "range": "stddev: 0.057408342600169596",
+            "extra": "mean: 436.8818440000041 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.3697145848982895,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008209659373199178",
+            "extra": "mean: 296.76103860000467 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.7426930157500362,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11958064414167895",
+            "extra": "mean: 573.8245296000173 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.786069658080473,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08770361283523041",
+            "extra": "mean: 559.888577400011 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.5426415426404865,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12404976667441221",
+            "extra": "mean: 648.2387335999874 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.5625810388708345,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11952701573104581",
+            "extra": "mean: 639.9668081999948 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.2436579940417114,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1568453319342865",
+            "extra": "mean: 804.0795819999857 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.112044917963868,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14377761137885747",
+            "extra": "mean: 899.2442515999983 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.013571606027707,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15261539870878918",
+            "extra": "mean: 986.6101161999836 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.5919992914990313,
+            "unit": "iter/sec",
+            "range": "stddev: 0.24061072987347445",
+            "extra": "mean: 1.6891912108000156 sec\nrounds: 5"
           }
         ]
       }
