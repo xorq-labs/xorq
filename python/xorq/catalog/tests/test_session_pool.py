@@ -645,15 +645,18 @@ def test_a_backend_used_by_a_read_gets_a_connection_of_its_own(
 
 @pytest.mark.parametrize("world", (pytest.param("sqlite", id="sqlite"),), indirect=True)
 @pytest.mark.parametrize(
-    ("flags", "warned"),
+    ("env", "flags", "warned"),
     (
-        pytest.param(("--share-sessions",), True, id="share"),
-        pytest.param((), False, id="default"),
+        pytest.param({}, ("--share-sessions",), True, id="share"),
+        pytest.param({}, (), False, id="default"),
+        pytest.param({"XORQ_SESSION_POOL": "1"}, (), True, id="env-on"),
+        pytest.param({"XORQ_SESSION_POOL": "0"}, (), False, id="env-off"),
     ),
 )
 def test_the_archive_path_says_it_does_not_pool(
     world: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
     flags: tuple[str, ...],
     warned: bool,
 ) -> None:
@@ -662,7 +665,7 @@ def test_the_archive_path_says_it_does_not_pool(
     ran = []
     monkeypatch.setattr(packager.PackagedRunner, "run", lambda self: ran.append(self))
     args = ("--path", str(world.catalog.repo_path), "run", "t0", *flags)
-    result = CliRunner().invoke(cli, args)
+    result = CliRunner().invoke(cli, args, env=env)
     assert result.exit_code == 0, result.output
     assert len(ran) == 1
     assert ("--use-this-venv to pool" in result.stderr) is warned
