@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797601583335,
+  "lastUpdate": 1797609333205,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -112146,6 +112146,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.1279731791856565",
             "extra": "mean: 1.4048526327999524 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "269e940414a7efc12f609b1bbbfbcdde96ce4196",
+          "message": "perf(dasher): walk each subtree once per decomposition (#2808)\n\n## What and why\n\nA warm run-cached hit on a big composed entry spends most of its time\nhashing. Live, on a large composed entry (40 Snowflake + 214 datafusion\nprofiles, about 14.5k nodes, about 50 s real), about 82% of profiled\ntime went to two expression walks for the root `CachedNode`\n(`expr/api.py`, `_make_cache_replacer`):\n\n- `build_provenance_metadata` -> `get_expr_hash`: 49 s profiled\n- `cache.set_default` -> `SnapshotStrategy.calc_key`: 42 s profiled\n\nThe first plan was to share per-node work between those two walks.\n**Measured, the two walks share no memo keys at all**, so this PR does\nsomething else: it removes the redundant traversal *inside* each walk.\nProvenance hashes and cache keys are byte-identical to main.\n\n### Why the two walks cannot share work\n\nI recorded every memo key (`_parent_token`, `_hash_expr_components`,\nsnapshot `DatabaseTable` and `Read` normalization) in each walk and\nintersected the two sets:\n\n| expr | strategy | `_parent_token` keys shared | `Read` keys shared |\n|---|---|---|---|\n| built and `load_expr`'d (the run-cached case) | snapshot | 0 / 31 | 0\n/ 16 |\n| built and `load_expr`'d | mtime | 0 / 31 | 0 / 16 |\n| built in-process | snapshot | 0 / 31 (6 / 31 comparing ops alone) | 1\n/ 11 |\n\nThe cause is `get_expr_hash` -> `canonicalize_expr` ->\n`normalize_profiles`:\n\n- A loaded profile carries a session-global `idx` (48 in the repro), not\nits canonical one (7).\n- So `normalize_profiles` clones every backend\n(`_clone_backend_with_profile`), and backends compare by identity.\n- So every `DatabaseTable`, `Read` and `RemoteTable` node in the\nprovenance walk is unequal to its counterpart in the cache-key walk.\n`_sanitize_generated_names` was the identity on the loaded expr:\nprofiles alone cause the miss.\n- The provenance walk also runs with `include_tee_nodes()`, and under\n`ModificationTimeStrategy` the key walk uses the global `HASHER`, not a\nsnapshot hasher.\n\nReusing provenance-walk results for the key walk would mean asserting\nthat every normalizer ignores the source swap. That is reusing a value\nfor a different input, which this change must not do. `set_default`\ncomputes the key once, so there was no duplicate key computation to\nremove either.\n\n### Where the time actually goes\n\n`_decompose_expr` called `walk_nodes` once per node type it collects:\nparams, `Read`, `DatabaseTable`, UDFs, `InMemoryTable`, `HashingTag`,\n`TeeNode` and `CacheTag`, so eight full traversals. `walk_nodes`\ndescends opaque edges, and every nested `RemoteTable` re-decomposes its\nwhole subtree through `_parent_token`. So each walk paid about 8 x nodes\nx nesting depth node visits. `walk_nodes` also built its result with\n`result += (node,)`, which copies the tuple on every match.\n\n## Design\n\n- `graph_utils.visit_order(expr, *, gen_children=...)`: every reachable\nnode, in the order `walk_nodes` visits them, collected into a list and\nreturned as a tuple. `walk_nodes` is now `visit_order` filtered by type.\nThat is the same traversal with the quadratic concatenation removed.\n- `_decompose_expr` calls `visit_order(op)` once and partitions the\nresult by type (`of_type`). `_collect_param_anchors` now takes the\nparameter nodes rather than walking for them.\n- No memo is widened or shared, and nothing is cached across calls. The\nvisit order is a local of one `_decompose_expr` call.\n- The \"skip the discarded nested `remote_expr` rewrite\" idea from the\nissue amendment is not needed. `replace_nodes` calls the replacer first\nand descends only if the returned op is still opaque. The placeholder\nreplacer returns an `UnboundTable` for `RemoteTable`, `CachedNode`,\n`Read`, `Flight*` and `CacheTag`, and ibis' `Node.replace` does not\ntraverse `Expr`-typed fields. So no nested rewrite is ever discarded;\nonly `ExprScalarUDF` descends, and it needs to.\n\n## Why no hash changes\n\n`walk_nodes`' visit order depends only on the graph and `gen_children`.\n`node_types` is consulted only to decide whether a visited node is kept.\nSo, for any set of types, filtering the one full visit order gives\nexactly the tuple each separate walk gave: the same elements in the same\norder. `_decompose_expr`'s outputs are therefore identical, and every\nhash is a pure function of them. The pinned-leaf pruning, SQL\ncompilation and param anchors are unchanged code applied to equal\ninputs.\n\n## Tests\n\nNew file `python/xorq/common/utils/tests/test_decompose_single_walk.py`.\nEvery test runs on datafusion and memtables only; no duckdb.\n\n- `test_walk_nodes_matches_main_per_type`: `walk_nodes` against main's\nloop, restated verbatim as the oracle, for every decomposed type plus\n`CachedNode` and `object`, under both the default `gen_children` and\n`_gen_children_skip_pins` (the walk pinned-leaf pruning uses). The\ncorpus covers:\n  - deferred reads, and a deferred read under a cache root;\n- a `pin_cache` of a cached read joined across backends, and a pinned\nread whose upstream also feeds a live branch (so pinned-leaf pruning\nmust keep it);\n- a pandas scalar UDF and a pandas aggregate UDF through `into_backend`;\n  - a memtable through `into_backend`;\n  - 3-level `into_backend` nesting;\n  - a cached root and an inner cache;\n  - a tee under a cache;\n  - a param and a hashing tag.\n-\n`test_every_decomposition_matches_main[provenance|snapshot_key|mtime_key]`:\nrecords every `_decompose_expr` a hash runs, nested levels included, and\ncompares its node collections and param anchors to a decomposition built\nfrom main's separate walks. The oracle's pinned-leaf pruning is\n`exclusively_pinned_leaves` restated over main's loop, so it shares no\nwalk with the code under test. It also asserts that the corpus reaches\nevery partition (reads, tables, UDFs, memtables, params, hashing tags,\ntees, pins), the UDF partition through both `AggUDF` and `ScalarUDF`,\nand a `CachedNode`. This oracle comparison is the real guard against a\nhash change, and it does not depend on tmp paths.\n- `test_one_walk_per_decomposition[nest3|pinned]` and\n`test_warm_hit_walk_count`:\n- Each `visit_order` call is charged to the innermost `_decompose_expr`\non the stack, whether it calls `visit_order` directly or through a\nhelper such as `walk_nodes`.\n- Walks handed off to `_parent_token` (a nested hash, whose\ndecompositions count themselves) or to `exclusively_pinned_leaves` are\nnot charged, and walks outside any decomposition never count.\n- The assertion is exact: one walk per decomposition. That holds on the\nplain nested expr, the pinned expr, and a warm `execute` of an 8-leaf,\n3-level nested cached entry. Main makes eight per decomposition.\n- `test_hashes_match_goldens_captured_at_344653c2`: provenance hash,\nsnapshot key and mtime key for two path-free exprs (3-level nesting, and\na tee). They were captured on main and checked stable across two\nprocesses. They are labelled as a backstop that may be regenerated when\nthe hashing rules change on purpose.\n- `test_mtime_key_follows_the_file_between_executions`: a `ParquetCache`\nkey changes, and the second execute returns the new rows, after the\nsource parquet is rewritten between executions.\n\nCross-checks run outside the test suite by the PR author (not re-run in\nreview):\n\n- **Corpus across processes.** A scratch corpus of 21 exprs (fresh and\nloaded, nested, cached, inner-cached, tee, tee-cached, pinned, param,\nunion, memtables) was run under main and this branch in separate\nprocesses. All 19 entries that main itself produces stably match byte\nfor byte: 74 values covering provenance, snapshot key, mtime key and\n`expr_metadata` hashes. Two memtable entries vary across processes on\nmain itself and were excluded (see Known limits).\n- **Warm-hit repro.** On the 64-leaf warm-hit repro, the provenance hash\nand the cache key captured during `execute` are identical on main and\nthis branch, under both strategies.\n\nSuites, main vs branch, run by the PR author (not re-run in review).\nRun: caching, common/utils (dasher, graph, provenance, hash\ndeterminism), expr, ibis_yaml, plus the cache, into_backend,\nwrite-through, CLI, run-compose, params and pin tests. Both used `-n 8`\nwith the venv bin on PATH.\n\n- Main: 157 failed, 2416 passed, 20 errors.\n- Branch: 157 failed, 2424 passed (the 8 new tests in the file at the\ntime; it now has 10), 20 errors. This run predates the later commits,\nwhich change only the test file and a comment.\n- The failures are environmental (`pins` not installed, CLI\nsubprocesses) and occur on both.\n- In review, at the head carrying the test-coverage fixes: `pytest\npython/xorq/common/utils python/xorq/expr/tests/test_cache_pin.py\npython/xorq/tests/test_udf.py -n 8` gave 7 failed, 1342 passed, 1 error;\nall 8 are `test_deferred_read.py` cases failing on\n`psycopg.OperationalError: ... port 5432 failed: Connection refused` (no\nlocal postgres).\n- Under xdist, two tests swapped sides between runs:\n`test_replace_by_expr_hash[awards_players]` and\n`test_tee_providers_closed_after_get_plans[datafusion]`. Run serially (3\ntimes each), both fail identically on main and the branch.\n\n## Revert probes\n\n| probe | result |\n|---|---|\n| `of_type` back to one `walk_nodes` per type (main's shape) |\n`test_one_walk_per_decomposition[nest3]` fails (96 walks vs 12\ndecompositions), `[pinned]` fails (16 vs 2), `test_warm_hit_walk_count`\nfails (264 vs 33); correctness tests pass |\n| one extra `visit_order` per decomposition | the three count tests fail\n(24 vs 12, 4 vs 2, 66 vs 33) |\n| partition the reversed visit order | 3 x\n`test_every_decomposition_matches_main` and the goldens fail |\n| drop the `CachedNode` exclusion from `dts` | 3 x decomposition,\nwarm-hit count and mtime test fail |\n| drop tee nodes from the partition | 3 x decomposition and the goldens\nfail |\n| drop `ScalarUDF` from the udfs partition | 3 x decomposition fail |\n| drop `AggUDF` from the udfs partition (`of_type((AggUDF, ScalarUDF))`\n-> `of_type(ScalarUDF)`) | 3 x decomposition fail: `AssertionError:\n{<class '...udf.ScalarUDF'>}` |\n| `walk_nodes` stops passing `gen_children` to `visit_order` |\n`test_walk_nodes_matches_main_per_type[skip_pins]` fails (`assert\n(('pinned', <...ss 'object'>)) == ()`) and 3 x decomposition fail\n(`assert (<...JoinChain object ...>,) == ()`) |\n| `exclusively_pinned_leaves` returns `under_pin` without subtracting\n`live` | 3 x decomposition fail (`assert (<...JoinChain object ...>,) ==\n()`); `test_cache_pin.py` also catches it (2 tests) |\n| skip the pinned-leaf pruning | 3 x decomposition fail |\n| persist `ModificationTimeStrategy.calc_key` across calls |\n`test_mtime_key_follows_the_file_between_executions` fails (same key\nafter the rewrite) |\n| new test file run on main (49497334, the current file) | 7 passed: the\noracle tests (with the read, pin, scalar and aggregate UDF cases, and\nboth `gen_children`), goldens and mtime; the three count tests fail\n(`visit_order` does not exist on main) |\n\nThe `tuple +=` -> list change in `visit_order` has no functional effect,\nso no test can catch reverting it. Its evidence is the timing below.\n\n## Timing\n\nMeasured by the PR author; not re-run in review. Offline repro: 64\nparquet leaves on duckdb and datafusion, 6 levels of `into_backend`\njoins, a `ParquetSnapshotCache` / `ParquetCache` root. Warm hits are the\nmean of 3.\n\n| | main | this branch |\n|---|---|---|\n| warm hit, snapshot (built in-process) | 1.04 s | 0.58 s |\n| warm hit, mtime (built in-process) | 1.02 s | 0.59 s |\n| warm hit, snapshot (loaded) | 1.04 s | 0.59 s |\n| warm hit, mtime (loaded) | 1.02 s | 0.57 s |\n| node visits per warm hit | 208,145 | 37,373 |\n| `walk_nodes` calls per warm hit | 2,060 | 4 (+264 `visit_order`) |\n| `_decompose_expr` calls | 257 | 257 |\n| `SnapshotStrategy.calc_key` (cProfile) | 1.15 s | 0.51 s |\n\nThat is about 1.75x on the whole warm hit and 5.6x fewer node visits.\nThe saving grows with nesting depth, so a deeper live entry should gain\nmore.\n\n## Known limits\n\n- **Per-call memos only.** The two walks still each hash from scratch.\nSharing them needs canonicalization-invariant node identity, which this\nPR does not attempt.\n- **Hazards in the existing memos.** These would bite anyone who widens\na memo to span both walks:\n  - `_expr_normalize_memo` is keyed by `op` alone.\n- `_parent_token_memo` and `_cke_normalize_memo` are keyed by\n`id(hasher)`, which can be reused once a hasher is garbage-collected.\n- Both are correct within one outer call. Installed across the two\nwalks, they would hand snapshot results to the mtime walk.\n- **Remaining cost grows with depth.** Each nested `RemoteTable` still\nwalks its own subtree once and rewrites it with `replace_nodes`.\n- **Unstable on main.** The snapshot and mtime keys of a memtable expr,\nand of a memtable joined through `into_backend`, vary across processes\non main itself. Unchanged here.\n\n## Composed-catalog add timings (from #2796, same single-walk change)\n\n#2796 measured the same change on catalog add, building the composed\nbenchmark catalog (`scripts/measure_sidecar_cut.py`) fresh on main and\non its branch, pyarrow 21. #2808 walks once per decomposition where\n#2796 walked twice, so these are a lower bound for #2808.\n\n| Entry depth | main | single walk | change |\n|---|---|---|---|\n| level 1 (4 entries) | 1.6–1.8 s | 1.5–1.6 s | −4 to −8% |\n| level 2 (4 entries) | 2.9–3.2 s | 2.5–3.0 s | −8 to −14% |\n| level 3 (4 entries) | 6.4–7.0 s | 5.2–5.7 s | −18 to −19% |\n| level 4 (4 entries) | 12.0–15.3 s | 9.0–11.4 s | −25% |\n| top | 25.8 s | 18.7 s | −28% |\n| whole catalog | 134 s | 106 s | −21% |\n\n## Not in this PR (carried from #2796)\n\n- Each nested `RemoteTable` is still hashed separately\n(`_remotetable_to_yaml`'s `tokenize(op)` and the recursive\n`_parent_token`); per-call memos don't carry across those separate\n`tokenize` calls in one build.\n- The lineage node hasher repeats this work (`extract_lineage_dag` took\n10 s on the top entry's add); #2797 addresses it.\n- `exclusively_pinned_leaves` still walks once per `CacheTag` plus a\nlive walk when pins exist; it could take this PR's `visit_order` result.\n- Keying a catalog source on its entry name alone isn't safe: an entry\nname is a snapshot build hash, which leaves out upstream data.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-18T10:49:15-05:00",
+          "tree_id": "0bb50ace0bd0c6bce69387c18eeada3c37c3d546",
+          "url": "https://github.com/xorq-labs/xorq/commit/269e940414a7efc12f609b1bbbfbcdde96ce4196"
+        },
+        "date": 1797609326826,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 7.641251929539586,
+            "unit": "iter/sec",
+            "range": "stddev: 0.018038521916835616",
+            "extra": "mean: 130.8686075555493 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.4616349794435193,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07168024771582257",
+            "extra": "mean: 406.23407140000154 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8300732886963332,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14046608020116996",
+            "extra": "mean: 1.2047129014000006 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.5881642935242852,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06319853526511494",
+            "extra": "mean: 386.37423539998963 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.6364887958077476,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07224060634201733",
+            "extra": "mean: 379.29233819999126 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.9374044320607733,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011319886232705398",
+            "extra": "mean: 340.43660760000876 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 187.18333517512318,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0070918984521826725",
+            "extra": "mean: 5.342355926420638 msec\nrounds: 299"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.3818756414629405,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09132232090093874",
+            "extra": "mean: 185.80882699998114 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 26.78516961407378,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013575596473511137",
+            "extra": "mean: 37.334092499999265 msec\nrounds: 26"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 13.019597812337489,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007459926469884169",
+            "extra": "mean: 76.80728809091099 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 23.69190141628752,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01066378484185261",
+            "extra": "mean: 42.20851600000867 msec\nrounds: 29"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 12.047605106994583,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011494273377722563",
+            "extra": "mean: 83.00404861539008 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.356972422063928,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00910184642457224",
+            "extra": "mean: 96.55331300000904 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.067296779662337,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006362963864891688",
+            "extra": "mean: 141.4968171250024 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.703912407551153,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012190150876014829",
+            "extra": "mean: 212.58899260001272 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.540275651140086,
+            "unit": "iter/sec",
+            "range": "stddev: 0.020600986977046386",
+            "extra": "mean: 220.25094440001567 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.166824464719389,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08034098595714577",
+            "extra": "mean: 461.50485019999223 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.063248428670168,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02642867326068864",
+            "extra": "mean: 326.4508325999941 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.7700828365383747,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10682763918402546",
+            "extra": "mean: 564.9453117999997 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.7582856592726837,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11336453488047105",
+            "extra": "mean: 568.7357993999967 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.383675155549002,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14167791200732932",
+            "extra": "mean: 722.7129835999904 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.4875266248448478,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11707316469943349",
+            "extra": "mean: 672.2568748000072 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.2010575697200547,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1280132375073373",
+            "extra": "mean: 832.5995566000074 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.116878069325273,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1546018670938093",
+            "extra": "mean: 895.3528836000146 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 0.9069882594819609,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1942279386470301",
+            "extra": "mean: 1.102550104199986 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.5463925162673247,
+            "unit": "iter/sec",
+            "range": "stddev: 0.18666857581489302",
+            "extra": "mean: 1.8301861211999948 sec\nrounds: 5"
           }
         ]
       }
