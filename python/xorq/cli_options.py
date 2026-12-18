@@ -284,6 +284,8 @@ fuse_option = click.option(
 )
 
 
+# Shared by ``catalog run`` and ``run-cached``. The help describes run's
+# routing; run-cached re-invokes every run without --use-this-venv.
 share_sessions_option = click.option(
     "--share-sessions/--no-share-sessions",
     default=False,
