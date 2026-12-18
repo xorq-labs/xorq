@@ -450,7 +450,7 @@ def normalize_connect_arguments(con_name: str, arguments: dict) -> dict:
     rest, and a string port becomes an int, so ``port="5432"`` (as
     ``connect_env`` passes it) and ``port=5432`` record the same connection.
     ``Profile.from_con`` and ``caching_utils.database_key`` both read connect
-    arguments through this, so a profile and a key never disagree on them.
+    arguments through this, so both flatten ``**kwargs`` and cast a port alike.
     """
     kwargs_name = "config" if con_name == "duckdb" else "kwargs"
     kwargs = toolz.dissoc(arguments, kwargs_name) | arguments.get(kwargs_name, {})
