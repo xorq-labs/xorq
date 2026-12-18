@@ -653,6 +653,12 @@ def test_a_backend_used_by_a_read_gets_a_connection_of_its_own(
         pytest.param({}, (), False, id="default"),
         pytest.param({"XORQ_SESSION_POOL": "1"}, (), True, id="env-on"),
         pytest.param({"XORQ_SESSION_POOL": "0"}, (), False, id="env-off"),
+        pytest.param(
+            {"XORQ_SESSION_POOL": "1"},
+            ("--no-share-sessions",),
+            False,
+            id="flag-overrides-env",
+        ),
     ),
 )
 def test_a_pooled_single_entry_run_reinvokes_instead_of_the_archive_path(
@@ -664,8 +670,10 @@ def test_a_pooled_single_entry_run_reinvokes_instead_of_the_archive_path(
 ) -> None:
     """A single unmodified entry runs from its archive, where ``xorq run``
     has no pool; once the pool is chosen it re-invokes in the pinned env
-    with the choice as ``XORQ_SESSION_POOL=1`` (a plain ``CliRunner``: the
-    ``runner`` fixture adds --use-this-venv)."""
+    with the choice as ``XORQ_SESSION_POOL=1`` and its output options
+    forwarded (a plain ``CliRunner``: the ``runner`` fixture adds
+    --use-this-venv). That the re-invoked ``run --use-this-venv`` then
+    connects once is ``test_the_flag_and_env_var_toggle_the_pool``."""
     ran, reinvoked = [], []
     monkeypatch.setattr(packager.PackagedRunner, "run", lambda self: ran.append(self))
 
@@ -675,7 +683,11 @@ def test_a_pooled_single_entry_run_reinvokes_instead_of_the_archive_path(
         yield None, None
 
     monkeypatch.setattr(catalog_cli, "_uv_reinvoke_xorq_cli", fake_reinvoke)
-    args = ("--path", str(world.catalog.repo_path), "run", "t0", *flags)
+    out = str(world.tmp_path / "out.csv")
+    args = (
+        *("--path", str(world.catalog.repo_path), "run", "composed", *flags),
+        *("-o", out, "-f", "csv"),
+    )
     result = CliRunner().invoke(cli, args, env=env)
     assert result.exit_code == 0, result.output
     assert "warning" not in result.stderr
@@ -686,6 +698,10 @@ def test_a_pooled_single_entry_run_reinvokes_instead_of_the_archive_path(
             assert uv_kwargs["env_overrides"] == (("XORQ_SESSION_POOL", "1"),)
             assert "--share-sessions" not in inner_args
             assert "--use-this-venv" in inner_args
+            pairs = set(zip(inner_args, inner_args[1:]))
+            assert "composed" in inner_args
+            assert pairs & {("-o", out), ("--output-path", out)}
+            assert pairs & {("-f", "csv"), ("--format", "csv")}
         case _:
             assert len(ran) == 1
             assert reinvoked == []

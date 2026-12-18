@@ -294,8 +294,10 @@ share_sessions_option = click.option(
         "Connect once per connection content for the whole run: the "
         "entries' profiles that differ only in idx share one connection "
         "(one login on snowflake). Postgres/redshift, in-memory and "
-        "session-held backends connect per profile as before. In-process "
-        "runs only (--use-this-venv, which the default path re-invokes with)."
+        "session-held backends connect per profile as before. Without "
+        "--use-this-venv the run re-invokes in the entries' pinned env and "
+        "passes the choice as XORQ_SESSION_POOL, which an entry pinned to a "
+        "xorq without the pool ignores (it then connects per profile)."
     ),
 )
 
