@@ -262,7 +262,7 @@ def test_collision_in_a_tee_parent_raises_and_writes_nothing(parquet_dir):
 
 
 def test_collision_under_plain_tags_raises(parquet_dir):
-    # only a pin (CacheTag) stops the leaf search; a plain tag's leaves execute
+    # a pin (CacheTag) stops the leaf search, a plain tag does not: its leaves execute
     con = xo.connect()
     a = deferred_read_parquet(str(parquet_dir / "a.parquet"), con, table_name="t")
     b = deferred_read_parquet(str(parquet_dir / "b.parquet"), con, table_name="t")
