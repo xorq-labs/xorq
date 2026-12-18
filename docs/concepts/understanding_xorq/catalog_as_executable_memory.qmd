@@ -34,7 +34,8 @@ not its cells:
 - **Schema**—what columns it produces, and of what type.
 - **Lineage**—which sources and transforms it depends on.
 - **Content hash**—a deterministic fingerprint of the computation. Same
-  pipeline, same hash; change a filter and the hash changes.
+  pipeline, same hash; change a filter and the hash changes. The environment
+  isn't part of it: a dependency upgrade alone keeps the hash.
 - **Deterministic execution**—the hash fingerprints the pipeline
   *specification*, and the pinned environment makes "run it again" reproduce the
   same computation on the same code path. (It doesn't promise byte-identical
