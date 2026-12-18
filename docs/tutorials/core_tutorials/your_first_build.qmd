@@ -301,7 +301,7 @@ You can copy the build directory to another machine, and `xorq run` works there 
 
 ## Add to the catalog
 
-Builds become more discoverable when you add them to the catalog. The catalog creates entry IDs for your builds and lets you reference them with human-readable aliases. 
+Builds become more discoverable when you add them to a catalog, the Git repository of runnable entries that the docs also call a **ledger**. The catalog creates entry IDs for your builds and lets you reference them with human-readable aliases. 
 
 ```bash
 xorq catalog add builds/$BUILD_HASH --alias my-iris-analysis

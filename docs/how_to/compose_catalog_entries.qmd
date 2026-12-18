@@ -5,7 +5,7 @@ execute:
   eval: true
 ---
 
-This guide shows you how to build on work that's already in a catalog: load an entry someone published, chain a new expression onto it, and register the result as a new entry. The catalog is a git repository, so each `add` becomes one reviewable commit.
+This guide shows you how to build on work that's already in a catalog: load an entry someone published, chain a new expression onto it, and register the result as a new entry. The catalog, which the docs also call a **ledger**, is a Git repository, so each `add` becomes one reviewable commit.
 
 The snippets below create a throwaway catalog in a temporary directory so the whole flow runs end to end. With a real catalog, skip the setup and point [`Catalog`](../reference/Catalog.qmd) at your repository instead.
 

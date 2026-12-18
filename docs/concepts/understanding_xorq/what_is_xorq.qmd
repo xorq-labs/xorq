@@ -15,7 +15,9 @@ Xorq is three interlinked things, plus the interfaces built on them:
    verify: one computation, defined before it runs, named by a hash of its
    definition, with lineage a person can read alongside it. The ledger steers
    agent work. An agent selects a reviewed entry instead of re-deriving it from
-   source files.
+   source files. The command line and the Python API call a ledger a
+   **catalog**: every `xorq catalog` command and the `Catalog` class work on
+   one.
 3. **A command-line tool.** It governs execution against the ledger: build,
    add, run, check-sources, pin, rebase, compose. Arbitrary compute enters the
    deterministic system through UDXFs, Python functions that exchange Arrow
