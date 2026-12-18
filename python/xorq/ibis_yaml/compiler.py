@@ -582,10 +582,16 @@ def _refuse_bytes_profile_kwargs(profiles: dict) -> None:
 # Leaves that only name a table on their backend's connection. Any other
 # leaf that holds a backend (a Read, RemoteTable, CachedNode, TeeNode, ...)
 # creates or registers a table there when it runs.
+# Accepted unpinned: SQLQueryResult's place here (dropping it costs only an
+# extra connection for a .sql() leaf), SessionPool.key's backend_cls (two
+# classes binding identical kwargs), is_sharing's pool-membership clause
+# (matters only with two pools), and XORQ_SESSION_POOL taking click's
+# boolean values (any other value exits 2).
 _SESSION_NEUTRAL_LEAVES = (DatabaseTable, SQLQueryResult)
 
 
-@frozen
+# eq=False: a pool is equal only to itself, and hashes by identity
+@frozen(eq=False)
 class SessionPool:
     """One connection per connection content, shared by the backends of every
     load made through it, for as long as the ``with`` block lasts.
@@ -639,14 +645,13 @@ class SessionPool:
 
     The pool owns what it opened: leaving the ``with`` block closes each
     pooled connection, each per-sharer handle, each private connection
-    ``privatise`` opened and each ``host``, once. ``disconnect()`` on a sharer leaves the
-    session open for the others; ``reconnect()`` on one gives it a
+    ``privatise`` opened and each ``host``, once. ``disconnect()`` on a
+    sharer leaves the session open for the others; ``reconnect()`` on one gives it a
     connection of its own, which its caller closes. A backend used after the
     block has a closed connection.
     """
 
     _shared: dict = field(factory=dict, init=False, repr=False)
-    _unshareable: set = field(factory=set, init=False, repr=False)
     _handles: list = field(factory=list, init=False, repr=False)
     _private: list = field(factory=list, init=False, repr=False)
     _hosts: dict = field(factory=dict, init=False, repr=False)
@@ -679,14 +684,11 @@ class SessionPool:
 
     def _share(self, profile: Profile) -> BaseBackend:
         key = self.key(profile)
-        if key in self._unshareable:
-            return profile.get_con()
         if key not in self._shared:
             primary = profile.get_con()
             if "con" not in vars(primary):
-                # the connection lives elsewhere: this profile and the next
-                # of its content connect as without the pool
-                self._unshareable.add(key)
+                # the connection lives elsewhere: this profile, and each
+                # later one of its content, connects as without the pool
                 return primary
             self._shared[key] = primary
         primary = self._shared[key]
@@ -770,7 +772,6 @@ class SessionPool:
         )
         self._shared.clear()
         self._hosts.clear()
-        self._unshareable.clear()
         self._handles.clear()
         self._private.clear()
         # every one is closed even if one raises; the first error propagates.

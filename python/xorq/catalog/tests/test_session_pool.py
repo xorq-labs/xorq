@@ -449,11 +449,13 @@ def test_profiles_reading_different_environment_values_get_two_sessions(
 ) -> None:
     """One profile content, the ``${ENV}`` it names set differently between
     two loads: two connections, each to its own file."""
-    profile = Profile(con_name="sqlite", kwargs_tuple=(("database", "${T9JG_DB}"),))
+    profile = Profile(
+        con_name="sqlite", kwargs_tuple=(("database", "${SESSION_POOL_TEST_DB}"),)
+    )
     with SessionPool() as pool:
-        monkeypatch.setenv("T9JG_DB", str(tmp_path / "a.sqlite"))
+        monkeypatch.setenv("SESSION_POOL_TEST_DB", str(tmp_path / "a.sqlite"))
         a, a_again = pool.get_con(profile), pool.get_con(profile)
-        monkeypatch.setenv("T9JG_DB", str(tmp_path / "b.sqlite"))
+        monkeypatch.setenv("SESSION_POOL_TEST_DB", str(tmp_path / "b.sqlite"))
         b = pool.get_con(profile)
         assert a.con is a_again.con
         assert a.con is not b.con
@@ -471,6 +473,34 @@ def test_two_databases_get_two_sessions(tmp_path: Path, connects, kind) -> None:
             pool.get_con(profile)
         assert len(connects) == 2
         assert len(pool._shared) == 2
+
+
+def test_a_pool_is_equal_only_to_itself_and_hashable() -> None:
+    first, second = SessionPool(), SessionPool()
+    assert first != second
+    assert first == first
+    assert len({first, second}) == 2
+
+
+def test_a_backend_holding_its_connection_elsewhere_connects_per_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, connects: list
+) -> None:
+    """With no ``.con`` (bigquery ``.client``, pyiceberg ``.catalog``) the
+    pool cannot tell what to share: each profile connects as without it."""
+    do_connect = SqliteBackend.do_connect
+
+    @functools.wraps(do_connect)
+    def elsewhere(self, *args, **kwargs):
+        do_connect(self, *args, **kwargs)
+        self.client = vars(self).pop("con")
+
+    monkeypatch.setattr(SqliteBackend, "do_connect", elsewhere)
+    profile = file_profile("sqlite", tmp_path / "e.sqlite")
+    with SessionPool() as pool:
+        first, second = pool.get_con(profile), pool.get_con(profile)
+        assert first.client is not second.client
+        assert len(connects) == 2
+        assert pool._shared == {}
 
 
 def test_computing_a_key_never_connects(tmp_path: Path, connects) -> None:
@@ -722,7 +752,7 @@ def test_uv_tool_run_sets_overrides_on_a_copy_of_the_environment(
 ) -> None:
     monkeypatch.setattr(packager, "in_nix_shell", lambda: nix)
     monkeypatch.setenv("XORQ_SESSION_POOL", "1")
-    monkeypatch.setenv("T9JG_KEPT", "yes")
+    monkeypatch.setenv("SESSION_POOL_TEST_KEPT", "yes")
     seen = {}
 
     def fake_run(args, **kwargs):
@@ -732,7 +762,7 @@ def test_uv_tool_run_sets_overrides_on_a_copy_of_the_environment(
     monkeypatch.setattr(packager.subprocess, "run", fake_run)
     packager.uv_tool_run("xorq", env_overrides=(("XORQ_SESSION_POOL", "0"),))
     assert seen["env"]["XORQ_SESSION_POOL"] == "0"
-    assert seen["env"]["T9JG_KEPT"] == "yes"
+    assert seen["env"]["SESSION_POOL_TEST_KEPT"] == "yes"
     assert os.environ["XORQ_SESSION_POOL"] == "1"  # xorq-style: disable=os-environ
 
 

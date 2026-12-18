@@ -57,6 +57,7 @@ class Backend(IbisSnowflakeBackend):
     # deferred_read_* rejects a list/tuple of paths up front: the readers
     # take a single path
     reads_single_path = True
+
     _top_level_methods = (
         "connect_env",
         "connect_env_mfa",
