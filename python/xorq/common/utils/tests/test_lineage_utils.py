@@ -1793,9 +1793,11 @@ def test_a_sidecar_written_before_node_hash_resolves_by_its_old_key() -> None:
     ("name", "generated"),
     [
         # ibis' gen_name: ibis_<namespace>_<26-char base32 uid>
-        (ibis_util.gen_name("pandas_memtable"), True),
+        # (fresh per process, so the id is fixed: xdist workers must collect the
+        # same test ids)
+        pytest.param(ibis_util.gen_name("pandas_memtable"), True, id="ibis-gen-name"),
         # xorq's rbr placeholder name, truncated to a 14-char uid
-        (xrel.gen_name(), True),
+        pytest.param(xrel.gen_name(), True, id="rbr-placeholder-gen-name"),
         # as a build stores one: the uid swapped for a 32-hex content token
         ("ibis_pandas_memtable_4f36471d3ca47215d5d127d922268234", True),
         # names a user gave, even under the ibis_ prefix
