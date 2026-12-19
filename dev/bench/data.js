@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797647254657,
+  "lastUpdate": 1797695968178,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -115236,6 +115236,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.16887297529194595",
             "extra": "mean: 1.5197113112000125 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e0a0f658e49a4a3c4d49f47e9ddf48bf4c9ddd53",
+          "message": "perf(lineage): extract a build's lineage from its expr.yaml translation (#2797)\n\nA build translates the expression to YAML for expr.yaml. Lineage then\ntranslated the original expression again, in a fresh context. That\nsecond pass covered every node, including each catalog source's whole\nembedded upstream. This PR extracts lineage from the translation the\nbuild already made, so a build's lineage is the graph its expr.yaml\nstores. It also makes the lineage `node_hash` of a bundled table, and of\neach node above it, findable on the loaded build through\n`--to-unbind-hash` (see Known limits for the cases that still miss).\n\n## Why\n\n`extract_lineage_dag` hashes each relation with `content_hash`, which\nserializes the graph in its own `TranslationContext`. On a composed\nentry, that re-serializes everything behind every catalog source: all 74\nnested `RemoteTable`s for the top entry of the composed benchmark\ncatalog, each one tokenized again.\n\nThe original expression also isn't the graph the build stores. The build\nfirst bundles in-memory and local backend tables as parquet reads\n(`_replace_tables`). So lineage's relation hashes didn't match\nexpr.yaml's `node_hash`, even though `extract_lineage_dag`'s docstring\nsays they are shared.\n\n## Change\n\n**Lineage from the expr.yaml translation**\n- **`ExprDumper.dump_expr`:** makes one `TranslationContext` and passes\nit to two places:\n- the expr.yaml writer (`YamlExpressionTranslator.to_yaml` takes an\noptional `context`);\n- the expr_metadata writer, which extracts lineage from the expression\nit serializes, in that context.\n- **`WritePhase.METADATA`:** a new phase after `EXPR`, so lineage reads\nthe translation expr.yaml made rather than making it. Because both share\none context, either order writes the same files: in review, moving the\nmetadata plan to `ARTIFACT` changed no test result and left build hashes\nand `expr.yaml` byte-identical on six builds. The DATA → EXPR order that\nexpr.yaml depends on is unchanged.\n- **`extract_lineage_dag` and `make_node_hasher`:** take an optional\n`context`. Without it they behave as before.\n\n**Looking a lineage hash up on a loaded build**\n\nLoading a build rehydrates each bundled `Read`: a memtable comes back as\nan `InMemoryTable`, a local duckdb or in-memory datafusion table as a\n`DatabaseTable` on its backend. So the bundled leaf, and every node\nabove it (`RemoteTable`, `CachedNode`, …), hashes differently on the\nloaded expression than in expr.yaml and lineage. `xorq run-unbound`,\n`xorq serve-unbound` and `xorq catalog serve-unbound --to-unbind-hash\n<lineage hash>` then failed with \"found no node with hash\". Before this\nPR, memtable and datafusion leaves resolved, because lineage hashed the\noriginal expression; bundled duckdb tables never did.\n\nThe fix makes the lookup hash each loaded node as the node expr.yaml\nstores for it (option c of the review):\n- **`ExprLoader.load_build`** returns a `LoadedBuild`: the loaded\nexpression, plus each rehydrated node paired with the bundled `Read` it\nreplaced (`hash_path` resolved under the build dir). `load_expr` is\n`load_build(...).expr`. `CatalogEntry.load_build` and\n`load_build_from_zip` do the same for a catalog entry.\n- **`LoadedBuild.stored_nodes(expr)`** maps each node of the loaded\nexpression, or of an expression derived from it (code applied, params\nbound, fused), to its stored counterpart. It runs one `replace_nodes`\npass that swaps the rehydrated leaves back for their `Read`s and records\nwhat each node became, inside opaque sub-expressions too.\n- **`find_by_expr_hash` / `find_node` / `expr_to_unbound`** take\n`as_stored`. Under `SnapshotStrategy`, each candidate node is hashed as\nits stored counterpart; when none matches, each is hashed as itself,\nwhich is the hash a version 4 sidecar recorded for a bundled memtable or\ndatafusion leaf and the nodes above it. The three unbound commands pass\n`loaded.stored_nodes`.\n\nI chose this over resolving against the raw expr.yaml graph and mapping\nby position, because `catalog serve-unbound` applies code, params and\nfuse to the loaded expression before the lookup. A mapping keyed by the\nloaded leaves still holds there. Recording loaded hashes in the sidecar\n(option b) would mean simulating the load at build time. Re-pointing\nparquet caches at `cache_dir` changes no `node_hash`, so only the\nrehydrated reads are recorded. A revert probe that dropped a relocation\nrecord kept every `CachedNode` lookup passing, through the CLI too.\n\n**Lineage details**\n- **`original_location`:** a bundled local file's lineage node shows the\npath or URI the expression read, beside its bundled\n`reads/<md5>.parquet` `path_or_uri`. A bundled memtable or backend table\nhas no file and gets none.\n- **`table_name`:** a `Read`'s lineage details include it, and its\ncompact label shows it, as in `Read[duckdb] raw_customers`. The label\nleaves out only names ibis or xorq generated (`is_generated_name`),\nmatched by their uid alphabet and length: `gen_name`'s\n`ibis_<namespace>_` plus 26 lowercase base32 characters, xorq's\n`ibis_rbr-placeholder_` name truncated to 35 characters (a 14-character\nuid), and either after a build swaps the uid for a 32-hex content token.\n`is_generated_name` keeps user names such as `ibis_orders`,\n`ibis_raw_customer_orders_2024` or `ibis_customer_transactions_by_month`\n(35 characters), so a duckdb or datafusion table with one of those names\nkeeps it. A memtable can still lose its name before lineage reads it:\nthe build renames any memtable whose name matches `get_uid_prefix`'s\n`ibis_<word>_` plus 14 to 26 word characters to that prefix plus a\ncontent token (`_sanitize_generated_names` in\n`python/xorq/ibis_yaml/compiler.py`). That catches\n`ibis_raw_customer_orders_2024` and\n`ibis_customer_transactions_by_month`, whose `table_name` becomes the\nprefix plus a token (`ibis_customer_<token>` for the second) and whose\nlabel shows no name. Main records no memtable name at all, so this is\nnot a regression.\n- **`LINEAGE_VERSION` 5:** leaf type, boundary kind and hashes change.\nEvery reader in xorq accepts both 4 and 5. The CLI `--upstreams` join,\nthe TUI's upstream key and the sidecar readers only branch on `version <\n4`, and none rejects an unknown version.\n\n## Results\n\nThe composed catalog (`scripts/measure_sidecar_cut.py`) was built fresh\non main and on this branch, one after the other on the same machine,\nwith pyarrow 21:\n\n- **Unchanged:** every entry name (build hash), expr.yaml document and\n`tokenize` of the added expressions.\n- **Lineage relation hashes found in expr.yaml:**\n  - composed entries: 0 of 20 → 20 of 20;\n  - the base entry: 0 → 2, all of its relations.\n- The lineage nodes that don't match are value ops (`Field`, `Literal`,\n`Add`, …), which expr.yaml doesn't store as nodes.\n- **Lineage alone, top entry:** 6.27 s → 0.23 s.\n\n`scripts/measure_sidecar_cut.py` builds the catalog and records sidecar\nsizes; the times and the found-in-expr.yaml counts above came from my\nown timing around it, which is not in the tree. A reviewer's separate\nwrapper around the same script, main then this branch on one machine,\ngave lineage for the top entry 6.09 s → 0.31 s, for all 23 adds 25.54 s\n→ 1.56 s, and the whole catalog 119.1 s → 95.1 s (−20%). The neobank\nscript this work started from is not measured here.\n\n**Add times:**\n\n| Entry | main | this branch |\n|---|---|---|\n| level 3 | 6.7 s | 5.6 s |\n| level 4 | 15.3 s | 12.0 s |\n| top | 27.1 s | 19.9 s |\n| whole catalog | 134.5 s | 108.2 s (−20%) |\n\nThese timings predate the lookup fix. It adds no work to a build, only a\ntuple from `_replace_tables` and one dict lookup per lineage node.\n\n**Corpus recheck after the fixes**\n\nThe review corpus (memtables, named and unnamed; datafusion and duckdb\ntables; into_backend; parquet and source caches; deferred parquet and\ncsv reads, each with and without `relocate_reads`; UDF and UDXF; twin\ntables) and the composed test catalog were built on main and on this\nbranch:\n- **Build hashes and entry names:** identical for every build.\n- **expr.yaml:** identical, apart from cloudpickled UDF bytes that embed\nthe checkout's absolute path. That difference comes from the two\nworktrees, not the branch.\n- **`tokenize`:** identical, apart from the unnamed-memtable builds,\nwhose `tokenize` also differs between two runs of main.\n- **Composed catalog:** lineage relations found in expr.yaml go from\n0/1, 0/1, 0/1, 0/3, 0/16 to all of them (counting every lineage node\nwhose type is a relation).\n- **Lookup:** every lineage relation of every corpus build that loads\nresolves on its `load_build(...)` expression through `as_stored`, with a\ncache dir. The twin-table builds don't load, on main either. Tee, fuse\nand params cases that also fail on main are listed under Known limits.\n\n## What changes in lineage (needs review)\n\n**Bundled tables.** A table the build bundles, whether an in-memory\ntable or a local backend table such as a duckdb table, is now shown as\nwhat expr.yaml stores: a `Read` of its parquet, boundary kind\n`ingestion`, where it used to show as `InMemoryTable` or a database\ntable (`table`). Lineage now shows what loading the entry gives back. I\ndiscussed this choice before writing the PR.\n\n**Hashes.** For entries whose graph contains a bundled table, lineage\nrelation hashes change: they now equal expr.yaml's. For entries over\nfile or remote reads only, they stay the same. A hash copied from a\nversion 4 sidecar for a bundled memtable or datafusion leaf, or a node\nabove one, still finds its node on the loaded build: the lookup falls\nback to each loaded node's own hash. A version 4 hash for a bundled\nduckdb table finds nothing, as on main. A hash from a version 5 sidecar\nfinds its node.\n\n**Collapsed twin tables.** expr.yaml dedups equal nodes. Two tables with\nthe same name and contents on two connections bundle to one parquet and\nbecome one `Read`, and their two `into_backend` crossings become one\n`RemoteTable`. Lineage now shows that stored graph: on the review's\ntwin-duckdb case, 11 nodes become 9. That follows from \"lineage =\nexpr.yaml graph\".\n`test_build_lineage_collapses_twin_tables_as_expr_yaml_does` pins it.\n\n**Bundled file paths.** A relocated local read's `path_or_uri` and\n`read_kwargs.hash_path` show the build-relative `reads/<md5>.parquet`,\nas expr.yaml does. `original_location` keeps the source path.\n\n## Consumer impact\n\nA downstream reader of `expr_metadata.json` lineage must handle:\n- **`Read` / `ingestion` leaves with build-relative paths.** A bundled\nmemtable is under `memtables/`, a bundled backend table under\n`database_tables/`, a relocated local file under `reads/`. They appear\nin `path_or_uri`, `read_kwargs.hash_path` and `read_kwargs.read_path`.\nThey are relative to the build dir, not absolute.\n- **`table_name` on `Read` nodes.** It is a user-given name, or a\ngenerated `ibis_<namespace>_<32-hex>`. Use\n`xorq.common.utils.name_utils.is_generated_name` to tell them apart.\n- **`original_location`,** a new optional key on a bundled local-file\n`Read`: the path or URI the expression read. It is absent for memtables\nand backend tables.\n- **`version: 5`.** Treat 5 like 4: the graph is still cut at catalog\nsources. A reader that rejects unknown versions has to accept 5. No\nreader in xorq does.\n- **Mixed old and new hashes in one catalog.** Entries added before this\nchange keep version 4 sidecars, whose bundled-leaf hashes are the\noriginal expression's. Entries added after it have expr.yaml's. When an\n`--upstreams` join or a cross-entry match uses `node_hash`, the same\ntable can carry different hashes in a version 4 and a version 5 entry.\nRebuilding the old entry brings it up to date.\n- **Looking a hash up on a loaded build** needs `load_build` and\n`as_stored=loaded.stored_nodes` once the build bundles a table. A plain\n`load_expr` plus `find_by_expr_hash` finds a bundled leaf, or a node\nabove one, only by its loaded hash (for a memtable or datafusion leaf,\nthe version 4 hash).\n\n## Known limits, unchanged from main\n\n- Unbinding a bare memtable leaf fails in `expr_to_unbound` with \"found\nmultiple in-memory tables, cannot determine source\", because a non-empty\n`InMemoryTable` has no backend. The lookup now finds the leaf; the\nunbind refuses it, as it did on main.\n- A build joining two equal tables (the twin-table cases) fails to load\nwith an ambiguous-field `XorqInputError`, on main as on this branch.\n- Pinned caches (`CacheTag`) are tags, which the hash lookup skips.\n- A `TeeNode`'s hash never resolves on the loaded build, and the\n`Filter` under a tee raises \"found multiple nodes\".\n- After `--fuse` on a composed entry, none of its lineage hashes resolve\n(0 of 16 in the review), so `catalog serve-unbound --fuse\n--to-unbind-hash` can't work for composed entries.\n- Nodes above a parameter bound with `--params` hash differently and\nmiss.\n\n## Tests\n\n- **Lineage from the translation:**\n- `test_build_lineage_hashes_relations_as_expr_yaml_does`: every lineage\nrelation's `node_hash` is in expr.yaml, and an in-memory table's leaf is\n`Read` / `ingestion`.\n- `test_build_lineage_reuses_the_expr_yaml_translation`: lineage gets\nthe very `TranslationContext` expr.yaml used. It fails when\n`_make_expr_metadata` passes `context=None` (revert probe).\n- `test_each_entrys_lineage_relation_hashes_are_its_expr_yaml_hashes`\n(`test_sidecar_size.py`): on every entry of the composed test catalog (a\nbundled memtable, entries over catalog sources, the entry binding a\ntransform), each lineage relation's `node_hash` is one of its\nexpr.yaml's. All five cases fail when lineage hashes the original\nexpression in a fresh context, as before this branch.\n- **Lookup (`python/xorq/tests/test_run_unbound_lineage_hash.py`)**, for\na memtable, an in-memory datafusion table, a duckdb table\n(`importorskip`), a `RemoteTable` over a memtable, and a parquet-cached\n`CachedNode` over one:\n- every lineage relation hash resolves on `load_build(...,\ncache_dir=...)` with `typs=(Relation,)`, and the leaf, `RemoteTable` and\n`CachedNode` with the default typs too;\n  - without `as_stored` the bundled leaf is not found (the bug);\n- with `as_stored`, each rehydrated node is still found by its own\nloaded hash, which is the hash a version 4 sidecar carries for a\nmemtable or datafusion leaf and the nodes above it (not for a duckdb\ntable, whose version 4 hash misses as on main);\n  - a lookup on an expression derived from the loaded one;\n  - a catalog entry through `CatalogEntry.load_build`;\n- end to end: `xorq run-unbound --to-unbind-hash <lineage hash>` with\nArrow piped in, for the datafusion and duckdb leaves, the `RemoteTable`\nand the `CachedNode`;\n- `serve-unbound` and `catalog serve-unbound` with the server and the\nconsole metrics reader stubbed out: the unbound expression has its\n`UnboundTable`. Without the metrics stub, the reader's output every 2 s\nbroke later exact-output CLI tests in the same worker. With it, this\nfile followed by `test_cli_lineage.py` passed 5 runs of 5; without it, 1\nof 3 failed.\n- **Lineage details:** `original_location` for a relocated parquet read,\nnone for a memtable; the twin-table collapse; `is_generated_name` for\n`gen_name`'s output, xorq's 14-char placeholder, a build's content-token\nname, and the user names `ibis_orders`, `ibis_orders_2024`,\n`ibis_raw_customer_orders_2024`, `ibis_x_customer_transactions` and the\n35-character `ibis_customer_transactions_by_month`; the compact label\nkeeps `ibis_orders` and drops a generated name.\n- **Version:**\n`test_upstreams_joins_a_version_4_upstream_like_a_version_5_one` reads a\nversion 4 entry from a version 5 one with `--upstreams`. The pins for\nversion 4 become 5. The version 3 fixtures (`version_3_catalog` and the\nsidecar-size one) run today's writer with the version patched, so their\nleaves are today's `Read`, not the `InMemoryTable` xorq 0.5.2 wrote; a\nreader change that breaks a real 0.5.2 leaf is caught only by the\nunit-level label tests.\n- **Updated for `Read` leaves:**\n- CLI lineage tests: they count `Read[` leaves and select `ingestion`\nboundaries;\n  - `test_version_3_sidecar_reads_and_renders_as_written`;\n  - two TUI lineage tests.\n- **Updated for the new phase:** `test_write_phase_expr_is_last` becomes\n`test_write_phases_run_data_then_expr_then_metadata`, and pins DATA <\nARTIFACT < EXPR < METADATA.\n- **Snapshots:** three `expr_metadata.json` checksums change:\n`test_build_file_stability_https`, `test_build_file_stability_local` and\n`test_build_file_stability_and_relocatability`. That comes from\n`table_name`, version 5 and, for the relocatability build, its memtable\nleaf becoming a `Read`. Its build hash is unchanged.\n- **Revert probes:** each fix was reverted and its tests failed:\n- `run-unbound`, `serve-unbound` or `catalog serve-unbound` passing no\n`as_stored`;\n  - `stored_nodes` returning nothing;\n  - `load_build` recording nothing;\n  - no `original_location`;\n  - lineage from the original expression;\n  - a reader treating 4 as legacy;\n  - `LINEAGE_VERSION` 4;\n  - `context=None`;\n- `startswith(\"ibis_\")`, and the earlier `\\w{14,26}` matcher (fails on\nthe two long user names);\n- the truncated-name pattern accepting any 35-character\n`ibis_<word>_<lowercase>` name (fails on\n`ibis_customer_transactions_by_month`);\n- the as-stored lookup without its own-hash fallback (fails all five\nown-hash cases).\n- **Before and after:** the lineage, CLI lineage, sidecar, TUI,\ncompiler, catalog, packager, write-through, content-hash, node_utils,\nrun-unbound-hash, cache and inspection suites were run serially on main\n(49497334) and on this branch. Both fail the same 33 tests. All of them\ncome from my local environment: the `pins` module is missing, which\ntakes down the `test_node_utils` fixtures, and so are example data and\nwheel-build inputs. The only other failures were the three snapshots\nabove, now updated. After the review fixes, at ba72cd14 in a checkout\nwith the test data, `pytest -n 8` over `test_compiler.py`,\n`test_lineage_utils.py`, `test_run_unbound_lineage_hash.py`,\n`test_content_hash.py`, `test_node_utils.py`, `test_cli_lineage.py`,\n`test_sidecar_size.py` and `test_tui.py` gave 646 passed, 1 skipped.\n\nMerged origin/main, which clears the `lowest-direct (3.10)` hang\n(#2793), and again to take the docs-only changes through #2824.\nConflicts with open PRs this branch adds: #2805 (one import line in\n`lineage_utils.py`) and #2527 (the head of\n`YamlExpressionTranslator.to_yaml`, where #2527 must keep the `context`\nparameter). Independent of #2796, which speeds up dasher's walks and\nleaves hashes unchanged.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-19T10:54:09-05:00",
+          "tree_id": "61cfdfdfc7c8a38a28f9d4148a7c7721dea970f4",
+          "url": "https://github.com/xorq-labs/xorq/commit/e0a0f658e49a4a3c4d49f47e9ddf48bf4c9ddd53"
+        },
+        "date": 1797695963670,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 11.755728303933676,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0066232146366385185",
+            "extra": "mean: 85.06491253845857 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.6270635289317164,
+            "unit": "iter/sec",
+            "range": "stddev: 0.039307315379460764",
+            "extra": "mean: 275.705124000001 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.171493040002623,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11862357703783134",
+            "extra": "mean: 853.6115588000087 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.626055717238214,
+            "unit": "iter/sec",
+            "range": "stddev: 0.055073755518635234",
+            "extra": "mean: 275.7817524000018 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 4.160365065710838,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03455623667619237",
+            "extra": "mean: 240.36352199999556 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.7250989946546915,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06020651853052918",
+            "extra": "mean: 268.44924160000687 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 288.8727263269991,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013753829343231045",
+            "extra": "mean: 3.461732136207337 msec\nrounds: 580"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 9.36462820394294,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08951685096946235",
+            "extra": "mean: 106.78480535713675 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 37.20407027693934,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008351068120516378",
+            "extra": "mean: 26.878779460317343 msec\nrounds: 63"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 25.966861625367805,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0018665851803403488",
+            "extra": "mean: 38.51062228571627 msec\nrounds: 28"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 49.11015440581849,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004147886676612414",
+            "extra": "mean: 20.362387618181092 msec\nrounds: 55"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 15.169373509902,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012237887023033274",
+            "extra": "mean: 65.92230057142686 msec\nrounds: 21"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 11.544281510283055,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012588637352025672",
+            "extra": "mean: 86.62297424999998 msec\nrounds: 16"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 8.956859322898916,
+            "unit": "iter/sec",
+            "range": "stddev: 0.027578338062658102",
+            "extra": "mean: 111.64627733333059 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 6.42492924460343,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013105207857865736",
+            "extra": "mean: 155.64373737499793 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 6.425579749780121,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014677946335834184",
+            "extra": "mean: 155.62798050000382 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.1911676200350456,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06163332569005183",
+            "extra": "mean: 313.3649243999969 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 4.318888355728743,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02888442659845697",
+            "extra": "mean: 231.5410628000052 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.039949622709688,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08876967132050756",
+            "extra": "mean: 490.2081839999994 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.287500636005218,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07066388137943713",
+            "extra": "mean: 437.1583484000041 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 2.008941086414071,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09759068557105446",
+            "extra": "mean: 497.77467679999745 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 2.1134970040630314,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07274381601020852",
+            "extra": "mean: 473.14947600000323 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.7346929213457738,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12566004039630266",
+            "extra": "mean: 576.4709060000087 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.5322344232016805,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15336600629774202",
+            "extra": "mean: 652.6416485999903 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.3124818443238533,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10192478887890856",
+            "extra": "mean: 761.9153013999721 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.7733151070881326,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14063023386120566",
+            "extra": "mean: 1.2931339254000023 sec\nrounds: 5"
           }
         ]
       }
