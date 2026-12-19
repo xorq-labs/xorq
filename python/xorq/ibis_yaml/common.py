@@ -392,6 +392,10 @@ class TranslationContext:
     remote_table_stack: list[str] = field(
         validator=instance_of(list), factory=list, eq=False
     )
+    # the RemoteTables translated so far, by token, in translation order
+    remote_tables_by_token: dict[str, list[RemoteTable]] = field(
+        validator=instance_of(dict), factory=dict, eq=False
+    )
 
     @property
     def definitions(self):
@@ -404,6 +408,27 @@ class TranslationContext:
             yield
         finally:
             self.remote_table_stack.pop()
+
+    def remote_table_name(self, op: RemoteTable, token: str) -> str:
+        """The expr.yaml name of *op*, a RemoteTable whose token is *token*.
+
+        The token leaves out the generated name, so two RemoteTables of one
+        remote expression on one backend (two ``into_backend`` calls) share
+        it. Named by the token alone they would load as one node, and a
+        correlated subquery between them would compare a row with itself.
+        The first keeps the bare token, so a build with no such pair is
+        unchanged; each later one adds its ordinal. A self-join reuses one op,
+        so it stays one table. Translation order is fixed by the graph, so a
+        loaded build, whose tables carry these names, names them alike again.
+        """
+        seen = self.remote_tables_by_token.setdefault(token, [])
+        if op not in seen:
+            seen.append(op)
+        match seen.index(op):
+            case 0:
+                return token
+            case ordinal:
+                return f"{token}_{ordinal}"
 
     @property
     def current_remote_table(self) -> str | None:

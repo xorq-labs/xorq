@@ -1170,13 +1170,13 @@ def test_build_lineage_of_a_bundled_memtable_names_no_original_location(
     assert read["table_name"] == "people"
 
 
-def test_build_lineage_collapses_twin_tables_as_expr_yaml_does(
+def test_build_lineage_counts_twin_tables_as_expr_yaml_does(
     tmp_path: Path,
 ) -> None:
     # Two in-memory tables with the same name and contents, on two
     # connections, bundle to one parquet, and expr.yaml stores them as one
-    # Read. Lineage is that stored graph, so it shows one leaf and one
-    # RemoteTable where the expression has two of each.
+    # Read. The two RemoteTables stay two, as in the expression: one name
+    # would load them as one table. Lineage is that stored graph.
     con = xo.connect()
     left = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
     right = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
@@ -1185,9 +1185,15 @@ def test_build_lineage_collapses_twin_tables_as_expr_yaml_does(
 
     build_dir = build_expr(expr, builds_dir=tmp_path)
 
+    stored = [
+        node["op"]
+        for node in yaml12.parse_yaml((build_dir / DumpFiles.expr).read_text())[
+            "definitions"
+        ]["nodes"].values()
+    ]
     types = [n["type"] for n in _lineage_nodes(build_dir)]
-    assert types.count("Read") == 1
-    assert types.count("RemoteTable") == 1
+    assert stored.count("Read") == types.count("Read") == 1
+    assert stored.count("RemoteTable") == types.count("RemoteTable") == 2
 
 
 def test_build_expr_kind_partial(tmp_path):

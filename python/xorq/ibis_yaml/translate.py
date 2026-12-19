@@ -814,7 +814,7 @@ def _tee_node_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr
 @translate_to_yaml.register(RemoteTable)
 @convert_to_node_ref
 def _remotetable_to_yaml(op: RemoteTable, context: TranslationContext) -> dict:
-    deterministic_name = tokenize(op)
+    deterministic_name = context.remote_table_name(op, tokenize(op))
     profile_name = to_profile_name(op.source)
     with context.remote_table_scope(op.name):
         remote_expr_yaml = context.translate_to_yaml(op.remote_expr)
