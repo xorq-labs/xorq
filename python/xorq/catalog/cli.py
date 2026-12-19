@@ -3640,7 +3640,8 @@ def serve_unbound(
             if not catalog_entry.is_content_local:
                 catalog_entry.fetch()
 
-            expr = catalog_entry.load_expr(cache_dir=cache_dir)
+            loaded = catalog_entry.load_build(cache_dir=cache_dir)
+            expr = loaded.expr
 
             if code is not None:
                 from xorq.catalog.bind import _eval_code  # noqa: PLC0415
@@ -3675,6 +3676,7 @@ def serve_unbound(
                 tag=to_unbind_tag,
                 typs=typ,
                 strategy=SnapshotStrategy(),
+                as_stored=loaded.stored_nodes,
             )
             flight_url = xorq.flight.FlightUrl(host=host, port=port)
             make_server = partial(xorq.flight.FlightServer, flight_url=flight_url)

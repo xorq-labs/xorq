@@ -27,6 +27,7 @@ from xorq.common.utils.graph_utils import (
     to_node,
     walk_nodes,
 )
+from xorq.common.utils.name_utils import is_generated_name
 from xorq.common.utils.session_utils import is_in_memory_sqlite
 from xorq.ibis_yaml.common import TranslationContext, tuplify
 from xorq.ibis_yaml.utils import to_profile_name
@@ -410,9 +411,16 @@ def _(node: rel.RemoteTable) -> dict[str, Any]:
 @_boundary_extras.register
 def _(node: rel.Read) -> dict[str, Any]:
     kwargs = dict(getattr(node, "read_kwargs", None) or ())
+    if (read_path := kwargs.get("read_path")) is not None:
+        # a table bundled into a build: its hash_path is absolute under the
+        # build's temporary dir; record the build-relative path, as expr.yaml
+        # does, so the sidecar is the same on every build
+        kwargs["hash_path"] = read_path
     method_name = getattr(node, "method_name", None)
     extras: dict[str, Any] = {
         "backend": _backend_label(node),
+        # a build stores each in-memory table as a Read under the table's name
+        "table_name": getattr(node, "name", None),
         "read_kind": method_name,
         "format": _read_format(method_name),
         "path_or_uri": _read_path_or_uri(kwargs),
@@ -728,7 +736,11 @@ def _(node: ops.Literal) -> str:
 
 # 4: an entry's lineage stops at its catalog sources: the
 # RemoteTable under each catalog-source tag is written with no children.
-LINEAGE_VERSION = 4
+# 5: a build's lineage is the graph its expr.yaml stores: each bundled table
+# is a ``Read`` (boundary kind ``ingestion``) with a build-relative path, and
+# every relation's ``node_hash`` is expr.yaml's. Readers treat 5 as 4: the
+# graph is still cut at catalog sources (every ``version < 4`` check holds).
+LINEAGE_VERSION = 5
 ROOT_SCOPE = "root"
 
 
@@ -1041,7 +1053,9 @@ def _structural_token(node: Node, node_hash: Callable[[Node], str]) -> str:
     )
 
 
-def make_node_hasher() -> Callable[[Node], str]:
+def make_node_hasher(
+    context: TranslationContext | None = None,
+) -> Callable[[Node], str]:
     """Return a memoized ``node -> hash`` function for one extraction pass.
 
     Relations hash with :func:`content_hash`, the identity ``ibis_yaml`` stores
@@ -1056,8 +1070,10 @@ def make_node_hasher() -> Callable[[Node], str]:
 
     memo: dict[Node, str] = {}
     # one translation context and one warmed set: the graph is translated
-    # once, children first
-    context = TranslationContext()
+    # once, children first. A caller that already translated the graph, as
+    # the build does for expr.yaml, passes its context so nothing is
+    # translated twice.
+    context = TranslationContext() if context is None else context
     warmed: set[Node] = set()
 
     def children(node: Node) -> tuple[Node, ...]:
@@ -1088,7 +1104,24 @@ def make_node_hasher() -> Callable[[Node], str]:
     return node_hash
 
 
-def _node_dict(node: Node, label: str, node_hash: str) -> dict:
+def _original_location(original: Node | None) -> Any:
+    """Where a bundled read's file came from: the read the build replaced.
+
+    A build bundles a local file it reads (``relocate_reads``) under
+    ``reads/``; its lineage node then shows that bundled path, and this the
+    path or URI the expression read. A bundled memtable or backend table
+    has no file to name.
+    """
+    match original:
+        case rel.Read():
+            return _read_path_or_uri(dict(original.read_kwargs or ()))
+        case _:
+            return None
+
+
+def _node_dict(
+    node: Node, label: str, node_hash: str, original: Node | None = None
+) -> dict:
     d: dict[str, Any] = {
         "id": label,
         "node_hash": node_hash,
@@ -1102,6 +1135,8 @@ def _node_dict(node: Node, label: str, node_hash: str) -> dict:
         for k, v in _boundary_extras(node).items():
             if v is not None:
                 d[k] = v
+        if (location := _original_location(original)) is not None:
+            d["original_location"] = location
     else:
         d["is_boundary"] = False
     schema = _schema_dict(getattr(node, "schema", None))
@@ -1420,7 +1455,11 @@ def expand_upstream_leaves(
     )
 
 
-def extract_lineage_dag(expr: Any) -> LineageDAG:
+def extract_lineage_dag(
+    expr: Any,
+    context: TranslationContext | None = None,
+    bundled_from: tuple[tuple[Node, Node], ...] = (),
+) -> LineageDAG:
     """Extract a compact, self-contained lineage DAG from an expression.
 
     The outer walk treats ``FlightExpr``/``FlightUDXF`` as leaves
@@ -1435,8 +1474,18 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
     RemoteTable under each catalog-source tag is a leaf, so an upstream
     entry's graph is not copied into this one. Only the written graph is cut;
     the expression, and every hash computed from it, are unchanged.
+
+    *context* is a translation of *expr* already made, as the build makes one
+    for expr.yaml: hashing reads relations out of it instead of translating
+    the graph again, and each relation's ``node_hash`` is then the one
+    expr.yaml records. Without it a fresh translation is made.
+
+    *bundled_from* pairs each read the build bundled into *expr* with the
+    node it replaced; a bundled local file's node records the replaced
+    read's path or URI as ``original_location``.
     """
     root = to_node(expr)
+    originals = dict(bundled_from)
     sources = catalog_source_remote_tables(expr)
 
     def stop_at_sources(node: Node) -> tuple[Node, ...]:
@@ -1448,7 +1497,7 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
     edge_seen: set[tuple[str, str, str]] = set()
     expanded_flights: set[str] = set()
     counter = count(1)
-    node_hash = make_node_hasher()
+    node_hash = make_node_hasher(context)
 
     def register(node: Node) -> str:
         h = node_hash(node)
@@ -1456,7 +1505,7 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
         if label is None:
             label = f"@{_op_slug(node)}_{next(counter)}"
             hash_to_label[h] = label
-            nodes[label] = _node_dict(node, label, h)
+            nodes[label] = _node_dict(node, label, h, originals.get(node))
         return label
 
     def add_edge(frm: str, to: str, scope: str) -> None:
@@ -1631,7 +1680,12 @@ def _kind_label(node: dict, kind: str | None) -> str:
         return f"→ {target}"
     if kind == "ingestion":
         backend = node.get("backend")
-        return f"Read[{backend}]" if backend else "Read"
+        label = f"Read[{backend}]" if backend else "Read"
+        # a build stores each table as a Read under the table's name; keep a
+        # name someone gave, not one ibis or xorq generated
+        name = node.get("table_name")
+        given = name and not is_generated_name(name)
+        return f"{label} {name}" if given else label
     if kind in ("table", "unbound"):
         backend = node.get("backend")
         name = node.get("table_name") or ""
