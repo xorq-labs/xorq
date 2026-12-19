@@ -111,6 +111,7 @@ website:
         - id: ledgers-share-section
           section: "Share and review"
           contents:
+            - href: how_to/share_a_ledger.qmd
             - href: tutorials/core_tutorials/working_with_the_catalog.qmd
               text: "Share and review changes"
             - href: how_to/use_hosted_catalogs.qmd
