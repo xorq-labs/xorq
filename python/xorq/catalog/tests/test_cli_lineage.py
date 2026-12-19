@@ -789,7 +789,8 @@ def test_upstreams_names_an_unreadable_upstream_and_prints_the_rest(
 @pytest.fixture
 def version_3_catalog(tmp_path, monkeypatch) -> Catalog:
     """`old` is a version 3 entry over `base`, written uncut as xorq 0.5.2 wrote
-    it; `top` (the current version) reads `old`."""
+    it, though by today's writer, so its leaves are today's (a bundled table
+    is a ``Read``); `top` (the current version) reads `old`."""
     catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
     catalog.add(xo.memtable({"k": [1, 2]}, name="base_data"), aliases=("base",))
     with monkeypatch.context() as patched:

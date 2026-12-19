@@ -153,7 +153,9 @@ def test_composed_from_lists_an_entry_loaded_twice_once(tmp_path):
 
 
 def test_version_3_sidecar_reads_and_renders_as_written(tmp_path, monkeypatch):
-    """A sidecar xorq 0.5.2 wrote: version 3, its upstream's nodes inline."""
+    """A sidecar shaped as xorq 0.5.2 wrote it: version 3, its upstream's
+    nodes inline. Today's writer makes it, so its leaves are today's (a
+    bundled table is a ``Read``), not 0.5.2's ``InMemoryTable``."""
     catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
     catalog.add(xo.memtable({"k": [1, 2]}, name="base_data"), aliases=("base",))
     with monkeypatch.context() as patched:

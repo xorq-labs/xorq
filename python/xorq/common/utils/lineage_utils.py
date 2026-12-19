@@ -1458,7 +1458,6 @@ def expand_upstream_leaves(
 def extract_lineage_dag(
     expr: Any,
     context: TranslationContext | None = None,
-    warmed: set[Node] | None = None,
     bundled_from: tuple[tuple[Node, Node], ...] = (),
 ) -> LineageDAG:
     """Extract a compact, self-contained lineage DAG from an expression.
@@ -1476,10 +1475,10 @@ def extract_lineage_dag(
     entry's graph is not copied into this one. Only the written graph is cut;
     the expression, and every hash computed from it, are unchanged.
 
-    *context* and *warmed* are a translation of *expr* already made, as the
-    build makes one for expr.yaml: hashing reads relations out of it instead
-    of translating the graph again, and each relation's ``node_hash`` is then
-    the one expr.yaml records. Without them a fresh translation is made.
+    *context* is a translation of *expr* already made, as the build makes one
+    for expr.yaml: hashing reads relations out of it instead of translating
+    the graph again, and each relation's ``node_hash`` is then the one
+    expr.yaml records. Without it a fresh translation is made.
 
     *bundled_from* pairs each read the build bundled into *expr* with the
     node it replaced; a bundled local file's node records the replaced
@@ -1498,7 +1497,7 @@ def extract_lineage_dag(
     edge_seen: set[tuple[str, str, str]] = set()
     expanded_flights: set[str] = set()
     counter = count(1)
-    node_hash = make_node_hasher(context, warmed)
+    node_hash = make_node_hasher(context)
 
     def register(node: Node) -> str:
         h = node_hash(node)

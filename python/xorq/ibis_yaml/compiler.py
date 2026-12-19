@@ -1220,19 +1220,14 @@ class ExprDumper:
     def _prepare_expr_metadata_file(
         self,
         expr: ir.Expr,
-        lineage_expr: ir.Expr | None = None,
-        context: TranslationContext | None = None,
+        lineage_expr: ir.Expr,
+        context: TranslationContext,
         bundled_from: tuple[tuple[Node, Node], ...] = (),
     ) -> WritePlan:
-        if context is None:
-            return WritePlan.build(
-                self.artifact_store,
-                self.artifact_store.write_json,
-                self._make_expr_metadata(expr, lineage_expr),
-                DumpFiles.expr_metadata,
-            )
-        # lineage reads the expr YAML's translation out of *context*, so it
-        # runs after that translation (phase METADATA follows EXPR)
+        # lineage and expr.yaml share *context*, so either order translates
+        # the graph once and writes the same files; phase METADATA, after
+        # EXPR, lets lineage read translations rather than make them. No
+        # output depends on the order.
         path = self.artifact_store.get_path(DumpFiles.expr_metadata)
 
         def write() -> Path:
@@ -1416,7 +1411,7 @@ class ExprLoader:
         """Load the build, recording the bundled reads the load rehydrated.
 
         See :class:`LoadedBuild`: a lookup by a ``node_hash`` the build
-        recorded (``--to_unbind_hash``) needs them.
+        recorded (``--to-unbind-hash``) needs them.
         """
         check_build_format_version(read_build_format_version(self.artifact_store))
         profiles = hydrate_cons(
