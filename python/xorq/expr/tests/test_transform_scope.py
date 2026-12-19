@@ -12,7 +12,6 @@ import gc
 from collections.abc import Callable
 from pathlib import Path
 
-import duckdb
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -38,7 +37,7 @@ from xorq.vendor.ibis.backends import BaseBackend
 from xorq.writes import DrainingIterator, ParquetWriteThrough
 
 
-pytest.importorskip("duckdb")
+duckdb = pytest.importorskip("duckdb")
 
 
 @pytest.fixture
