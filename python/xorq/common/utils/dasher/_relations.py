@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import json
 import operator
 import pathlib
 import re
@@ -167,22 +168,22 @@ def _normalize_duckdb_databasetable_xorq(dt):
     name = sg.table(dt.name, quoted=dt.source.compiler.quoted).sql(
         dialect=dt.source.name
     )
-    ((_, plan),) = dt.source.raw_sql(f"EXPLAIN SELECT * FROM {name}").fetchall()
-    lines = plan.split("\n")
-    if len(lines) < 2:
-        raise ValueError(f"unexpected EXPLAIN output for {dt.name!r}: {plan!r}")
-    scan_line = lines[1]
-    scan_match = re.match(r"\s*│\s*(\w+)\s*│\s*", scan_line)
-    if scan_match is None:
-        raise ValueError(
-            f"unrecognized EXPLAIN scan line for {dt.name!r}: {scan_line!r}"
-        )
-    scan_kind = scan_match.group(1)
-    if scan_kind in ("ARROW_SCAN", "PANDAS_SCAN"):
+    # JSON, not the default box drawing: duckdb 2.0 redrew the boxes, and the
+    # JSON top node's name is the same on 1.5 and 2.0 but for the arrow rename
+    ((_, plan),) = dt.source.raw_sql(
+        f"EXPLAIN (FORMAT JSON) SELECT * FROM {name}"
+    ).fetchall()
+    match json.loads(plan):
+        case [{"name": str(scan_kind)}, *_]:
+            pass
+        case _:
+            raise ValueError(f"unexpected EXPLAIN output for {dt.name!r}: {plan!r}")
+    # ARROW_SCAN through duckdb 1.5, PYTHON_ARROW_SCAN from 2.0
+    if scan_kind in ("ARROW_SCAN", "PYTHON_ARROW_SCAN", "PANDAS_SCAN"):
         return normalize_memory_databasetable_canonical(dt)
     if scan_kind in ("READ_PARQUET", "READ_CSV", "SEQ_SCAN"):
         sql_name = sg.exp.convert(dt.name).sql(dialect=dt.source.name)
-        (sql_ddl,) = dt.source.con.sql(
+        (sql_ddl,) = dt.source.con.execute(
             f"select sql from duckdb_views() where view_name = {sql_name} "
             f"UNION select sql from duckdb_tables() where table_name = {sql_name}"
         ).fetchone()
@@ -201,7 +202,7 @@ def _normalize_duckdb_databasetable_xorq(dt):
             normalize_ibis_schema(dt.schema),
             sql_ddl,
         )
-    raise NotImplementedError(scan_line)
+    raise NotImplementedError(scan_kind)
 
 
 def _datafusion_initial_scan_plan(dt):

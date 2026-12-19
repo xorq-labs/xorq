@@ -53,6 +53,7 @@ from xorq.expr.remote_table_exec import (
     REMOTE_PASS,
     RemoteTableScope,
     bind_scope_to_reader,
+    chain_reader,
 )
 from xorq.expr.transform import (
     Replacer,
@@ -939,9 +940,7 @@ def _widen_reader(
     return (
         reader
         if target == reader.schema
-        else pa.RecordBatchReader.from_batches(
-            target, (batch.cast(target) for batch in reader)
-        )
+        else chain_reader(target, (batch.cast(target) for batch in reader), reader)
     )
 
 

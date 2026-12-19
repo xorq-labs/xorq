@@ -328,7 +328,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
         except duckdb.CatalogException:
             raise exc.XorqError(f"Table not found: {table_name!r}")
         else:
-            meta = result.fetch_arrow_table()
+            meta = result.to_arrow_table()
 
         names = meta["column_name"].to_pylist()
         types = meta["column_type"].to_pylist()
@@ -352,7 +352,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
             sg.table("schemata", db="information_schema")
         )
         with self._safe_raw_sql(query) as cur:
-            result = cur.fetch_arrow_table()
+            result = cur.to_arrow_table()
         dbs = result[col]
         return self._filter_with_like(dbs.to_pylist(), like)
 
@@ -368,7 +368,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
             query = query.where(sg.column("catalog_name").eq(sge.convert(catalog)))
 
         with self._safe_raw_sql(query) as cur:
-            out = cur.fetch_arrow_table()
+            out = cur.to_arrow_table()
         return self._filter_with_like(out[col].to_pylist(), like=like)
 
     @staticmethod
@@ -964,7 +964,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
             )
             .sql(self.dialect)
         )
-        out = self.con.execute(sql).fetch_arrow_table()
+        out = self.con.execute(sql).to_arrow_table()
 
         return self._filter_with_like(out[col].to_pylist(), like)
 
@@ -1455,7 +1455,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
         sql = self.compile(table, limit=limit, params=params)
 
         def batch_producer(cur):
-            yield from cur.fetch_record_batch(rows_per_batch=chunk_size)
+            yield from cur.to_arrow_reader(batch_size=chunk_size)
 
         result = self.raw_sql(sql)
         return pa.ipc.RecordBatchReader.from_batches(
@@ -1794,7 +1794,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
 
     def _get_schema_using_query(self, query: str) -> sch.Schema:
         with self._safe_raw_sql(f"DESCRIBE {query}") as cur:
-            rows = cur.fetch_arrow_table()
+            rows = cur.to_arrow_table()
 
         rows = rows.to_pydict()
 

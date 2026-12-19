@@ -1485,7 +1485,7 @@ class Backend(
 
         local_con = duckdb.connect()
         try:
-            reader = local_con.execute(sql).fetch_record_batch(batch_size)
+            reader = local_con.execute(sql).to_arrow_reader(batch_size=batch_size)
             with self.con.cursor() as cur:
                 cur.adbc_ingest(table_name, reader, mode="replace")
         finally:
