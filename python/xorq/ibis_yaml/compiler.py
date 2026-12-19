@@ -1183,15 +1183,15 @@ class ExprDumper:
     def _make_expr_metadata(
         self,
         expr,
-        lineage_expr: ir.Expr | None = None,
-        context: TranslationContext | None = None,
+        lineage_expr: ir.Expr,
+        context: TranslationContext,
         bundled_from: tuple[tuple[Node, Node], ...] = (),
     ) -> Dict[str, Any]:
         """The expr_metadata.json payload for *expr*.
 
-        Lineage is extracted from *lineage_expr* when given, else *expr*. The
-        build passes the graph it serialized to expr.yaml and that
-        translation's *context*, so lineage reuses the translation and its
+        Lineage is extracted from *lineage_expr*, the graph the build
+        serialized to expr.yaml, in that translation's *context*, so lineage
+        reuses the translation and its
         relation hashes are expr.yaml's ``node_hash`` values. *bundled_from*
         pairs each bundled read in that graph with the node it replaced, so
         lineage can still name a bundled file's original location.
@@ -1210,7 +1210,7 @@ class ExprDumper:
             )
             sql_queries = ()
         lineage = extract_lineage_dag(
-            expr if lineage_expr is None else lineage_expr,
+            lineage_expr,
             context=context,
             bundled_from=bundled_from,
         )

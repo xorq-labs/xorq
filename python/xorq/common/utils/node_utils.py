@@ -130,7 +130,9 @@ def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None, as_stored
     if not matches and stored:
         # a hash from a sidecar written before lineage hashed the stored
         # graph (version 4 and older): it hashed the expression as built,
-        # which a loaded node hashes as itself
+        # which a loaded memtable or in-memory datafusion table, and each
+        # node above one, hashes as itself. A loaded duckdb table does not,
+        # so its version 4 hash still misses, as on main.
         matches = matching(lambda node: compute_expr_hash(node, strategy))
     if not matches and isinstance(strategy, SnapshotStrategy):
         # a hash from a build made before node_hash: the strategy's own

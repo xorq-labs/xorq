@@ -1054,7 +1054,7 @@ def _structural_token(node: Node, node_hash: Callable[[Node], str]) -> str:
 
 
 def make_node_hasher(
-    context: TranslationContext | None = None, warmed: set[Node] | None = None
+    context: TranslationContext | None = None,
 ) -> Callable[[Node], str]:
     """Return a memoized ``node -> hash`` function for one extraction pass.
 
@@ -1074,7 +1074,7 @@ def make_node_hasher(
     # the build does for expr.yaml, passes its context so nothing is
     # translated twice.
     context = TranslationContext() if context is None else context
-    warmed = set() if warmed is None else warmed
+    warmed: set[Node] = set()
 
     def children(node: Node) -> tuple[Node, ...]:
         # A relation content_hash covers stops the walk; any other node needs
