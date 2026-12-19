@@ -13,7 +13,20 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'ci-test-bigquery'
+    # id-token: google-github-actions/auth exchanges the job's OIDC token
+    # through workload identity federation; this job uses no key secret.
+    # Accepted limit: every step can request that token, dependency code
+    # included; gating it behind a reviewed environment is separate work.
+    permissions:
+      contents: read
+      id-token: write
+    # A labelled fork PR skips here. GitHub makes a fork PR's write
+    # permissions read-only unless "Send write tokens to workflows from pull
+    # requests" is on; we read that as leaving the auth step no OIDC token.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'ci-test-bigquery' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       matrix:
         target: ["x86_64"]
@@ -42,7 +55,9 @@ jobs:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
 
       - name: pytest
         run: uv run --no-sync pytest --import-mode=importlib -m bigquery --cov --cov-report=xml -s -vv
