@@ -1235,7 +1235,13 @@ def _drop_columns_to_yaml(op: ops.DropColumns, context: TranslationContext) -> d
 @register_from_yaml_handler("JoinChain")
 def _join_chain_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
     first = context.translate_from_yaml(yaml_dict["first"])
-    result = first
+    # start the chain on the stored reference itself: Join() would wrap it in
+    # a second one, and the predicates' fields name this one
+    match first.op():
+        case ops.JoinReference() as ref:
+            result = ir.Join(ops.JoinChain(ref, rest=(), values=ref.fields))
+        case _:
+            result = first
 
     for join in yaml_dict["rest"]:
         table = context.translate_from_yaml(join["table"])
@@ -1341,8 +1347,10 @@ def _joinreference_to_yaml(op: ops.JoinReference, context: TranslationContext) -
 
 @register_from_yaml_handler("JoinReference")
 def _join_reference_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
-    table_yaml = yaml_dict["parent"]
-    return context.translate_from_yaml(table_yaml)
+    # keep the reference: two join tables over one relation (a self-join, or
+    # two reads that canonicalize to one node) are told apart only by it
+    parent = context.translate_from_yaml(yaml_dict["parent"])
+    return ops.JoinReference(parent.op(), identifier=yaml_dict["identifier"]).to_expr()
 
 
 @translate_to_yaml.register(FrozenDict)
