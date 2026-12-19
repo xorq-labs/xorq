@@ -71,8 +71,28 @@ jobs:
       - name: start services
         run: docker compose up --build --wait
 
+      # The Rust object_store GCS client cannot read the external_account
+      # file that WIF writes to GOOGLE_APPLICATION_CREDENTIALS, so the two
+      # tests that read the public gs://cloud-samples-data bucket run in the
+      # next step, anonymously (letsql-devops#jzdx).
       - name: pytest
-        run: uv run --no-sync pytest --import-mode=importlib -m gcs python/xorq/ -v --cov --cov-report=xml
+        run: >-
+          uv run --no-sync pytest --import-mode=importlib -m gcs python/xorq/ -v --cov --cov-report=xml
+          --deselect python/xorq/tests/test_register_read.py::test_deferred_read_parquet_from_gcs
+          --deselect python/xorq/tests/test_register_read.py::test_get_object_metadata_gcs
+        working-directory: ${{ github.workspace }}
+        env:
+          GCS_ENABLED: True
+
+      # object_store reads the credentials file before it honours
+      # skip_signature, so the file must be unset, not only overridden.
+      - name: pytest (public bucket, anonymous)
+        if: ${{ !cancelled() }}
+        run: >-
+          env -u GOOGLE_APPLICATION_CREDENTIALS GOOGLE_SKIP_SIGNATURE=true
+          uv run --no-sync pytest --import-mode=importlib -m gcs -v
+          python/xorq/tests/test_register_read.py::test_deferred_read_parquet_from_gcs
+          python/xorq/tests/test_register_read.py::test_get_object_metadata_gcs
         working-directory: ${{ github.workspace }}
         env:
           GCS_ENABLED: True
