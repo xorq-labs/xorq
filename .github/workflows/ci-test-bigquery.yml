@@ -15,10 +15,17 @@ jobs:
     runs-on: ubuntu-latest
     # id-token: google-github-actions/auth exchanges the job's OIDC token
     # through workload identity federation; this job uses no key secret.
+    # Accepted limit: every step can request that token, dependency code
+    # included; gating it behind a reviewed environment is separate work.
     permissions:
       contents: read
       id-token: write
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'ci-test-bigquery'
+    # GitHub makes a fork PR's token permissions read-only, so a labelled
+    # fork PR skips here rather than failing at the auth step.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'ci-test-bigquery' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       matrix:
         target: ["x86_64"]
