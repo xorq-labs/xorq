@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,7 @@ import xorq.expr.datatypes as dt
 import xorq.expr.relations
 import xorq.vendor.ibis as ibis
 import xorq.vendor.ibis.expr.operations.relations as rel
+import xorq.vendor.ibis.expr.types as ir
 from xorq import udf
 from xorq.caching import (
     ParquetCache,
@@ -50,6 +52,7 @@ from xorq.common.utils.defer_utils import (
 from xorq.common.utils.file_utils import normalize_read_path_md5sum
 from xorq.common.utils.graph_utils import find_all_sources, walk_nodes
 from xorq.common.utils.name_utils import get_uid_prefix
+from xorq.common.utils.provenance_utils import get_expr_hash
 from xorq.conftest import array_types_df
 from xorq.expr.ml.pipeline_lib import get_outermost_pipeline
 from xorq.expr.operations import _MISSING
@@ -1777,6 +1780,50 @@ def test_relocate_reads_build_is_load_rebuild_hash_stable(
         load_expr(fresh), builds_dir=builds_dir / "rebuilt", relocate_reads=True
     )
     assert fresh.name == rebuilt.name
+
+
+def _remote_join(right: Callable[[ir.Table], ir.Table] = identity) -> ir.Table:
+    # into_backend twice: two RemoteTables that differ only in their generated
+    # names, which a build replaces with a content name. ``right`` changes
+    # what the right side moves: a table of the same name elsewhere, or a
+    # filter of this one.
+    source, into = xo.connect(), xo.connect()
+    table = source.create_table("t", pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]}))
+    left = table.into_backend(into)
+    other = right(table).into_backend(into).view()
+    return left.join(other, left.b == other.a)
+
+
+def test_a_self_join_of_one_remote_table_is_load_rebuild_hash_stable(
+    builds_dir: pathlib.Path,
+) -> None:
+    """expr.yaml holds the two RemoteTables as one definition, so the loaded
+    join has one leaf where the built one had two; the build hash counts them
+    once either way."""
+    fresh = build_expr(_remote_join(), builds_dir=builds_dir / "fresh")
+    loaded = load_expr(fresh)
+    rebuilt = build_expr(loaded, builds_dir=builds_dir / "rebuilt")
+    assert fresh.name == rebuilt.name == get_expr_hash(loaded)
+
+
+@pytest.mark.parametrize(
+    "right",
+    [
+        pytest.param(
+            lambda table: xo.connect().create_table(
+                "t", pd.DataFrame({"a": [1, 2, 3], "b": [3, 1, 2]})
+            ),
+            id="other-table",
+        ),
+        pytest.param(lambda table: table.filter(table.a > 1), id="other-remote-expr"),
+    ],
+)
+def test_a_join_of_two_remote_tables_hashes_apart_from_a_self_join(
+    right: Callable[[ir.Table], ir.Table],
+) -> None:
+    # the structural SQL of the two joins is one: only the leaves differ, so
+    # only RemoteTables of one token may count once
+    assert get_expr_hash(_remote_join(right)) != get_expr_hash(_remote_join())
 
 
 def test_relocatable_api_and_flag_produce_same_hash(

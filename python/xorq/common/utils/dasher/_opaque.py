@@ -16,6 +16,7 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING
 
 import cloudpickle
+import toolz
 import xxhash
 
 from xorq.common.utils.dasher._canonical import normalize_inmemorytable_canonical
@@ -704,9 +705,21 @@ def _hash_expr_components(expr: Expr, op: Node) -> tuple[str, list[SlotDict]]:
             name = ", ".join(str(p) for p in name) if name else ""
         return str(name)
 
+    from xorq.expr.relations import RemoteTable  # noqa: PLC0415
+
+    # One leaf per RemoteTable token: a build names a RemoteTable by its token,
+    # so two that differ only in their generated name (two into_backend calls
+    # on one table) are one definition in expr.yaml and one node once loaded.
+    # Counting them once here keeps a loaded build's hash the built one. Other
+    # tables keep a leaf each, as before; the structural SQL already spells
+    # each occurrence.
+    dt_leaves = toolz.unique(
+        ((dt, hasher.tokenize(dt)) for dt in dts),
+        key=lambda leaf: leaf[1] if isinstance(leaf[0], RemoteTable) else leaf,
+    )
     labeled = itertools.chain(
         (("Read", _read_name(r), hasher.tokenize(r)) for r in reads),
-        (("DatabaseTable", getattr(dt, "name", ""), hasher.tokenize(dt)) for dt in dts),
+        (("DatabaseTable", getattr(dt, "name", ""), h) for dt, h in dt_leaves),
         (
             (
                 "InMemoryTable",
