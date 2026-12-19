@@ -85,11 +85,12 @@ jobs:
 
       # object_store reads the credentials file before it honours
       # skip_signature, so the file must be unset, not only overridden.
+      # --cov-append adds to the main step's coverage rather than replacing it.
       - name: pytest (public bucket, anonymous)
         if: ${{ !cancelled() }}
         run: >-
           env -u GOOGLE_APPLICATION_CREDENTIALS GOOGLE_SKIP_SIGNATURE=true
-          uv run --no-sync pytest --import-mode=importlib -m gcs -v
+          uv run --no-sync pytest --import-mode=importlib -m gcs -v --cov --cov-append --cov-report=xml
           python/xorq/tests/test_register_read.py::test_deferred_read_parquet_from_gcs
           python/xorq/tests/test_register_read.py::test_get_object_metadata_gcs
         working-directory: ${{ github.workspace }}
