@@ -38,6 +38,9 @@ class Cache:
 
     strategy_typ = None
     storage_typ = None
+    # a cache that only projects a key (for a build's metadata) serves no rows,
+    # so a key that cannot tell two tables apart serves none of the wrong ones
+    projects_keys_only = False
 
     def __attrs_post_init__(self):
         if not isinstance(self.strategy, self.strategy_typ):
@@ -58,6 +61,8 @@ class Cache:
         while expr.ls.is_cached and expr.ls.cache == self:
             expr = expr.ls.uncached_one
         expr = maybe_prevent_cross_source_caching(expr, self)
+        if not self.projects_keys_only:
+            self.strategy.refuse_unkeyable(expr)
         return self.strategy.calc_key(expr)
 
     def key_exists(self, key):
@@ -226,6 +231,7 @@ class ParquetTTLSnapshotCache(Cache):
 @frozen
 class ParquetDummySnapshotCache(ParquetSnapshotCache):
     storage_typ = ParquetDummyStorage
+    projects_keys_only = True
 
 
 @frozen
