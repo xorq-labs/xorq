@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797697611557,
+  "lastUpdate": 1797719803074,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -115648,6 +115648,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.12390780193703459",
             "extra": "mean: 1.314796943400006 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "84895246984827d3338317df89a7869e372e4758",
+          "message": "ci: authenticate GCP jobs with workload identity federation (#2829)\n\n## What\n\n- `ci-test-bigquery` and `ci-test-gcs` sign in to GCP through workload\nidentity federation instead of the `GCP_SA_KEY` secret. Both jobs get\n`permissions: contents: read, id-token: write`.\n`google-github-actions/auth` takes `workload_identity_provider`,\n`service_account` and `project_id` from the repo variables\n`GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT` and\n`GCP_PROJECT_ID`, which are already set.\n- `ci-test-gcs` runs on `pull_request` (label `ci-test-gcs`) instead of\n`pull_request_target`. The two-way checkout of the PR head is gone.\n- `ci-test-gcs` runs two public-bucket tests in their own anonymous\nstep, which appends to the main step's coverage (below).\n- A labelled PR from a fork skips both jobs: the label branch of each\njob's `if` also requires `github.event.pull_request.head.repo.full_name\n== github.repository`.\n- Two accepted limits, each named in a comment beside it: `id-token:\nwrite` is job-wide, so every step (dependency code included) can request\nthe token; and the anonymous step's `!cancelled()` also runs it after a\nsetup failure.\n\n## Why\n\n- `GCP_SA_KEY` holds a service account key, a credential stored outside\nGCP, and these workflows break if it is deleted while they still use it.\n- Under `pull_request_target`, a labelled PR's code ran with the base\nrepo's privileges. With `id-token: write` it could get a token for the\nservice account, forks included. Under `pull_request`, GitHub's [events\nreference](https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows)\nsays \"secrets are not passed to the runner when a workflow is triggered\nfrom a forked repository\" and \"The `GITHUB_TOKEN` has read-only\npermissions in pull requests from forked repositories\". That `id-token:\nwrite` is therefore withheld from fork runs is reasoned from those two\nsentences; neither that page nor the OIDC reference states it for\n`id-token`.\n- Labelled `ci-test-gcs` runs on `pull_request_target` ended in\n`startup_failure`\n([47354344128](https://github.com/xorq-labs/xorq/actions/runs/47354344128),\n[49902809306](https://github.com/xorq-labs/xorq/actions/runs/49902809306),\n[49911194326](https://github.com/xorq-labs/xorq/actions/runs/49911194326)),\nand so do `ci-test-s3` and `ci-docs-preview`, which this PR does not\ntouch. `gh run view` gives no cause beyond \"This run likely failed\nbecause of a workflow file issue\".\n\n## Verification\n\n- `actionlint` and `codespell` (`pre-commit run --files` on both\nworkflow files) pass, and `git grep GCP_SA_KEY` finds no other file.\n- auth v3.1.0 (`src/main.ts` lines 90-97 and 224): unset variables fail\nthe job (\"exactly one of\"). It exports `project_id` as\n`GOOGLE_CLOUD_PROJECT`, which the BigQuery conftest reads when no\nproject is configured\n(`python/xorq/backends/bigquery/tests/conftest.py:46-50`).\n- `workflow_dispatch` on this branch, before the trigger change:\n-\n[ci-test-bigquery](https://github.com/xorq-labs/xorq/actions/runs/50518771442):\nsuccess through WIF. 56 passed, 11 skipped, so the tests ran rather than\nskipping for want of a project.\n-\n[ci-test-gcs](https://github.com/xorq-labs/xorq/actions/runs/50518774025):\nWIF sign-in succeeded. 6 passed, 2 failed, 11 skipped. The two failures\nare below.\n- `workflow_dispatch` on this branch, with the anonymous step and before\nthe coverage flag:\n-\n[ci-test-gcs](https://github.com/xorq-labs/xorq/actions/runs/50525035920):\nsuccess through WIF. Main pytest step 6 passed, 11 skipped; the\nanonymous step 2 passed.\n- Labelled PR (`pull_request`), at the head before the last commit,\nwhich changes only workflow comments:\n-\n[ci-test-gcs](https://github.com/xorq-labs/xorq/actions/runs/50528815098):\nsuccess through WIF. Main pytest step 6 passed, 11 skipped; the\nanonymous step 2 passed. Both steps logged \"Coverage XML written to file\ncoverage.xml\", and the upload step reported \"Found 1 coverage files to\nreport\".\n-\n[ci-test-bigquery](https://github.com/xorq-labs/xorq/actions/runs/50528814613):\nsuccess through WIF. 56 passed, 11 skipped.\n- The anonymous step's `--cov --cov-append`, run locally in two steps (a\nstand-in for the main step with the same coverage flags, then the\nanonymous step): `coverage.xml` ended with 5675 covered lines. Without\nthe flags it stayed at 5178, the main step's alone. With `--cov` but no\n`--cov-append` it was 5620, because the anonymous step overwrote the\nmain step's data.\n- Not yet run: a labelled PR from a fork, so the fork-skip clause has\nnot been seen to skip.\n\n## Two GCS tests run anonymously under WIF\n\n`test_register_read.py::test_deferred_read_parquet_from_gcs` and\n`::test_get_object_metadata_gcs` passed with the key ([run\n36001098874](https://github.com/xorq-labs/xorq/actions/runs/36001098874))\nand fail under WIF. The Rust `object_store` GCS client behind xorq's\nDataFusion reads `GOOGLE_APPLICATION_CREDENTIALS` and rejects the\ncredential file WIF writes: `unknown variant 'external_account',\nexpected 'service_account' or 'authorized_user'`.\n\nBoth tests read a public bucket (`gs://cloud-samples-data`) and need no\nidentity. So `ci-test-gcs` now deselects them from the main pytest step\nand runs them in the next step with `GOOGLE_APPLICATION_CREDENTIALS`\nunset and `GOOGLE_SKIP_SIGNATURE=true`. Both parts are needed. The\nsource is object_store 0.14.2, the version `xorq-datafusion` 0.4.0 pins\n(its `Cargo.toml:36`), `src/gcp/builder.rs`:\n- With no credentials file and no skip-signature, `build()` falls back\nto `InstanceCredentialProvider` (line 633), the GCE metadata server,\nwhich a GitHub runner doesn't have.\n- `build()` parses the credentials file (line 578) before it reads\n`skip_signature` (line 681). So the `external_account` file has to be\nunset, not only overridden.\n\nThis PR does not address the general limit: a user whose ADC is an\n`external_account` file (workload identity federation, workforce\nidentity) can't read private `gs://` objects through xorq.\n\n## Retiring the key\n\n`GCP_SA_KEY` stays until this merges and both jobs pass on a labelled\nPR. After that, the follow-up is:\n\n```\ngh secret delete GCP_SA_KEY --repo xorq-labs/xorq\ngcloud iam service-accounts keys delete <KEY_ID> --iam-account=<SERVICE_ACCOUNT_EMAIL>\n```\n\nNeither command has been run. The `gh` form comes from `gh secret delete\n--help`, and the `gcloud` form from the SYNOPSIS on its [reference\npage](https://docs.cloud.google.com/sdk/gcloud/reference/iam/service-accounts/keys/delete).\n`gcloud iam service-accounts keys list\n--iam-account=<SERVICE_ACCOUNT_EMAIL>` lists the key ids.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T17:30:49-05:00",
+          "tree_id": "b1ee2486b9e639e5c53089be89b639dde91721b5",
+          "url": "https://github.com/xorq-labs/xorq/commit/84895246984827d3338317df89a7869e372e4758"
+        },
+        "date": 1797719796668,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 6.2010667791643,
+            "unit": "iter/sec",
+            "range": "stddev: 0.028840747903290668",
+            "extra": "mean: 161.26257555555097 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.914710769921708,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005262811544141768",
+            "extra": "mean: 343.0872147999992 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8451767833432613,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1481760269635993",
+            "extra": "mean: 1.1831844173999968 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.484273732431911,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07555359749319236",
+            "extra": "mean: 402.5321312000017 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.3443085311412473,
+            "unit": "iter/sec",
+            "range": "stddev: 0.032448961758169845",
+            "extra": "mean: 426.56501339999977 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.367811960421521,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06371660093432559",
+            "extra": "mean: 422.3308340000017 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 160.2262485948562,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008842719325111758",
+            "extra": "mean: 6.241174643791188 msec\nrounds: 306"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 6.837066688301425,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009829280665149936",
+            "extra": "mean: 146.26155419999805 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 28.40624343681412,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009316759999812876",
+            "extra": "mean: 35.20352848571357 msec\nrounds: 35"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 10.692400647750588,
+            "unit": "iter/sec",
+            "range": "stddev: 0.024844127217351117",
+            "extra": "mean: 93.52436678571101 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 17.59013452078578,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06896611574868348",
+            "extra": "mean: 56.850048464287035 msec\nrounds: 28"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 10.609630973007821,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01611037336233074",
+            "extra": "mean: 94.25398513333032 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 9.04178381905073,
+            "unit": "iter/sec",
+            "range": "stddev: 0.019492242706414167",
+            "extra": "mean: 110.59764533332839 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 6.483245163535933,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03739906372496699",
+            "extra": "mean: 154.24374287499631 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.862946031790754,
+            "unit": "iter/sec",
+            "range": "stddev: 0.022351171538712144",
+            "extra": "mean: 205.63666416667084 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.741080540936878,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010003679005711334",
+            "extra": "mean: 210.92238179999185 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.449346627528738,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06681396168816008",
+            "extra": "mean: 408.27214439997306 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.1235125774540435,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04496732571959754",
+            "extra": "mean: 320.15238459999864 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.5776569700696381,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12182516875046333",
+            "extra": "mean: 633.8513497999884 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.7409898652481313,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10849835324463918",
+            "extra": "mean: 574.3858823999972 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.5703001992889722,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10749541483264528",
+            "extra": "mean: 636.8209087999844 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.5453778804941938,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12366092139987062",
+            "extra": "mean: 647.0909236000011 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.2329060248890362,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13977645583018894",
+            "extra": "mean: 811.0918268000205 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1380660385712311,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15675385957293972",
+            "extra": "mean: 878.6836317999928 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 0.9917308995613349,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12990690888301168",
+            "extra": "mean: 1.008338048600001 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.6072195956512878,
+            "unit": "iter/sec",
+            "range": "stddev: 0.2099856109228409",
+            "extra": "mean: 1.6468506734000017 sec\nrounds: 5"
           }
         ]
       }
