@@ -35,11 +35,21 @@ with the scored test set's lineage, schema, and git log.
 ## Why a ledger steers agents
 
 [DABStep](https://huggingface.co/spaces/adyen/DABstep) is 450 data-analysis
-questions over payment transaction data. With a Xorq ledger of 33 named
-expressions, Haiku goes from 50% to 84%, ahead of the 75% Sonnet baseline
-([Orientation Over Reasoning](https://xorq.dev/blog/orientation-over-reasoning/)).
+questions over payment transaction data. On the 166 questions that Claude
+Haiku and Claude Sonnet answered correctly both with and without a prepared
+ledger, the ledger cut the median from 11 agent turns to 4 for both models.
+The answers were already right; the ledger removed the work of re-deriving
+them. A more capable model still benefits from work someone has already done.
 
-![](/images/dabstep-benchmark.png){fig-alt="DABStep accuracy by model, Haiku at 50%, Sonnet at 75%, and Haiku with a semantic catalog at 84%"}
+![](/images/dabstep-total-turns-light.svg){fig-alt="DABStep total agent turns on the 166 questions all four configurations answered correctly. Haiku fell from 1,994 to 886 with a Xorq ledger (56% fewer), Sonnet from 1,862 to 865 (54% fewer)"}
+
+Limiting the comparison to questions every configuration answered correctly
+isolates the work saved. The count excludes preparing the ledger, which people
+who knew the benchmark's recurring questions wrote. The ledger also raised
+accuracy across all 450 questions
+([Orientation Over Reasoning](https://xorq.dev/blog/orientation-over-reasoning/)),
+and the [benchmark repository](https://github.com/xorq-labs/bench-dabstep) has
+the full runs.
 
 [Faithful, Reproducible, Wrong](https://xorq.dev/blog/faithful-reproducible-wrong/)
 asks one metric question 100 times per configuration. Two of its nine
@@ -56,7 +66,9 @@ whether a reviewed definition of the metric was preloaded:
 
 A Xorq expression describes a computation without running it. Each method call
 adds one operation to a tree of operations, and that tree is the IR. This
-example builds one, runs it, and saves it:
+example builds one, runs it, and saves it. It reads one of Xorq's example
+datasets and hands work to DuckDB, so it needs the `examples` extra
+(`python -m pip install "xorq[examples]"`), which includes DuckDB:
 
 ```python
 import xorq.api as xo
