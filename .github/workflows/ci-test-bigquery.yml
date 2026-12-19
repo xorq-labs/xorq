@@ -20,8 +20,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # GitHub makes a fork PR's token permissions read-only, so a labelled
-    # fork PR skips here rather than failing at the auth step.
+    # A labelled fork PR skips here. GitHub makes a fork PR's write
+    # permissions read-only unless "Send write tokens to workflows from pull
+    # requests" is on; we read that as leaving the auth step no OIDC token.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.label.name == 'ci-test-bigquery' &&

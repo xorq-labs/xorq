@@ -32,8 +32,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # GitHub makes a fork PR's token permissions read-only, so a labelled
-    # fork PR skips here rather than failing at the auth step.
+    # A labelled fork PR skips here. GitHub makes a fork PR's write
+    # permissions read-only unless "Send write tokens to workflows from pull
+    # requests" is on; we read that as leaving the auth step no OIDC token.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.label.name == 'ci-test-gcs' &&
@@ -43,10 +44,10 @@ jobs:
         target: ["x86_64"]
         python-version: ["3.11"]
     steps:
-      # pull_request, not pull_request_target: GitHub passes no secrets to
-      # a fork PR's run and makes its token permissions read-only, which
-      # turns id-token: write off, so fork code cannot obtain the GCP
-      # identity below.
+      # pull_request, not pull_request_target: GitHub passes a fork PR's run
+      # no secrets but GITHUB_TOKEN, and read-only write permissions. Its
+      # docs do not say that covers id-token; we read it as withholding the
+      # GCP identity below from fork code, and the job's if skips forks too.
       - name: checkout
         uses: actions/checkout@v6
         with:
