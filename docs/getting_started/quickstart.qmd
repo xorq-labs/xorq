@@ -1,8 +1,8 @@
 ---
-title: "Quickstart"
+title: "Build and serve an ML pipeline"
 description: "Build and run your first Xorq ML pipeline in under five minutes"
 icon: "pencil-square"
-headline: "Get a first taste of Xorq"
+headline: "Train, run and serve a model from a template"
 ---
 
 After completing this guide, you have a working ML pipeline. This pipeline loads data, trains a model, and generates predictions. It uses Xorq's deferred execution model.

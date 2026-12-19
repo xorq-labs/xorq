@@ -1,0 +1,111 @@
+---
+title: "Share a ledger"
+description: "Push the payments ledger to a shared remote, let a teammate build on it, and pull their entry back"
+---
+
+A ledger is a Git repository, so you share it the way you share code: push it
+to a remote that your team can reach. This guide shares the payments ledger
+from the quickstart through a bare repository on your own machine. A teammate
+clones it, adds an entry on top of `disputes`, and you pull that entry back
+and run it.
+
+## Prerequisites
+
+Finish [Try Xorq in five minutes](../getting_started/five_minute_quickstart.qmd).
+You need its `ledger` directory with the `disputes` entry. Start in the
+directory that contains `ledger`; if you're still in the `report` clone, run
+`cd ..` first. You don't need a GitHub account.
+
+## Steps
+
+### 1. Publish the ledger
+
+A bare repository stands in for a shared remote. `set-remote` points the
+ledger at it, and `push` sends every entry and alias.
+
+```bash
+git init -q --bare shared.git
+xorq catalog -p ledger set-remote "$PWD/shared.git"
+xorq catalog -p ledger push
+```
+
+```text
+Pushed.
+```
+
+### 2. Build on it as a teammate
+
+The teammate clones the shared ledger into their own directory, here
+`teammate`. They want the disputes filed in stores, so they compose on the
+saved `disputes` entry rather than restating the rule.
+
+```bash
+xorq catalog clone "$PWD/shared.git" -p teammate
+xorq catalog -p teammate compose disputes -a store-disputes \
+  -c 'source.filter(source.channel == "store")'
+```
+
+```text
+Cataloged as 'store-disputes'
+```
+
+Because the clone has a remote, `compose` pulls before it writes and pushes
+the new entry afterward. The quickstart passed `--no-sync` only because its
+clone pointed at `ledger`, which Git doesn't accept pushes into.
+
+### 3. Pull the teammate's entry
+
+Back in your ledger, pull the teammate's work and run the new entry:
+
+```bash
+xorq catalog -p ledger pull
+xorq catalog -p ledger list-aliases
+xorq catalog -p ledger run store-disputes -f csv -o -
+```
+
+```text
+Pulled.
+disputes
+store-disputes
+```
+
+```csv
+"id","channel","status"
+4,"store","dismissed"
+```
+
+You never saw the teammate's code, and you didn't need to. In
+`xorq catalog -p ledger show store-disputes --json`,
+`expr_metadata.composed_from` names `disputes` and its entry hash,
+`bdb9c7f99972`, so you can see exactly which version of the rule it built on.
+The ledger's history has one commit per change:
+
+```bash
+git -C ledger log -2 --oneline
+```
+
+```text
+607887f add: 2c92b76776b1 (aliases store-disputes)
+eb13b4f add: bdb9c7f99972 (aliases disputes)
+```
+
+Your commit IDs will differ; the entry hashes won't.
+
+## Use a hosted remote
+
+Replace `"$PWD/shared.git"` with the URL of an empty repository on GitHub,
+GitLab, or any Git host, for example
+`git@github.com:your-org/payments-ledger.git`. Every other command stays the
+same. With a hosted remote, a teammate can open a pull request against the
+ledger instead of pushing to its main branch, and a reviewer reads the diff
+like any other change.
+
+## Next steps
+
+- [Change a definition](change_a_definition.qmd): publish a new version of
+  `disputes` and see which reports change with it.
+- [Share and review changes](../tutorials/core_tutorials/working_with_the_catalog.qmd):
+  the same loop on GitHub with pull requests, a semantic model, and a swapped
+  backend profile.
+- [Use a hosted catalog](use_hosted_catalogs.qmd): back a ledger with the
+  hosted Xorq blob service instead of a plain Git remote.

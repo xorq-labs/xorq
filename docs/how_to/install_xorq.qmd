@@ -118,4 +118,4 @@ pip install "xorq[examples,duckdb,snowflake,postgres,pyiceberg,datafusion,sqlite
 ## See also
 
 - [Connect to a backend](connect_to_backends.qmd)
-- [Quickstart](../getting_started/quickstart.qmd)
+- [Try Xorq in five minutes](../getting_started/five_minute_quickstart.qmd)

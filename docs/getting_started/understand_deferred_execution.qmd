@@ -9,6 +9,19 @@ This tutorial helps you understand when Xorq runs computation versus when it bui
 
 After completing this tutorial, you'll know exactly when your code triggers actual computation.
 
+:::{.callout-note}
+### Prerequisites
+This tutorial loads its data from Xorq's example datasets, which need the
+`examples` extra:
+
+```bash
+python -m pip install "xorq[examples]"
+```
+
+Without it, `xo.examples` fails with `ModuleNotFoundError: No module named
+'pins'`. See [Install Xorq](../how_to/install_xorq.qmd) for other options.
+:::
+
 ## What's deferred execution?
 
 Deferred execution means that Xorq waits to run computations until you explicitly ask for results. When you chain operations like `.filter()` and `.group_by()`, Xorq builds an expression graph but doesn't run anything yet.
