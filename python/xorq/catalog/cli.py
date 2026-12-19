@@ -654,6 +654,12 @@ one_alias_option = partial(
 )
 
 
+# Set on the command `_run_in_entry_env` starts, in place of --use-this-venv:
+# a Xorq too old to know that option on pin/unpin/rebase ignores the variable
+# and runs the command in-process, which in the entry's environment is right.
+USE_THIS_VENV_ENVVAR = "XORQ_USE_THIS_VENV"
+
+
 def _catalog_pin_shared_options(fn: _F) -> _F:
     """Options common to `catalog pin`, `catalog unpin` and `catalog rebase`.
 
@@ -676,7 +682,73 @@ def _catalog_pin_shared_options(fn: _F) -> _F:
             is_flag=True,
             help="Move all of the source entry's aliases onto the new entry.",
         ),
+        click.option(
+            "--use-this-venv",
+            is_flag=True,
+            default=False,
+            envvar=USE_THIS_VENV_ENVVAR,
+            help=(
+                "Run in the current Python environment instead of the entry's "
+                "own (its recorded Python, wheels and requirements, through "
+                "`uv tool run`). The current environment then needs every "
+                "package the entry uses, its backends' extras included."
+            ),
+        ),
     )
+
+
+def _run_in_entry_env(ctx: click.Context, entry: str) -> None:
+    """Rerun this command in ENTRY's own environment and exit with its code.
+
+    The environment is the one `catalog run` uses: the Python minor the entry
+    recorded, with its wheels and requirements, through `uv tool run`. Its
+    output, stdout included, and its exit code pass through unchanged.
+    """
+    from xorq.ibis_yaml.packager import uv_tool_run  # noqa: PLC0415
+
+    with click_context_catalog(ctx):
+        catalog = ctx.obj.make_catalog(init=False)
+        # Resolve ENTRY first, so an unknown name is refused as such; past
+        # this, an error means the entry carries no environment to run in.
+        _get_catalog_entry(catalog, entry)
+        inner_cmd = (
+            "xorq",
+            "catalog",
+            "--path",
+            str(catalog.repo_path),
+            ctx.info_name,
+            entry,
+            *_forward_ctx_params(ctx, exclude={"use_this_venv"}),
+        )
+        try:
+            with _entry_run_bundle(catalog, (entry,)) as bundle:
+                result = uv_tool_run(
+                    *inner_cmd,
+                    python_version=bundle.python_version,
+                    with_=bundle.wheel_paths,
+                    with_requirements=bundle.requirements_path,
+                    check=False,
+                    capture_output=False,
+                    env_overrides=((USE_THIS_VENV_ENVVAR, "1"),),
+                )
+        except click.ClickException as e:
+            # The entry carries no environment to run in (no wheel or no
+            # requirements): only this one is left.
+            raise click.ClickException(
+                f"{e.message}; pass --use-this-venv to run in this environment"
+            ) from e
+    code = result.returncode
+    if code == 2:
+        # This process accepted the arguments, so a usage error there most
+        # likely means the entry's Xorq predates this command or an option.
+        click.echo(
+            "hint: the entry's environment refused these arguments; its Xorq "
+            "may predate this command or one of its options. Pass "
+            "--use-this-venv to run in this environment.",
+            err=True,
+        )
+    # A child killed by signal N reports -N; exit as a shell would, 128 + N.
+    ctx.exit(code if code >= 0 else 128 - code)
 
 
 @cli.command("pin")
@@ -691,6 +763,7 @@ def pin(
     cache_dir: str | None,
     alias: str | None,
     move_aliases: bool,
+    use_this_venv: bool,
     ensure_materialized: bool,
     relocate_reads: bool,
 ) -> None:
@@ -708,11 +781,16 @@ def pin(
       ENTRY  An entry name or alias. An alias the sync's pull moves off the
              source is refused: rerun with the entry's name.
 
+    Pin runs in the entry's own environment: the Python minor it recorded,
+    with its wheels and requirements. --use-this-venv runs it here instead.
+
     \b
     Examples:
       xorq catalog pin penguins-prod --alias penguins-pinned
       xorq catalog pin penguins-prod --move-aliases
     """
+    if not use_this_venv:
+        _run_in_entry_env(ctx, entry)
     _catalog_pin_command(
         ctx,
         entry,
@@ -737,6 +815,7 @@ def unpin(
     cache_dir: str | None,
     alias: str | None,
     move_aliases: bool,
+    use_this_venv: bool,
     relocate_reads: bool,
 ) -> None:
     """Thaw a pinned catalog entry and persist the result as a new entry.
@@ -749,10 +828,15 @@ def unpin(
     Arguments:
       ENTRY  An entry name or alias.
 
+    Like pin, unpin runs in the entry's own environment unless
+    --use-this-venv says to run here.
+
     \b
     Examples:
       xorq catalog unpin penguins-pinned --move-aliases
     """
+    if not use_this_venv:
+        _run_in_entry_env(ctx, entry)
     _catalog_pin_command(
         ctx,
         entry,
@@ -1359,6 +1443,7 @@ def rebase(
     cache_dir: str | None,
     alias: str | None,
     move_aliases: bool,
+    use_this_venv: bool,
     only_aliases: tuple[str, ...],
     ignore_venv_mismatch: bool,
     dry_run: bool,
@@ -1378,6 +1463,11 @@ def rebase(
     --swap. A rebuild already cataloged adds nothing (--json: `created` is
     false). Only a lost column an op reads conflicts, yet the output schema
     can change: check stderr's `Output:` line before moving aliases.
+
+    Rebase runs in the entry's own environment: the Python minor it
+    recorded, with its wheels and requirements, through `uv tool run`, as
+    `xorq catalog run` does. --use-this-venv runs it in the current
+    environment instead, which then needs every package the entry uses.
 
     --dry-run writes nothing to the catalog (it may fetch the entry's archive,
     as any rebase does): it prints the hash a rebase would produce, says what
@@ -1461,9 +1551,10 @@ def rebase(
          the rebase succeeded
       1  refused, or failed: the name does not resolve, the catalog does
          not open, the entry is pinned, some but not all of its sources
-         cannot be probed, the entry was built on another Python minor or
-         records none (--ignore-venv-mismatch overrides it, with a
-         warning), --only-alias names an alias on neither the old entry
+         cannot be probed, with --use-this-venv the entry was built on
+         another Python minor or records none (--ignore-venv-mismatch
+         overrides it, with a warning), the entry carries no wheel or
+         requirements to run in, --only-alias names an alias on neither the old entry
          nor the new one (an unregistered one before the probe), --alias
          names an alias on another entry than the old or new one (once
          there is a new entry), ENTRY is an alias the pull moved or
@@ -1549,6 +1640,8 @@ def rebase(
         )
     except RebaseOptionsError as e:
         raise click.UsageError(str(e)) from e
+    if not use_this_venv:
+        _run_in_entry_env(ctx, entry)
 
     document = None
     # One scope from resolving the entry to printing the document: under --json
@@ -2728,9 +2821,12 @@ def _forward_ctx_params(ctx, *, exclude=frozenset()):
         if value == param.default:
             return
         opt = next((o for o in param.opts if o.startswith("--")), param.opts[0])
-        for v in value if param.multiple else (value,):
+        # A multiple option whose callback collapses it to one value (such as
+        # --alias, which takes one) is forwarded as that one value.
+        many = param.multiple and isinstance(value, (tuple, list))
+        for v in value if many else (value,):
             yield opt
-            yield str(v)
+            yield from (map(str, v) if param.nargs > 1 else (str(v),))
 
     return tuple(
         itertools.chain.from_iterable(_param_to_args(p) for p in ctx.command.params)
