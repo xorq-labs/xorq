@@ -1,6 +1,9 @@
 import pandas as pd
 import pytest
 
+import xorq.api as xo
+from xorq.ibis_yaml.compiler import build_expr, load_expr
+
 
 # Minimal test mimicking h07 join chain with self-reference in projection
 def test_minimal_joinchain_self_reference(
@@ -85,3 +88,35 @@ def test_asof_join_roundtrip(compiler, con, build):
         roundtrip.execute().sort_values("t").reset_index(drop=True),
         expr.execute().sort_values("t").reset_index(drop=True),
     )
+
+
+def _rows(expr) -> list[tuple]:
+    return sorted(map(tuple, expr.execute().to_numpy().tolist()))
+
+
+@pytest.mark.parametrize(
+    "right",
+    [
+        pytest.param(lambda table, into: table.into_backend(into), id="same-node"),
+        pytest.param(
+            lambda table, into: table.into_backend(into).view(), id="view-control"
+        ),
+    ],
+)
+def test_a_join_of_one_relation_to_itself_round_trips(tmp_path, right) -> None:
+    # two into_backend calls on one table make two RemoteTables live, but a
+    # build names each by its content: the join's two sides become one node,
+    # told apart only by their JoinReference
+    source, into = xo.connect(), xo.connect()
+    table = source.create_table("t", pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]}))
+    left = table.into_backend(into)
+    other = right(table, into)
+    expr = left.join(other, left.b == other.a)
+    build_path = build_expr(expr, builds_dir=tmp_path / "first")
+    loaded = load_expr(build_path)
+    assert _rows(loaded) == _rows(expr) == [(1, 2, 2, 3), (2, 3, 3, 1), (3, 1, 1, 2)]
+    # a rebuild of the loaded join writes the same expr.yaml
+    rebuilt_path = build_expr(loaded, builds_dir=tmp_path / "second")
+    assert (rebuilt_path / "expr.yaml").read_text() == (
+        build_path / "expr.yaml"
+    ).read_text()
