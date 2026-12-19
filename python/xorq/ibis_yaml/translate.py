@@ -1234,14 +1234,10 @@ def _drop_columns_to_yaml(op: ops.DropColumns, context: TranslationContext) -> d
 
 @register_from_yaml_handler("JoinChain")
 def _join_chain_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
-    first = context.translate_from_yaml(yaml_dict["first"])
     # start the chain on the stored reference itself: Join() would wrap it in
     # a second one, and the predicates' fields name this one
-    match first.op():
-        case ops.JoinReference() as ref:
-            result = ir.Join(ops.JoinChain(ref, rest=(), values=ref.fields))
-        case _:
-            result = first
+    first = context.translate_from_yaml(yaml_dict["first"]).op()
+    result = ir.Join(ops.JoinChain(first, rest=(), values=first.fields))
 
     for join in yaml_dict["rest"]:
         table = context.translate_from_yaml(join["table"])
