@@ -29,7 +29,7 @@ from xorq.catalog.catalog import Catalog
 from xorq.catalog.cli import cli as catalog_cli
 from xorq.cli import unbind_and_serve_command
 from xorq.common.utils.graph_utils import walk_nodes
-from xorq.common.utils.node_utils import find_by_expr_hash
+from xorq.common.utils.node_utils import compute_expr_hash, find_by_expr_hash
 from xorq.common.utils.process_utils import subprocess_run
 from xorq.ibis_yaml.compiler import build_expr, load_build
 
@@ -142,6 +142,36 @@ def test_without_stored_nodes_a_bundled_leaf_is_not_found(
             leaf["node_hash"],
             typs=(ops.Relation,),
             strategy=SnapshotStrategy(),
+        )
+
+
+def test_a_loaded_nodes_own_hash_still_finds_it_with_stored_nodes(
+    case_build: tuple[str, Path], tmp_path: Path
+) -> None:
+    # a version 4 sidecar hashed the expression as built, which a loaded
+    # memtable, datafusion table and every node above one hash as
+    # themselves: as_stored must not stop those hashes resolving
+    (_, build) = case_build
+    loaded = load_build(build, cache_dir=tmp_path / "cache")
+    strategy = SnapshotStrategy()
+    stored = loaded.stored_nodes(loaded.expr)
+    rehydrated = tuple(
+        node
+        for node in walk_nodes((ops.Relation,), loaded.expr)
+        if stored.get(node, node) != node
+    )
+    assert rehydrated
+
+    for node in rehydrated:
+        assert (
+            find_by_expr_hash(
+                loaded.expr,
+                compute_expr_hash(node, strategy),
+                typs=(ops.Relation,),
+                strategy=strategy,
+                as_stored=loaded.stored_nodes,
+            )
+            is node
         )
 
 

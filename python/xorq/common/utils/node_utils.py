@@ -127,6 +127,11 @@ def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None, as_stored
         else {}
     )
     matches = matching(lambda node: compute_expr_hash(stored.get(node, node), strategy))
+    if not matches and stored:
+        # a hash from a sidecar written before lineage hashed the stored
+        # graph (version 4 and older): it hashed the expression as built,
+        # which a loaded node hashes as itself
+        matches = matching(lambda node: compute_expr_hash(node, strategy))
     if not matches and isinstance(strategy, SnapshotStrategy):
         # a hash from a build made before node_hash: the strategy's own
         # token, which this finder matched then and pinned hashes carry. A
