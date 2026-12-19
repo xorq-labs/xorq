@@ -137,3 +137,4 @@ class RegistryEnum(StrEnum):
     dtypes = "dtypes"
     nodes = "nodes"
     schemas = "schemas"
+    pickles = "pickles"
