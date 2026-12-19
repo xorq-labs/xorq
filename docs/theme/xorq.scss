@@ -103,6 +103,11 @@ body {
   color:$xq-ink-2;
   text-wrap:pretty;
 }
+// Table cells keep the prose line height and colour but not its size: the
+// table rule below sets 14px, and 1rem here would override it.
+.content td {
+  font-size:inherit;
+}
 .content strong {
   color:$xq-ink;
 }
@@ -328,10 +333,22 @@ h4 {
     flex-wrap:nowrap;
     gap:8px;
   }
-  .navbar .navbar-brand-container { order:0; }
-  #quarto-header .navbar #quarto-search { order:1; margin-left:auto; }
-  .navbar .xq-bar-demo { order:2; flex:none; }
-  .navbar .navbar-toggler { order:3; display:inline-flex; flex:none; }
+  .navbar .navbar-brand-container {
+    order:0;
+  }
+  #quarto-header .navbar #quarto-search {
+    order:1;
+    margin-left:auto;
+  }
+  .navbar .xq-bar-demo {
+    order:2;
+    flex:none;
+  }
+  .navbar .navbar-toggler {
+    order:3;
+    display:inline-flex;
+    flex:none;
+  }
   .navbar .xq-bar-demo {
     display:inline-flex;
     align-items:center;
@@ -416,17 +433,34 @@ h4 {
 // mark and a tighter button, so the bar keeps all four items on one line.
 @media (max-width: 420px) {
   .navbar > .container-fluid,
-  .navbar > .container { gap:6px; }
-  .navbar .navbar-brand { gap:7px; }
+  .navbar > .container {
+    gap:6px;
+  }
+  .navbar .navbar-brand {
+    gap:7px;
+  }
   .navbar .navbar-brand img,
   .navbar .navbar-brand img.navbar-logo,
-  .navbar .navbar-logo { height:20px; max-height:20px; }
-  .navbar .navbar-brand::after { width:54px; height:14px; }
-  .navbar .xq-bar-demo { padding:0 10px; letter-spacing:.06em; }
-  #quarto-header #quarto-search .aa-DetachedSearchButton { width:36px; }
+  .navbar .navbar-logo {
+    height:20px;
+    max-height:20px;
+  }
+  .navbar .navbar-brand::after {
+    width:54px;
+    height:14px;
+  }
+  .navbar .xq-bar-demo {
+    padding:0 10px;
+    letter-spacing:.06em;
+  }
+  #quarto-header #quarto-search .aa-DetachedSearchButton {
+    width:36px;
+  }
 }
 @media (max-width: 349px) {
-  .navbar .navbar-brand::after { display:none; }
+  .navbar .navbar-brand::after {
+    display:none;
+  }
 }
 
 // search: the detached button in the bar, the overlay under <body>
@@ -511,6 +545,8 @@ h4 {
   color:$xq-ink;
   font-weight:640;
   border-left:2px solid $xq-pen;
+  // One less pixel of padding for the wider rule, so the text stays in line.
+  padding-left:11px;
 }
 // Section headers only: the collapsible <li class="sidebar-item-section">.
 // The links inside a section sit in its <ul class="sidebar-section"> and keep
@@ -691,6 +727,15 @@ tbody td {
   border-top:1px solid $xq-rule-2;
   color:$xq-ink-2;
 }
+// On a phone a wide table (the API parameter tables, the backend matrix)
+// scrolls on its own instead of making the whole page scroll sideways.
+@media (max-width: 767.98px) {
+  main.content table {
+    display:block;
+    max-width:100%;
+    overflow-x:auto;
+  }
+}
 
 // ---------- callouts ----------
 // One surface; the type shows only on the left rule, in shades that read on
@@ -709,6 +754,14 @@ div.callout.callout-titled .callout-header {
   letter-spacing:.08em;
   text-transform:uppercase;
   color:$xq-muted;
+}
+// Inline code in a caps label (callout titles, table headers) stays as
+// typed, at the label's size: uppercasing `xorq uv build` changes it.
+div.callout .callout-header code,
+thead th code {
+  font-size:1em;
+  letter-spacing:normal;
+  text-transform:none;
 }
 div.callout .callout-icon-container {
   display:none;
