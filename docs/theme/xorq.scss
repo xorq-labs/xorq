@@ -147,11 +147,15 @@ h1.title {
     font-stretch:120%;
   }
 }
+// One rule above each section, none below: Quarto's default h2
+// border-bottom would box every heading in (the site sets it to none too).
 h2 {
   font-size:clamp(24px,2.6vw,32px);
   margin-top:3rem;
   padding-top:2rem;
+  padding-bottom:0;
   border-top:1px solid $xq-rule;
+  border-bottom:0;
 }
 h3 {
   font-size:1.3rem;
@@ -798,6 +802,15 @@ body.floating {
 .quarto-page-breadcrumbs {
   font-family:$font-family-monospace;
   font-size:12px;
+}
+// The prose rule (.content li, 1rem) also matches the breadcrumb's list
+// items, which overrode the 12px above and made the trail compete with
+// the title.
+.quarto-page-breadcrumbs :is(.breadcrumb, .breadcrumb-item, a) {
+  font-size:inherit;
+}
+#title-block-header .quarto-page-breadcrumbs {
+  margin-bottom:.75rem;
 }
 .quarto-secondary-nav {
   background:$xq-paper;
