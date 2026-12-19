@@ -108,6 +108,15 @@ body {
 .content td {
   font-size:inherit;
 }
+// A long unbroken string (a bare URL in a docstring, a long inline call)
+// wraps instead of widening the page on a phone. Quarto sets inline code
+// to white-space:pre, which would keep it on one line.
+main.content {
+  overflow-wrap:break-word;
+}
+main.content code:not(pre code) {
+  white-space:pre-wrap;
+}
 .content strong {
   color:$xq-ink;
 }
@@ -793,6 +802,13 @@ figcaption, caption {
   border:1px solid $xq-rule;
   padding:14px 18px;
   text-decoration:none;
+}
+// Long page names (SourceSnapshotCache) wrap inside the button on a phone.
+.page-navigation .nav-page {
+  min-width:0;
+}
+.page-navigation .nav-page a {
+  overflow-wrap:anywhere;
 }
 .page-navigation .nav-page a:hover {
   border-color:$xq-ink;
