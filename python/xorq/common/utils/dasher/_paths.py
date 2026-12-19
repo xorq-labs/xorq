@@ -59,18 +59,20 @@ def _describe_head_failure(path: str, exc: Exception) -> str:
 def _head(path: str):
     """The HEAD response for ``path``, or why it failed, with no URL in the
     reason."""
-    req = urllib.request.Request(
-        path, method="HEAD", headers={"User-Agent": "xorq-cache"}
-    )
     try:
+        req = urllib.request.Request(
+            path, method="HEAD", headers={"User-Agent": "xorq-cache"}
+        )
         return urllib.request.urlopen(req, timeout=10)
-    except (ValueError, http.client.HTTPException):
+    except (ValueError, http.client.InvalidURL):
         # http.client.InvalidURL quotes the netloc (a password split at an
         # unencoded / reads as a port) and urllib's own ValueErrors quote the
         # whole URL: name the kind only
         return "invalid URL"
-    except (urllib.error.URLError, OSError) as exc:
-        return _describe_head_failure(path, exc)
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        # a dropped connection or a garbage status line is a server failure,
+        # not a bad URL: report its own text, any URL in it redacted
+        return _describe_head_failure(path, exc) or type(exc).__name__
 
 
 def _normalize_path_stat(path: str, **kwargs) -> tuple:

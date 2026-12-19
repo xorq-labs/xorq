@@ -9,8 +9,9 @@ closed: when a part *may* be a credential, it is redacted.
 
 - **userinfo** (``scheme://user:password@host``), on every scheme including
   ``jdbc:postgresql://``: everything from the start of the authority to the
-  *last* ``@`` that is followed by a host (``name``, ``[v6]``, an optional
-  ``:port``, then ``/``, ``\\``, ``?``, ``#`` or the end). A password or a token
+  *last* ``@`` that is followed by host text (anything up to ``/``, ``\\``,
+  ``?``, ``#`` or the end, so an IDN, multi-host or malformed host counts too).
+  A password or a token
   used as the user may hold an unencoded ``/ ? # @``, so the authority's usual
   end is not trusted. Not userinfo: an empty authority (``file:///home/me@x/``),
   a Windows drive (``file://C:/Users/me@corp/``), and on the Azure schemes
@@ -24,8 +25,9 @@ closed: when a part *may* be a credential, it is redacted.
   Instead every ``key=value`` piece that follows a ``?``, ``&``, ``;`` or ``#``
   (``&amp;`` included, ``%3D`` read as ``=``) and whose key -- percent-decoded,
   whitespace stripped -- is a credential key (:func:`is_credential_key`) has its
-  value redacted, whatever its neighbours are. A ``?`` tail with no credential
-  key prints as it is.
+  value redacted, whatever its neighbours are. A non-credential value ends at
+  the next ``?``, so a credential piece after it is still found. A ``?`` tail
+  with no credential key prints as it is.
 
 Out of scope: secrets embedded in an http(s) *path* (``/a;sig=X``, webhook
 paths such as ``/hooks/T000/B000/XXXX``) and secrets in a ``key=value`` piece
@@ -106,18 +108,18 @@ _CONTAINER_USERINFO_SCHEMES = frozenset(("az", "adl", "abfs", "abfss", "wasb", "
 
 _HTTP_SCHEMES = frozenset(("http", "https"))
 
-# ``jdbc:postgresql``-style prefixes allowed; two or more characters, so a
-# Windows drive (``C://``) is never a scheme
+# ``jdbc:postgresql``-style prefixes allowed. A one-letter scheme matches too,
+# so ``C://Users/me@corp`` reads as a URL with userinfo and is redacted
 _SCHEME_RE = re.compile(
     r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*(?::[A-Za-z][A-Za-z0-9+.\-]*)*)://"
     r"(?P<rest>.*)",
     re.DOTALL,
 )
 
-# an ``@`` followed by a host, an optional port, then a delimiter or the end
-_AT_BEFORE_HOST_RE = re.compile(
-    r"@(?=(?:\[[0-9A-Fa-f:.]*\]|[A-Za-z0-9._~%\-]+)(?::\d*)?(?:[/\\?#]|$))"
-)
+# an ``@`` followed by host text: anything up to a delimiter or the end. Any
+# host shape counts (IDN, multi-host, IPv6 zone, a stray space or comma), so a
+# host the pattern did not anticipate cannot leave its userinfo printed
+_AT_BEFORE_HOST_RE = re.compile(r"@(?=[^/\\?#@]+(?:[/\\?#]|$))")
 
 _DRIVE_RE = re.compile(r"[A-Za-z]:[/\\]")
 
@@ -152,7 +154,15 @@ def _redact_piece(matched: re.Match) -> str:
         case True:
             return f"{matched['key']}{matched['eq']}{_marker(matched['value'])}"
         case _:
-            return matched[0]
+            # a non-credential value ends at ``?``: what follows is another
+            # query, whose pieces are redacted in turn
+            head, question, tail = matched["value"].partition("?")
+            return "".join(
+                (
+                    f"{matched['key']}{matched['eq']}{head}",
+                    _redact_query_pieces(f"?{tail}") if question else "",
+                )
+            )
 
 
 def _redact_query_pieces(text: str) -> str:

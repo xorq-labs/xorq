@@ -262,6 +262,61 @@ _SECRET_CASES = (
         f"http://\uff48ost/a?{_m('sig=SECRET')}",
         id="nfkc-netloc",
     ),
+    # userinfo before a host of any shape
+    *(
+        pytest.param(
+            f"{scheme}://user:SECRET@{after}",
+            f"{scheme}://{_m('user:SECRET')}@{after}",
+            id=case_id,
+        )
+        for scheme, after, case_id in (
+            ("https", "b\u00fccher.de/a.csv", "idn-host"),
+            ("postgres", "h1:5432,h2:5432/db", "multi-host-ports"),
+            ("mongodb", "h1,h2/db", "multi-host"),
+            ("https", "[fe80::1%25eth0]/a.csv", "ipv6-zone"),
+            ("https", "host:port/a", "non-digit-port"),
+            ("https", "host a/x", "space-in-host"),
+            ("https", "host;x/a", "semicolon-in-host"),
+        )
+    ),
+    # a credential piece after a second ``?``
+    pytest.param(
+        "gs://b/a?part=1.parquet?token=SECRET",
+        f"gs://b/a?part=1.parquet?token={_m('SECRET')}",
+        id="credential-after-second-question-mark",
+    ),
+    pytest.param(
+        "s3://b/a?x=1?sig=SECRET",
+        f"s3://b/a?x=1?sig={_m('SECRET')}",
+        id="credential-after-short-value-and-question-mark",
+    ),
+    pytest.param(
+        "az://c/dir?x=1/a.parquet?sig=SECRET&sv=1",
+        f"az://c/dir?x=1/a.parquet?sig={_m('SECRET')}&sv={_m('1')}",
+        id="sas-after-question-mark-in-key",
+    ),
+    # each credential prefix and exact name on its own
+    *(
+        pytest.param(
+            f"s3://b/a?{key}=SECRET", f"s3://b/a?{key}={_m('SECRET')}", id=f"key-{key}"
+        )
+        for key in (
+            "X-Goog-Date",
+            "x-ms-date",
+            "sas",
+            "code",
+            "skoid",
+            "ss",
+            "srt",
+            "st",
+            "si",
+        )
+    ),
+    pytest.param(
+        "s3://b/a?sig%3dSECRET",
+        f"s3://b/a?sig%3d{_m('SECRET')}",
+        id="percent-encoded-equals-lowercase",
+    ),
 )
 
 
@@ -284,7 +339,13 @@ def test_redact_location_removes_the_secret(location, shown):
         "file://C:/Users/me@corp/a.csv",
         "file:///home/me@corp/a.csv",
         r"C:\Users\me@corp\a.csv",
+        "abfss://container@acct.dfs.core.windows.net/a.parquet",
+        "wasb://container@acct.blob.core.windows.net/a.parquet",
+        "wasbs://container@acct.blob.core.windows.net/a.parquet",
+        "data/me@corp/a.csv",
         "s3://bucket/a#1.parquet",
+        "gs://bucket/a#1.parquet",
+        "s3://bucket/a?b.parquet",
         "gs://bucket/a?b.parquet",
         "s3://bucket/a?part=1.parquet",
         "file:///data/a.parquet?x=1",
@@ -319,7 +380,7 @@ def test_redact_location_maps_over_a_list_or_tuple():
     "location",
     (
         "s3://b/a?" + "a" * 80_000,
-        "s3://b/a?" + " " * 80_000,
+        "s3://b/a?" + " " * 80_000 + "x",
         "s3://b/a?" + "a=1&" * 20_000,
         "s3://b/a" + "?a" * 40_000,
         "s3://" + "@a" * 40_000 + "/x",

@@ -77,6 +77,7 @@ from xorq.common.utils.dasher._opaque import (
     _normalize_computed_kwargs_expr,
     _parent_token,
 )
+from xorq.common.utils.dasher._paths import _normalize_path_stat
 from xorq.common.utils.dasher._relations import (
     _bigquery_last_modified_query,
     _normalize_bigquery_databasetable_xorq,
@@ -731,6 +732,14 @@ class _NotFoundHandler(BaseHTTPRequestHandler):
             case "/redirect.csv":
                 self.send_response(302)
                 self.send_header("Location", "/data.csv?X-Amz-Signature=REDIRECTSIG")
+            case "/redirect-file.csv":
+                # urllib refuses the scheme and quotes the target URL in its
+                # error text
+                self.send_response(302)
+                self.send_header("Location", "file:///x/a.csv?sig=FILESIG&u=1")
+            case "/drop.csv":
+                self.close_connection = True
+                return
             case _:
                 self.send_response(404)
         self.end_headers()
@@ -753,7 +762,16 @@ def not_found_server():
 
 
 _HEAD_SECRETS = frozenset(
-    ("USERNAME", "PASSWORD", "PASS", "WORD", "SIGNATURE", "FRAGMENT", "REDIRECTSIG")
+    (
+        "USERNAME",
+        "PASSWORD",
+        "PASS",
+        "WORD",
+        "SIGNATURE",
+        "FRAGMENT",
+        "REDIRECTSIG",
+        "FILESIG",
+    )
 )
 
 
@@ -770,6 +788,8 @@ _HEAD_SECRETS = frozenset(
         ),
         # the 404 comes from the redirect target, carrying REDIRECTSIG
         pytest.param("", "redirect.csv", id="redirect-to-presigned"),
+        # urllib's error text quotes the file:// target, carrying FILESIG
+        pytest.param("", "redirect-file.csv", id="redirect-text-names-a-url"),
     ),
 )
 def test_http_head_failure_message_carries_no_credentials(
@@ -799,6 +819,37 @@ def test_http_head_failure_message_carries_no_credentials(
     assert not _HEAD_SECRETS & {
         word for text in shown for word in re.findall(r"\w+", text)
     }
+
+
+def test_http_head_dropped_connection_is_not_an_invalid_url(not_found_server):
+    """A server that closes the connection without answering is reported as a
+    server failure, not as a malformed URL."""
+    host, port = not_found_server.server_address
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(f"http://{host}:{port}/drop.csv")
+
+    assert "invalid URL" not in str(excinfo.value)
+    assert excinfo.value.__context__ is None
+
+
+def test_http_head_malformed_url_raises_the_head_failure():
+    """A URL the Request constructor rejects still raises the failed-HEAD
+    error, its secret redacted, rather than urllib's own ValueError."""
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat("http://[::1/a?sig=SECRET")
+
+    assert str(excinfo.value).endswith("invalid URL")
+    assert "SECRET" not in str(excinfo.value)
+    assert excinfo.value.__context__ is None
+
+
+def test_missing_local_path_message_carries_no_credentials(tmp_path):
+    """A missing local path is named redacted in its FileNotFoundError."""
+    with pytest.raises(FileNotFoundError, match="local path does not exist") as excinfo:
+        _normalize_path_stat(f"{tmp_path}/absent.csv?sig=SECRET")
+
+    assert "SECRET" not in str(excinfo.value)
 
 
 def test_dasher_tokenize_dunder_is_invoked():
