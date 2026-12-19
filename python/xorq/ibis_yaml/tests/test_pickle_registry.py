@@ -11,13 +11,19 @@ import yaml12
 import xorq.api as xo
 import xorq.expr.datatypes as dt
 import xorq.expr.udf as udf
-import xorq.ibis_yaml.common as common
+from xorq.expr.relations import FlightExpr, flight_udxf
+from xorq.ibis_yaml.common import Registry
 from xorq.ibis_yaml.compiler import build_expr, load_expr
 from xorq.ibis_yaml.enums import DumpFiles, RegistryEnum
 
 
-# where expr.yaml keeps a pickle: a Callable's, a ScalarUDF's
-PICKLE_KEYS = {"Callable": "pickled_fn", "ScalarUDF": "pickle"}
+# where expr.yaml keeps a pickle, by op
+PICKLE_KEYS = {
+    "Callable": ("pickled_fn",),
+    "ScalarUDF": ("pickle",),
+    "FlightUDXF": ("udxf", "make_server", "make_connection"),
+    "FlightExpr": ("make_server", "make_connection"),
+}
 
 
 def _table() -> xo.Table:
@@ -53,9 +59,58 @@ def _expr_udf_twice() -> xo.Expr:
     return t.mutate(v=scale.on_expr(t)).union(above.mutate(v=scale.on_expr(above)))
 
 
+def _add_c(df: pd.DataFrame) -> pd.DataFrame:
+    return df.assign(c=df.a + df.b)
+
+
+def _exchange(table: xo.Table) -> xo.Expr:
+    schema = _table().schema()
+    return flight_udxf(
+        table,
+        process_df=_add_c,
+        maybe_schema_in=schema,
+        maybe_schema_out=schema | xo.schema({"c": "float64"}),
+        name="add_c",
+    )
+
+
+def _flight_udxf_once() -> xo.Expr:
+    return _exchange(_table())
+
+
+def _flight_udxf_twice() -> xo.Expr:
+    # each call makes an exchanger of its own; its server and connection
+    # makers are one in both nodes
+    t = _table()
+    return _exchange(t).union(_exchange(t.filter(t.a > 1)))
+
+
+def _flight_expr_twice() -> xo.Expr:
+    t = _table()
+    unbound = xo.table(t.schema(), name="unbound")
+
+    def serve(table: xo.Table) -> xo.Expr:
+        return FlightExpr.from_exprs(
+            table, unbound.mutate(c=unbound.a + 1), name="plus_one"
+        ).to_expr()
+
+    return serve(t).union(serve(t.filter(t.a > 1)))
+
+
+# expressions that repeat a pickle, checked as written: two flight_udxf
+# over one memtable, and a FlightExpr in a union, do not run live
 REPEATING = (
     pytest.param(_scalar_udf_twice, id="scalar-udf"),
     pytest.param(_expr_udf_twice, id="expr-udf"),
+    pytest.param(_flight_udxf_twice, id="flight-udxf"),
+    pytest.param(_flight_expr_twice, id="flight-expr"),
+)
+
+# expressions run after a load
+RUNNING = (
+    pytest.param(_scalar_udf_twice, id="scalar-udf"),
+    pytest.param(_expr_udf_twice, id="expr-udf"),
+    pytest.param(_flight_udxf_once, id="flight-udxf"),
 )
 
 
@@ -66,8 +121,7 @@ def _document(build_path: Path) -> dict:
 def _pickle_values(obj) -> Iterator[str]:
     match obj:
         case dict():
-            if (key := PICKLE_KEYS.get(obj.get("op"))) is not None:
-                yield obj[key]
+            yield from (obj[key] for key in PICKLE_KEYS.get(obj.get("op"), ()))
             yield from (
                 value for child in obj.values() for value in _pickle_values(child)
             )
@@ -78,8 +132,13 @@ def _pickle_values(obj) -> Iterator[str]:
 
 
 def _node_pickles(build_path: Path) -> tuple[str, ...]:
+    # a node may sit inline: a Flight op in a RemoteTable's remote expression,
+    # or in the root expression
+    document = _document(build_path)
     return tuple(
-        _pickle_values(_document(build_path)["definitions"][RegistryEnum.nodes])
+        _pickle_values(
+            [document["definitions"][RegistryEnum.nodes], document["expression"]]
+        )
     )
 
 
@@ -94,7 +153,7 @@ def inline_build(monkeypatch: pytest.MonkeyPatch) -> Callable[[xo.Expr, Path], P
 
     def build(expr: xo.Expr, builds_dir: Path) -> Path:
         with monkeypatch.context() as patch:
-            patch.setattr(common, "register_pickled", lambda pickled, context: pickled)
+            patch.setattr(Registry, "register_pickle", lambda self, pickled: pickled)
             return build_expr(expr, builds_dir=builds_dir)
 
     return build
@@ -113,6 +172,14 @@ def test_a_callable_in_many_nodes_is_stored_once(
     assert len(refs) == len(inline) > len(set(inline))
     assert set(refs) == set(pickles)
     assert sorted(pickles.values()) == sorted(set(inline))
+
+
+@pytest.mark.parametrize("make_expr", RUNNING)
+def test_a_build_with_its_pickles_stored_once_loads(
+    make_expr: Callable[[], xo.Expr], tmp_path: Path
+) -> None:
+    expr = make_expr()
+    build_path = build_expr(expr, builds_dir=tmp_path / "registry")
     pd.testing.assert_frame_equal(_rows(load_expr(build_path)), _rows(expr))
 
 
@@ -132,7 +199,7 @@ def test_the_registry_moves_no_hash(
     assert node_hashes(registry) == node_hashes(inline)
 
 
-@pytest.mark.parametrize("make_expr", REPEATING)
+@pytest.mark.parametrize("make_expr", RUNNING)
 def test_a_build_with_its_pickles_inline_still_loads(
     make_expr: Callable[[], xo.Expr], inline_build, tmp_path: Path
 ) -> None:
