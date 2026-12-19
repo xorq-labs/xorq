@@ -38,8 +38,7 @@ jobs:
     steps:
       # pull_request, not pull_request_target: a fork PR's run gets no
       # secrets and no OIDC token, so fork code cannot obtain the GCP
-      # identity below. GitHub also blocks pull_request_target on public
-      # repositories by default, which left this job failing at startup.
+      # identity below.
       - name: checkout
         uses: actions/checkout@v6
         with:
@@ -74,7 +73,7 @@ jobs:
       # The Rust object_store GCS client cannot read the external_account
       # file that WIF writes to GOOGLE_APPLICATION_CREDENTIALS, so the two
       # tests that read the public gs://cloud-samples-data bucket run in the
-      # next step, anonymously (letsql-devops#jzdx).
+      # next step, anonymously.
       - name: pytest
         run: >-
           uv run --no-sync pytest --import-mode=importlib -m gcs python/xorq/ -v --cov --cov-report=xml
