@@ -24,7 +24,7 @@ def _m(value: str) -> str:
 
 
 # every secret fragment the inputs below carry
-_SECRET_FRAGMENTS = ("SECRET", "SE/CRET", "SEC/RET", "SEC#RET", "C/RET", "TOK")
+_SECRET_FRAGMENTS = ("SECRET", "SE/CRET", "SEC/RET", "SEC#RET", "C/RET", "TOK", "RET")
 
 # --- inputs that carry a secret: it must be gone, the rest printed exactly ---
 
@@ -317,6 +317,38 @@ _SECRET_CASES = (
         f"s3://b/a?sig%3d{_m('SECRET')}",
         id="percent-encoded-equals-lowercase",
     ),
+    # a drive or an empty authority is exempt on file:// and bare paths only
+    pytest.param(
+        "https://u:/SECRET@host/a.csv",
+        f"https://{_m('u:/SECRET')}@host/a.csv",
+        id="one-letter-user-password-starting-slash",
+    ),
+    pytest.param(
+        "s3://K:\\SECRET@bucket/a",
+        f"s3://{_m('K:' + chr(92) + 'SECRET')}@bucket/a",
+        id="one-letter-user-password-starting-backslash",
+    ),
+    pytest.param(
+        "https:///user:SECRET@host/a",
+        f"https://{_m('/user:SECRET')}@host/a",
+        id="empty-authority-https",
+    ),
+    pytest.param(
+        "s3:///KEY:SECRET@bucket/a",
+        f"s3://{_m('/KEY:SECRET')}@bucket/a",
+        id="empty-authority-s3",
+    ),
+    # a credential value runs to the next &
+    pytest.param(
+        "s3://b/a?sig=SEC;RET&x=1",
+        f"s3://b/a?sig={_m('SEC;RET')}&x=1",
+        id="credential-value-holding-semicolon",
+    ),
+    pytest.param(
+        "s3://b/a?token=SEC#RET",
+        f"s3://b/a?token={_m('SEC#RET')}",
+        id="credential-value-holding-hash",
+    ),
 )
 
 
@@ -388,6 +420,8 @@ def test_redact_location_maps_over_a_list_or_tuple():
         "https://" + "a:" * 40_000 + "@h",
         "/" + "%3" * 40_000,
         "@" * 80_000 + "a",
+        "s3://b/a" + "?a=1" * 20_000 + "?sig=x",
+        "s3://b/a?" + "x=1;" * 20_000 + "sig=x",
     ),
     ids=lambda location: f"{location[:10]}-{len(location)}",
 )

@@ -11,10 +11,10 @@ closed: when a part *may* be a credential, it is redacted.
   ``jdbc:postgresql://``: everything from the start of the authority to the
   *last* ``@`` that is followed by host text (anything up to ``/``, ``\\``,
   ``?``, ``#`` or the end, so an IDN, multi-host or malformed host counts too).
-  A password or a token
-  used as the user may hold an unencoded ``/ ? # @``, so the authority's usual
-  end is not trusted. Not userinfo: an empty authority (``file:///home/me@x/``),
-  a Windows drive (``file://C:/Users/me@corp/``), and on the Azure schemes
+  A password or a token used as the user may hold an unencoded ``/ ? # @``,
+  so the authority's usual end is not trusted. Not userinfo: on ``file://`` and
+  without a scheme only, an empty authority (``file:///home/me@x/``) or a
+  Windows drive (``file://C:/Users/me@corp/``); and on the Azure schemes
   (``az``, ``adl``, ``abfs``, ``abfss``, ``wasb``, ``wasbs``) a bare
   ``container@account``. Without a scheme, a UNC ``\\\\user:pw@server\\...`` or a
   ``user:pw@host:5432/db`` counts only in that ``user:password`` shape.
@@ -26,8 +26,10 @@ closed: when a part *may* be a credential, it is redacted.
   (``&amp;`` included, ``%3D`` read as ``=``) and whose key -- percent-decoded,
   whitespace stripped -- is a credential key (:func:`is_credential_key`) has its
   value redacted, whatever its neighbours are. A non-credential value ends at
-  the next ``?``, so a credential piece after it is still found. A ``?`` tail
-  with no credential key prints as it is.
+  the next ``?``, ``&``, ``;`` or ``#``, so a credential piece after it is
+  still found; a credential value runs to the next ``&``, so a ``;`` or ``#``
+  inside it does not print its tail. A ``?`` tail with no credential key prints
+  as it is.
 
 Out of scope: secrets embedded in an http(s) *path* (``/a;sig=X``, webhook
 paths such as ``/hooks/T000/B000/XXXX``) and secrets in a ``key=value`` piece
@@ -39,7 +41,13 @@ Known limits:
   key (``s3://bucket/dir/user@example.com/f``,
   ``https://host/users/@me/x``) reads as the end of a userinfo, so everything
   before it prints as one ``<redacted:...>``; a credential-looking key in an
-  object key (``s3://bucket/a?token=1.parquet``) has its value redacted;
+  object key (``s3://bucket/a?token=1.parquet``) has its value redacted; a
+  revision-pinned Hugging Face path (``hf://datasets/org/name@main/a.parquet``)
+  prints with everything before the ``@`` redacted, the repo name included; an
+  empty-authority URL on a scheme other than ``file``
+  (``hdfs:///user/me@corp/a``) is read as userinfo too;
+- an empty key (``s3://b/a?=SECRET``) is not a credential key, so its value
+  prints;
 - the 8-hex-digit hash of a *weak* password can be confirmed by guessing.
 """
 
@@ -127,9 +135,11 @@ _USER_PASSWORD_RE = re.compile(r"[^/\\?#@:\s]+:")
 
 _CONTAINER_RE = re.compile(r"[^:/\\?#@\s]+")
 
-# a key=value piece after a query separator; ``%3D`` reads as ``=``
+# a key=value piece after a query separator; ``%3D`` reads as ``=``. The value
+# shown here ends at the next separator; a credential's value is then taken on
+# to the next ``&`` (see :func:`_redact_query_pieces`)
 _QUERY_PIECE_RE = re.compile(
-    r"(?<=[?&;#])(?P<key>[^=&;#?]+?)(?P<eq>=|%3[dD])(?P<value>[^&;#]*)"
+    r"(?<=[?&;#])(?P<key>[^=&;#?]+?)(?P<eq>=|%3[dD])(?P<value>[^&;#?]*)"
 )
 
 
@@ -149,38 +159,41 @@ def _marker(value: str) -> str:
     return f"<redacted:{digest[:8]}>"
 
 
-def _redact_piece(matched: re.Match) -> str:
-    match is_credential_key(matched["key"]):
-        case True:
-            return f"{matched['key']}{matched['eq']}{_marker(matched['value'])}"
-        case _:
-            # a non-credential value ends at ``?``: what follows is another
-            # query, whose pieces are redacted in turn
-            head, question, tail = matched["value"].partition("?")
-            return "".join(
-                (
-                    f"{matched['key']}{matched['eq']}{head}",
-                    _redact_query_pieces(f"?{tail}") if question else "",
-                )
-            )
-
-
 def _redact_query_pieces(text: str) -> str:
-    return _QUERY_PIECE_RE.sub(_redact_piece, text)
+    """``text`` with every credential piece's value redacted, in one linear
+    pass. A non-credential value ends at the next ``?``, ``&``, ``;`` or ``#``,
+    so a credential piece after it is still found; a credential value runs on
+    to the next ``&``, so a ``;`` or ``#`` inside it does not print its tail."""
+    pieces = []
+    done = 0
+    for matched in _QUERY_PIECE_RE.finditer(text):
+        if matched.start() < done or not is_credential_key(matched["key"]):
+            continue
+        start = matched.start("value")
+        end = text.find("&", start)
+        end = len(text) if end < 0 else end
+        pieces += (text[done:start], _marker(text[start:end]))
+        done = end
+    return "".join((*pieces, text[done:]))
 
 
-def _strip_userinfo(rest: str, *, password_only: bool, container: bool) -> str:
+def _strip_userinfo(
+    rest: str, *, password_only: bool, container: bool, local: bool
+) -> str:
     """``rest`` (the text from the start of the authority) with its userinfo
-    replaced by a marker."""
+    replaced by a marker. Only a ``local`` location (``file://`` or no scheme)
+    can have an empty authority or a Windows drive where userinfo would be."""
     ats = tuple(_AT_BEFORE_HOST_RE.finditer(rest))
     at = ats[-1].start() if ats else None
     userinfo = rest[:at] if at is not None else ""
     match at:
         case None:
             return rest
-        case _ if not userinfo or rest.startswith(("/", "\\")):
+        case _ if not userinfo:
             return rest
-        case _ if _DRIVE_RE.match(rest):
+        case _ if local and rest.startswith(("/", "\\")):
+            return rest
+        case _ if local and _DRIVE_RE.match(rest):
             return rest
         case _ if password_only and not _USER_PASSWORD_RE.match(userinfo):
             return rest
@@ -191,7 +204,9 @@ def _strip_userinfo(rest: str, *, password_only: bool, container: bool) -> str:
 
 
 def _redact_http(scheme: str, rest: str) -> str:
-    authority_and_path = _strip_userinfo(rest, password_only=False, container=False)
+    authority_and_path = _strip_userinfo(
+        rest, password_only=False, container=False, local=False
+    )
     before_fragment, hash_, fragment = authority_and_path.partition("#")
     path, question, query = before_fragment.partition("?")
     return "".join(
@@ -213,13 +228,18 @@ def _redact_text(text: str) -> str:
                 matched["rest"],
                 password_only=False,
                 container=scheme.lower() in _CONTAINER_USERINFO_SCHEMES,
+                local=scheme.lower() == "file",
             )
             return f"{scheme}://{_redact_query_pieces(rest)}"
         case _ if text.startswith("\\\\"):
-            rest = _strip_userinfo(text[2:], password_only=True, container=False)
+            rest = _strip_userinfo(
+                text[2:], password_only=True, container=False, local=True
+            )
             return f"\\\\{_redact_query_pieces(rest)}"
         case _:
-            rest = _strip_userinfo(text, password_only=True, container=False)
+            rest = _strip_userinfo(
+                text, password_only=True, container=False, local=True
+            )
             return _redact_query_pieces(rest)
 
 
