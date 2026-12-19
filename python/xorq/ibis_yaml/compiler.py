@@ -6,6 +6,7 @@ import datetime
 import functools
 import json
 import operator
+import os
 import pathlib
 import shutil
 import sys
@@ -43,7 +44,7 @@ from xorq.common.exceptions import (
     UnboundExpressionError,
     XorqError,
 )
-from xorq.common.utils.caching_utils import get_xorq_cache_dir
+from xorq.common.utils.caching_utils import _ConnectConfig, get_xorq_cache_dir
 from xorq.common.utils.dasher import tokenize
 from xorq.common.utils.defer_utils import (
     is_multi_read_path,
@@ -54,9 +55,12 @@ from xorq.common.utils.file_utils import (
     normalize_read_path_md5sum,
 )
 from xorq.common.utils.graph_utils import (
+    BACKEND_LEAF_NODE_TYPES,
+    _node_cons,
     exclusively_pinned_leaves,
     find_all_sources,
     opaque_ops,
+    recreate_opaque,
     replace_nodes,
     replace_sources,
     walk_nodes,
@@ -68,6 +72,7 @@ from xorq.common.utils.node_utils import (
     recreate,
     update_read_kwargs,
 )
+from xorq.common.utils.session_utils import is_in_memory_duckdb, is_session_held
 from xorq.config import default_backend
 from xorq.expr.api import deferred_read_parquet
 from xorq.expr.relations import (
@@ -104,10 +109,16 @@ from xorq.ibis_yaml.enums import (
 )
 from xorq.ibis_yaml.sql import find_relations, generate_sql_plans
 from xorq.ibis_yaml.utils import freeze
+from xorq.loader import _find_entry_point
 from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
-from xorq.vendor.ibis.expr.operations import DatabaseTable, InMemoryTable
+from xorq.vendor.ibis.common.graph import Node
+from xorq.vendor.ibis.expr.operations import (
+    DatabaseTable,
+    InMemoryTable,
+    SQLQueryResult,
+)
 from xorq.vendor.ibis.expr.types.core import ExprMetadata, SqlQueries
 
 
@@ -337,12 +348,24 @@ class ArtifactStore:
 
 class YamlExpressionTranslator:
     @staticmethod
-    def to_yaml(expr: ir.Expr, profiles=(), cache_dir=None) -> Dict[str, Any]:
+    def to_yaml(
+        expr: ir.Expr,
+        profiles=(),
+        cache_dir=None,
+        context: TranslationContext | None = None,
+    ) -> Dict[str, Any]:
+        """Translate *expr* to the expr.yaml document.
+
+        Pass *context* to keep the translation for a later pass over the same
+        graph (the build's lineage); it is then used in place of a fresh one,
+        and *profiles* and *cache_dir* are ignored.
+        """
         _ensure_translate_registered()
-        context = TranslationContext(
-            profiles=freeze(dict(profiles)),
-            cache_dir=cache_dir,
-        )
+        if context is None:
+            context = TranslationContext(
+                profiles=freeze(dict(profiles)),
+                cache_dir=cache_dir,
+            )
         with SnapshotStrategy().normalization_context(expr):
             warm_translate_to_yaml(expr.op(), context)
             expr_dict = translate_to_yaml(expr, context)
@@ -570,8 +593,231 @@ def _refuse_bytes_profile_kwargs(profiles: dict) -> None:
                 )
 
 
+# Leaves that only name a table on their backend's connection. Any other
+# leaf that holds a backend (a Read, RemoteTable, CachedNode, TeeNode, ...)
+# creates or registers a table there when it runs.
+# Accepted unpinned: SQLQueryResult's place here (dropping it costs only an
+# extra connection for a .sql() leaf), SessionPool.key's backend_cls (two
+# classes binding identical kwargs), is_sharing's pool-membership clause
+# (matters only with two pools), and XORQ_SESSION_POOL taking click's
+# boolean values (any other value exits 2).
+_SESSION_NEUTRAL_LEAVES = (DatabaseTable, SQLQueryResult)
+
+
+# eq=False: a pool is equal only to itself, and hashes by identity
+@frozen(eq=False)
+class SessionPool:
+    """One connection per connection content, shared by the backends of every
+    load made through it, for as long as the ``with`` block lasts.
+
+    Pass it where a load takes ``con_cache``::
+
+        with SessionPool() as pool:
+            expr = catalog.load("entry", con_cache=pool)
+            expr.execute()
+
+    A load's profiles that differ only in ``idx`` (a composed entry records
+    one per upstream load) then connect once -- one login, on snowflake.
+    Each profile still gets a backend object of its own on the pooled
+    connection, so fuse and streaming see as many backends as without the
+    pool. Profiles are matched by what they connect with (``_ConnectConfig``:
+    the connect arguments bound, normalised and ``${ENV}``-resolved, without
+    connecting) and by process, so what a forked child loads never uses its
+    parent's connection (a backend handed out before the fork still does, as
+    without the pool) and two profiles reading different environment values
+    never share.
+
+    Every backend shares unless:
+
+    - its class sets ``supports_shared_sessions = False`` (postgres and
+      redshift: interleaved streams on one psycopg connection are unsafe);
+    - its profile holds its tables in the session (pandas, datafusion,
+      in-memory sqlite or duckdb): two such profiles are two databases,
+      however equal their arguments, so each keeps its own;
+    - it keeps its connection somewhere other than ``.con`` (bigquery
+      ``.client``, pyiceberg ``.catalog``): nothing says what to share, so
+      each profile connects as without the pool;
+    - the load is lazy (``lazy=True``): it connects on first use.
+
+    A backend may take a handle of its own on the pooled session
+    (``BaseBackend._on_share``): duckdb serves one pending result per
+    connection, so each of its sharers runs on its own cursor, a client
+    context with its own TEMP objects.
+
+    A backend on the pooled connection itself that would create a table
+    there when it runs (a ``Read``'s temporary table, a ``RemoteTable``
+    target, a cache, a tee) reconnects on a connection of its own as the
+    load finishes (``privatise``): two of them could otherwise create the
+    same name on one session. That covers the leaves a load reads, not the
+    ``RemoteTable`` that ``catalog.bind`` wraps a whole load in afterwards:
+    it stays on the pooled connection, under a fresh generated name, so it
+    meets no other table's. One on a handle of its own creates its TEMP
+    objects there and keeps sharing. A memtable with an explicit name still
+    registers on the pooled connection: two different memtables given one
+    name in two expressions run through one pool would see one table (within
+    one expression the registered-name check raises).
+
+    The pool owns what it opened: leaving the ``with`` block closes each
+    pooled connection, each per-sharer handle, each private connection
+    ``privatise`` opened and each ``host``, once. ``disconnect()`` on a
+    sharer leaves the session open for the others; ``reconnect()`` on one gives it a
+    connection of its own, which its caller closes. A backend used after the
+    block has a closed connection. A connection ``get_con`` returns unpooled
+    (session-held, opted out, lazy, or kept outside ``.con``) is not the
+    pool's to close: an in-memory duckdb load's own connection, for one,
+    stays open after the block, as without a ``con_cache``.
+    """
+
+    _shared: dict = field(factory=dict, init=False, repr=False)
+    _handles: list = field(factory=list, init=False, repr=False)
+    _private: list = field(factory=list, init=False, repr=False)
+    _hosts: dict = field(factory=dict, init=False, repr=False)
+
+    def __enter__(self) -> SessionPool:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+    @staticmethod
+    def config(profile: Profile) -> _ConnectConfig:
+        """What ``profile`` connects with; never connects."""
+        return _ConnectConfig.from_backend(profile.get_con(lazy=True))
+
+    @classmethod
+    def key(cls, profile: Profile) -> tuple:
+        """The pool key of ``profile`` in this process; never connects."""
+        config = cls.config(profile)
+        return (config.backend_cls, config.kwargs_tuple, os.getpid())
+
+    def get_con(self, profile: Profile, lazy: bool = False) -> BaseBackend:
+        """A backend for ``profile``: on the pooled connection where it may share."""
+        backend_cls = _find_entry_point(profile.con_name).load().Backend
+        match (lazy, backend_cls.supports_shared_sessions):
+            case (False, True) if not is_session_held(self.config(profile)):
+                return self._share(profile)
+            case _:
+                return profile.get_con(lazy=lazy)
+
+    def _share(self, profile: Profile) -> BaseBackend:
+        key = self.key(profile)
+        if key not in self._shared:
+            primary = profile.get_con()
+            if "con" not in vars(primary):
+                # the connection lives elsewhere: this profile, and each
+                # later one of its content, connects as without the pool
+                return primary
+            self._shared[key] = primary
+        primary = self._shared[key]
+        recorded = primary._profile  # xorq-style: disable=protected-access
+        # a profile of its own, as connecting gives each backend: equal
+        # content, a fresh idx, so no two of these backends compare equal
+        sharer = _clone_backend_with_profile(
+            primary,
+            Profile(con_name=recorded.con_name, kwargs_tuple=recorded.kwargs_tuple),
+        )
+        sharer._on_share()  # xorq-style: disable=protected-access
+        if sharer.con is not primary.con:
+            self._handles.append((os.getpid(), sharer.con))
+        # what SQLBackend.disconnect leaves open, and is_sharing looks for
+        sharer._session_pool_con = sharer.con  # xorq-style: disable=protected-access
+        return sharer
+
+    def host(self, profile: Profile) -> BaseBackend:
+        """A connection of ``profile``'s content that no load hydrates from,
+        kept for the pool's life: ``catalog.bind`` wraps an in-memory duckdb
+        load on it, since the query over that load cannot run on the
+        connection its payload streams from. Closed with the pool."""
+        key = self.key(profile)
+        if key not in self._hosts:
+            self._hosts[key] = profile.get_con()
+        return self._hosts[key]
+
+    def _pooled_cons(self) -> tuple:
+        return (
+            *(primary.con for primary in self._shared.values()),
+            *(con for _, con in self._handles),
+        )
+
+    def is_sharing(self, backend: BaseBackend) -> bool:
+        """Whether ``backend`` is on this pool's connections, as handed out."""
+        # through vars: asking a lazy backend for an attribute connects it
+        con = vars(backend).get("_session_pool_con")
+        return (
+            con is not None
+            and vars(backend).get("con") is con
+            and any(con is pooled for pooled in self._pooled_cons())
+        )
+
+    def _on_pooled_connection(self, backend: BaseBackend) -> bool:
+        """Whether ``backend`` shares the pooled connection itself, not a
+        handle of its own ``_on_share`` took."""
+        con = vars(backend).get("con")
+        return self.is_sharing(backend) and any(
+            con is primary.con for primary in self._shared.values()
+        )
+
+    def privatise(self, expr: ir.Expr) -> None:
+        """Give each backend of ``expr`` on the pooled connection itself that
+        creates tables when it runs a connection of its own; see the class
+        docstring."""
+        leaves = walk_nodes(BACKEND_LEAF_NODE_TYPES, expr)
+        creating = {
+            id(backend): backend
+            for leaf in leaves
+            if type(leaf) not in _SESSION_NEUTRAL_LEAVES
+            for backend in _node_cons(leaf)
+            if self._on_pooled_connection(backend)
+        }
+        for backend in creating.values():
+            backend.reconnect()
+            self._private.append((os.getpid(), backend))
+
+    def close(self) -> None:
+        """Close each connection this process opened through the pool, once;
+        a parent process's are the parent's to close."""
+        pid = os.getpid()
+        handles = tuple(con for owner, con in self._handles if owner == pid)
+        backends = (
+            *(
+                primary
+                for (*_, key_pid), primary in self._shared.items()
+                if key_pid == pid
+            ),
+            *(backend for owner, backend in self._private if owner == pid),
+            *(host for (*_, key_pid), host in self._hosts.items() if key_pid == pid),
+        )
+        self._shared.clear()
+        self._hosts.clear()
+        self._handles.clear()
+        self._private.clear()
+        # every one is closed even if one raises; the first error propagates.
+        # ExitStack runs callbacks last-in first-out: handles before the
+        # connections they were taken from.
+        with contextlib.ExitStack() as stack:
+            for backend in backends:
+                stack.callback(backend.disconnect)
+            for con in handles:
+                stack.callback(con.close)
+
+
+class ConCacheDuckDBWarning(UserWarning):
+    """A ``Catalog.load`` / ``bind`` caller passed ``con_cache`` and
+    `hydrate_cons` gave an in-memory duckdb profile its own connection
+    instead of sharing it."""
+
+
+_CON_CACHE_DUCKDB_MESSAGE = (
+    "con_cache does not share in-memory duckdb connections: duckdb streams "
+    "one result per connection, so two loads reading through one connection "
+    "would cut each other's streams; each such load gets its own connection"
+)
+
+
 def hydrate_cons(
-    hash_to_profile_kwargs: dict, lazy: bool = False, con_cache: dict | None = None
+    hash_to_profile_kwargs: dict,
+    lazy: bool = False,
+    con_cache: dict | SessionPool | None = None,
 ) -> dict:
     """Reconstruct connections from their dumped profile kwargs.
 
@@ -585,6 +831,22 @@ def hydrate_cons(
         already shares one connection across every read in that build. Pass
         the *same* dict across those calls; leave it `None` (the default) for
         an unrelated single load, which keeps today's per-call behavior.
+        A `SessionPool` instead gives each profile a backend of its own on
+        a shared connection; see its docstring.
+
+        An unnamed in-memory duckdb connection (``database=":memory:"``, see
+        `is_in_memory_duckdb`) is not shared through ``con_cache``: each load
+        connects its own, since two loads' remote streams on one duckdb
+        connection cannot both be open -- duckdb streams one result per
+        connection. Each is still held in ``con_cache``, under a key of its
+        own that no load reads, so the dict's owner closes it with the rest.
+        Two exceptions share as before: a named in-memory database
+        (``":memory:<name>"``) and a connection the caller placed under a
+        profile's content key itself. A file-backed duckdb profile shares like
+        any other. ``Catalog.load`` / ``bind`` warn (`ConCacheDuckDBWarning`);
+        this function does not, so neither does ``load_expr(con_cache=)``:
+        its internal callers (catalog join/union, join_builds/union_builds,
+        rebase) did not ask to share.
     """
 
     def kwargs_to_con(kwargs):
@@ -594,11 +856,24 @@ def hydrate_cons(
             case _:
                 dct["kwargs_tuple"] = tuple(map(tuple, dct["kwargs_tuple"]))
         profile = Profile(**dct)
-        if con_cache is None:
-            return profile.get_con(lazy=lazy)
+        match con_cache:
+            case None:
+                return profile.get_con(lazy=lazy)
+            case SessionPool():
+                return con_cache.get_con(profile, lazy=lazy)
+            case _:
+                pass
         key = profile_content_key(profile)
-        if key not in con_cache:
-            con_cache[key] = profile.get_con(lazy=lazy)
+        match (key in con_cache, is_in_memory_duckdb(profile)):
+            case (False, True):
+                con = profile.get_con(lazy=lazy)
+                # held for the dict's owner to close, under a key no load reads
+                con_cache[f"unshared:{key}:{id(con)}"] = con
+                return con
+            case (False, False):
+                con_cache[key] = profile.get_con(lazy=lazy)
+            case _:
+                pass
         return con_cache[key]
 
     profiles = toolz.valmap(
@@ -797,7 +1072,12 @@ class ExprDumper:
     def expr_hash(self):
         return self.expr_path.name
 
-    def _prepare_expr_file(self, expr: ir.Expr, profiles: dict) -> WritePlan:
+    def _prepare_expr_file(
+        self,
+        expr: ir.Expr,
+        profiles: dict,
+        context: TranslationContext | None = None,
+    ) -> WritePlan:
         path = self.artifact_store.get_path(DumpFiles.expr)
         # phase EXPR: translation tokenizes memtable parquets, which the DATA
         # phase must have written first
@@ -808,6 +1088,7 @@ class ExprDumper:
                 expr,
                 profiles,
                 self.cache_dir,
+                context,
             ),
         )
         return WritePlan(path, writer, WritePhase.EXPR)
@@ -899,7 +1180,22 @@ class ExprDumper:
             DumpFiles.build_metadata,
         )
 
-    def _make_expr_metadata(self, expr) -> Dict[str, Any]:
+    def _make_expr_metadata(
+        self,
+        expr,
+        lineage_expr: ir.Expr,
+        context: TranslationContext,
+        bundled_from: tuple[tuple[Node, Node], ...] = (),
+    ) -> Dict[str, Any]:
+        """The expr_metadata.json payload for *expr*.
+
+        Lineage is extracted from *lineage_expr*, the graph the build
+        serialized to expr.yaml, in that translation's *context*, so lineage
+        reuses the translation and its
+        relation hashes are expr.yaml's ``node_hash`` values. *bundled_from*
+        pairs each bundled read in that graph with the node it replaced, so
+        lineage can still name a bundled file's original location.
+        """
         from xorq.common.utils.lineage_utils import (  # noqa: PLC0415
             extract_lineage_dag,
         )
@@ -913,17 +1209,34 @@ class ExprDumper:
                 stacklevel=2,
             )
             sql_queries = ()
-        lineage = extract_lineage_dag(expr)
+        lineage = extract_lineage_dag(
+            lineage_expr,
+            context=context,
+            bundled_from=bundled_from,
+        )
         metadata = evolve(metadata, sql_queries=sql_queries, lineage=lineage)
         return metadata.to_dict()
 
-    def _prepare_expr_metadata_file(self, expr: ir.Expr) -> WritePlan:
-        return WritePlan.build(
-            self.artifact_store,
-            self.artifact_store.write_json,
-            self._make_expr_metadata(expr),
-            DumpFiles.expr_metadata,
-        )
+    def _prepare_expr_metadata_file(
+        self,
+        expr: ir.Expr,
+        lineage_expr: ir.Expr,
+        context: TranslationContext,
+        bundled_from: tuple[tuple[Node, Node], ...] = (),
+    ) -> WritePlan:
+        # lineage and expr.yaml share *context*, so either order translates
+        # the graph once and writes the same files; phase METADATA, after
+        # EXPR, lets lineage read translations rather than make them. No
+        # output depends on the order.
+        path = self.artifact_store.get_path(DumpFiles.expr_metadata)
+
+        def write() -> Path:
+            return self.artifact_store.write_json(
+                self._make_expr_metadata(expr, lineage_expr, context, bundled_from),
+                DumpFiles.expr_metadata,
+            )
+
+        return WritePlan(path, write, WritePhase.METADATA)
 
     def _prepare_profiles_file(self, profiles: dict) -> WritePlan:
         _refuse_bytes_profile_kwargs(profiles)
@@ -949,6 +1262,9 @@ class ExprDumper:
         Combines what were previously two separate walk_nodes + replace_nodes
         calls (_memtables_to_deferred_reads and _replace_inmemory_backend_tables)
         into one graph traversal and one replacement pass.
+
+        Returns the expression, the data write plans, and each bundled read
+        paired with the node it replaced.
         """
         plans = []
         replacements = {}
@@ -1009,7 +1325,10 @@ class ExprDumper:
         op = expr.op()
         if replacements:
             op = replace_nodes(replace_from_mapping(replacements), op)
-        return op.to_expr(), tuple(plans)
+        bundled_from = tuple(
+            (bundled, original) for (original, bundled) in replacements.items()
+        )
+        return op.to_expr(), tuple(plans), bundled_from
 
     @staticmethod
     def _execute_write_plans(plans: tuple[WritePlan, ...]) -> None:
@@ -1040,16 +1359,21 @@ class ExprDumper:
         expr = self.expr
 
         # write in-memory data to build dir (single walk + single replacement pass)
-        expr, data_plans = self._replace_tables(expr)
+        expr, data_plans, bundled_from = self._replace_tables(expr)
 
         profiles = dehydrate_cons(find_all_sources(expr))
+        # expr.yaml and the lineage in expr_metadata.json share one translation
+        # of the serialized graph: lineage then translates nothing again
+        context = TranslationContext(
+            profiles=freeze(dict(profiles)), cache_dir=self.cache_dir
+        )
         plans = (
             *data_plans,
-            self._prepare_expr_metadata_file(self.expr),
+            self._prepare_expr_metadata_file(self.expr, expr, context, bundled_from),
             self._prepare_build_metadata_file(),
             self._prepare_profiles_file(profiles),
             # phase ordering guarantees this runs after the DATA parquets exist
-            self._prepare_expr_file(expr, profiles),
+            self._prepare_expr_file(expr, profiles, context),
         )
         if self.debug:
             # write SQL plan and deferred-read artifacts if debug enabled
@@ -1066,7 +1390,9 @@ class ExprLoader:
     )
     # Shared with `hydrate_cons` -- see its docstring. `None` (the default)
     # keeps this load's connections private to it, matching prior behavior.
-    con_cache = field(validator=optional(instance_of(dict)), default=None)
+    con_cache = field(
+        validator=optional(instance_of((dict, SessionPool))), default=None
+    )
 
     @property
     def expr_hash(self):
@@ -1076,12 +1402,17 @@ class ExprLoader:
     def artifact_store(self):
         return ArtifactStore(self.expr_path)
 
-    def load_expr(
+    def load_build(
         self,
         raise_on_unbound: bool = True,
         lazy: bool = False,
         read_only_parquet_metadata: bool = False,
-    ):
+    ) -> LoadedBuild:
+        """Load the build, recording the bundled reads the load rehydrated.
+
+        See :class:`LoadedBuild`: a lookup by a ``node_hash`` the build
+        recorded (``--to-unbind-hash``) needs them.
+        """
         check_build_format_version(read_build_format_version(self.artifact_store))
         profiles = hydrate_cons(
             self.artifact_store.load_yaml(DumpFiles.profiles),
@@ -1095,49 +1426,91 @@ class ExprLoader:
                 "expression is unbound; pass raise_on_unbound=False to load anyway"
             )
         expr = YamlExpressionTranslator.from_yaml(yaml_dict, profiles=profiles)
-        expr = self.deferred_reads_to_memtables(
+        match self.con_cache:
+            case SessionPool() as pool:
+                # before any Read resolves to a table on its connection
+                pool.privatise(expr)
+            case _:
+                pass
+        expr, rehydrated = self.rehydrate_bundled_reads(
             expr, self.expr_path, read_only_parquet_metadata=read_only_parquet_metadata
         )
         if self.cache_dir:
             expr = self.replace_base_path(expr, base_path=Path(self.cache_dir))
-        return expr
+        return LoadedBuild(expr=expr, rehydrated=rehydrated)
+
+    def load_expr(
+        self,
+        raise_on_unbound: bool = True,
+        lazy: bool = False,
+        read_only_parquet_metadata: bool = False,
+    ):
+        return self.load_build(
+            raise_on_unbound=raise_on_unbound,
+            lazy=lazy,
+            read_only_parquet_metadata=read_only_parquet_metadata,
+        ).expr
 
     @staticmethod
     def deferred_reads_to_memtables(
         loaded, expr_path, read_only_parquet_metadata=False
     ):
-        def resolve_read(dr):
+        (expr, _) = ExprLoader.rehydrate_bundled_reads(
+            loaded, expr_path, read_only_parquet_metadata=read_only_parquet_metadata
+        )
+        return expr
+
+    @staticmethod
+    def rehydrate_bundled_reads(
+        loaded, expr_path, read_only_parquet_metadata=False
+    ) -> tuple[ir.Expr, tuple[tuple[Node, Read], ...]]:
+        """Replace each bundled ``Read`` with what it stands for.
+
+        Returns the expression and, for each read replaced by another node
+        (a memtable, or a table on the read's backend), that node and the
+        read as the build hashed it: its ``hash_path`` resolved under
+        *expr_path*.
+        """
+
+        def resolved(dr):
+            path = expr_path.joinpath(dict(dr.read_kwargs)[ReadKwarg.read_path])
+            args = dict(zip(dr.__argnames__, dr.__args__)) | {
+                "read_kwargs": update_read_kwargs(
+                    dr.read_kwargs, ((ReadKwarg.hash_path, path),)
+                )
+            }
+            return dr.__recreate__(args)
+
+        def rehydrate(dr, node):
             kw = dict(dr.read_kwargs)
-            path = expr_path.joinpath(kw[ReadKwarg.read_path])
             if BundledSourceTypes.inmemory in kw:
                 import pyarrow.parquet as pq  # noqa: PLC0415
 
+                path = expr_path.joinpath(kw[ReadKwarg.read_path])
                 df = (
                     pq.read_schema(path).empty_table().to_pandas()
                     if read_only_parquet_metadata
                     else default_backend().read_parquet(path).execute()
                 )
                 return ibis.memtable(df, schema=dr.schema, name=dr.name).op()
-            resolved_kwargs = update_read_kwargs(
-                dr.read_kwargs, ((ReadKwarg.hash_path, path),)
-            )
             relocatable = kw.get(ReadKwarg.relocatable, False)
-            args = dict(zip(dr.__argnames__, dr.__args__)) | {
-                "read_kwargs": resolved_kwargs
-            }
-            node = dr.__recreate__(args)
             return node if relocatable else node.make_dt()
 
-        drs = tuple(
-            dr
+        resolved_reads = tuple(
+            (dr, resolved(dr))
             for dr in walk_nodes(Read, loaded)
             if ReadKwarg.read_path in dict(dr.read_kwargs)
         )
-        replacements = {dr: resolve_read(dr) for dr in drs}
+        replacements = {dr: rehydrate(dr, node) for (dr, node) in resolved_reads}
         op = loaded.op()
         if replacements:
             op = replace_nodes(replace_from_mapping(replacements), op)
-        return op.to_expr()
+        rehydrated = tuple(
+            (replacements[dr], node)
+            for (dr, node) in resolved_reads
+            if replacements[dr] != node
+        )
+        return op.to_expr(), rehydrated
 
     @staticmethod
     def replace_base_path(expr, base_path):
@@ -1166,6 +1539,63 @@ class ExprLoader:
         return replace_nodes(replacer, expr).to_expr()
 
 
+@frozen
+class LoadedBuild:
+    """A loaded build, and the bundled reads its load rehydrated.
+
+    expr.yaml stores each bundled table as a ``Read`` of its parquet; loading
+    rehydrates the read (a memtable, or a table on the read's backend). The
+    ``node_hash`` values expr.yaml and the build's lineage record are the
+    stored nodes' hashes, so a rehydrated node, and every node above it,
+    hashes differently on :attr:`expr`. :meth:`stored_nodes` maps each node
+    back to the node expr.yaml stores for it, so a lookup by ``node_hash``
+    (``find_by_expr_hash``'s *as_stored*) finds it. (Re-pointing parquet
+    caches at ``cache_dir`` changes no ``node_hash``.)
+    """
+
+    expr = field(validator=instance_of(ir.Expr))
+    # rehydrated node -> the bundled Read it replaced, hash_path resolved
+    rehydrated = field(validator=instance_of(tuple), default=())
+
+    def stored_nodes(self, expr: ir.Expr | None = None) -> dict[Node, Node]:
+        """Map each node of *expr* to the node expr.yaml stores for it.
+
+        *expr* defaults to :attr:`expr`; an expression derived from it (code
+        applied, params bound, fused) works too, as far as it keeps the
+        loaded nodes. A node maps to itself where nothing under it was
+        replaced.
+        """
+        rehydrated = dict(self.rehydrated)
+        if not rehydrated:
+            # nothing was rehydrated: every node is as expr.yaml stores it
+            return {}
+        replaced: dict[Node, Node] = {}
+        rebuilt: dict[Node, Node] = {}
+
+        def replacer(op, kwargs):
+            match rehydrated.get(op):
+                case Read() as read:
+                    made = read
+                case _:
+                    made = op.__recreate__(kwargs) if kwargs else op
+            replaced[op] = made
+            return made
+
+        def recreate_recording(op, kwargs):
+            # an opaque op (RemoteTable, CachedNode) is rebuilt after the
+            # replacer returns it, its sub-expressions rewritten
+            made = recreate_opaque(op, kwargs)
+            rebuilt[op] = made
+            return made
+
+        replace_nodes(
+            replacer,
+            self.expr if expr is None else expr,
+            recreate=recreate_recording,
+        )
+        return {op: rebuilt.get(made, made) for (op, made) in replaced.items()}
+
+
 @functools.wraps(ExprLoader)
 def load_expr(expr_path, **kwargs):
     raise_on_unbound = kwargs.pop("raise_on_unbound", False)
@@ -1173,6 +1603,18 @@ def load_expr(expr_path, **kwargs):
     read_only_parquet_metadata = kwargs.pop("read_only_parquet_metadata", False)
     expr_loader = ExprLoader(expr_path, **kwargs)
     return expr_loader.load_expr(
+        raise_on_unbound=raise_on_unbound,
+        lazy=lazy,
+        read_only_parquet_metadata=read_only_parquet_metadata,
+    )
+
+
+def load_build(expr_path, **kwargs) -> LoadedBuild:
+    """:func:`load_expr`, returning the :class:`LoadedBuild`."""
+    raise_on_unbound = kwargs.pop("raise_on_unbound", False)
+    lazy = kwargs.pop("lazy", False)
+    read_only_parquet_metadata = kwargs.pop("read_only_parquet_metadata", False)
+    return ExprLoader(expr_path, **kwargs).load_build(
         raise_on_unbound=raise_on_unbound,
         lazy=lazy,
         read_only_parquet_metadata=read_only_parquet_metadata,

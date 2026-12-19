@@ -64,6 +64,14 @@ without you editing a pipeline—the rule set in force is folded into the build
 hash, so a build produced under a different set of rules is honestly a
 different artifact.
 
+The environment doesn't move it. The wheel, `requirements.txt` and Python
+version that travel with a build are not part of the hash, so the same pipeline
+pinned to two Xorq releases gets the same name. Rebuilding after a
+dependency-only change replaces `requirements.txt` inside the existing build
+directory, and `xorq catalog add` refuses the new build because the entry
+already exists. To record the new environment, `xorq catalog remove` the entry
+and add the new build; the earlier environment stays in the catalog's Git history.
+
 Build hashes and cache keys are separate. Cache keys are computed by the
 [cache strategies](intelligent_caching_system.qmd) and are deliberately
 neutral to *which rules are registered*, so adding, removing or replacing a

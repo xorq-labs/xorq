@@ -70,24 +70,20 @@ nix run github:xorq-labs/xorq
 
 ### 2. Verify the installation
 
-Run a query against the embedded backend. It ships with the base package, so no extra setup is needed.
+Count the disputed payments in the five payments from the [README walkthrough](https://github.com/xorq-labs/xorq#try-it-with-five-payments). The query runs on the embedded backend, which ships with the base package, so it needs no extras and no downloads.
 
 ```{python}
 import xorq.api as xo
 
-con = xo.connect()
-iris = xo.examples.iris.fetch(backend=con)
-
-result = (
-    iris.filter(xo._.sepal_length > 5)
-    .group_by("species")
-    .agg(total_width=xo._.sepal_width.sum())
-    .execute()
-)
-print(result)
+payments = xo.memtable({
+    "id": [1, 2, 3, 4, 5],
+    "status": ["open", "none", "upheld", "dismissed", "none"],
+})
+disputes = payments.filter(payments.status != "none")
+print(disputes.count().execute())
 ```
 
-If you see sepal widths aggregated by species, the installation works.
+If it prints `3`, the installation works.
 
 ### 3. Install optional extras
 
@@ -122,4 +118,4 @@ pip install "xorq[examples,duckdb,snowflake,postgres,pyiceberg,datafusion,sqlite
 ## See also
 
 - [Connect to a backend](connect_to_backends.qmd)
-- [Quickstart](../getting_started/quickstart.qmd)
+- [Try Xorq in five minutes](../getting_started/five_minute_quickstart.qmd)

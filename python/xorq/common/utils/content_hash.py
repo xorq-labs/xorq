@@ -15,8 +15,11 @@ the generated name of a backend table read without ``table_name``.
 ``ibis_yaml`` (expr.yaml node labels / ``node_hash``) and lineage
 extraction key the same node identically. A build serializes the prepared
 expression (memtables, in-memory backend tables and relocatable reads become
-bundled reads) while lineage walks the expression as given, so the two
-cross-reference only where preparation leaves a node unchanged.
+bundled reads), and its lineage walks that same prepared expression in the
+same translation, so every relation in a build's lineage carries the
+``node_hash`` expr.yaml stores for it. Loading the build rehydrates those
+reads; ``LoadedBuild.stored_nodes`` maps the loaded nodes back to the stored
+ones, so a lookup by ``node_hash`` still finds them.
 
 Leaves keep the identity their handlers give them (a backend table its
 profile and name, a ``Read`` its kwargs, a memtable its contents). A value op

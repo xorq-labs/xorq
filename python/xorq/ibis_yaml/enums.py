@@ -15,6 +15,7 @@ class WritePhase(enum.IntEnum):
     DATA = 0  # parquet + copied read files — tokenized by the expr YAML
     ARTIFACT = 1  # metadata / profiles / debug SQL — order-independent
     EXPR = 2  # expr YAML — must follow DATA so its inputs exist
+    METADATA = 3  # expr_metadata.json — its lineage reuses the expr YAML's translation
 
 
 class DumpFiles(StrEnum):

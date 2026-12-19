@@ -2,7 +2,7 @@ name: ci-test-gcs
 
 on:
   workflow_dispatch:
-  pull_request_target:
+  pull_request:
     types:
       - labeled
 
@@ -25,22 +25,33 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'ci-test-gcs'
+    # id-token: google-github-actions/auth exchanges the job's OIDC token
+    # through workload identity federation; this job uses no key secret.
+    # Accepted limit: every step can request that token, dependency code
+    # included; gating it behind a reviewed environment is separate work.
+    permissions:
+      contents: read
+      id-token: write
+    # A labelled fork PR skips here. GitHub makes a fork PR's write
+    # permissions read-only unless "Send write tokens to workflows from pull
+    # requests" is on; we read that as leaving the auth step no OIDC token.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'ci-test-gcs' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       matrix:
         target: ["x86_64"]
         python-version: ["3.11"]
     steps:
+      # pull_request, not pull_request_target: GitHub passes a fork PR's run
+      # no secrets but GITHUB_TOKEN, and read-only write permissions. Its
+      # docs do not say that covers id-token; we read it as withholding the
+      # GCP identity below from fork code, and the job's if skips forks too.
       - name: checkout
-        uses: actions/checkout@v6
-        if: github.event.label.name != 'ci-test-gcs'
-
-      - name: checkout
-        if: github.event.label.name == 'ci-test-gcs'
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
 
       - uses: extractions/setup-just@v4
         env:
@@ -57,19 +68,42 @@ jobs:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
 
       - name: Install the project
         run: uv sync --extra examples --group dev --group test
         working-directory: ${{ github.workspace }}
 
-      # Inline copy of .github/actions/postgres, which a pull_request_target
-      # job must not run from the PR head; keep the env values in step with it.
       - name: start services
         run: docker compose up --build --wait
 
+      # The Rust object_store GCS client cannot read the external_account
+      # file that WIF writes to GOOGLE_APPLICATION_CREDENTIALS, so the two
+      # tests that read the public gs://cloud-samples-data bucket run in the
+      # next step, anonymously.
       - name: pytest
-        run: uv run --no-sync pytest --import-mode=importlib -m gcs python/xorq/ -v --cov --cov-report=xml
+        run: >-
+          uv run --no-sync pytest --import-mode=importlib -m gcs python/xorq/ -v --cov --cov-report=xml
+          --deselect python/xorq/tests/test_register_read.py::test_deferred_read_parquet_from_gcs
+          --deselect python/xorq/tests/test_register_read.py::test_get_object_metadata_gcs
+        working-directory: ${{ github.workspace }}
+        env:
+          GCS_ENABLED: True
+
+      # object_store reads the credentials file before it honours
+      # skip_signature, so the file must be unset, not only overridden.
+      # --cov-append adds to the main step's coverage rather than replacing it.
+      # Accepted limit: !cancelled() also runs this step after a setup
+      # failure, which then reports a second, unrelated failure.
+      - name: pytest (public bucket, anonymous)
+        if: ${{ !cancelled() }}
+        run: >-
+          env -u GOOGLE_APPLICATION_CREDENTIALS GOOGLE_SKIP_SIGNATURE=true
+          uv run --no-sync pytest --import-mode=importlib -m gcs -v --cov --cov-append --cov-report=xml
+          python/xorq/tests/test_register_read.py::test_deferred_read_parquet_from_gcs
+          python/xorq/tests/test_register_read.py::test_get_object_metadata_gcs
         working-directory: ${{ github.workspace }}
         env:
           GCS_ENABLED: True

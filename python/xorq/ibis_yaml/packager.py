@@ -918,7 +918,13 @@ def uv_tool_run(
     with_requirements=None,
     check=True,
     capture_output=True,
+    env_overrides: tuple[tuple[str, str], ...] = (),
 ):
+    """Run ``uv tool run ...``.
+
+    ``env_overrides`` are set in the child's environment, built from this
+    process's (``os.environ`` itself is left alone).
+    """
     from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
 
     match with_:
@@ -950,9 +956,15 @@ def uv_tool_run(
         span.set_attribute("python_version", python_version or "")
         span.set_attribute("isolated", isolated)
         kwargs = {"capture_output": True, "text": True} if capture_output else {}
-        env = _nix_env()
-        if env is not None:
-            kwargs["env"] = env
+        match (_nix_env(), env_overrides):
+            case (None, ()):
+                pass
+            case (None, overrides):
+                # the child needs the whole environment, not one variable
+                inherited = os.environ.copy()  # xorq-style: disable=os-environ
+                kwargs["env"] = inherited | dict(overrides)
+            case (env, overrides):
+                kwargs["env"] = env | dict(overrides)
         try:
             return subprocess.run(run_args, check=check, **kwargs)
         except subprocess.CalledProcessError as e:

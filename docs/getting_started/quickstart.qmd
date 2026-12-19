@@ -1,8 +1,8 @@
 ---
-title: "Quickstart"
+title: "Build and serve an ML pipeline"
 description: "Build and run your first Xorq ML pipeline in under five minutes"
 icon: "pencil-square"
-headline: "Get a first taste of Xorq"
+headline: "Train, run and serve a model from a template"
 ---
 
 After completing this guide, you have a working ML pipeline. This pipeline loads data, trains a model, and generates predictions. It uses Xorq's deferred execution model.
@@ -234,7 +234,7 @@ Run the server with your build hash:
 xorq serve-unbound builds/$BUILD_HASH \
   --host localhost \
   --port 8001 \
-  --to-unbind-hash d9cebcfbeeadc40f4a39814357716481
+  --to-unbind-tag penguins_input
 ```
 
 ### Windows (PowerShell)
@@ -242,17 +242,17 @@ xorq serve-unbound builds/$BUILD_HASH \
 xorq serve-unbound builds/$env:BUILD_HASH `
   --host localhost `
   --port 8001 `
-  --to-unbind-hash d9cebcfbeeadc40f4a39814357716481
+  --to-unbind-tag penguins_input
 ```
 
 ### Windows (CMD)
 ```cmd
-xorq serve-unbound builds/%BUILD_HASH% --host localhost --port 8001 --to-unbind-hash d9cebcfbeeadc40f4a39814357716481
+xorq serve-unbound builds/%BUILD_HASH% --host localhost --port 8001 --to-unbind-tag penguins_input
 ```
 
 :::
 
-The server starts and listens for incoming requests on the specified host and port.
+`--to-unbind-tag penguins_input` picks the prediction input that the template tags `penguins_input`. The server swaps it for the rows a client sends. The server starts and listens for incoming requests on the specified host and port.
 
 With your pipeline running locally, the next step is to serve a UDXF expression as an endpoint.
 

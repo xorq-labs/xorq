@@ -8,6 +8,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Details
 
+## [0.5.4] - 2026-12-19
+### Details
+#### Added
+- Add "Share a ledger" continuing the payments quickstart by @hussainsultan in [#2820](https://github.com/xorq-labs/xorq/pull/2820)
+
+#### Changed
+- Share connections across Catalog.load with con_cache by @hussainsultan in [#2800](https://github.com/xorq-labs/xorq/pull/2800)
+- Walk each subtree once per decomposition by @hussainsultan in [#2808](https://github.com/xorq-labs/xorq/pull/2808)
+- One connection per connection content via an opt-in SessionPool by @hussainsultan in [#2806](https://github.com/xorq-labs/xorq/pull/2806)
+- Lead with a runnable five-payment walkthrough by @hussainsultan in [#2795](https://github.com/xorq-labs/xorq/pull/2795)
+- Say the build hash covers the pipeline, not its environment by @hussainsultan in [#2811](https://github.com/xorq-labs/xorq/pull/2811)
+- Organize navigation around what developers want to do by @hussainsultan in [#2812](https://github.com/xorq-labs/xorq/pull/2812)
+- Say where the docs mean a ledger when they say catalog by @hussainsultan in [#2813](https://github.com/xorq-labs/xorq/pull/2813)
+- Make "Your first build" run on a clean install; payments example for Claude Code by @hussainsultan in [#2817](https://github.com/xorq-labs/xorq/pull/2817)
+- Examples extra on onboarding pages; lead What's Xorq? with work saved by @hussainsultan in [#2821](https://github.com/xorq-labs/xorq/pull/2821)
+- Footer Quickstart points at the five-minute quickstart by @hussainsultan in [#2819](https://github.com/xorq-labs/xorq/pull/2819)
+- Sync plugin page with the current Claude Code plugin by @hussainsultan in [#2818](https://github.com/xorq-labs/xorq/pull/2818)
+- Document all twelve backends, including Databricks by @hussainsultan in [#2824](https://github.com/xorq-labs/xorq/pull/2824)
+- Extract a build's lineage from its expr.yaml translation by @hussainsultan in [#2797](https://github.com/xorq-labs/xorq/pull/2797)
+
+#### Fixed
+- Cancel an exchange whose input fails instead of hanging by @hussainsultan in [#2793](https://github.com/xorq-labs/xorq/pull/2793)
+- Clone a backend for a profile without reconnecting by @hussainsultan in [#2802](https://github.com/xorq-labs/xorq/pull/2802)
+- Don't fuse or pick a backend across two databases by @hussainsultan in [#2804](https://github.com/xorq-labs/xorq/pull/2804)
+- Raise when registered leaves share a name but not content by @hussainsultan in [#2803](https://github.com/xorq-labs/xorq/pull/2803)
+- Don't share an in-memory duckdb connection through con_cache by @hussainsultan in [#2807](https://github.com/xorq-labs/xorq/pull/2807)
+- Fix the install check, penguins quickstart and reference links by @hussainsultan in [#2810](https://github.com/xorq-labs/xorq/pull/2810)
+- A pooled single-entry catalog run re-invokes when its pinned xorq has the pool by @hussainsultan in [#2809](https://github.com/xorq-labs/xorq/pull/2809)
+- Stack the footer above the sticky sidebars by @hussainsultan in [#2823](https://github.com/xorq-labs/xorq/pull/2823)
+
 ## [0.5.3] - 2026-12-16
 ### Details
 #### Changed

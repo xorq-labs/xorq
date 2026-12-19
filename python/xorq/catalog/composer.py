@@ -37,13 +37,23 @@ class ExprComposer:
     )
     code = field(default=None, validator=optional(instance_of(str)))
     alias = field(default=None, validator=optional(instance_of(str)))
+    # How ``source`` hydrates its connections (a dict or a SessionPool, see
+    # ``bind``); not part of the recipe.
+    con_cache = field(default=None, eq=False, repr=False)
 
     @cached_property
     def expr(self):
         if self.transforms:
-            current = bind(self.source, *self.transforms, alias=self.alias)
+            current = bind(
+                self.source,
+                *self.transforms,
+                alias=self.alias,
+                con_cache=self.con_cache,
+            )
         else:
-            current = _make_source_expr(self.source, alias=self.alias)
+            current = _make_source_expr(
+                self.source, alias=self.alias, con_cache=self.con_cache
+            )
 
         if self.code is not None:
             current = _eval_code(self.code, current)

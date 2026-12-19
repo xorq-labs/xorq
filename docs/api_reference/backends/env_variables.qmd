@@ -51,6 +51,18 @@ Snowflake data warehouse connection parameters.
 
 **Note**—Snowflake accounts can be identified by their account locator or account URL format.
 
+### Databricks configuration (`.env.databricks.template`)
+
+Databricks SQL warehouse connection parameters, read by
+`xo.databricks.connect_env()`.
+
+| Variable | Description | Required | 
+|----------|-------------|----------|
+| `DATABRICKS_SERVER_HOSTNAME` | Workspace hostname, for example `dbc-a1b2c3d4-e5f6.cloud.databricks.com` | Yes | 
+| `DATABRICKS_HTTP_PATH` | HTTP path of the SQL warehouse or cluster | Yes | 
+| `DATABRICKS_TOKEN` | Personal access token | Yes | 
+| `DATABRICKS_PORT` | Port | No | 
+
 ### Weather API configuration (`.env.weather.template`)
 
 OpenWeatherMap API integration settings.

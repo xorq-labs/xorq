@@ -67,7 +67,7 @@ from xorq.catalog.exceptions import CatalogConfigurationError, CatalogPushError
 from xorq.catalog.expr_utils import (
     build_expr_context,
     build_expr_context_zip,
-    load_expr_from_zip,
+    load_build_from_zip,
 )
 from xorq.catalog.git_utils import (
     add_as_submodule,
@@ -796,14 +796,30 @@ class Catalog:
         does), so they join without "Multiple backends found", and each still
         sits under its ``catalog-source`` tag. ``None`` (the default) hydrates
         fresh connections per load. Each load's extract dir is anchored on the
-        shared connection, so none is swept before that connection is
-        released or the process exits. ``load`` never closes the connections
-        in ``con_cache``: whoever owns the dict calls ``disconnect()`` on them.
+        connection it hydrated onto, so none is swept before that connection
+        is released or the process exits. ``load`` never closes the
+        connections in ``con_cache``: whoever owns the dict calls
+        ``disconnect()`` on them.
 
         ``con`` and ``con_cache`` are independent: ``con_cache`` hydrates the
         entry's own connections, ``con`` picks the backend of the wrapping
-        ``RemoteTable`` (default: the hydrated entry's backend). Passing both
-        does both.
+        ``RemoteTable`` (default: the hydrated entry's backend, except for
+        in-memory duckdb, below). Passing both does both.
+
+        duckdb streams one result per connection, so an unnamed in-memory
+        duckdb entry (``database=":memory:"``) is not shared through
+        ``con_cache`` (a ``ConCacheDuckDBWarning`` says so), and without
+        ``con`` its ``RemoteTable`` goes on a host connection of the same
+        profile, not the one its payload streams from; such loads through one
+        ``con_cache`` share that host, so they still compose. N such loads of
+        one profile without ``con`` thus hold N + 1 connections, not 1 (N with
+        ``con``); all of them are in ``con_cache`` for its owner to close. A
+        named in-memory database (``":memory:<name>"``) and a file-backed
+        duckdb entry share through ``con_cache`` like any other backend. An
+        unnamed in-memory connection the caller put in ``con_cache`` itself is
+        used as every such load's payload connection, so those loads share it
+        and fail unfused, as on main; the host connection and the warning
+        still apply to them.
         """
         from xorq.catalog.bind import _make_source_expr  # noqa: PLC0415
 
@@ -1643,9 +1659,25 @@ class CatalogEntry:
         cache_dir=None,
         con_cache=None,
     ):
+        return self.load_build(
+            lazy=lazy,
+            read_only_parquet_metadata=read_only_parquet_metadata,
+            cache_dir=cache_dir,
+            con_cache=con_cache,
+        ).expr
+
+    def load_build(
+        self,
+        lazy=False,
+        read_only_parquet_metadata=False,
+        cache_dir=None,
+        con_cache=None,
+    ):
+        """:meth:`load_expr`, returning the ``LoadedBuild`` (for a lookup by a
+        ``node_hash`` the entry's expr.yaml or lineage records)."""
         if not self.is_content_local:
             self.fetch()
-        return load_expr_from_zip(
+        return load_build_from_zip(
             self.catalog_path,
             lazy=lazy,
             read_only_parquet_metadata=read_only_parquet_metadata,

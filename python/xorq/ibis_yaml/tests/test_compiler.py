@@ -25,7 +25,9 @@ from attr import evolve
 from toolz import identity
 
 import xorq.api as xo
+import xorq.common.utils.lineage_utils as lineage_utils
 import xorq.expr.datatypes as dt
+import xorq.expr.relations
 import xorq.vendor.ibis as ibis
 import xorq.vendor.ibis.expr.operations.relations as rel
 from xorq import udf
@@ -62,6 +64,7 @@ from xorq.ibis_yaml.common import (
 )
 from xorq.ibis_yaml.compiler import (
     ArtifactStore,
+    ConCacheDuckDBWarning,
     DumpFiles,
     ExprDumper,
     ExprKind,
@@ -73,8 +76,11 @@ from xorq.ibis_yaml.compiler import (
     _prepare_relocatable_reads,
     _sanitize_generated_names,
     build_expr,
+    dehydrate_cons,
+    hydrate_cons,
     load_expr,
     make_read_op,
+    profile_content_key,
 )
 from xorq.ibis_yaml.config import config
 from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RegistryEnum, WritePhase
@@ -1053,6 +1059,137 @@ def test_build_expr_kind_bound(tmp_path):
     assert "schema_in" not in entry
 
 
+def test_build_lineage_hashes_relations_as_expr_yaml_does(tmp_path: Path) -> None:
+    # Lineage hashes the graph expr.yaml stores, in the translation that wrote
+    # it: an in-memory table is stored as a Read of the bundled parquet, so
+    # lineage shows that Read, and every relation's node_hash is expr.yaml's.
+    expr = (
+        xo.memtable({"a": [1, 2, 3], "b": [4, 5, 6]})
+        .filter(xo._.a > 1)
+        .into_backend(xo.duckdb.connect())
+        .select("b")
+    )
+    build_dir = build_expr(expr, builds_dir=tmp_path)
+    doc = yaml12.parse_yaml((build_dir / DumpFiles.expr).read_text())
+    yaml_hashes = {
+        node[NodeKey.node_hash] for node in doc["definitions"]["nodes"].values()
+    }
+    lineage = json.loads((build_dir / DumpFiles.expr_metadata).read_text())["lineage"]
+
+    def is_relation(name: str) -> bool:
+        cls = getattr(rel, name, None) or getattr(xorq.expr.relations, name, None)
+        return isinstance(cls, type) and issubclass(cls, rel.Relation)
+
+    relations = [n for n in lineage["nodes"] if is_relation(n["type"])]
+    assert len(relations) >= 4
+    assert {n["node_hash"] for n in relations} <= yaml_hashes
+    leaves = [n for n in relations if n["type"] in ("Read", "InMemoryTable")]
+    assert [(n["type"], n.get("boundary_kind")) for n in leaves] == [
+        ("Read", "ingestion")
+    ]
+    # the bundled parquet is named by its build-relative path, as in expr.yaml,
+    # never by the build's temporary dir: two builds write the same sidecar
+    [read] = leaves
+    relative = read["read_kwargs"]["read_path"]
+    assert not Path(relative).is_absolute()
+    assert read["path_or_uri"] == read["read_kwargs"]["hash_path"] == relative
+    assert str(tmp_path) not in (build_dir / DumpFiles.expr_metadata).read_text()
+
+
+def _lineage_nodes(build_dir: Path) -> list[dict]:
+    meta = json.loads((build_dir / DumpFiles.expr_metadata).read_text())
+    return meta["lineage"]["nodes"]
+
+
+def test_build_lineage_reuses_the_expr_yaml_translation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The build translates its graph once, for expr.yaml, and lineage hashes
+    # relations out of that same TranslationContext. Translating again in a
+    # fresh context is the cost this avoids, and the context is what makes
+    # lineage's node_hash expr.yaml's.
+    yaml_contexts = []
+    lineage_contexts = []
+    to_yaml = YamlExpressionTranslator.to_yaml
+    extract = lineage_utils.extract_lineage_dag
+
+    def recording_to_yaml(expr, profiles=(), cache_dir=None, context=None):
+        yaml_contexts.append(context)
+        return to_yaml(expr, profiles, cache_dir, context)
+
+    def recording_extract(expr, context=None, **kwargs):
+        lineage_contexts.append(context)
+        return extract(expr, context=context, **kwargs)
+
+    monkeypatch.setattr(
+        YamlExpressionTranslator, "to_yaml", staticmethod(recording_to_yaml)
+    )
+    monkeypatch.setattr(lineage_utils, "extract_lineage_dag", recording_extract)
+
+    build_expr(xo.memtable({"a": [1, 2]}).filter(xo._.a > 1), builds_dir=tmp_path)
+
+    [yaml_context] = yaml_contexts
+    [lineage_context] = lineage_contexts
+    assert isinstance(yaml_context, TranslationContext)
+    assert lineage_context is yaml_context
+
+
+def test_build_lineage_names_a_bundled_file_by_its_original_location(
+    tmp_path: Path,
+) -> None:
+    # A relocated local read is stored as a Read of its bundled copy under
+    # reads/; lineage shows that bundled path, and the file's original
+    # location beside it.
+    parquet_path = tmp_path / "source.parquet"
+    pd.DataFrame({"a": [1, 2, 3]}).to_parquet(parquet_path)
+    t = deferred_read_parquet(parquet_path, xo.connect(), table_name="src")
+    build_dir = build_expr(
+        t.filter(t.a > 1), builds_dir=tmp_path / "builds", relocate_reads=True
+    )
+
+    [read] = [n for n in _lineage_nodes(build_dir) if n["type"] == "Read"]
+
+    assert read["path_or_uri"].startswith("reads/")
+    assert read["read_kwargs"]["hash_path"] == read["path_or_uri"]
+    assert read["original_location"] == str(parquet_path)
+    assert read["table_name"] == "src"
+
+
+def test_build_lineage_of_a_bundled_memtable_names_no_original_location(
+    tmp_path: Path,
+) -> None:
+    build_dir = build_expr(
+        xo.memtable({"a": [1, 2]}, name="people").filter(xo._.a > 1),
+        builds_dir=tmp_path,
+    )
+
+    [read] = [n for n in _lineage_nodes(build_dir) if n["type"] == "Read"]
+
+    assert read["path_or_uri"].startswith("memtables/")
+    assert "original_location" not in read
+    assert read["table_name"] == "people"
+
+
+def test_build_lineage_collapses_twin_tables_as_expr_yaml_does(
+    tmp_path: Path,
+) -> None:
+    # Two in-memory tables with the same name and contents, on two
+    # connections, bundle to one parquet, and expr.yaml stores them as one
+    # Read. Lineage is that stored graph, so it shows one leaf and one
+    # RemoteTable where the expression has two of each.
+    con = xo.connect()
+    left = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
+    right = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
+    expr = left.into_backend(con).join(right.into_backend(con), "k")
+    assert len(walk_nodes(RemoteTable, expr)) == 2
+
+    build_dir = build_expr(expr, builds_dir=tmp_path)
+
+    types = [n["type"] for n in _lineage_nodes(build_dir)]
+    assert types.count("Read") == 1
+    assert types.count("RemoteTable") == 1
+
+
 def test_build_expr_kind_partial(tmp_path):
     t = xo.table(schema={"a": "int64"})
     expr = t.filter(t.a > 0)
@@ -2024,8 +2161,8 @@ def test_load_expr_con_cache_shares_same_profile_connections(
     counterpart to `combine.py`'s `_rebind_same_profile_sources` -- callers
     that load several builds up front (join_builds/union_builds, catalog
     join/union) share one cache across all their loads."""
-    left = deferred_read_parquet(sample_parquet, xo.duckdb.connect(), table_name="t")
-    right = deferred_read_parquet(sample_parquet, xo.duckdb.connect(), table_name="t")
+    left = deferred_read_parquet(sample_parquet, xo.connect(), table_name="t")
+    right = deferred_read_parquet(sample_parquet, xo.connect(), table_name="t")
     left_path = build_expr(left, builds_dir=builds_dir)
     right_path = build_expr(right, builds_dir=builds_dir)
 
@@ -2036,6 +2173,66 @@ def test_load_expr_con_cache_shares_same_profile_connections(
     left_backends, _ = loaded_left._find_backends()
     right_backends, _ = loaded_right._find_backends()
     assert left_backends[0] is right_backends[0]
+
+
+@pytest.mark.parametrize(
+    ("make_con", "shared"),
+    (
+        (lambda tmp_path: xo.duckdb.connect(), False),
+        (lambda tmp_path: xo.duckdb.connect(str(tmp_path / "f.duckdb")), True),
+        (lambda tmp_path: xo.sqlite.connect(str(tmp_path / "f.sqlite")), True),
+        (lambda tmp_path: xo.connect(), True),
+    ),
+    ids=("duckdb-memory", "duckdb-file", "sqlite", "xorq"),
+)
+def test_hydrate_cons_con_cache_shares_every_backend_but_in_memory_duckdb(
+    tmp_path: pathlib.Path, make_con, shared: bool
+) -> None:
+    """w4c7: duckdb streams one result per connection, so ``con_cache`` does
+    not share an unnamed in-memory duckdb connection -- two hydrations of one
+    such profile get two connections, both held in ``con_cache`` for its owner
+    to close -- while every other backend, file-backed duckdb included, shares
+    one. ``hydrate_cons`` itself never warns: its internal callers (catalog
+    join/union, join_builds) did not ask to share."""
+    profiles = dehydrate_cons((make_con(tmp_path),))
+    con_cache: dict = {}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ((first,), (second,)) = (
+            tuple(hydrate_cons(profiles, con_cache=con_cache).values())
+            for _ in range(2)
+        )
+    duckdb_warnings = tuple(
+        w for w in caught if issubclass(w.category, ConCacheDuckDBWarning)
+    )
+    held = tuple(map(id, con_cache.values()))
+    assert (first is second, held, duckdb_warnings) == (
+        shared,
+        (id(first),) if shared else (id(first), id(second)),
+        (),
+    )
+
+
+@pytest.mark.parametrize(
+    "make_con",
+    (
+        lambda tmp_path: xo.duckdb.connect(),
+        lambda tmp_path: xo.duckdb.connect(str(tmp_path / "f.duckdb")),
+    ),
+    ids=("duckdb-memory", "duckdb-file"),
+)
+def test_hydrate_cons_uses_a_duckdb_connection_the_caller_put_in_con_cache(
+    tmp_path: pathlib.Path, make_con
+) -> None:
+    """A caller that seeds ``con_cache`` itself (as rebase seeds connections a
+    swap left, unconnected) gets that connection back, in-memory duckdb
+    included, and nothing else is added to the dict."""
+    con = make_con(tmp_path)
+    profiles = dehydrate_cons((con,))
+    seeded = con._profile.get_con(lazy=True)
+    con_cache = {profile_content_key(con._profile): seeded}
+    (hydrated,) = hydrate_cons(profiles, con_cache=con_cache).values()
+    assert (hydrated is seeded, tuple(con_cache.values())) == (True, (seeded,))
 
 
 def test_load_expr_without_con_cache_keeps_connections_independent(
@@ -2205,12 +2402,17 @@ def test_execution_handles_remote_table_in_computed_kwargs_expr(
     assert list(result["out"]) == expected_out
 
 
-def test_write_phase_expr_is_last() -> None:
-    # ExprDumper._execute_write_plans sorts plans by phase, and the expr YAML
-    # must be written last because it tokenizes the DATA parquets by content.
-    # That invariant holds only while EXPR is the highest phase value — lock it
-    # so adding a new phase can't silently reorder the expr write.
-    assert max(WritePhase) is WritePhase.EXPR
+def test_write_phases_run_data_then_expr_then_metadata() -> None:
+    # ExprDumper._execute_write_plans sorts plans by phase. The expr YAML must
+    # follow DATA because it tokenizes the DATA parquets by content, and
+    # expr_metadata.json must follow EXPR because its lineage reads the expr
+    # YAML's translation. Lock the full order so a new phase can't reorder it.
+    assert sorted(WritePhase) == [
+        WritePhase.DATA,
+        WritePhase.ARTIFACT,
+        WritePhase.EXPR,
+        WritePhase.METADATA,
+    ]
 
 
 def test_execute_write_plans_non_dedupable_collision_raises(

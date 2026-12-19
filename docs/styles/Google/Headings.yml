@@ -10,6 +10,7 @@ exceptions:
   - Arrow
   - AWS
   - Azure
+  - BigQuery
   - BSL
   - CLI
   - CMD
@@ -22,6 +23,7 @@ exceptions:
   - Flight
   - GCS
   - GitHub
+  - GizmoSQL
   - gRPC
   - I
   - Kubernetes
@@ -39,6 +41,7 @@ exceptions:
   - PowerShell
   - PR
   - Python
+  - PyIceberg
   - REPL
   - S3
   - SourceCache
