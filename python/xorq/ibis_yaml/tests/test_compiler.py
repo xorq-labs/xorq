@@ -1806,6 +1806,29 @@ def test_a_self_join_of_one_remote_table_is_load_rebuild_hash_stable(
     assert fresh.name == rebuilt.name == get_expr_hash(loaded)
 
 
+def test_a_cached_self_join_keeps_its_cache_key_through_a_build(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A loaded build finds what a live run cached: the cache key counts the
+    two RemoteTables of one token once, as the loaded join has one."""
+    database = str(tmp_path / "t.db")
+    xo.sqlite.connect(database=database).create_table(
+        "t", pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]})
+    )
+    table = xo.sqlite.connect(database=database).table("t")
+    into = xo.connect()
+    left, right = table.into_backend(into), table.into_backend(into).view()
+    expr = left.join(right, left.b == right.a).cache(
+        ParquetCache.from_kwargs(base_path=tmp_path / "cache")
+    )
+    loaded = load_expr(build_expr(expr, builds_dir=tmp_path / "builds"))
+    live_key, loaded_key = (
+        tuple(node.cache.calc_key(node.parent) for node in walk_nodes(CachedNode, e))
+        for e in (expr, loaded)
+    )
+    assert live_key == loaded_key
+
+
 @pytest.mark.parametrize(
     "right",
     [
