@@ -36,12 +36,13 @@ def get_uid_prefix(name, pattern="^(ibis_[\\w-]+_)\\w{14,26}$"):
 # Generated table names, by their uid alphabet and length:
 # - xorq.vendor.ibis.util.gen_name: ``ibis_<namespace>_`` + 26 lowercase
 #   base32 characters (a uuid4, ``=`` padding stripped);
-# - xorq.expr.relations.gen_name: that name truncated to 35 characters;
+# - xorq.expr.relations.gen_name: that name, in its one namespace
+#   ``rbr-placeholder``, truncated to 35 characters (a 14-char uid);
 # - as a build stores either: ``_sanitize_generated_names`` swaps the uid for
 #   the leaf's 32-hex content token.
 _GENERATED_NAME_PATTERNS = (
     re.compile(r"^ibis_[\w-]+_[a-z2-7]{26}$"),
-    re.compile(r"^(?=.{35}$)ibis_[\w-]+_[a-z2-7]{1,25}$"),
+    re.compile(r"^ibis_rbr-placeholder_[a-z2-7]{14}$"),
     re.compile(r"^ibis_[\w-]+_[0-9a-f]{32}$"),
 )
 

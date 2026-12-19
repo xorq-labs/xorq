@@ -1805,6 +1805,10 @@ def test_a_sidecar_written_before_node_hash_resolves_by_its_old_key() -> None:
         ("ibis_orders_2024", False),
         ("ibis_raw_customer_orders_2024", False),
         ("ibis_x_customer_transactions", False),
+        # 35 characters and a lowercase tail, like a truncated placeholder
+        pytest.param(
+            "ibis_customer_transactions_by_month", False, id="user-name-35-chars"
+        ),
         ("people", False),
         (None, False),
     ],
