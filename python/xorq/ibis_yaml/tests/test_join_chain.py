@@ -90,31 +90,80 @@ def test_asof_join_roundtrip(compiler, con, build):
     )
 
 
-def _rows(expr) -> list[tuple]:
-    return sorted(map(tuple, expr.execute().to_numpy().tolist()))
+def _rows(expr) -> tuple[tuple, ...]:
+    # nulls compare unequal to themselves: spell them so a left join compares
+    return tuple(
+        sorted(
+            tuple("null" if pd.isna(value) else value for value in row)
+            for row in expr.execute().to_numpy().tolist()
+        )
+    )
+
+
+def _one_remote_table(tmp_path) -> tuple[xo.Table, xo.Table]:
+    # one RemoteTable used on both sides: one node, told apart only by its
+    # JoinReference
+    source, into = xo.connect(), xo.connect()
+    table = source.create_table("t", pd.DataFrame({"a": (1, 2, 3), "b": (2, 3, 1)}))
+    remote = table.into_backend(into)
+    return remote, remote
+
+
+def _two_reads_of_one_file(tmp_path) -> tuple[xo.Table, xo.Table]:
+    # two reads of one file canonicalize to one node in a build
+    path = tmp_path / "t.parquet"
+    pd.DataFrame({"a": (1, 2, 3), "b": (2, 3, 1)}).to_parquet(path)
+    con = xo.connect()
+    left, right = (
+        xo.deferred_read_parquet(str(path), con, table_name="t") for _ in range(2)
+    )
+    return left, right
+
+
+def _a_view(tmp_path) -> tuple[xo.Table, xo.Table]:
+    # a control: a view is a node of its own, so the two-sided joins load on
+    # main too (the three-way cross reuses the left node, so it does not)
+    remote, _ = _one_remote_table(tmp_path)
+    return remote, remote.view()
+
+
+def _cross_then_filter(left, right):
+    joined = left.cross_join(right)
+    return joined.filter(joined.a < joined.a_right).select("a", "a_right")
 
 
 @pytest.mark.parametrize(
-    "right",
-    [
-        pytest.param(lambda table, into: table.into_backend(into), id="same-node"),
-        pytest.param(
-            lambda table, into: table.into_backend(into).view(), id="view-control"
-        ),
-    ],
+    "sides",
+    (
+        pytest.param(_one_remote_table, id="one-remote-table"),
+        pytest.param(_two_reads_of_one_file, id="two-reads-of-one-file"),
+        pytest.param(_a_view, id="view-control"),
+    ),
 )
-def test_a_join_of_one_relation_to_itself_round_trips(tmp_path, right) -> None:
-    # two into_backend calls on one table make two RemoteTables live, but a
-    # build names each by its content: the join's two sides become one node,
-    # told apart only by their JoinReference
-    source, into = xo.connect(), xo.connect()
-    table = source.create_table("t", pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]}))
-    left = table.into_backend(into)
-    other = right(table, into)
-    expr = left.join(other, left.b == other.a)
+@pytest.mark.parametrize(
+    "join",
+    (
+        pytest.param(lambda left, right: left.join(right, "a"), id="inner"),
+        pytest.param(lambda left, right: left.left_join(right, "a"), id="left"),
+        pytest.param(lambda left, right: left.semi_join(right, "a"), id="semi"),
+        pytest.param(lambda left, right: left.asof_join(right, "a"), id="asof"),
+        # on main a cross join loaded without raising, with every right
+        # column read from the left table: wrong rows, silently
+        pytest.param(lambda left, right: left.cross_join(right), id="cross"),
+        pytest.param(_cross_then_filter, id="cross-then-filter"),
+        pytest.param(
+            lambda left, right: left.cross_join(right).cross_join(
+                left, rname="{name}_r2"
+            ),
+            id="three-way-cross",
+        ),
+    ),
+)
+def test_a_join_of_one_relation_to_itself_round_trips(tmp_path, sides, join) -> None:
+    expr = join(*sides(tmp_path))
     build_path = build_expr(expr, builds_dir=tmp_path / "first")
     loaded = load_expr(build_path)
-    assert _rows(loaded) == _rows(expr) == [(1, 2, 2, 3), (2, 3, 3, 1), (3, 1, 1, 2)]
+    assert _rows(loaded) == _rows(expr)
     # a rebuild of the loaded join writes the same expr.yaml
     rebuilt_path = build_expr(loaded, builds_dir=tmp_path / "second")
     assert (rebuilt_path / "expr.yaml").read_text() == (
