@@ -26,7 +26,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     # id-token: google-github-actions/auth exchanges the job's OIDC token
-    # through workload identity federation; there is no key secret.
+    # through workload identity federation; this job uses no key secret.
     permissions:
       contents: read
       id-token: write
@@ -36,8 +36,9 @@ jobs:
         target: ["x86_64"]
         python-version: ["3.11"]
     steps:
-      # pull_request, not pull_request_target: a fork PR's run gets no
-      # secrets and no OIDC token, so fork code cannot obtain the GCP
+      # pull_request, not pull_request_target: GitHub passes no secrets to
+      # a fork PR's run and makes its token permissions read-only, which
+      # turns id-token: write off, so fork code cannot obtain the GCP
       # identity below.
       - name: checkout
         uses: actions/checkout@v6

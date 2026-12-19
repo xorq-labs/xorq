@@ -14,7 +14,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     # id-token: google-github-actions/auth exchanges the job's OIDC token
-    # through workload identity federation; there is no key secret.
+    # through workload identity federation; this job uses no key secret.
     permissions:
       contents: read
       id-token: write
