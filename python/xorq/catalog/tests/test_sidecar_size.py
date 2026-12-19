@@ -5,19 +5,27 @@ The catalog is ``sidecar_fixture.build_composed_catalog``'s.
 
 from __future__ import annotations
 
+import zipfile
+
 import pytest
+import yaml12
 
 import xorq.api as xo
 import xorq.common.utils.lineage_utils as lineage_utils
-from xorq.catalog.catalog import Catalog
+import xorq.expr.relations as xrel
+import xorq.vendor.ibis.expr.operations as ops
+from xorq.catalog.catalog import Catalog, CatalogEntry
 from xorq.catalog.enums import CatalogTag
 from xorq.catalog.tests.sidecar_fixture import (
+    COMPOSED,
     DIRECT_SOURCES,
     TRANSFORM,
+    ComposedCatalog,
     build_composed_catalog,
 )
 from xorq.common.utils.graph_utils import walk_nodes
 from xorq.expr.relations import HashingTag
+from xorq.ibis_yaml.enums import DumpFiles, NodeKey
 
 
 @pytest.fixture(scope="module")
@@ -173,3 +181,37 @@ def test_version_3_sidecar_reads_and_renders_as_written(tmp_path, monkeypatch):
     # base's table, inline: stored as a Read of base's parquet
     assert "Read" in {n["type"] for n in lineage.nodes}
     assert "Read[" in lineage_utils.format_compact_lineage(lineage)
+
+
+def _expr_yaml_node_hashes(entry: CatalogEntry) -> frozenset[str]:
+    with zipfile.ZipFile(entry.catalog_path) as archive:
+        (member,) = (
+            name for name in archive.namelist() if name.endswith(f"/{DumpFiles.expr}")
+        )
+        doc = yaml12.parse_yaml(archive.read(member).decode())
+    return frozenset(
+        node[NodeKey.node_hash] for node in doc["definitions"]["nodes"].values()
+    )
+
+
+def _is_relation(type_name: str) -> bool:
+    cls = getattr(ops, type_name, None) or getattr(xrel, type_name, None)
+    return isinstance(cls, type) and issubclass(cls, ops.Relation)
+
+
+@pytest.mark.parametrize(
+    "alias",
+    [pytest.param(alias, id=alias) for alias in ("events", *DIRECT_SOURCES, COMPOSED)],
+)
+def test_each_entrys_lineage_relation_hashes_are_its_expr_yaml_hashes(
+    composed: ComposedCatalog, alias: str
+) -> None:
+    # the sidecar node_hash == expr.yaml node_hash contract, on every entry of
+    # the composed catalog: a bundled memtable, a composed entry over catalog
+    # sources, and the entry binding a catalog transform
+    entry = composed.catalog.get_catalog_entry(alias, maybe_alias=True)
+    relations = tuple(
+        n for n in entry.metadata.lineage.nodes if _is_relation(n["type"])
+    )
+    assert relations
+    assert {n["node_hash"] for n in relations} <= _expr_yaml_node_hashes(entry)
