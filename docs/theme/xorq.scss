@@ -766,12 +766,20 @@ figcaption, caption {
   // below everything, clear of the sticky sidebars too.
   grid-row:page-bottom/span 1;
   margin-top:4rem;
+  // The left nav and right TOC are `position: sticky; z-index: 1` and stay
+  // pinned to the viewport past the end of their grid area (the browser bounds
+  // a sticky element by its containing block, #quarto-content, which also
+  // holds this footer). Stack the footer above them so it covers them as it
+  // scrolls in; its background is opaque. The phone drawer (fixed, z-index
+  // 1055) still opens above it.
+  position:relative;
+  z-index:2;
 }
 
-// Short-page fix: the left nav sidebar and right TOC are sticky with
-// `grid-row: content-top / page-bottom`, so on pages whose article is shorter
-// than the sidebar the sidebar runs into the footer band. End them at
-// content-bottom instead.
+// End the sticky sidebars' grid area at content-bottom rather than
+// page-bottom. On its own this doesn't keep them off the footer, because a
+// sticky element is bounded by its containing block, not its grid area; the
+// footer's z-index above does that.
 body.floating {
   #quarto-sidebar,
   .sidebar-navigation.floating,
