@@ -179,6 +179,9 @@ def _cases() -> dict[str, ir.Table]:
             var=t.x.var(),
             varp=t.x.var(how="pop"),
         ),
+        "agg_mean_int": t.group_by("grp").agg(
+            mi=t.id.mean(), mw=t.i32.mean(where=t.flag), mb=t.flag.mean()
+        ),
         "agg_group_concat": t.group_by("grp").agg(ss=t.s.group_concat(",")),
         "agg_approx": t.agg(q=t.x.approx_quantile(0.5), nd=t.id.approx_nunique()),
         "agg_having": t.group_by("grp").having(t.count() > 1).agg(total=t.x.sum()),

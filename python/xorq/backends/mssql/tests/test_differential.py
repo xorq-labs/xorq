@@ -54,10 +54,6 @@ TABLES = (
 
 R23E = "r23e: NOT(pred) compiles to IIF(pred, 1, 0) = 0, TRUE on NULL input"
 VNEA = "vnea: decimal literal renders as bare NUMERIC, i.e. NUMERIC(18, 0)"
-AVG_INT = (
-    "AVG over an integer column returns an integer in SQL Server (4.5 -> 4); "
-    "visit_Mean does not cast the argument to float"
-)
 RANK_FRAME = (
     "RANK/DENSE_RANK keep ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED "
     "FOLLOWING, which SQL Server rejects (Msg 10752): MSSQLCompiler.rewrites "
@@ -321,12 +317,14 @@ CASES = {
         )
     ),
     "mean_of_int": Case(
-        _agg(m=lambda a: a.int_col.mean(), n=lambda a: a.tinyint_col.mean()),
-        xfail=AVG_INT,
+        _agg(
+            m=lambda a: a.int_col.mean(),
+            n=lambda a: a.tinyint_col.mean(),
+            b=lambda a: a.bool_col.mean(),
+        ),
     ),
     "grouped_mean_nullable_int": Case(
         lambda t: t.batting.group_by("lgID").aggregate(sf=t.batting.SF.mean()),
-        xfail=AVG_INT,
     ),
     "std_var": Case(
         _agg(s=lambda a: a.double_col.std(), v=lambda a: a.int_col.var(how="pop"))

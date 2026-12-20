@@ -449,8 +449,12 @@ class MSSQLCompiler(SQLGlotCompiler):
         return self.agg.sum(arg, where=where)
 
     def visit_Mean(self, op, *, arg, where):
-        if op.arg.dtype.is_boolean():
+        dtype = op.arg.dtype
+        if dtype.is_boolean():
             arg = self.if_(arg, 1, 0)
+        if dtype.is_boolean() or dtype.is_integer():
+            # AVG over an integer returns an integer in SQL Server (4.5 -> 4)
+            arg = self.cast(arg, dt.float64)
         return self.agg.avg(arg, where=where)
 
     def visit_Not(self, op, *, arg):
