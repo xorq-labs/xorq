@@ -305,6 +305,7 @@ def _cases() -> dict[str, ir.Table]:
             dow=t.ts.day_of_week.index(),
             dname=t.ts.day_of_week.full_name(),
             ep=t.ts.epoch_seconds(),
+            ep64=t.ts.epoch_seconds().cast("int64"),
         ),
         "temporal_truncate": t.select(
             tm=t.ts.truncate("M"),

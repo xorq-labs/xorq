@@ -367,9 +367,10 @@ class MSSQLCompiler(SQLGlotCompiler):
         return self.f.date_bucket(part, op.interval.value, arg, origin)
 
     def visit_ExtractEpochSeconds(self, op, *, arg):
-        return self.cast(
-            self.f.datediff(self.v.s, "1970-01-01 00:00:00", arg, dialect=self.dialect),
-            dt.int64,
+        # DATEDIFF returns INT, which overflows past 2038-01-19; the BIGINT
+        # DATEDIFF_BIG does not
+        return self.f.datediff_big(
+            self.v.second, self.cast("1970-01-01 00:00:00", op.arg.dtype), arg
         )
 
     def visit_ExtractTemporalComponent(self, op, *, arg):
@@ -815,23 +816,22 @@ class MSSQLCompiler(SQLGlotCompiler):
         return arg.like(self.f.concat("%", end))
 
     def visit_LPad(self, op, *, arg, length, pad):
+        # The length counts trailing spaces, which LEN does not, and a longer
+        # string is cut to it, as on other backends. REPLICATE of a negative
+        # count is NULL, hence the IIF.
+        n = self.visit_StringLength(op, arg=arg)
         return self.if_(
-            length <= self.f.length(arg),
-            arg,
-            self.f.left(
-                self.f.concat(self.f.replicate(pad, length - self.f.length(arg)), arg),
-                length,
-            ),
+            length <= n,
+            self.f.left(arg, length),
+            self.f.left(self.f.concat(self.f.replicate(pad, length - n), arg), length),
         )
 
     def visit_RPad(self, op, *, arg, length, pad):
+        n = self.visit_StringLength(op, arg=arg)
         return self.if_(
-            length <= self.f.length(arg),
-            arg,
-            self.f.left(
-                self.f.concat(arg, self.f.replicate(pad, length - self.f.length(arg))),
-                length,
-            ),
+            length <= n,
+            self.f.left(arg, length),
+            self.f.left(self.f.concat(arg, self.f.replicate(pad, length - n)), length),
         )
 
 

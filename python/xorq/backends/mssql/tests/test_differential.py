@@ -272,6 +272,13 @@ CASES = {
     "day_of_week_name": Case(_sel(lambda a: a.timestamp_col.day_of_week.full_name())),
     "truncate_month": Case(_sel(lambda a: a.timestamp_col.truncate("M"))),
     "truncate_hour": Case(_sel(lambda a: a.timestamp_col.truncate("h"))),
+    "epoch_seconds": Case(_sel(lambda a: a.timestamp_col.epoch_seconds())),
+    "lpad_rpad_trailing_space": Case(
+        lambda t: t.diamonds.select(
+            l=(t.diamonds.cut + "  ").lpad(9, "*"),
+            r=(t.diamonds.cut + "  ").rpad(9, "*"),
+        )
+    ),
     "truncate_week": Case(
         lambda t: _at(t).select(
             "id",
@@ -645,6 +652,16 @@ def test_collation_is_binary(con: Backend) -> None:
         .itertuples(index=False)
     )
     assert collation.endswith("_BIN2") or "_BIN2_" in collation, collation
+
+
+def test_epoch_seconds_past_2038(con: Backend) -> None:
+    """DATEDIFF returns INT and overflows on 2038-01-19; DATEDIFF_BIG does
+    not. ibis types epoch_seconds int32 (on every backend), so a later
+    value is only representable once cast to int64."""
+    t = con.table("functional_alltypes")
+    later = ibis.timestamp("2039-06-02 23:59:59").epoch_seconds().cast("int64")
+    [value] = t.limit(1).select(v=later).execute().v.tolist()
+    assert value == 2190671999
 
 
 @pytest.mark.parametrize("datefirst", [7, 1, 3, 6])
