@@ -12,7 +12,7 @@ manager through its manifest. The ``mssql`` extra carries only
 from __future__ import annotations
 
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 from xorq.common.exceptions import XorqError, XorqTypeError
@@ -196,12 +196,19 @@ def ingestable_type(typ: pa.DataType, name: str) -> pa.DataType:
     ``uint64``    ``decimal(20, 0)``
     ``date64``    ``date32`` (date)
     ``decimal256`` with precision <= 38: ``decimal128``
+    ``timestamp[ns]``  ``timestamp[us]``, see below
     ============  ======================
 
     Nested types (struct, list, map, union), ``null``, ``duration`` and a
     ``decimal256`` wider than 38 digits raise ``XorqTypeError`` naming the
     column. A timezone-aware timestamp is loaded as its UTC wall-clock time
     (``datetime2`` has no zone).
+
+    A nanosecond timestamp loads as microseconds because the driver reads
+    every timestamp back at microseconds: a value with sub-microsecond
+    digits would return zeroed under a type that claims them, so
+    ``ingestable`` refuses it (the cast is a checked one) and a value of
+    whole microseconds round-trips exactly.
     """
     import pyarrow as pa  # noqa: PLC0415
     import pyarrow.types as pat  # noqa: PLC0415
@@ -222,6 +229,8 @@ def ingestable_type(typ: pa.DataType, name: str) -> pa.DataType:
         return pa.decimal128(20, 0)
     if pat.is_date64(typ):
         return pa.date32()
+    if pat.is_timestamp(typ) and typ.unit == "ns":
+        return pa.timestamp("us", tz=typ.tz)
     if pat.is_decimal256(typ):
         if typ.precision > 38:
             raise refuse("SQL Server decimals hold at most 38 digits")
@@ -237,11 +246,29 @@ def ingestable_type(typ: pa.DataType, name: str) -> pa.DataType:
 
 def ingestable(data: Any) -> pa.Table | pa.RecordBatchReader:
     """``data`` (a table, a reader or any Arrow stream) with every column cast
-    to its ``ingestable_type``; unchanged when no column needs it. A stream
-    stays a stream: batches are cast as they are read.
+    to its ``ingestable_type``, and checked for values SQL Server cannot
+    hold; unchanged when no column needs either. A stream stays a stream:
+    its batches are checked and cast as they are read, so a refused value
+    in a later batch fails the load midway.
+
+    Refused, with ``XorqTypeError`` naming the column: a float NaN or
+    infinity (a SQL Server ``float`` holds neither, and the driver's bulk
+    load otherwise fails with an opaque Msg 7339), and a nanosecond
+    timestamp with sub-microsecond digits (see ``ingestable_type``).
     """
+    data, _ = _ingestable(data)
+    return data
+
+
+def _ingestable(
+    data: Any,
+) -> tuple[pa.Table | pa.RecordBatchReader, list[XorqTypeError]]:
+    """``ingestable``, and the list a stream's refusal is recorded in: the
+    driver reports an error raised while it reads a stream as its own
+    OperationalError, so ``MSSQLADBC.adbc_ingest`` re-raises the refusal."""
     import pyarrow as pa  # noqa: PLC0415
 
+    refusals: list[XorqTypeError] = []
     if not isinstance(data, (pa.Table, pa.RecordBatchReader)):
         data = pa.RecordBatchReader.from_stream(data)
     schema = data.schema
@@ -249,7 +276,65 @@ def ingestable(data: Any) -> pa.Table | pa.RecordBatchReader:
         [field.with_type(ingestable_type(field.type, field.name)) for field in schema],
         metadata=schema.metadata,
     )
-    return data if target.equals(schema) else data.cast(target)
+    if target.equals(schema) and not any(map(_is_float, schema.types)):
+        return data, refusals
+    if isinstance(data, pa.Table):
+        return _checked_cast(data, target), refusals
+
+    def batches() -> Iterator[pa.RecordBatch]:
+        for batch in data:
+            try:
+                yield _checked_cast(batch, target)
+            except XorqTypeError as e:
+                refusals.append(e)
+                raise
+
+    return pa.RecordBatchReader.from_batches(target, batches()), refusals
+
+
+def _is_float(typ: pa.DataType) -> bool:
+    import pyarrow.types as pat  # noqa: PLC0415
+
+    return pat.is_floating(typ)
+
+
+def _checked_cast(
+    data: pa.Table | pa.RecordBatch, target: pa.Schema
+) -> pa.Table | pa.RecordBatch:
+    """``data`` cast to ``target``, column by column, so a refusal names its
+    column."""
+    import pyarrow as pa  # noqa: PLC0415
+    import pyarrow.compute as pc  # noqa: PLC0415
+
+    def refuse(name: str, typ: pa.DataType, why: str) -> XorqTypeError:
+        return XorqTypeError(
+            f"cannot load column {name!r} of Arrow type {typ} into SQL Server: {why}"
+        )
+
+    columns = []
+    for column, field, to in zip(data.columns, data.schema, target):
+        if _is_float(field.type) and column.null_count < len(column):
+            finite = column if field.type.bit_width > 16 else column.cast(pa.float32())
+            if not pc.all(pc.is_finite(finite)).as_py():
+                raise refuse(
+                    field.name,
+                    field.type,
+                    "it holds NaN or infinity, which a SQL Server float cannot "
+                    "store; replace them (with NULL, say) before loading",
+                )
+        try:
+            columns.append(column.cast(to.type))
+        except pa.ArrowInvalid as e:
+            if not (pa.types.is_timestamp(field.type) and field.type.unit == "ns"):
+                raise
+            raise refuse(
+                field.name,
+                field.type,
+                "it holds sub-microsecond digits, and SQL Server timestamps "
+                "read back at microsecond precision; truncate it to "
+                "microseconds (cast to timestamp[us]) before loading",
+            ) from e
+    return type(data).from_arrays(columns, schema=target)
 
 
 class MSSQLADBC(ADBCBase):
@@ -274,9 +359,13 @@ class MSSQLADBC(ADBCBase):
     ) -> None:
         # cast before the connection opens: a refused column fails with no
         # table created and no login spent
-        return super().adbc_ingest(
-            table_name, ingestable(record_batch_reader), **kwargs
-        )
+        data, refusals = _ingestable(record_batch_reader)
+        try:
+            return super().adbc_ingest(table_name, data, **kwargs)
+        except Exception as e:
+            if refusals:
+                raise refusals[0] from e
+            raise
 
 
 def normalize_mssql_backend(con: MSSQLBackend) -> tuple:

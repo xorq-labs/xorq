@@ -18,6 +18,7 @@ import pytest
 
 import xorq.api as xo
 from xorq.backends.mssql import Backend
+from xorq.common.exceptions import XorqTypeError
 from xorq.vendor.ibis import util
 from xorq.vendor.ibis.expr import types as ir
 
@@ -247,3 +248,66 @@ def test_a_decimal_too_wide_for_its_type_raises(con: Backend) -> None:
             t.select(v=t.d * t.d).to_pyarrow()
     finally:
         con.drop_table(name, force=True)
+
+
+# -- NaN / Inf and nanosecond timestamps on ingest (rx5k) ---------------------
+
+INGESTS: dict[str, Callable[[Backend, pa.Table, str], object]] = {
+    "memtable": lambda con, data, name: con.to_pyarrow(xo.memtable(data)),
+    "create_table": lambda con, data, name: con.create_table(name, data),
+    "read_record_batches": lambda con, data, name: con.read_record_batches(
+        pa.RecordBatchReader.from_batches(data.schema, data.to_batches()), name
+    ),
+    "into_backend": lambda con, data, name: (
+        xo.duckdb.connect().create_table(name, data).into_backend(con).to_pyarrow()
+    ),
+}
+
+
+@pytest.mark.parametrize("ingest", INGESTS.values(), ids=INGESTS.keys())
+@pytest.mark.parametrize("value", (float("nan"), float("inf"), float("-inf")))
+def test_a_non_finite_float_is_refused_naming_the_column(
+    con: Backend, ingest: Callable, value: float
+) -> None:
+    data = pa.table({"ok": [1.0, 2.0], "f": [1.5, value]})
+    name = util.gen_name("mssql_nonfinite")
+    try:
+        with pytest.raises(XorqTypeError, match=r"column 'f'.*NaN or infinity"):
+            ingest(con, data, name)
+        assert name not in con.list_tables()
+    finally:
+        con.drop_table(name, force=True)
+
+
+@pytest.mark.parametrize("ingest", INGESTS.values(), ids=INGESTS.keys())
+def test_finite_floats_and_nulls_still_load(con: Backend, ingest: Callable) -> None:
+    data = pa.table({"f": pa.array([1.5, None, -0.0, 1e308], pa.float64())})
+    name = util.gen_name("mssql_finite")
+    try:
+        ingest(con, data, name)
+    finally:
+        con.drop_table(name, force=True)
+
+
+NS = pa.array([1_700_000_000_123_456_789, None], pa.timestamp("ns"))
+
+
+@pytest.mark.parametrize("ingest", INGESTS.values(), ids=INGESTS.keys())
+def test_sub_microsecond_timestamps_are_refused_naming_the_column(
+    con: Backend, ingest: Callable
+) -> None:
+    # the driver reads every timestamp back at microseconds, so the last
+    # three digits would come back as zeros under a type claiming them
+    name = util.gen_name("mssql_ns")
+    try:
+        with pytest.raises(XorqTypeError, match=r"column 'ts'.*microsecond"):
+            ingest(con, pa.table({"ts": NS}), name)
+    finally:
+        con.drop_table(name, force=True)
+
+
+@pytest.mark.parametrize("tz", (None, "UTC"))
+def test_whole_microsecond_ns_timestamps_round_trip(con: Backend, tz: str) -> None:
+    ns = pa.array([1_700_000_000_123_456_000, None], pa.timestamp("ns", tz=tz))
+    data = pa.table({"ts": ns})
+    assert con.to_pyarrow(xo.memtable(data)).equals(data)
