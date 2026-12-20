@@ -537,6 +537,13 @@ class MSSQLCompiler(SQLGlotCompiler):
             default=NULL,
         )
 
+    def visit_Arbitrary(self, op, *, arg, where):
+        # No ANY_VALUE; MAX returns one of the values. MAX rejects bit, so a
+        # boolean goes through 1/0 as visit_Any does.
+        if op.arg.dtype.is_boolean():
+            arg = self._bool_to_bit(arg)
+        return self.agg.max(arg, where=where)
+
     def visit_Any(self, op, *, arg, where):
         arg = self.if_(arg, 1, 0)
         if where is not None:

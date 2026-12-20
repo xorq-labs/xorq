@@ -139,10 +139,6 @@ IMPLICITLY_UNSUPPORTED: dict[str, tuple[str, str]] = {
         ABSENT,
         "Returns an array; fails as 'MS SQL does not support complex types'.",
     ),
-    "Arbitrary": (
-        LOWERABLE,
-        "No ANY_VALUE; MIN or MAX gives a valid arbitrary value.",
-    ),
     "BaseConvert": (ABSENT, "No CONV / base-conversion function."),
     "BetweenTime": (
         LOWERABLE,
