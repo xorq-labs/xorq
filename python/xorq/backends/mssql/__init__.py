@@ -39,7 +39,12 @@ import xorq.vendor.ibis.expr.schema as sch
 import xorq.vendor.ibis.expr.types as ir
 from xorq.common.utils.defer_utils import read_csv_schema_kwargs
 from xorq.common.utils.enums import IngestMode
-from xorq.common.utils.mssql_utils import MSSQLADBC, adbc_connect, make_uri
+from xorq.common.utils.mssql_utils import (
+    MSSQLADBC,
+    adbc_connect,
+    ingestable,
+    make_uri,
+)
 from xorq.config import default_backend
 from xorq.vendor.ibis import util
 from xorq.vendor.ibis.backends.sql import SQLBackend
@@ -576,7 +581,7 @@ class Backend(
             )
         data = op.data.to_pyarrow(schema=op.schema)
         with self.con.cursor() as cur:
-            cur.adbc_ingest(op.name, data, mode=IngestMode.CREATE)
+            cur.adbc_ingest(op.name, ingestable(data), mode=IngestMode.CREATE)
 
     def read_record_batches(
         self,
