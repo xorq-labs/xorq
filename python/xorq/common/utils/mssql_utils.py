@@ -15,7 +15,10 @@ import urllib.parse
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
-from xorq.common.exceptions import XorqError, XorqTypeError
+import sqlglot as sg
+import sqlglot.expressions as sge
+
+from xorq.common.exceptions import XorqError, XorqInputError, XorqTypeError
 from xorq.common.utils.adbc_utils import ADBCBase
 from xorq.common.utils.env_utils import (
     EnvConfigable,
@@ -48,6 +51,7 @@ __all__ = [
     "make_uri",
     "normalize_mssql_backend",
     "normalize_mssql_databasetable",
+    "rename_statement",
     "resolve_mssql_schema",
 ]
 
@@ -86,6 +90,10 @@ def make_uri(
     User and password are percent-encoded, so any character may appear in
     them; ``params`` become the query string (``database`` among them).
     """
+    if password is not None and user is None:
+        raise XorqInputError(
+            "a SQL Server password was given without a user; pass `user` too"
+        )
     userinfo = ""
     if user is not None:
         userinfo = urllib.parse.quote(str(user), safe="")
@@ -96,6 +104,9 @@ def make_uri(
         **({"database": database} if database is not None else {}),
         **{key: _uri_value(value) for key, value in (params or {}).items()},
     }
+    # an IPv6 address is bracketed in a URI, so its colons are not the port's
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
     netloc = f"{userinfo}{host}:{int(port)}"
     return urllib.parse.urlunsplit(
         ("sqlserver", netloc, "", urllib.parse.urlencode(query), "")
@@ -158,6 +169,24 @@ def make_connection(**kwargs: Any) -> MSSQLBackend:
     from xorq.backends.mssql import connect  # noqa: PLC0415
 
     return connect(**(make_connection_kwargs() | kwargs))
+
+
+def rename_statement(old: str, new: str, catalog: str | None, db: str | None) -> str:
+    """``sp_rename`` of table ``old`` to ``new``, run in ``catalog``.
+
+    Every identifier is bracket-quoted (``]`` doubled), so any name is taken
+    literally; ``old`` names the table as ``schema.table`` (the procedure
+    resolves it in the database it runs in), ``new`` is the bare new name.
+    """
+    procedure = "sys.sp_rename"
+    if catalog:
+        procedure = f"{sg.to_identifier(catalog, quoted=True).sql('tsql')}.{procedure}"
+    source = sg.table(old, db=db, quoted=True).sql("tsql")
+    return (
+        f"EXEC {procedure} "
+        f"{sge.National(this=source).sql('tsql')}, "
+        f"{sge.National(this=new).sql('tsql')}"
+    )
 
 
 def adbc_connect(uri: str, *, autocommit: bool = True) -> dbapi.Connection:

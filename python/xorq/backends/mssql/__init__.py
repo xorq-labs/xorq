@@ -19,8 +19,9 @@ import contextlib
 import functools
 import inspect
 import json
+import threading
 import weakref
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from operator import itemgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -49,6 +50,7 @@ from xorq.common.utils.mssql_utils import (
     ingestable,
     make_connection,
     make_uri,
+    rename_statement,
 )
 from xorq.config import default_backend
 from xorq.vendor.ibis import util
@@ -202,6 +204,24 @@ def _conform(
     )
 
 
+def _without_ordering(query: sge.Expression) -> sge.Expression:
+    """``query`` without its top-level ``ORDER BY``, for ``SELECT ... INTO``.
+
+    SQL Server refuses an ``ORDER BY`` in a derived table unless ``TOP`` or
+    ``OFFSET`` goes with it (Msg 1033), and a table keeps no row order, so
+    the ordering means nothing there. With a limit or offset it selects the
+    rows, and stays.
+    """
+    if (
+        isinstance(query, sge.Select)
+        and query.args.get("order")
+        and not (query.args.get("limit") or query.args.get("offset"))
+    ):
+        query = query.copy()
+        query.set("order", None)
+    return query
+
+
 def _close_all(closeables: tuple[Any, ...]) -> None:
     for closeable in closeables:
         with contextlib.suppress(Exception):
@@ -245,9 +265,11 @@ class _OwningCursor:
 
     __slots__ = ("__weakref__", "_cursor", "_resources")
 
-    def __init__(self, cursor: dbapi.Cursor, con: dbapi.Connection) -> None:
+    def __init__(
+        self, cursor: dbapi.Cursor, con: dbapi.Connection, *closeables: Any
+    ) -> None:
         self._cursor = cursor
-        self._resources = _StreamResources(cursor, con)
+        self._resources = _StreamResources(cursor, con, *closeables)
 
     def __getattr__(self, name: str) -> Any:
         attr = getattr(self._cursor, name)
@@ -283,6 +305,69 @@ class _OwningCursor:
 
     def close(self) -> None:
         self._resources.close()
+
+
+class _Memtables:
+    """The durable tables a backend made for memtables, and their drops.
+
+    A drop must never wait. The finalizer that asks for one can run during
+    garbage collection, on any thread, while a stream of this process still
+    reads the table, and SQL Server makes ``DROP TABLE`` wait for that
+    stream's schema lock, without end (the driver has no timeout). So each
+    drop runs on a connection of its own (the backend's may carry an open
+    result) with ``LOCK_TIMEOUT 0``; one that would wait stays pending, and
+    is tried again when a stream closes, at the next drop and at
+    ``disconnect``.
+    """
+
+    def __init__(self, try_drop: Callable[[str], bool]) -> None:
+        self._try_drop = try_drop
+        # reentrant: a collection on a thread holding it may run a finalizer
+        # that takes it again
+        self._lock = threading.RLock()
+        self._live: set[str] = set()  # made, not yet dropped
+        self._pending: set[str] = set()  # to drop
+
+    def add(self, name: str) -> None:
+        with self._lock:
+            self._live.add(name)
+
+    def release(self, name: str) -> None:
+        """Drop ``name``'s table now if nothing holds it, or later."""
+        with self._lock:
+            if name in self._live:
+                self._pending.add(name)
+        self.flush()
+
+    def release_all(self) -> None:
+        with self._lock:
+            self._pending |= self._live
+        self.flush()
+
+    def flush(self) -> None:
+        """Try each pending drop once; the lock is not held while it runs."""
+        with self._lock:
+            names = tuple(self._pending)
+        for name in names:
+            if self._try_drop(name):
+                with self._lock:
+                    self._pending.discard(name)
+                    self._live.discard(name)
+
+    def stream_closed(self) -> _StreamClosed:
+        """A closeable for a stream's resources, last: once the stream's
+        connection has closed, its locks are gone, so retry the drops."""
+        return _StreamClosed(self)
+
+
+class _StreamClosed:
+    __slots__ = ("_memtables",)
+
+    def __init__(self, memtables: _Memtables) -> None:
+        self._memtables = memtables
+
+    def close(self) -> None:
+        self._memtables.flush()
 
 
 def _closing_batches(
@@ -370,7 +455,7 @@ class Backend(
         port: int | str = DEFAULT_PORT,
         database: str | None = None,
         trust_server_certificate: bool = False,
-        **params: Any,
+        **kwargs: Any,
     ) -> None:
         """Connect to SQL Server 2025.
 
@@ -390,11 +475,15 @@ class Backend(
         trust_server_certificate
             Skip TLS certificate validation. For a local test container with
             a self-signed certificate only.
-        params
+        kwargs
             Further connection-string parameters for the ADBC driver, passed
-            through as URI query parameters (e.g. ``encrypt="strict"``,
-            ``app_name="xorq"``).
+            through as URI query parameters (e.g. ``encrypt="strict"``, or
+            ``**{"app name": "xorq"}`` for a key that is not an identifier).
+            Named ``kwargs`` so that a profile records
+            each one as its own argument (``normalize_connect_arguments``
+            flattens ``**kwargs``), and a clone or a reloaded build keeps it.
         """
+        params = kwargs
         if trust_server_certificate:
             params = {"TrustServerCertificate": True} | params
         self._uri = make_uri(
@@ -423,6 +512,41 @@ class Backend(
         kwargs |= dict(parse_qsl(url.query)) | kwarg_overrides
         self._convert_kwargs(kwargs)
         return self.connect(**kwargs)
+
+    @functools.cached_property
+    def _memtables(self) -> _Memtables:
+        return _Memtables(self._try_drop_table)
+
+    def _try_drop_table(self, name: str) -> bool:
+        """Drop ``name`` if no lock stands in the way, without waiting: True
+        once it is gone, False if a lock held it (or the server could not be
+        reached), for a later try."""
+        table = sg.table(name, quoted=self.compiler.quoted)
+        drop = sge.Drop(kind="TABLE", this=table, exists=True).sql(self.dialect)
+        try:
+            con = self._new_connection()
+        except Exception:
+            return False
+        try:
+            with con.cursor() as cur:
+                cur.execute("SET LOCK_TIMEOUT 0")
+                cur.execute(drop)
+        except Exception:
+            return False
+        finally:
+            con.close()
+        return True
+
+    def _finalize_memtable(self, name: str) -> None:
+        self._memtables.release(name)
+
+    def disconnect(self) -> None:
+        """Drop the tables made for memtables, then close the connection.
+
+        A table an open stream still reads is dropped when that stream
+        closes."""
+        self._memtables.release_all()
+        super().disconnect()
 
     def _new_connection(self) -> dbapi.Connection:
         """A fresh autocommit connection with this backend's settings."""
@@ -468,7 +592,7 @@ class Backend(
         except Exception:
             con.close()
             raise
-        return _OwningCursor(cur, con)
+        return _OwningCursor(cur, con, self._memtables.stream_closed())
 
     def fetch_rows(self, query: str | sg.Expression) -> list[tuple]:
         """Run a short read on the backend's own connection and return every
@@ -837,30 +961,29 @@ class Backend(
         overwrite: bool,
     ) -> None:
         self._run_pre_execute_hooks(obj)
-        query = self.compiler.to_sqlglot(obj)
+        query = _without_ordering(self.compiler.to_sqlglot(obj))
         if not overwrite:
             self._execute(sge.Create(kind="TABLE", this=target, expression=query))
             return
-        # build under a fresh name, then swap it in, so a failing query leaves
-        # the old table in place
+        # Build under a fresh name, then swap it in within one transaction:
+        # a failing query, drop or rename leaves the old table in place.
         temp_name = util.gen_name(f"{self.name}_table")
         temp = sg.table(temp_name, db=db, catalog=catalog, quoted=self.compiler.quoted)
         self._execute(sge.Create(kind="TABLE", this=temp, expression=query))
         try:
+            self._execute("SET XACT_ABORT ON", "BEGIN TRANSACTION")
             self._execute(sge.Drop(kind="TABLE", this=target, exists=True))
             self._rename(temp_name, name, catalog, db)
+            self._execute("COMMIT TRANSACTION")
         except Exception:
+            self._execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
             self._execute(sge.Drop(kind="TABLE", this=temp, exists=True))
             raise
+        finally:
+            self._execute("SET XACT_ABORT OFF")
 
     def _rename(self, old: str, new: str, catalog: str | None, db: str | None) -> None:
-        source = sg.table(old, db=db, catalog=catalog, quoted=False).sql(self.dialect)
-        rename = (
-            f"EXEC {f'[{catalog}].' if catalog else ''}sys.sp_rename "
-            f"{sge.National(this=source).sql(self.dialect)}, "
-            f"{sge.National(this=new).sql(self.dialect)}"
-        )
-        self._execute(rename)
+        self._execute(rename_statement(old, new, catalog, db))
 
     def _ingest(
         self,
@@ -896,8 +1019,8 @@ class Backend(
 
     def _register_in_memory_table(self, op: ops.InMemoryTable) -> None:
         # A durable table, not #temp: the stream that reads it runs on a
-        # connection of its own. Dropped by ``_finalize_memtable`` when the
-        # expression is collected.
+        # connection of its own. Dropped (see ``_Memtables``) when the
+        # expression is collected, or at ``disconnect``.
         if null_columns := [name for name, typ in op.schema.items() if typ.is_null()]:
             raise exc.XorqTypeError(
                 "SQL Server cannot hold `null` typed columns; got null typed "
@@ -906,6 +1029,7 @@ class Backend(
         data = op.data.to_pyarrow(schema=op.schema)
         with self.con.cursor() as cur:
             cur.adbc_ingest(op.name, ingestable(data), mode=IngestMode.CREATE)
+        self._memtables.add(op.name)
 
     def read_record_batches(
         self,
@@ -1005,7 +1129,9 @@ class Backend(
             cur.close()
             con.close()
             raise
-        return _closing_reader(reader, schema, cur, con)
+        return _closing_reader(
+            reader, schema, cur, con, self._memtables.stream_closed()
+        )
 
     # Every stream is already isolated: see ``to_pyarrow_batches``.
     _to_isolated_pyarrow_batches = to_pyarrow_batches
