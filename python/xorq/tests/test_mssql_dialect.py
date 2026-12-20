@@ -95,7 +95,6 @@ SQLGLOT_FLOOR_DIFFERS: dict[str, str] = {
     "window_first_last": _WINDOW_PRETTY,
     "window_lag_lead": _WINDOW_PRETTY,
     "window_partition_agg": _WINDOW_PRETTY,
-    "window_rank": _WINDOW_PRETTY,
     "window_row_number": _WINDOW_PRETTY,
     "window_rows_frame": _WINDOW_PRETTY,
 }
@@ -186,6 +185,9 @@ def _cases() -> dict[str, ir.Table]:
         ),
         "agg_arbitrary": t.group_by("grp").agg(
             a=t.s.arbitrary(), b=t.flag.arbitrary(), c=t.x.arbitrary(where=t.flag)
+        ),
+        "agg_mean_int": t.group_by("grp").agg(
+            mi=t.id.mean(), mw=t.i32.mean(where=t.flag), mb=t.flag.mean()
         ),
         "agg_group_concat": t.group_by("grp").agg(ss=t.s.group_concat(",")),
         "agg_approx": t.agg(q=t.x.approx_quantile(0.5), nd=t.id.approx_nunique()),

@@ -19,9 +19,9 @@ SELECT
     ELSE NULL
   END AS [ends],
   CASE
-    WHEN CONTAINS([t0].[s], 'q')
+    WHEN CHARINDEX('q', [t0].[s]) > 0
     THEN 1
-    WHEN NOT CONTAINS([t0].[s], 'q')
+    WHEN NOT CHARINDEX('q', [t0].[s]) > 0
     THEN 0
     ELSE NULL
   END AS [has]

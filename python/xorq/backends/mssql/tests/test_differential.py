@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import math
 import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -50,16 +51,6 @@ TABLES = (
     "awards_players",
     "diamonds",
     "astronauts",
-)
-
-AVG_INT = (
-    "AVG over an integer column returns an integer in SQL Server (4.5 -> 4); "
-    "visit_Mean does not cast the argument to float"
-)
-RANK_FRAME = (
-    "RANK/DENSE_RANK keep ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED "
-    "FOLLOWING, which SQL Server rejects (Msg 10752): MSSQLCompiler.rewrites "
-    "lacks exclude_unsupported_window_frame_from_rank"
 )
 
 
@@ -177,15 +168,6 @@ CASES = {
             n=lambda r: r.count()
         )
     ),
-    "filter_string_trailing_space": Case(
-        lambda t: t.diamonds.filter(t.diamonds.cut == "Ideal ").aggregate(
-            n=lambda r: r.count()
-        ),
-        xfail=(
-            "SQL Server '=' pads the shorter string with blanks (ANSI_PADDING "
-            "comparison rule), so 'Ideal' = 'Ideal ' is TRUE even under BIN2"
-        ),
-    ),
     "fill_null": Case(lambda t: t.batting.aggregate(s=t.batting.SF.fill_null(0).sum())),
     "coalesce": Case(_sel(lambda a: ibis.coalesce(_null_int(a), -1))),
     # strings
@@ -206,11 +188,6 @@ CASES = {
         lambda t: t.awards_players.filter(
             t.awards_players.awardID.contains("Star")
         ).select("playerID", "yearID", "awardID"),
-        xfail=(
-            "StringContains renders as the full-text predicate CONTAINS(col, "
-            "'Star'), Msg 7601 on a table without a full-text index; needs "
-            "CHARINDEX(needle, haystack) > 0"
-        ),
     ),
     "startswith_endswith": Case(
         lambda t: t.awards_players.select(
@@ -265,13 +242,6 @@ CASES = {
     ),
     "cast_decimal": Case(_sel(lambda a: (a.double_col / 3).cast("decimal(10, 2)"))),
     "cast_string": Case(_sel(lambda a: a.int_col.cast("string"))),
-    "cast_float_to_int": Case(
-        _sel(lambda a: a.double_col.cast("int64")),
-        xfail=(
-            "SQL Server CAST(float AS BIGINT) truncates (60.6 -> 60); DuckDB "
-            "rounds (60.6 -> 61)"
-        ),
-    ),
     "cast_string_to_int": Case(_sel(lambda a: a.string_col.cast("int32") * 2)),
     # dates and times
     "extract_date_parts": Case(
@@ -292,13 +262,8 @@ CASES = {
             ms=_at(t).timestamp_col.millisecond(),
         )
     ),
-    "day_of_week": Case(
-        _sel(lambda a: a.timestamp_col.day_of_week.index()),
-        xfail=(
-            "DayOfWeekIndex is DATEPART(weekday, x) - 1, which counts from "
-            "@@DATEFIRST (Sunday under us_english), not Monday = 0"
-        ),
-    ),
+    "day_of_week": Case(_sel(lambda a: a.timestamp_col.day_of_week.index())),
+    "day_of_week_name": Case(_sel(lambda a: a.timestamp_col.day_of_week.full_name())),
     "truncate_month": Case(_sel(lambda a: a.timestamp_col.truncate("M"))),
     "truncate_hour": Case(_sel(lambda a: a.timestamp_col.truncate("h"))),
     "timestamp_to_date": Case(_sel(lambda a: a.timestamp_col.date())),
@@ -323,12 +288,14 @@ CASES = {
         )
     ),
     "mean_of_int": Case(
-        _agg(m=lambda a: a.int_col.mean(), n=lambda a: a.tinyint_col.mean()),
-        xfail=AVG_INT,
+        _agg(
+            m=lambda a: a.int_col.mean(),
+            n=lambda a: a.tinyint_col.mean(),
+            b=lambda a: a.bool_col.mean(),
+        ),
     ),
     "grouped_mean_nullable_int": Case(
         lambda t: t.batting.group_by("lgID").aggregate(sf=t.batting.SF.mean()),
-        xfail=AVG_INT,
     ),
     "std_var": Case(
         _agg(s=lambda a: a.double_col.std(), v=lambda a: a.int_col.var(how="pop"))
@@ -370,7 +337,6 @@ CASES = {
             r=ibis.rank().over(ibis.window(order_by=_at(t).int_col)),
             d=ibis.dense_rank().over(ibis.window(order_by=_at(t).int_col)),
         ),
-        xfail=RANK_FRAME,
     ),
     "lag_lead": Case(
         lambda t: _at(t).select(
@@ -394,7 +360,6 @@ CASES = {
         lambda t: t.batting.filter(t.batting.yearID == 2015).select(
             "playerID", "stint", v=ibis.rank().over(ibis.window(order_by=t.batting.SF))
         ),
-        xfail=RANK_FRAME,
     ),
     "row_number_nulls_order": Case(
         # ibis puts NULLs last; SQL Server sorts them first unless told
@@ -590,3 +555,63 @@ def test_collation_is_binary(con: Backend) -> None:
         .itertuples(index=False)
     )
     assert collation.endswith("_BIN2") or "_BIN2_" in collation, collation
+
+
+# --- documented differences ---------------------------------------------------
+#
+# Where SQL Server's own semantics differ from DuckDB's and xorq passes them
+# through rather than emulating DuckDB, the test asserts the SQL Server result
+# explicitly, so a change in either direction fails here.
+
+
+def test_trailing_space_equality_is_padded(
+    mssql_tables: Tables, duckdb_tables: Tables
+) -> None:
+    """Documented difference: string ``=`` ignores trailing blanks.
+
+    SQL Server pads the shorter operand of a string comparison with blanks
+    before comparing (the SQL-92 rule), under every collation including BIN2,
+    so ``cut == "Ideal "`` matches the rows whose ``cut`` is ``"Ideal"``.
+    DuckDB compares exactly and matches none.
+    """
+
+    def count(t: Tables, value: str) -> int:
+        return int(t.diamonds.filter(t.diamonds.cut == value).count().execute())
+
+    ideal = count(duckdb_tables, "Ideal")
+    assert ideal > 0
+    assert count(mssql_tables, "Ideal ") == count(mssql_tables, "Ideal") == ideal
+    assert count(duckdb_tables, "Ideal ") == 0
+
+
+def test_cast_float_to_int_truncates(
+    mssql_tables: Tables, duckdb_tables: Tables
+) -> None:
+    """Documented difference: casting a float to an integer truncates.
+
+    SQL Server's ``CAST(float AS BIGINT)`` truncates toward zero (60.6 -> 60,
+    -60.6 -> -60); DuckDB rounds (60.6 -> 61). Round explicitly first,
+    ``x.round().cast("int64")``, for the same result on both.
+    """
+
+    def run(t: Tables) -> pd.DataFrame:
+        a = _at(t)
+        return (
+            a.select(
+                "id",
+                "double_col",
+                pos=a.double_col.cast("int64"),
+                neg=(-a.double_col).cast("int64"),
+            )
+            .execute()
+            .sort_values("id")
+            .reset_index(drop=True)
+        )
+
+    got = run(mssql_tables)
+    assert (got.double_col % 1 != 0).any()
+    assert got.pos.tolist() == got.double_col.map(math.trunc).tolist()
+    assert got.neg.tolist() == (-got.double_col).map(math.trunc).tolist()
+    # the reason this is not a differential case: DuckDB does not truncate
+    duck = run(duckdb_tables)
+    assert (duck.pos != duck.double_col.map(math.trunc)).any()

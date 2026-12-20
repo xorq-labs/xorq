@@ -21,6 +21,7 @@ from xorq.vendor.ibis.backends.sql.datatypes import MSSQLType
 from xorq.vendor.ibis.backends.sql.dialects import MSSQL
 from xorq.vendor.ibis.backends.sql.rewrites import (
     exclude_unsupported_window_frame_from_ops,
+    exclude_unsupported_window_frame_from_rank,
     exclude_unsupported_window_frame_from_row_number,
     p,
     replace,
@@ -67,6 +68,7 @@ class MSSQLCompiler(SQLGlotCompiler):
     type_mapper = MSSQLType
     rewrites = (
         exclude_unsupported_window_frame_from_ops,
+        exclude_unsupported_window_frame_from_rank,
         exclude_unsupported_window_frame_from_row_number,
         rewrite_rows_range_order_by_window,
         *SQLGlotCompiler.rewrites,
@@ -251,13 +253,20 @@ class MSSQLCompiler(SQLGlotCompiler):
             expression=sge.Order(expressions=[sge.Ordered(this=arg, nulls_first=True)]),
         )
 
+    def _day_of_week_index(self, arg):
+        # DATEPART(weekday, x) counts from @@DATEFIRST (Sunday = 1 under
+        # us_english); adding @@DATEFIRST back makes Monday = 0 whatever the
+        # session's DATEFIRST is.
+        datefirst = sge.SessionParameter(this=sge.Var(this="DATEFIRST"))
+        return (self.f.datepart(self.v.weekday, arg) + datefirst + 5) % 7
+
     def visit_DayOfWeekIndex(self, op, *, arg):
-        return self.f.datepart(self.v.weekday, arg) - 1
+        return self._day_of_week_index(arg)
 
     def visit_DayOfWeekName(self, op, *, arg):
         days = calendar.day_name
         return sge.Case(
-            this=self.f.datepart(self.v.weekday, arg) - 1,
+            this=self._day_of_week_index(arg),
             ifs=list(map(self.if_, *zip(*enumerate(days)))),
         )
 
@@ -356,6 +365,11 @@ class MSSQLCompiler(SQLGlotCompiler):
         if start is not None:
             return self.f.charindex(substr, arg, start)
         return self.f.charindex(substr, arg)
+
+    def visit_StringContains(self, op, *, haystack, needle):
+        # Not the base "contains" mapping: T-SQL CONTAINS is the full-text
+        # predicate and fails (Msg 7601) on a table without a full-text index.
+        return self.f.charindex(needle, haystack) > 0
 
     def visit_Round(self, op, *, arg, digits):
         return self.f.round(arg, digits if digits is not None else 0)
@@ -460,8 +474,12 @@ class MSSQLCompiler(SQLGlotCompiler):
         return self.agg.sum(arg, where=where)
 
     def visit_Mean(self, op, *, arg, where):
-        if op.arg.dtype.is_boolean():
+        dtype = op.arg.dtype
+        if dtype.is_boolean():
             arg = self.if_(arg, 1, 0)
+        if dtype.is_boolean() or dtype.is_integer():
+            # AVG over an integer returns an integer in SQL Server (4.5 -> 4)
+            arg = self.cast(arg, dt.float64)
         return self.agg.avg(arg, where=where)
 
     def visit_Not(self, op, *, arg):
