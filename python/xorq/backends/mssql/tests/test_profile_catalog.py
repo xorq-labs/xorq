@@ -131,8 +131,8 @@ def test_catalog_cli_add_run_run_cached(expr: ir.Table, tmp_path: Path) -> None:
     assert ran.exit_code == 0, ran.output
     assert len(_csv_rows(ran.output)) == len(expected)
 
-    # snapshot: the default data-sensitive cache refuses an mssql source
-    # until a SQL Server freshness signal exists
+    # snapshot: the default freshness-keyed cache needs change tracking on
+    # the source table, which the shared test tables do not have
     cache_dir = tmp_path / "cache"
     run_cached = [
         "--path",

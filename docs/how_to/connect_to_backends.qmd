@@ -189,8 +189,9 @@ rs_con = xo.redshift.connect(
 
 #### SQL Server
 
-Xorq supports SQL Server 2025; Azure SQL and Fabric are not
-supported. The backend talks to the server through the SQL Server ADBC driver,
+Xorq supports SQL Server 2025, at database compatibility level 170 (the
+level that enables `REGEXP_LIKE` and the other `REGEXP_*` functions); Azure SQL
+and Fabric are not supported. The backend talks to the server through the SQL Server ADBC driver,
 which is installed separately from the Python package. Install the `mssql`
 extra, then the driver, once per machine, with
 [`dbc`](https://columnar.tech/dbc):
@@ -243,6 +244,35 @@ holds every value: `int8` and `uint8` to `smallint`, `uint16` to `int`,
 timestamp is stored as its UTC time in a `datetime2`, which has no time zone.
 Nested, `null`-typed and duration columns are refused with an error that names
 the column.
+
+The backend opens a connection of its own for each result stream, and an
+in-memory table (a `memtable`, or the target of `into_backend`) becomes a
+durable table that is dropped when it is no longer needed, not a `#temp`
+table. The login therefore needs `CREATE TABLE` permission, and permission to
+drop its own tables, in its default schema.
+
+Snapshot caches (`ParquetSnapshotCache`, `SourceSnapshotCache`, and
+`SourceStorage`) work on any SQL Server table. Caches keyed on the table's
+freshness (`ParquetCache`, `SourceCache`) need change tracking enabled on
+each table they read; change tracking needs a primary key on the table:
+
+```sql
+ALTER DATABASE your_database SET CHANGE_TRACKING = ON;
+ALTER TABLE dbo.your_table ENABLE CHANGE_TRACKING;
+```
+
+Without change tracking, these caches raise an error that points to
+`--cache-type snapshot`.
+
+Two SQL Server behaviors give different results from other backends:
+
+- String `=` ignores trailing blanks (SQL-92 padding), under every collation
+  including the binary `BIN2` ones, so `t.cut == "Ideal "` matches `"Ideal"`.
+- Casting a float to an integer truncates toward zero. Write
+  `x.round().cast("int64")` for the same result on every backend.
+
+[ADR 2835](https://github.com/xorq-labs/xorq/blob/main/docs/adr/2835-mssql-driver.md)
+records why the backend uses the ADBC driver and one connection per stream.
 
 #### DataFusion
 

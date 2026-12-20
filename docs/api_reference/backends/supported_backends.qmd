@@ -48,7 +48,9 @@ For Databricks and BigQuery, install the driver once with
 
 SQL Server uses its ADBC driver for every connection, reads as well as
 writes, so install it before connecting: `dbc install mssql`. Only SQL Server
-2025 is supported.
+2025 (database compatibility level 170) is supported; see
+[Connect to a backend](../../how_to/connect_to_backends.qmd) for the
+permissions, caching and behavior differences.
 
 ## Choosing a backend
 

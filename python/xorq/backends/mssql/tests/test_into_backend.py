@@ -150,8 +150,8 @@ def test_round_trip_mssql_duckdb_mssql(small: ir.Table, con: Backend) -> None:
 
 
 def test_cached_into_backend(small: ir.Table, tmp_path: Path) -> None:
-    # a snapshot cache: a data-sensitive cache (ParquetCache) refuses an mssql
-    # source until a SQL Server freshness signal exists (MSSQLFreshnessUnavailable)
+    # a snapshot cache: a freshness-keyed cache (ParquetCache) needs change
+    # tracking on the source table, which the shared test tables do not have
     ddb = xo.duckdb.connect()
     expr = (
         small.into_backend(ddb)
