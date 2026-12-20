@@ -54,11 +54,6 @@ TABLES = (
 
 R23E = "r23e: NOT(pred) compiles to IIF(pred, 1, 0) = 0, TRUE on NULL input"
 VNEA = "vnea: decimal literal renders as bare NUMERIC, i.e. NUMERIC(18, 0)"
-RANK_FRAME = (
-    "RANK/DENSE_RANK keep ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED "
-    "FOLLOWING, which SQL Server rejects (Msg 10752): MSSQLCompiler.rewrites "
-    "lacks exclude_unsupported_window_frame_from_rank"
-)
 
 
 Tables = types.SimpleNamespace
@@ -366,7 +361,6 @@ CASES = {
             r=ibis.rank().over(ibis.window(order_by=_at(t).int_col)),
             d=ibis.dense_rank().over(ibis.window(order_by=_at(t).int_col)),
         ),
-        xfail=RANK_FRAME,
     ),
     "lag_lead": Case(
         lambda t: _at(t).select(
@@ -390,7 +384,6 @@ CASES = {
         lambda t: t.batting.filter(t.batting.yearID == 2015).select(
             "playerID", "stint", v=ibis.rank().over(ibis.window(order_by=t.batting.SF))
         ),
-        xfail=RANK_FRAME,
     ),
     "row_number_nulls_order": Case(
         # ibis puts NULLs last; SQL Server sorts them first unless told

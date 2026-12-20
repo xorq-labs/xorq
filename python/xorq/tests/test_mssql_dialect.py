@@ -90,7 +90,6 @@ SQLGLOT_FLOOR_DIFFERS: dict[str, str] = {
     "window_first_last": _WINDOW_PRETTY,
     "window_lag_lead": _WINDOW_PRETTY,
     "window_partition_agg": _WINDOW_PRETTY,
-    "window_rank": _WINDOW_PRETTY,
     "window_row_number": _WINDOW_PRETTY,
     "window_rows_frame": _WINDOW_PRETTY,
 }

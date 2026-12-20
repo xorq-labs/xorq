@@ -21,6 +21,7 @@ from xorq.vendor.ibis.backends.sql.datatypes import MSSQLType
 from xorq.vendor.ibis.backends.sql.dialects import MSSQL
 from xorq.vendor.ibis.backends.sql.rewrites import (
     exclude_unsupported_window_frame_from_ops,
+    exclude_unsupported_window_frame_from_rank,
     exclude_unsupported_window_frame_from_row_number,
     p,
     replace,
@@ -67,6 +68,7 @@ class MSSQLCompiler(SQLGlotCompiler):
     type_mapper = MSSQLType
     rewrites = (
         exclude_unsupported_window_frame_from_ops,
+        exclude_unsupported_window_frame_from_rank,
         exclude_unsupported_window_frame_from_row_number,
         rewrite_rows_range_order_by_window,
         *SQLGlotCompiler.rewrites,
