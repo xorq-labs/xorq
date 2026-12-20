@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797786720762,
+  "lastUpdate": 1797804835426,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -116472,6 +116472,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.16754907579243056",
             "extra": "mean: 1.3339895493999847 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4ec82cfd447c747b9daefb3dc11fb7ca4882c6ab",
+          "message": "fix: redact credentials from source locations in error messages (#2805)\n\n**Redact credentials from locations in error messages** (builds on\n#2803, merged)\n\nA location printed in an error could contain a working credential: an\nAzure SAS `sig=`, an S3 `X-Amz-Signature`, a GCS `?token=`, a password\nin the userinfo (including one with an unencoded `/ ? # @`, or before an\nempty host as in a unix-socket DSN), or a signed request target echoed\nback by the server. Three messages printed such locations:\n\n- `RegisteredNameCollisionError`;\n- a failed cache-key HEAD (`failed to HEAD '<url>' for cache-key\nmetadata: <reason>`);\n- the missing-source `FileNotFoundError` (`local path does not exist:\n'<path>'`), raised from `dasher/_paths.py` and `dasher/_relations.py`\nwhile tokenizing a Read.\n\n## What changes\n\n`redact_location` (new, `xorq.common.utils.redact_utils`) replaces\n#2803's `_redact_location`, and all three messages use it. Where it\ncan't tell, it errs toward redacting; Known limits lists what it over-\nand under-redacts.\n\n- **Userinfo**, on every scheme including `jdbc:postgresql://`:\neverything from the start of the authority to the last `@` that has no\nfurther `@` before the next `/ \\ ? #` or the end. So a host of any shape\ncounts (IDN, multi-host `h1:5432,h2:5432`, an IPv6 zone, a stray space\nor comma), and so does no host\n(`postgresql://user:pw@/db?host=/var/run/postgresql`). A password or\ntoken may contain `/ ? # @`, so the authority's usual end is not\ntrusted. These are not userinfo:\n- on `file://` and scheme-less locations only: an empty authority\n(`file:///home/me@x/`) and a Windows drive\n(`file://C:/Users/me@corp/a.csv`);\n- a bare `container@account` on `az`, `adl`, `abfs`, `abfss`, `wasb`,\n`wasbs`;\n- without a scheme (including UNC `\\\\user:pw@server\\...`), anything but\nthe `user:password@` shape.\n- **http(s)**: the whole query and fragment are redacted.\n- **Other schemes and bare paths**: `?` and `#` can be object-key or\nfile-name characters, so nothing is cut at them. Each `key=value` piece\nafter `?`, `&`, `;` or `#` has its value redacted when its key is a\ncredential key, whatever the neighbouring pieces are. A non-credential\nvalue ends at the next `? & ; #`, so a credential piece after it is\nstill found (`gs://b/a?part=1.parquet?token=X`). A credential value runs\nto the next `&`, so a `;` or `#` inside it does not print its tail.\n`&amp;` is handled, `%3D`/`%3d` count as `=`, and the key is\npercent-decoded and whitespace-stripped before matching. The scan is one\nlinear pass.\n- **Credential keys** match four ways:\n- exact names: Azure SAS fields (`sig`, `sv`, `se`, `sp`, `skoid`, …),\n`awsaccesskeyid`, `sas`, `pass`, `code`;\n  - the prefixes `x-amz-`, `x-goog-`, `x-ms-`;\n  - a `key` suffix;\n- substrings: password, passwd, secret, token, credential, api_key,\npassw, passphrase, pwd, auth, session, signature, jwt, bearer, hmac.\n- **Markers**: a redacted value prints as `<redacted:hash8>`, the first\n8 hex digits of its SHA-256, so distinct values stay distinguishable.\n- **Robustness**: the helper never calls `urlsplit`, so malformed URLs\n(`http://[::1/a`, NFKC netlocs) can't raise inside an error path. A list\nor tuple of locations is redacted element by element.\n- **HEAD failure reason**: the reason leaves out the text a server\nchooses (a reason phrase, a status line, a redirect target), which can\necho the signed request target.\n- A URL urllib or `http.client` rejects (`ValueError`, `InvalidURL`,\nwhose text quotes the netloc) reports `invalid URL`. The `Request` is\nbuilt inside the `try`, so a malformed URL raises the failed-HEAD error\nrather than urllib's own.\n- An `HTTPError` reports `HTTP Error <code>` only: its reason phrase and\na refused redirect's target are left out.\n- Any other `http.client.HTTPException` (a dropped connection, a garbage\nstatus line) reports its class name only.\n- A local `URLError` or `OSError` keeps its own text with the location\nand any file name in it redacted, or its class name when it has no text.\n- The error is raised outside the `except` block, so no urllib exception\nis its `__cause__` or `__context__`.\n\n### SECRET_HINTS and the lineage sidecar\n\nThe substring core (`password`, `passwd`, `secret`, `token`,\n`credential`, `api_key`) is one shared tuple,\n`redact_utils.SECRET_HINTS`, which `lineage_utils` imports for its\nread-kwarg redaction instead of keeping its own copy. It is exactly\nlineage's previous six words, so lineage redaction behaves as before.\nThe wider location-only words are a separate tuple built on top of it. A\ntest checks that lineage uses the shared object and that its value is\nthe previous six words.\n\n## Out of scope\n\nThese places still emit a raw location and are left for a follow-up:\n\n- the OTel span event that records the source location;\n- the lineage sidecar: its URI redaction strips userinfo only, and\n`original_location` (added by #2797) is written unredacted;\n- `python/xorq/common/utils/dasher/_relations.py`:\n`NotImplementedError(f\"Don't know how to deal with path {path!r}\")`;\n- `python/xorq/caching/strategy.py`: `NotImplementedError(f'Don\\'t know\nhow to deal with path \"{path}\"')`;\n- `python/xorq/caching/storage.py`: `cache artifact {name or source}\ncould not be read`.\n\nAlso out of scope: secrets embedded in an http(s) *path* (`/a;sig=X`,\nwebhook paths) and a secret under a key that isn't recognised as a\ncredential key.\n\n## Known limits\n\n- **Over-redaction**:\n- An `@` anywhere in an object key or path\n(`s3://bucket/dir/user@example.com/f`, `s3://bucket/a@2024-01-01/x`,\n`https://host/users/@me/x`) reads as the end of a userinfo, and\neverything before it prints as one marker. This includes revision-pinned\nHugging Face paths: `hf://datasets/org/name@main/a.parquet` prints with\nthe repo name redacted.\n- An empty authority on a scheme other than `file`\n(`hdfs:///user/me@corp/a`) is read as userinfo too.\n- A credential-looking key inside an object key\n(`s3://bucket/a?token=1.parquet`) has its value redacted, and non-secret\nSAS fields (`se`, `sp`, …) are redacted as well.\n- **Under-redaction**: an empty key (`s3://b/a?=SECRET`) is not a\ncredential key, so its value prints.\n- **Hash**: the 8-hex-digit hash of a *weak* password can be confirmed\nby guessing.\n\n## Tests\n\n- `python/xorq/common/utils/tests/test_redact_utils.py`: exact-output\ncases, each also asserting the secret is absent, for the az/abfs SAS, S3\npresigned and SigV2, GCS signed and token, `file://`, local path and\nhttp(s) cases; userinfo with `/ ? # @` in the password, before hosts of\nevery shape listed above and before an empty host; a one-letter user\nwhose password starts with `/` or `\\`; empty authorities on `https` and\n`s3`; a UNC path; credential pieces after a second `?`, holding `;` or\n`#`, or containing another piece; each credential prefix and several\nexact names; `&amp;`, `%3D`, `%3d`, spaces around the key. Locations\nwithout a credential print unchanged: Azure containers on all six\nschemes, `file://C:/…@corp`, `file:///home/me@corp`, Windows paths, a\nrelative `data/me@corp/a.csv`, and `s3://`/`gs://` keys with `#` or `?`.\nPlus `Path`, list and tuple inputs, distinct secrets printing apart,\npathological inputs each under 0.5 s (including a 20,000-piece `?a=1`\nchain), and `SECRET_HINTS` shared with lineage.\n- `python/xorq/common/utils/tests/test_dasher.py`: HEAD failures against\na local server (query and fragment, userinfo, a password containing `/`,\na 302 to a presigned target, a 302 whose refusal text quotes a `file://`\nURL), asserting no secret appears in the message, the formatted\ntraceback, `args`, `filename` or `vars()`, and that `__cause__` and\n`__context__` are `None`; a dropped connection reported as\n`RemoteDisconnected`; a peer that echoes the request line reported as\n`BadStatusLine`; a 404 whose reason phrase echoes the target reported as\n`HTTP Error 404`; a `ValueError` and an `InvalidURL` URL reported as\n`invalid URL`; local failure text with the path and a file name\nredacted, and the class-name fallback; a missing local path whose\n`FileNotFoundError` is redacted.\n- `python/xorq/expr/tests/test_registered_name_collision.py`: a\ncollision on two sources whose file names carry `?sv=1&sig=SECRET`; a\nmissing `az://…?sig=SECRET` source whose `FileNotFoundError` is\nredacted; #2803's collision and redaction tests updated to the\n`<redacted:hash8>` markers.\n\nAt this PR's head, locally (Python 3.12), `pytest` on the redact_utils,\ndasher, file_utils and lineage_utils test files and both\n`test_registered_name_collision.py` files: **489 passed, 1 xfailed, 0\nfailed**. ruff and pre-commit pass.\n\n### Revert probes\n\nAt this PR's head, each probe makes one edit in place (the replaced text\nseen matching exactly once, the file restored afterwards), then runs\n`test_redact_utils.py` and `test_dasher.py`. All 24 were caught; the\nfirst failing test(s) are named.\n\n| # | Edit | Result |\n|---|---|---|\n| P1 | `@` lookahead back to an ASCII host and digits port | 11 failed:\n`idn-host`, `multi-host-ports`, `multi-host` … |\n| P2 | `@` lookahead requires one host character (`+` for `*`) | 4\nfailed: `empty-host-dsn`, `empty-host-mysql`, `empty-host-at-end`,\n`empty-host-at-in-password` |\n| P3 | non-credential value runs past `?` | 3 failed:\n`credential-after-second-question-mark` … |\n| P4 | credential value ends at `;` or `#` | 3 failed:\n`credential-value-holding-semicolon`, `-hash`,\n`credential-piece-inside-credential-value` |\n| P5 | overlap skip in the query scan removed | 1 failed:\n`credential-piece-inside-credential-value` |\n| P6 | query scan replaced by a recursive per-`?` form | 4 failed:\n`credential-value-holding-semicolon`, `-hash`,\n`credential-piece-inside-credential-value` … |\n| P7 | empty-authority exemption on every scheme | 2 failed:\n`empty-authority-https`, `empty-authority-s3` |\n| P8 | drive exemption on every scheme | 3 failed:\n`one-letter-user-password-starting-slash` … |\n| P9 | UNC treated as local | 1 failed:\n`unc-one-letter-user-password-starting-backslash` |\n| P10 | scheme-less userinfo in any shape | 1 failed: keeps\n`data/me@corp/a.csv` |\n| P11 | `%3d` not read as `=` | 1 failed:\n`percent-encoded-equals-lowercase` |\n| P12 | only the `x-amz-` prefix | 2 failed: `key-X-Goog-Date`,\n`key-x-ms-date` |\n| P13 | exact keys `sas`, `code` removed | 2 failed: `key-sas`,\n`key-code` |\n| P14 | container exemption for `az`, `adl`, `abfs` only | 3 failed:\nkeeps `abfss://…`, `wasb://…`, `wasbs://…` |\n| P15 | `Request` built outside the `try` | 1 failed:\n`test_http_head_malformed_url_raises_the_head_failure` |\n| P16 | `ValueError` not reported as `invalid URL` | 1 failed: the\nmalformed-URL test |\n| P17 | `InvalidURL` not reported as `invalid URL` | 1 failed: the\nmalformed-URL test |\n| P18 | `HTTPError` reports its reason phrase | 2 failed:\n`redirect-text-names-a-url`,\n`test_http_head_reason_phrase_is_not_printed` |\n| P19 | other `HTTPException` reports its own text | 2 failed: dropped\nconnection, `test_http_head_echoed_request_line_is_not_printed` |\n| P20 | local failure text unredacted | 2 failed:\n`url-error-naming-the-path`, `os-error-naming-a-file` |\n| P21 | location not redacted in local failure text | 1 failed:\n`url-error-naming-the-path` |\n| P22 | file name not redacted in local failure text | 1 failed:\n`os-error-naming-a-file` |\n| P23 | class-name fallback removed | 1 failed: `os-error-without-text`\n|\n| P24 | missing local path printed raw | 1 failed:\n`test_missing_local_path_message_carries_no_credentials` |\n\nThe speed cases are shown passing on the real code only; no probe makes\nthe helper quadratic.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-20T17:07:54-05:00",
+          "tree_id": "926fad9a8b378044ff4a743b416dd580820d1fe4",
+          "url": "https://github.com/xorq-labs/xorq/commit/4ec82cfd447c747b9daefb3dc11fb7ca4882c6ab"
+        },
+        "date": 1797804827753,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 7.961149716760501,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011484227772107483",
+            "extra": "mean: 125.60999800000161 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.3339416742971575,
+            "unit": "iter/sec",
+            "range": "stddev: 0.036335760989571905",
+            "extra": "mean: 428.4597216000009 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.852742223302854,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1417978113970709",
+            "extra": "mean: 1.1726873288000035 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.733914033259751,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05103039223707609",
+            "extra": "mean: 365.77594899999895 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.7813325247087555,
+            "unit": "iter/sec",
+            "range": "stddev: 0.061859334122252266",
+            "extra": "mean: 359.5398935999981 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.0708763607383465,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008217514271137526",
+            "extra": "mean: 325.639941999998 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 163.97730785249524,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014979981638926053",
+            "extra": "mean: 6.09840479207979 msec\nrounds: 303"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 6.223948070464186,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08724061883267352",
+            "extra": "mean: 160.66972100000498 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 33.396629436325235,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009013495899227586",
+            "extra": "mean: 29.943141474998924 msec\nrounds: 40"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 13.517089865713464,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014860415928213667",
+            "extra": "mean: 73.9804210769163 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 28.074376209620734,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008819855092203985",
+            "extra": "mean: 35.61966942856998 msec\nrounds: 28"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 13.205973446347288,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009509931085368269",
+            "extra": "mean: 75.72330840000254 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.475927548367924,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007283090466911641",
+            "extra": "mean: 95.45694119999837 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.368329200591457,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011896753535101761",
+            "extra": "mean: 135.71597749999142 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.893763979134554,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01810116453539892",
+            "extra": "mean: 204.34168960000534 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.8782481176040875,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005860975547943158",
+            "extra": "mean: 204.99162319999868 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.4503190402377144,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06840768881602913",
+            "extra": "mean: 408.1101209999929 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.2570511011745147,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012546786294346626",
+            "extra": "mean: 307.0261929999788 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.7359612464205474,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10902870565820583",
+            "extra": "mean: 576.04972580001 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.8452508619136938,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09797009771207459",
+            "extra": "mean: 541.9317344000092 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.6313383229222738,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09153606714867048",
+            "extra": "mean: 612.9936298000189 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.5336579358798692,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09598285437389141",
+            "extra": "mean: 652.035878799984 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.254902091490975,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12689643692283692",
+            "extra": "mean: 796.8749170000024 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1774122088277403,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1535652680911546",
+            "extra": "mean: 849.3202232000158 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.0072708740041945,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10662782674534195",
+            "extra": "mean: 992.7816100000086 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.5958642773026391,
+            "unit": "iter/sec",
+            "range": "stddev: 0.2706938484791917",
+            "extra": "mean: 1.6782345209999903 sec\nrounds: 5"
           }
         ]
       }
