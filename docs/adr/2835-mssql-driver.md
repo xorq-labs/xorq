@@ -31,7 +31,7 @@ else in it, and each could reasonably go the other way:
    durable `gen_name()` table on a separate ADBC connection
    (`python/xorq/common/utils/adbc_utils.py:44`) and drops it afterwards
    (`python/xorq/expr/remote_table_exec.py:232`); `RemoteTable` reads call
-   `to_pyarrow_batches(isolated=True)` (`python/xorq/expr/api.py:996`). If a
+   `to_pyarrow_batches(isolated=True)` (`python/xorq/expr/api.py:997`). If a
    stream and a second statement can share one connection only with MARS
    (Multiple Active Result Sets), the backend either depends on MARS or opens a
    connection per stream, as postgres does
@@ -57,12 +57,17 @@ only layout that works".
 The backend uses the Columnar ADBC `mssql` driver for every path, loaded by name
 through `adbc_driver_manager.dbapi.connect(driver="mssql", ...)`. The driver is
 installed out of band with `dbc install mssql`; the `mssql` extra in
-`pyproject.toml` carries only `adbc-driver-manager>=1.8.0` (the first release
-with manifest-based driver resolution). A driver the manager cannot load raises
+`pyproject.toml` carries only `adbc-driver-manager>=1.9.0`, the first release
+whose `dbapi.connect` accepts `uri=`, which `adbc_connect` passes. Resolving the
+driver by name from its manifest is older: 1.7.0 connects with
+`db_kwargs={"uri": ...}`. Below 1.9.0 the `uri=` call fails with a `TypeError`,
+not with the error naming `dbc install mssql`, hence the floor. (The bigquery
+extra keeps `>=1.8.0`, because `bigquery_utils.py` passes `db_kwargs`.) A driver
+the manager cannot load raises
 `MSSQLDriverNotFound` whose message names `dbc install mssql`; every other
 connect failure propagates as the driver reported it, told apart by the driver
 manager's `[Driver Manager]` prefix (`adbc_connect` and `INSTALL_HINT` in
-`python/xorq/common/utils/mssql_utils.py:100` and `:44`, following
+`python/xorq/common/utils/mssql_utils.py:105` and `:48`, following
 `python/xorq/common/utils/bigquery_utils.py:111`). `mssql-python` is not used.
 
 CI pins both halves of the out-of-band install: `DBC_VERSION: "0.3.1"` and
@@ -82,17 +87,31 @@ Server 2025 on the ubuntu-22.04 base, digest-pinned in `compose.yaml:35`.
 ### Connection layout: one connection per result stream
 
 Every `to_pyarrow_batches` opens an ADBC connection of its own, runs the query,
-and closes the connection when the reader is exhausted, closed or collected
-(`python/xorq/backends/mssql/__init__.py:650`, closing in `_closing_batches` at
-`:83`). `_to_isolated_pyarrow_batches` is the same method (`:684`), since every
-stream is already isolated. The backend's own connection runs metadata reads, DDL
-and in-memory-table ingests and never carries an open result, so
-`supports_shared_sessions = False` (`:105`): a session pool has nothing it may
+and closes the session when the reader is exhausted, closed or collected
+(`python/xorq/backends/mssql/__init__.py:850`). The cursor and connection are
+owned by a `weakref.finalize` holder (`_StreamResources`, `:127`), and the
+reader is re-imported with `RecordBatchReader.from_stream` (`_closing_reader`,
+`:179`), so `close()` drops the generator that owns them; a `from_batches`
+reader alone keeps it alive through `close()`. One caveat sits above the
+backend: a reader re-wrapped with `from_batches` (`_widen_reader` and
+`bind_scope_to_reader`, which `python/xorq/expr/api.py` applies) releases the
+session only on exhaustion or collection. `_to_isolated_pyarrow_batches` is the
+same method (`:882`), since every stream is already isolated.
+
+`raw_sql` also runs on a connection of its own (`:323`) and returns a cursor
+that closes that connection on `close()`, `with` exit or collection. So each
+`raw_sql` and each stream is a separate session and login: a `raw_sql` cursor
+does not see the backend connection's `#temp` tables or `SET` options. The
+backend's own connection runs metadata reads, DDL and in-memory-table ingests,
+and every read on it is fetched in full before the call returns
+(`_safe_raw_sql`, and `fetch_rows` at `:344`, which the change-tracking probe
+uses), so it holds no open result between calls. Hence
+`supports_shared_sessions = False` (`:207`): a session pool has nothing it may
 safely share.
 
 In-memory tables are durable `gen_name()` tables, ingested with
 `IngestMode.CREATE` and dropped when their expression is collected
-(`_register_in_memory_table`, `:568`), never `#temp` tables: a session-scoped
+(`_register_in_memory_table`, `:768`), never `#temp` tables: a session-scoped
 table is invisible to the stream's connection.
 
 ### What the decision rests on: the 1fgp probe
@@ -151,13 +170,13 @@ findings that shape the backend:
 
 | Finding | Detail |
 |---|---|
-| Naive datetimes come back tagged UTC | `datetime`, `datetime2(3)`, `smalldatetime` arrive as `timestamp[us, tz=UTC]`; the value is exact, the tag is wrong. The backend casts every batch to the ibis schema (`_closing_batches`) |
+| Naive datetimes come back tagged UTC | `datetime`, `datetime2(3)`, `smalldatetime` arrive as `timestamp[us, tz=UTC]`; the value is exact, the tag is wrong. The backend casts every batch to the ibis schema (`_closing_batches`), which drops the tag without shifting the value |
 | `datetime2(7)` is truncated to microseconds | the last 100 ns digit is lost; no driver option changes it |
-| `datetimeoffset` loses its offset | default: normalized to UTC and truncated to µs. `datetimeoffset_precision=preserve_precision` keeps the instant at ns but not the offset; `datetimeoffset_type=timestamp_with_offset` keeps the offset as a struct, at µs |
+| `datetimeoffset` loses its offset | default: normalized to UTC and truncated to µs. `datetimeoffset_precision=preserve_precision` keeps the instant at ns but not the offset; `datetimeoffset_type=timestamp_with_offset` keeps the offset as a struct, at µs. The backend uses the default and types the column `timestamp('UTC', 6)` (`_driver_scale`) |
 | `hierarchyid` is unreadable | `NotSupportedError: NOT_IMPLEMENTED: [mssql] Unsupported type 'HIERARCHYID'`; one such column fails a whole `SELECT *` |
-| `json` and `vector(n)` arrive as text | both are Arrow `string` with no CAST in the generated SQL. `json` is minified by the server; `vector` is float32 text in scientific notation (below), not `list<float32>`, so an array must be parsed on the client |
+| `json` and `vector(n)` arrive as text | both are Arrow `string` with no CAST in the generated SQL. `json` is minified by the server; `vector` is float32 text in scientific notation (below), not `list<float32>`, so an array must be parsed on the client; the backend does, for columns its schema types as arrays (`_decode_vectors`) |
 | `sql_variant` is raw bytes | `struct<metadata: binary, value: binary>`, not usable as a value |
-| `uint8` cannot be ingested | `tinyint` reads as `uint8`, but `adbc_ingest` of `uint8` fails: `NOT_IMPLEMENTED: [mssql] Unsupported bulk ingest type uint8`. It must be cast to `int16` before ingest |
+| `uint8` cannot be ingested | `tinyint` reads as `uint8`, but `adbc_ingest` of `uint8` fails: `NOT_IMPLEMENTED: [mssql] Unsupported bulk ingest type uint8`. It must be cast to `int16` before ingest; the backend does (`ingestable_type`) |
 
 The `vector(3)` value `[0.1, -2.5, 3e10]` reads back as this string (a fenced
 block, so the ADR check does not take its digits for commit hashes):
@@ -207,7 +226,7 @@ Where `mssql-python` measured ahead:
   `fixed_size_list<float32>[3]`, exact at float32, and bulk-copies back into a
   `vector` column.
 - **`uint8` ingest.** `tinyint` read as `uint8` bulk-copies back; `adbc_ingest`
-  rejects it.
+  rejects it, so the backend widens it to `int16` first.
 - **MARS, and a busy connection fails fast.** Without MARS, a second statement
   on a streaming connection errors at once ("Connection is busy with results
   for another command") instead of blocking. MARS works when set with
@@ -279,8 +298,14 @@ identity instead of the server's.
 ### Positive
 
 - `json` and `vector` columns read without casts in generated SQL.
-- Every stream has its own session, so no interleaving of streams and statements
-  can deadlock, and `RemoteTable` fan-out needs no special case.
+- Every stream and every `raw_sql` cursor has its own session, and the backend's
+  connection holds no open result between calls, so an open stream or cursor
+  cannot block the backend's next statement, and `RemoteTable` fan-out needs
+  no special case. This is not an absolute: inside a single `begin()` or
+  `_safe_raw_sql` block, a second statement on the backend's connection before
+  the first result is consumed would still block silently, as the probe
+  showed; the code keeps those blocks to one statement by convention, not by
+  enforcement.
 - A missing driver fails at connect with the command that fixes it.
 - Expression hashes depend on the backend, not on the server version.
 
@@ -298,13 +323,23 @@ identity instead of the server's.
 - **Durable tables can leak.** A `gen_name()` table outlives a process that dies
   before its expression is collected; nothing sweeps it.
 - **One connection per stream costs a login per read.** Each `to_pyarrow_batches`
-  dials, authenticates and closes; a fan-out of N streams holds N connections.
-- **Types the driver gets wrong stay wrong.** `datetime2(7)` loses its last digit,
-  `datetimeoffset` loses its offset by default, `hierarchyid` cannot be selected,
-  `vector` is text the client must parse, and ingested `json`/`vector` land as
-  `nvarchar(max)`. `uint8` must be cast before ingest; the backend on this branch
-  does not yet cast it (`_to_arrow` in `python/xorq/backends/mssql/__init__.py`).
-- Whether to set `preserve_precision` for `datetimeoffset` is left open.
+  and each `raw_sql` dials, authenticates and closes; a fan-out of N streams holds
+  N connections. A `raw_sql` cursor, being its own session, cannot see the
+  backend's `#temp` tables or `SET` options.
+- **Types the driver gets wrong stay wrong.** `datetime2(7)` loses its last
+  digit, `hierarchyid` cannot be selected, `vector` costs a client-side JSON
+  parse per value, and ingested `json`/`vector` land as `nvarchar(max)`.
+- **`datetimeoffset` keeps its instant, not its offset.** The backend maps it to
+  `timestamp('UTC', 6)`. `preserve_precision` was not adopted: it would recover
+  only the seventh fractional digit, not the offset.
+- **Ingest widens or refuses what SQL Server has no type for.**
+  `ingestable_type` in `python/xorq/common/utils/mssql_utils.py` widens
+  `int8`/`uint8` to `int16`, `uint16` to `int32`, `uint32` to `int64`, `uint64`
+  to `decimal(20,0)`, `date64` to `date32` and a `decimal256` of at most 38
+  digits to `decimal128`, and refuses nested, `null` and `duration` columns
+  with `XorqTypeError`. `MSSQLADBC.adbc_ingest` and in-memory-table
+  registration both apply it, so the round trip of an unsigned column comes
+  back as a wider signed type.
 
 ## How to revisit
 
