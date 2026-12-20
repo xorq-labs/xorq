@@ -347,10 +347,11 @@ identity instead of the server's.
   query returns differs. An in-memory table comes back as its own type: a
   `uint8` memtable is stored as `smallint`, yet `execute()` returns `uint8`,
   because each stream is cast to the expression's schema (`_closing_batches`).
-  A table read back by name, as `read_record_batches`, `read_parquet`,
-  `read_csv` and `into_backend` placeholders are, takes its schema from the
-  server, so it comes back widened (`uint8` as `int16`, `uint64` as
-  `decimal(20,0)`).
+  An `into_backend` placeholder behaves the same: its expression keeps the
+  source schema, so `uint8` and `uint64` survive filters and aggregates. Only
+  the tables `read_record_batches`, `read_parquet` and `read_csv` return take
+  their schema from the server, so they come back widened (`uint8` as
+  `int16`, `uint64` as `decimal(20,0)`).
 
 ## How to revisit
 
