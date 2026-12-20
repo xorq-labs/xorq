@@ -9,9 +9,14 @@ tests are under ``python/xorq/backends/mssql/tests/``.
 from __future__ import annotations
 
 import datetime
+import inspect
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
+import tomlkit
+from packaging.requirements import Requirement
+from packaging.version import Version
 
 
 # The backend module imports adbc_driver_manager (the ``mssql`` extra) at
@@ -207,6 +212,32 @@ def test_extra_parameters_reach_the_uri(connect: Connect) -> None:
     _, uri = connect(encrypt="strict", app_name="xorq")
     assert "encrypt=strict" in uri
     assert "app_name=xorq" in uri
+
+
+# -- the driver manager floor (kata j34g) ------------------------------------
+
+# The first adbc-driver-manager whose dbapi.connect takes ``uri=``; 1.7 and
+# 1.8 raise TypeError on it (measured against SQL Server 2025).
+URI_KEYWORD_FLOOR = Version("1.9.0")
+
+
+def test_the_mssql_extra_floor_takes_the_uri_keyword(root_dir: Path) -> None:
+    """``adbc_connect`` passes ``uri=``, so the extra must not admit a
+    driver manager without it: lowest-direct resolution picks the floor."""
+    pyproject = tomlkit.parse(root_dir.joinpath("pyproject.toml").read_text())
+    [requirement] = (
+        Requirement(str(dep))
+        for dep in pyproject["project"]["optional-dependencies"]["mssql"]
+        if Requirement(str(dep)).name == "adbc-driver-manager"
+    )
+    floor = min(
+        Version(spec.version) for spec in requirement.specifier if spec.operator == ">="
+    )
+    assert floor >= URI_KEYWORD_FLOOR
+
+
+def test_the_installed_driver_manager_takes_the_uri_keyword() -> None:
+    assert "uri" in inspect.signature(dbapi.connect).parameters
 
 
 # -- the missing driver -----------------------------------------------------

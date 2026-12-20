@@ -19,6 +19,7 @@ import contextlib
 import functools
 import inspect
 import json
+import weakref
 from collections.abc import Iterator, Mapping
 from operator import itemgetter
 from pathlib import Path
@@ -117,17 +118,80 @@ def _decode_vectors(
     return type(data).from_arrays(columns, names=data.column_names)
 
 
+def _close_all(closeables: tuple[Any, ...]) -> None:
+    for closeable in closeables:
+        with contextlib.suppress(Exception):
+            closeable.close()
+
+
+class _StreamResources:
+    """The cursor and connection one stream owns, closed exactly once: by the
+    stream's end, or when the last reference (the generator's frame) goes,
+    which covers a generator that never started."""
+
+    __slots__ = ("__weakref__", "_finalizer")
+
+    def __init__(self, *closeables: Any) -> None:
+        self._finalizer = weakref.finalize(self, _close_all, closeables)
+
+    def close(self) -> None:
+        self._finalizer()
+
+
+class _OwningCursor:
+    """An ADBC cursor that owns its connection: closing the cursor (or
+    leaving a ``with`` block, or dropping the last reference) closes both.
+    Everything else is the cursor's own API."""
+
+    __slots__ = ("__weakref__", "_cursor", "_resources")
+
+    def __init__(self, cursor: dbapi.Cursor, con: dbapi.Connection) -> None:
+        self._cursor = cursor
+        self._resources = _StreamResources(cursor, con)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+    def __iter__(self) -> Iterator[tuple]:
+        return iter(self._cursor)
+
+    def __enter__(self) -> _OwningCursor:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._resources.close()
+
+
 def _closing_batches(
-    reader: pa.RecordBatchReader, schema: pa.Schema, *closeables: Any
+    reader: pa.RecordBatchReader, schema: pa.Schema, resources: _StreamResources
 ) -> Iterator[pa.RecordBatch]:
     try:
         for batch in reader:
             batch = batch.rename_columns(schema.names)
             yield _decode_vectors(batch, schema).cast(schema)
     finally:
-        for closeable in closeables:
-            with contextlib.suppress(Exception):
-                closeable.close()
+        resources.close()
+
+
+def _closing_reader(
+    reader: pa.RecordBatchReader, schema: pa.Schema, *closeables: Any
+) -> pa.RecordBatchReader:
+    """``reader`` cast to ``schema``, releasing ``closeables`` on exhaustion,
+    ``close()`` or collection.
+
+    ``from_batches`` alone keeps its generator alive through ``close()``
+    (pyarrow 21), so the connection would stay open until the reader is
+    collected. Re-importing it through the C stream interface makes
+    ``close()`` release the exported stream, which drops the generator and
+    with it ``_StreamResources``.
+    """
+    batches = _closing_batches(reader, schema, _StreamResources(*closeables))
+    return pa.RecordBatchReader.from_stream(
+        pa.RecordBatchReader.from_batches(schema, batches)
+    )
 
 
 class Backend(
@@ -256,16 +320,34 @@ class Backend(
 
     # -- raw SQL ---------------------------------------------------------
 
-    def raw_sql(self, query: str | sg.Expression, **kwargs: Any) -> Any:
+    def raw_sql(self, query: str | sg.Expression, **kwargs: Any) -> _OwningCursor:
+        """Run ``query`` and return its cursor, on a connection of its own.
+
+        Not on the backend's connection: an unread result left there blocks
+        the next statement on it, silently, as SQL Server does without MARS.
+        The returned cursor owns its connection and closes it with
+        ``close()`` (or ``with``, or collection). Being a separate session,
+        it does not see ``#temp`` tables or ``SET`` options of the
+        backend's; with autocommit, what it writes is visible at once.
+        """
         with contextlib.suppress(AttributeError):
             query = query.sql(self.dialect)
-        cur = self.con.cursor()
+        con = self._new_connection()
         try:
+            cur = con.cursor()
             cur.execute(query, **kwargs)
         except Exception:
-            cur.close()
+            con.close()
             raise
-        return cur
+        return _OwningCursor(cur, con)
+
+    def fetch_rows(self, query: str | sg.Expression) -> list[tuple]:
+        """Run a short read on the backend's own connection and return every
+        row. The result is read in full here, so the connection carries no
+        open result afterwards (unlike ``raw_sql``'s cursor, which gets a
+        connection of its own for that reason)."""
+        with self._safe_raw_sql(query) as cur:
+            return cur.fetchall()
 
     @contextlib.contextmanager
     def _safe_raw_sql(
@@ -370,9 +452,54 @@ class Backend(
             out = cur.fetchall()
         return self._filter_with_like(map(itemgetter(0), out), like)
 
+    def table(
+        self,
+        name: str,
+        /,
+        *,
+        database: tuple[str, str] | str | None = None,
+    ) -> ir.Table:
+        """The table ``name``, with any ``hierarchyid`` column read as its
+        string form (``/1/2/``): the ADBC driver cannot read hierarchyid, so
+        those columns are cast server-side over the underlying table."""
+        catalog, db = self._to_catalog_db_tuple(self._to_sqlglot_table(database))
+        schema, hierarchyids = self._describe(name, catalog=catalog, database=db)
+        table = ops.DatabaseTable(
+            name,
+            # a non-string placeholder, so the cast below is not elided
+            schema=sch.Schema(
+                {
+                    col: dt.Binary(nullable=typ.nullable)
+                    if col in hierarchyids
+                    else typ
+                    for col, typ in schema.items()
+                }
+            ),
+            source=self,
+            namespace=ops.Namespace(catalog=catalog, database=db),
+        ).to_expr()
+        if not hierarchyids:
+            return table
+        return table.select(
+            *(
+                table[col].cast(schema[col]).name(col)
+                if col in hierarchyids
+                else table[col]
+                for col in schema.names
+            )
+        )
+
     def get_schema(
         self, name: str, *, catalog: str | None = None, database: str | None = None
     ) -> sch.Schema:
+        schema, _ = self._describe(name, catalog=catalog, database=database)
+        return schema
+
+    def _describe(
+        self, name: str, *, catalog: str | None, database: str | None
+    ) -> tuple[sch.Schema, frozenset[str]]:
+        """The table's schema, and the names of its ``hierarchyid`` columns
+        (in the schema as strings)."""
         columns = (
             "COLUMN_NAME",
             "DATA_TYPE",
@@ -427,7 +554,10 @@ class Backend(
             elif newtyp.is_timestamp():
                 newtyp = newtyp.copy(scale=_driver_scale(datetime_precision))
             mapping[col] = newtyp
-        return sch.Schema(mapping)
+        hierarchyids = frozenset(
+            row[0] for row in meta if row[1].lower() == "hierarchyid"
+        )
+        return sch.Schema(mapping), hierarchyids
 
     def _vector_types(
         self, name: str, *, catalog: str | None, database: str | None
@@ -746,9 +876,7 @@ class Backend(
             cur.close()
             con.close()
             raise
-        return pa.RecordBatchReader.from_batches(
-            schema, _closing_batches(reader, schema, cur, con)
-        )
+        return _closing_reader(reader, schema, cur, con)
 
     # Every stream is already isolated: see ``to_pyarrow_batches``.
     _to_isolated_pyarrow_batches = to_pyarrow_batches
