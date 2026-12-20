@@ -153,11 +153,11 @@ class MSSQLCompiler(SQLGlotCompiler):
         params: Mapping[ir.Expr, Any] | None = None,
     ):
         """Compile an Ibis expression to a sqlglot object."""
-        from xorq.vendor import ibis
-
         table_expr = expr.as_table()
+        # A boolean output column is projected as 1/0, and as NULL when the
+        # predicate is unknown: IIF(pred, 1, 0) would turn NULL into 0.
         conversions = {
-            name: ibis.ifelse(table_expr[name], 1, 0).cast(dt.boolean)
+            name: table_expr[name].cast(dt.int8).cast(dt.boolean)
             for name, typ in table_expr.schema().items()
             if typ.is_boolean()
         }
@@ -448,6 +448,8 @@ class MSSQLCompiler(SQLGlotCompiler):
         if to.is_boolean():
             # no such thing as a boolean in MSSQL
             return arg
+        elif from_.is_boolean() and to.is_integer():
+            return self._bool_to_bit(arg)
         elif from_.is_integer() and to.is_timestamp():
             return self.f.dateadd(self.v.s, arg, "1970-01-01 00:00:00")
         return super().visit_Cast(op, arg=arg, to=to)
@@ -477,7 +479,18 @@ class MSSQLCompiler(SQLGlotCompiler):
             # Needs to be
             # CASE WHEN MAX(IFF(condition, 1, 0)) = 0 THEN true_case ELSE false_case END
             return sge.Case(ifs=[self.if_(arg.eq(0), 1)], default=0)
-        return self.if_(arg, 1, 0).eq(0)
+        return self._not(arg)
+
+    @staticmethod
+    def _not(arg):
+        # NOT (pred), not IIF(pred, 1, 0) = 0: the latter is TRUE when pred
+        # is unknown, so a filter on ~pred kept rows whose input was NULL.
+        # Parenthesize only AND/OR (NOT binds tighter than them): sqlglot's
+        # T-SQL generator turns a bare bit column into col <> 0, but not one
+        # wrapped in parentheses.
+        if isinstance(arg, sge.Connector):
+            arg = sge.paren(arg, copy=False)
+        return sge.Not(this=arg)
 
     def visit_HashBytes(self, op, *, arg, how):
         if how in ("md5", "sha1"):
@@ -510,6 +523,19 @@ class MSSQLCompiler(SQLGlotCompiler):
     def visit_StringConcat(self, op, *, arg):
         any_args_null = (a.is_(NULL) for a in arg)
         return self.if_(sg.or_(*any_args_null), NULL, self.f.concat(*arg))
+
+    def _bool_to_bit(self, arg):
+        """A predicate as 1 / 0, and NULL when it is unknown.
+
+        A predicate cannot be CAST, and IIF(pred, 1, 0) reads unknown as 0.
+        """
+        if isinstance(arg, (sge.Window, sge.Max, sge.Min)):
+            # Any/All compile to MAX/MIN over 1/0, a number, not a predicate.
+            arg = arg.neq(0)
+        return sge.Case(
+            ifs=[self.if_(arg, 1), self.if_(self._not(arg.copy()), 0)],
+            default=NULL,
+        )
 
     def visit_Any(self, op, *, arg, where):
         arg = self.if_(arg, 1, 0)
