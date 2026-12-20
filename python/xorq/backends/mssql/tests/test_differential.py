@@ -295,13 +295,8 @@ CASES = {
             ms=_at(t).timestamp_col.millisecond(),
         )
     ),
-    "day_of_week": Case(
-        _sel(lambda a: a.timestamp_col.day_of_week.index()),
-        xfail=(
-            "DayOfWeekIndex is DATEPART(weekday, x) - 1, which counts from "
-            "@@DATEFIRST (Sunday under us_english), not Monday = 0"
-        ),
-    ),
+    "day_of_week": Case(_sel(lambda a: a.timestamp_col.day_of_week.index())),
+    "day_of_week_name": Case(_sel(lambda a: a.timestamp_col.day_of_week.full_name())),
     "truncate_month": Case(_sel(lambda a: a.timestamp_col.truncate("M"))),
     "truncate_hour": Case(_sel(lambda a: a.timestamp_col.truncate("h"))),
     "timestamp_to_date": Case(_sel(lambda a: a.timestamp_col.date())),

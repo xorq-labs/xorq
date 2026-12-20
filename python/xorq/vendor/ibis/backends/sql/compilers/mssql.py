@@ -251,13 +251,20 @@ class MSSQLCompiler(SQLGlotCompiler):
             expression=sge.Order(expressions=[sge.Ordered(this=arg, nulls_first=True)]),
         )
 
+    def _day_of_week_index(self, arg):
+        # DATEPART(weekday, x) counts from @@DATEFIRST (Sunday = 1 under
+        # us_english); adding @@DATEFIRST back makes Monday = 0 whatever the
+        # session's DATEFIRST is.
+        datefirst = sge.SessionParameter(this=sge.Var(this="DATEFIRST"))
+        return (self.f.datepart(self.v.weekday, arg) + datefirst + 5) % 7
+
     def visit_DayOfWeekIndex(self, op, *, arg):
-        return self.f.datepart(self.v.weekday, arg) - 1
+        return self._day_of_week_index(arg)
 
     def visit_DayOfWeekName(self, op, *, arg):
         days = calendar.day_name
         return sge.Case(
-            this=self.f.datepart(self.v.weekday, arg) - 1,
+            this=self._day_of_week_index(arg),
             ifs=list(map(self.if_, *zip(*enumerate(days)))),
         )
 
