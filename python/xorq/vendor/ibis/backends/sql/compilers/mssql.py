@@ -375,8 +375,7 @@ class MSSQLCompiler(SQLGlotCompiler):
             )
         elif dtype.is_uuid():
             return sge.Cast(
-                this=sge.convert(str(value)),
-                to=sge.DataType(this=sge.DataType.Type.UNIQUEIDENTIFIER),
+                this=sge.convert(str(value)), to=self.type_mapper.from_ibis(dtype)
             )
         elif dtype.is_binary():
             return self.f.convert(

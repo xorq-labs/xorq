@@ -48,15 +48,16 @@ import uuid
 
 import pytest
 import sqlglot
-import sqlglot.expressions as sge
 from packaging.version import Version
 from pytest_snapshot.plugin import Snapshot
 
 import xorq.api as xo
 import xorq.common.exceptions as com
+import xorq.vendor.ibis.expr.datatypes as dt
 import xorq.vendor.ibis.expr.types as ir
 from xorq.expr.api import to_sql
 from xorq.vendor.ibis.backends.sql.compilers.mssql import MSSQLCompiler
+from xorq.vendor.ibis.backends.sql.datatypes import MSSQLType
 
 
 compiler = MSSQLCompiler()
@@ -396,17 +397,14 @@ def test_boolean_columns_are_projected_as_bit() -> None:
     assert "IIF([t0].[flag] <> 0, 1, 0) AS [flag]" in _flat(t.select("flag"))
 
 
-@pytest.mark.xfail(
-    not hasattr(sge.DataType.Type, "UNIQUEIDENTIFIER"),
-    raises=AttributeError,
-    strict=True,
-    reason="visit_NonNullLiteral names sge.DataType.Type.UNIQUEIDENTIFIER, "
-    "which the pinned sqlglot no longer has",
-)
-def test_uuid_literal_compiles() -> None:
+def test_uuid_renders_uniqueidentifier() -> None:
+    """sqlglot 28 dropped ``Type.UNIQUEIDENTIFIER`` (the literal path raised
+    AttributeError) and sqlglot 23 prints ``Type.UUID`` as ``UUID``, which
+    SQL Server rejects; both paths now parse the T-SQL name instead."""
     t = _t()
     lit = xo.literal(uuid.UUID("12345678-1234-5678-1234-567812345678"), type="uuid")
-    assert "UNIQUEIDENTIFIER" in compile_(t.select(uu=lit))
+    assert "AS UNIQUEIDENTIFIER)" in _flat(t.select(uu=lit))
+    assert MSSQLType.to_string(dt.uuid) == "UNIQUEIDENTIFIER"
 
 
 # Ops the compiler rejects today, one expression each. The full list is the

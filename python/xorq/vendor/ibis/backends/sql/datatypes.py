@@ -1384,6 +1384,12 @@ class MSSQLType(SqlglotType):
         )
 
     @classmethod
+    def _from_ibis_UUID(cls, dtype: dt.UUID) -> sge.DataType:
+        # Parsed rather than named: sqlglot 28 dropped Type.UNIQUEIDENTIFIER
+        # for Type.UUID, which sqlglot 23's T-SQL generator prints as UUID.
+        return sge.DataType.build("uniqueidentifier", dialect="tsql")
+
+    @classmethod
     def _from_ibis_Array(cls, dtype: dt.String) -> sge.DataType:
         raise com.UnsupportedBackendType("SQL Server does not support arrays")
 
