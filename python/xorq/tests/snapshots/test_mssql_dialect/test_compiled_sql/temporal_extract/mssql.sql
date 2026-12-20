@@ -1,0 +1,29 @@
+SELECT
+  DATEPART(year, [t0].[ts]) AS [y],
+  DATEPART(month, [t0].[ts]) AS [mo],
+  DATEPART(day, [t0].[ts]) AS [dd],
+  DATEPART(hour, [t0].[ts]) AS [h],
+  DATEPART(minute, [t0].[ts]) AS [mi],
+  DATEPART(second, [t0].[ts]) AS [sec],
+  DATEPART(millisecond, [t0].[ts]) AS [ms],
+  DATEPART(dayofyear, [t0].[ts]) AS [doy],
+  DATEPART(iso_week, [t0].[ts]) AS [wk],
+  DATEPART(weekday, [t0].[ts]) - 1 AS [dow],
+  CASE DATEPART(weekday, [t0].[ts]) - 1
+    WHEN 0
+    THEN 'Monday'
+    WHEN 1
+    THEN 'Tuesday'
+    WHEN 2
+    THEN 'Wednesday'
+    WHEN 3
+    THEN 'Thursday'
+    WHEN 4
+    THEN 'Friday'
+    WHEN 5
+    THEN 'Saturday'
+    WHEN 6
+    THEN 'Sunday'
+  END AS [dname],
+  CAST(DATEDIFF(S, CAST('1970-01-01 00:00:00' AS DATETIME2), CAST([t0].[ts] AS DATETIME2)) AS BIGINT) AS [ep]
+FROM [t] AS [t0]

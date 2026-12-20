@@ -1,0 +1,31 @@
+SELECT
+  [t1].[id],
+  [t1].[i32],
+  [t1].[x],
+  [t1].[dec],
+  [t1].[s],
+  [t1].[grp],
+  IIF([t1].[flag] <> 0, 1, 0) AS [flag],
+  [t1].[d],
+  [t1].[ts],
+  [t1].[b],
+  [t1].[nt],
+  [t1].[pr],
+  [t1].[cd]
+FROM (
+  SELECT
+    [t0].[id],
+    [t0].[i32],
+    [t0].[x],
+    [t0].[dec],
+    [t0].[s],
+    [t0].[grp],
+    [t0].[flag],
+    [t0].[d],
+    [t0].[ts],
+    [t0].[b],
+    NTILE(4) OVER (ORDER BY CASE WHEN [t0].[x] IS NULL THEN 1 ELSE 0 END, [t0].[x] ASC) - 1 AS [nt],
+    PERCENT_RANK() OVER (ORDER BY CASE WHEN [t0].[x] IS NULL THEN 1 ELSE 0 END, [t0].[x] ASC) AS [pr],
+    CUME_DIST() OVER (ORDER BY CASE WHEN [t0].[x] IS NULL THEN 1 ELSE 0 END, [t0].[x] ASC) AS [cd]
+  FROM [t] AS [t0]
+) AS [t1]
