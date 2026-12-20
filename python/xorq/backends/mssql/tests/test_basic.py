@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import gc
 import os
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -333,6 +334,67 @@ def test_memtable_is_a_durable_table_dropped_with_its_expression(
 ) -> None:
     t = xo.memtable({"a": [1, 2, 3]})
     assert con.execute(t.a.sum()) == 6
+
+
+def collect_in_a_thread(holder: list, timeout: float = 30) -> None:
+    """Drop ``holder``'s references and collect on a daemon thread, failing
+    if that does not finish within ``timeout`` (a finalizer that waits on a
+    lock would hang it for good)."""
+
+    def collect() -> None:
+        holder.clear()
+        gc.collect()
+
+    thread = threading.Thread(target=collect, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    assert not thread.is_alive(), "the memtable's cleanup is waiting"
+
+
+# large enough that the server is still sending when the first batch arrives,
+# so the stream holds its lock on the table
+LARGE_MEMTABLE_ROWS = 1_000_000
+
+
+def test_collecting_a_memtable_mid_stream_does_not_wait_on_the_stream(
+    con: Backend,
+) -> None:
+    """kata 5s24: the drop is deferred until the stream closes."""
+    n = LARGE_MEMTABLE_ROWS
+    t = xo.memtable(pa.table({"a": pa.array(range(n)), "s": ["x" * 100] * n}))
+    name = t.op().name
+    reader = con.to_pyarrow_batches(t.filter(t.a >= 0))
+    rows = reader.read_next_batch().num_rows
+    holder = [t]
+    del t
+    collect_in_a_thread(holder)
+    assert name in con.list_tables()  # still read by the stream
+    rows += sum(batch.num_rows for batch in reader)
+    assert rows == n
+    assert name not in con.list_tables()  # dropped when the stream closed
+
+
+def test_collecting_a_memtable_under_an_open_cursor_does_not_wait(
+    con: Backend,
+) -> None:
+    """The drop runs on a connection of its own, not the backend's, which
+    may carry an unread result (kata 5s24)."""
+    other = con.clone()
+    try:
+        t = xo.memtable({"a": [1, 2, 3]})
+        name = t.op().name
+        assert other.execute(t.a.sum()) == 6
+        holder = [t]
+        del t
+        with other.begin() as cur:
+            cur.execute(LARGE_RESULT)
+            reader = cur.fetch_record_batch()
+            reader.read_next_batch()  # the rest is still on the connection
+            collect_in_a_thread(holder)
+            assert name not in con.list_tables()
+            reader.read_all()
+    finally:
+        other.disconnect()
 
 
 def test_read_record_batches(con: Backend, temp_table: str) -> None:

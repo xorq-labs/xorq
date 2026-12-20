@@ -19,8 +19,9 @@ import contextlib
 import functools
 import inspect
 import json
+import threading
 import weakref
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from operator import itemgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -180,9 +181,11 @@ class _OwningCursor:
 
     __slots__ = ("__weakref__", "_cursor", "_resources")
 
-    def __init__(self, cursor: dbapi.Cursor, con: dbapi.Connection) -> None:
+    def __init__(
+        self, cursor: dbapi.Cursor, con: dbapi.Connection, *closeables: Any
+    ) -> None:
         self._cursor = cursor
-        self._resources = _StreamResources(cursor, con)
+        self._resources = _StreamResources(cursor, con, *closeables)
 
     def __getattr__(self, name: str) -> Any:
         attr = getattr(self._cursor, name)
@@ -218,6 +221,63 @@ class _OwningCursor:
 
     def close(self) -> None:
         self._resources.close()
+
+
+class _Memtables:
+    """The durable tables a backend made for memtables, and their drops.
+
+    A drop must never wait. The finalizer that asks for one can run during
+    garbage collection, on any thread, while a stream of this process still
+    reads the table, and SQL Server makes ``DROP TABLE`` wait for that
+    stream's schema lock, without end (the driver has no timeout). So each
+    drop runs on a connection of its own (the backend's may carry an open
+    result) with ``LOCK_TIMEOUT 0``; one that would wait stays pending, and
+    is tried again when a stream closes and at the next drop.
+    """
+
+    def __init__(self, try_drop: Callable[[str], bool]) -> None:
+        self._try_drop = try_drop
+        # reentrant: a collection on a thread holding it may run a finalizer
+        # that takes it again
+        self._lock = threading.RLock()
+        self._live: set[str] = set()  # made, not yet dropped
+        self._pending: set[str] = set()  # to drop
+
+    def add(self, name: str) -> None:
+        with self._lock:
+            self._live.add(name)
+
+    def release(self, name: str) -> None:
+        """Drop ``name``'s table now if nothing holds it, or later."""
+        with self._lock:
+            if name in self._live:
+                self._pending.add(name)
+        self.flush()
+
+    def flush(self) -> None:
+        """Try each pending drop once; the lock is not held while it runs."""
+        with self._lock:
+            names = tuple(self._pending)
+        for name in names:
+            if self._try_drop(name):
+                with self._lock:
+                    self._pending.discard(name)
+                    self._live.discard(name)
+
+    def stream_closed(self) -> _StreamClosed:
+        """A closeable for a stream's resources, last: once the stream's
+        connection has closed, its locks are gone, so retry the drops."""
+        return _StreamClosed(self)
+
+
+class _StreamClosed:
+    __slots__ = ("_memtables",)
+
+    def __init__(self, memtables: _Memtables) -> None:
+        self._memtables = memtables
+
+    def close(self) -> None:
+        self._memtables.flush()
 
 
 def _closing_batches(
@@ -364,6 +424,33 @@ class Backend(
         self._convert_kwargs(kwargs)
         return self.connect(**kwargs)
 
+    @functools.cached_property
+    def _memtables(self) -> _Memtables:
+        return _Memtables(self._try_drop_table)
+
+    def _try_drop_table(self, name: str) -> bool:
+        """Drop ``name`` if no lock stands in the way, without waiting: True
+        once it is gone, False if a lock held it (or the server could not be
+        reached), for a later try."""
+        table = sg.table(name, quoted=self.compiler.quoted)
+        drop = sge.Drop(kind="TABLE", this=table, exists=True).sql(self.dialect)
+        try:
+            con = self._new_connection()
+        except Exception:
+            return False
+        try:
+            with con.cursor() as cur:
+                cur.execute("SET LOCK_TIMEOUT 0")
+                cur.execute(drop)
+        except Exception:
+            return False
+        finally:
+            con.close()
+        return True
+
+    def _finalize_memtable(self, name: str) -> None:
+        self._memtables.release(name)
+
     def _new_connection(self) -> dbapi.Connection:
         """A fresh autocommit connection with this backend's settings."""
         return adbc_connect(self._uri)
@@ -408,7 +495,7 @@ class Backend(
         except Exception:
             con.close()
             raise
-        return _OwningCursor(cur, con)
+        return _OwningCursor(cur, con, self._memtables.stream_closed())
 
     def fetch_rows(self, query: str | sg.Expression) -> list[tuple]:
         """Run a short read on the backend's own connection and return every
@@ -841,7 +928,7 @@ class Backend(
 
     def _register_in_memory_table(self, op: ops.InMemoryTable) -> None:
         # A durable table, not #temp: the stream that reads it runs on a
-        # connection of its own. Dropped by ``_finalize_memtable`` when the
+        # connection of its own. Dropped (see ``_Memtables``) when the
         # expression is collected.
         if null_columns := [name for name, typ in op.schema.items() if typ.is_null()]:
             raise exc.XorqTypeError(
@@ -851,6 +938,7 @@ class Backend(
         data = op.data.to_pyarrow(schema=op.schema)
         with self.con.cursor() as cur:
             cur.adbc_ingest(op.name, ingestable(data), mode=IngestMode.CREATE)
+        self._memtables.add(op.name)
 
     def read_record_batches(
         self,
@@ -950,7 +1038,9 @@ class Backend(
             cur.close()
             con.close()
             raise
-        return _closing_reader(reader, schema, cur, con)
+        return _closing_reader(
+            reader, schema, cur, con, self._memtables.stream_closed()
+        )
 
     # Every stream is already isolated: see ``to_pyarrow_batches``.
     _to_isolated_pyarrow_batches = to_pyarrow_batches
