@@ -236,6 +236,14 @@ def _cases() -> dict[str, ir.Table]:
             ends=t.s.endswith("z"),
             has=t.s.contains("q"),
         ),
+        # -- regex (SQL Server 2025 REGEXP_*) ----------------------------------
+        "regex_project": t.select(
+            found=t.s.re_search(r"\d+"),
+            whole=t.s.re_extract(r"(a+)(b*)", 0),
+            group2=t.s.re_extract(r"(a+)(b*)", 2),
+            replaced=t.s.re_replace(r"(\w)\s+", r"\1_"),
+        ),
+        "regex_filter": t.filter(t.s.re_search("^ab"), ~t.grp.re_search("x|y")),
         # -- temporal ---------------------------------------------------------
         "temporal_extract": t.select(
             y=t.ts.year(),
@@ -407,15 +415,27 @@ def test_uuid_renders_uniqueidentifier() -> None:
     assert MSSQLType.to_string(dt.uuid) == "UNIQUEIDENTIFIER"
 
 
+def test_regex_lowers_to_sql_server_2025_functions() -> None:
+    """RegexSearch is a REGEXP_LIKE predicate (wrapped in IIF only when
+    projected); RegexExtract passes the group as REGEXP_SUBSTR's sixth
+    argument; RegexReplace keeps the default occurrence 0, replace-all."""
+    t = _t()
+    sql = _flat(t.filter(t.s.re_search(r"\d")).select("id"))
+    assert "WHERE REGEXP_LIKE([t0].[s], '\\d')" in sql
+    sql = _flat(t.select(m=t.s.re_search("a")))
+    assert "IIF(REGEXP_LIKE([t0].[s], 'a'), 1, 0) AS [m]" in sql
+    sql = _flat(t.select(g=t.s.re_extract("(a)(b)", 2)))
+    assert "REGEXP_SUBSTR([t0].[s], '(a)(b)', 1, 1, 'c', 2)" in sql
+    sql = _flat(t.select(r=t.s.re_replace("a", "b")))
+    assert "REGEXP_REPLACE([t0].[s], 'a', 'b')" in sql
+
+
 # Ops the compiler rejects today, one expression each. The full list is the
 # inventory in ``test_mssql_dialect_inventory.py``; these are the ones a user
 # is most likely to write, checked end to end through ``to_sql``.
 def _unsupported_exprs() -> dict[str, ir.Value]:
     t = _t()
     return {
-        "RegexSearch": t.s.re_search("a+"),
-        "RegexExtract": t.s.re_extract("(a+)", 1),
-        "RegexReplace": t.s.re_replace("a+", "b"),
         "RegexSplit": t.s.re_split(","),
         "StringSplit": t.s.split(","),
         "Median": t.x.median(),

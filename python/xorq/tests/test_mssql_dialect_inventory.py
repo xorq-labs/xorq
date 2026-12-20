@@ -58,10 +58,6 @@ _GEO = (
     "(col.STArea()), and no lowering exists. Not probed."
 )
 _URL = "SQL Server has no URL-parsing functions."
-_REGEX = (
-    "SQL Server 2025 adds REGEXP_LIKE / REGEXP_SUBSTR / REGEXP_REPLACE / "
-    "REGEXP_SPLIT_TO_TABLE (kata 9v19)."
-)
 _UNWRAP_JSON = (
     "JSON_VALUE(col, '$') with a TRY_CAST to the target type; needs json "
     "columns mapped first (kata za8t)."
@@ -114,10 +110,11 @@ EXPLICITLY_UNSUPPORTED: dict[str, tuple[str, str]] = {
     ),
     "Mode": (ABSENT, "No MODE aggregate."),
     "NthValue": (ABSENT, "No NTH_VALUE window function."),
-    "RegexExtract": (LOWERABLE, _REGEX),
-    "RegexReplace": (LOWERABLE, _REGEX),
-    "RegexSearch": (LOWERABLE, _REGEX),
-    "RegexSplit": (LOWERABLE, _REGEX),
+    "RegexSplit": (
+        ABSENT,
+        "Returns an array. SQL Server 2025's REGEXP_SPLIT_TO_TABLE returns "
+        "rows, and there is no array type to collect them into.",
+    ),
     "RowID": (ABSENT, "No ROWID pseudo-column."),
     "StringSplit": (
         ABSENT,
