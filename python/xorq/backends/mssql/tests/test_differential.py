@@ -25,6 +25,7 @@ cause, so it fails loudly the day it starts to agree.
 
 from __future__ import annotations
 
+import calendar
 import datetime
 import decimal
 import math
@@ -266,6 +267,13 @@ CASES = {
     "day_of_week_name": Case(_sel(lambda a: a.timestamp_col.day_of_week.full_name())),
     "truncate_month": Case(_sel(lambda a: a.timestamp_col.truncate("M"))),
     "truncate_hour": Case(_sel(lambda a: a.timestamp_col.truncate("h"))),
+    "truncate_week": Case(
+        lambda t: _at(t).select(
+            "id",
+            w=_at(t).timestamp_col.truncate("W"),
+            dw=_at(t).timestamp_col.date().truncate("W"),
+        )
+    ),
     "timestamp_to_date": Case(_sel(lambda a: a.timestamp_col.date())),
     "timestamp_plus_interval": Case(
         _sel(lambda a: a.timestamp_col + ibis.interval(days=3))
@@ -575,6 +583,33 @@ def test_collation_is_binary(con: Backend) -> None:
         .itertuples(index=False)
     )
     assert collation.endswith("_BIN2") or "_BIN2_" in collation, collation
+
+
+@pytest.mark.parametrize("datefirst", [7, 1, 3, 6])
+def test_week_parts_ignore_datefirst(con: Backend, datefirst: int) -> None:
+    """day_of_week and truncate("W") are Monday-based under any SET DATEFIRST
+    (a login's language sets it: us_english is 7, most others 1)."""
+    t = con.table("functional_alltypes")
+    expr = (
+        t.filter(t.id < 40)
+        .order_by("id")
+        .select(
+            "timestamp_col",
+            dow=t.timestamp_col.day_of_week.index(),
+            name=t.timestamp_col.day_of_week.full_name(),
+            week=t.timestamp_col.truncate("W"),
+        )
+    )
+    with con.con.cursor() as cur:
+        cur.execute(f"SET DATEFIRST {datefirst}; {con.compile(expr)}")
+        rows = cur.fetchall()
+    assert len(rows) == 40
+    for ts, dow, name, week in rows:
+        assert dow == ts.weekday(), (ts, dow)
+        assert name == calendar.day_name[ts.weekday()], (ts, name)
+        assert week.replace(tzinfo=None) == datetime.datetime.combine(
+            ts.date() - datetime.timedelta(days=ts.weekday()), datetime.time()
+        ), (ts, week)
 
 
 # --- documented differences ---------------------------------------------------

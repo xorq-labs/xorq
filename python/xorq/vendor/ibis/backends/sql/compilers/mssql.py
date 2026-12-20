@@ -301,7 +301,9 @@ class MSSQLCompiler(SQLGlotCompiler):
             "m": "minute",
             "h": "hour",
             "D": "day",
-            "W": "week",
+            # ISO weeks start on Monday whatever @@DATEFIRST is; WEEK follows
+            # @@DATEFIRST (Sunday under us_english), unlike every other backend
+            "W": "iso_week",
             "M": "month",
             "Q": "quarter",
             "Y": "year",

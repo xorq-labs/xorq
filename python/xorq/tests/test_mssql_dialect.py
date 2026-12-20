@@ -290,7 +290,11 @@ def _cases() -> dict[str, ir.Table]:
             ep=t.ts.epoch_seconds(),
         ),
         "temporal_truncate": t.select(
-            tm=t.ts.truncate("M"), td=t.d.truncate("Y"), th=t.ts.truncate("h")
+            tm=t.ts.truncate("M"),
+            td=t.d.truncate("Y"),
+            th=t.ts.truncate("h"),
+            tw=t.ts.truncate("W"),
+            dw=t.d.truncate("W"),
         ),
         "temporal_arith": t.select(
             later=t.ts + xo.interval(days=3),
