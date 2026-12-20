@@ -189,6 +189,23 @@ def _cases() -> dict[str, ir.Table]:
         "agg_mean_int": t.group_by("grp").agg(
             mi=t.id.mean(), mw=t.i32.mean(where=t.flag), mb=t.flag.mean()
         ),
+        "boolean_values": t.select(
+            fn=t.flag.fill_null(False),
+            co=xo.coalesce(t.flag, t.x > 0),
+            cs=xo.cases((t.x > 1, t.flag), else_=t.x < 0),
+            nl=xo.literal(None, "boolean"),
+            ie=xo.ifelse(t.x > 0, t.flag, False),
+            eq=t.flag == (t.x > 0),
+        ),
+        "filter_boolean_value": t.filter(
+            t.flag.fill_null(True), xo.coalesce(t.flag, t.x > 0)
+        ),
+        "agg_boolean_values": t.group_by(p=t.x > 1)
+        .agg(mx=t.flag.max(), mn=(t.x > 0).min(), m=t.flag.mean(), s=t.flag.sum())
+        .order_by("p"),
+        "agg_sum_widens": t.agg(
+            si=t.i32.sum(), sl=t.id.sum(), sw=t.i32.sum(where=t.flag)
+        ),
         "agg_group_concat": t.group_by("grp").agg(ss=t.s.group_concat(",")),
         "agg_approx": t.agg(q=t.x.approx_quantile(0.5), nd=t.id.approx_nunique()),
         "agg_having": t.group_by("grp").having(t.count() > 1).agg(total=t.x.sum()),
@@ -207,6 +224,11 @@ def _cases() -> dict[str, ir.Table]:
         ),
         "window_first_last": t.mutate(
             f=t.x.first().over(w_grp), lst=t.x.last().over(w_grp)
+        ),
+        "window_any_all_unordered": t.mutate(
+            a=t.flag.any().over(group_by=t.grp),
+            l=(t.x > 0).all().over(group_by=t.grp),
+            prev=t.x.lag(),
         ),
         "window_ntile_percent_rank": t.mutate(
             nt=t.x.ntile(4), pr=t.x.percent_rank(), cd=t.x.cume_dist()
@@ -283,9 +305,14 @@ def _cases() -> dict[str, ir.Table]:
             dow=t.ts.day_of_week.index(),
             dname=t.ts.day_of_week.full_name(),
             ep=t.ts.epoch_seconds(),
+            ep64=t.ts.epoch_seconds().cast("int64"),
         ),
         "temporal_truncate": t.select(
-            tm=t.ts.truncate("M"), td=t.d.truncate("Y"), th=t.ts.truncate("h")
+            tm=t.ts.truncate("M"),
+            td=t.d.truncate("Y"),
+            th=t.ts.truncate("h"),
+            tw=t.ts.truncate("W"),
+            dw=t.d.truncate("W"),
         ),
         "temporal_arith": t.select(
             later=t.ts + xo.interval(days=3),
@@ -322,6 +349,7 @@ def _cases() -> dict[str, ir.Table]:
             a=t.id.cast("string"),
             b=t.x.cast("int32"),
             c=t.s.cast("float64"),
+            fs=t.x.cast("string"),
             dd=t.ts.cast("date"),
             e=t.id.cast("timestamp"),
             f=t.x.cast("decimal(10, 2)"),
@@ -423,19 +451,29 @@ def test_limit_without_offset_is_top() -> None:
 
 
 def test_boolean_columns_are_projected_as_bit() -> None:
-    """SQL Server has no boolean in a projection: a boolean output column
-    becomes 1 / 0, and NULL when the predicate is unknown
-    (``MSSQLCompiler.to_sqlglot``). ``IIF(pred, 1, 0)`` would read unknown
-    as 0."""
+    """SQL Server has no boolean in a projection: a predicate is projected
+    as 1 / 0, and NULL when it is unknown (``IIF(pred, 1, 0)`` would read
+    unknown as 0). A BIT column is already a value and goes out as it is."""
     t = _t()
     assert (
         "CASE WHEN [t0].[x] > 1 THEN 1 WHEN NOT [t0].[x] > 1 THEN 0 "
         "ELSE NULL END AS [gt]"
     ) in _flat(t.select(gt=t.x > 1))
-    assert (
-        "CASE WHEN [t0].[flag] <> 0 THEN 1 WHEN NOT [t0].[flag] <> 0 THEN 0 "
-        "ELSE NULL END AS [flag]"
-    ) in _flat(t.select("flag"))
+    assert _flat(t.select("flag")) == "SELECT [t0].[flag] FROM [t] AS [t0]"
+
+
+def test_boolean_values_compile_without_repeating_operands() -> None:
+    """A boolean computed as a value (COALESCE, CASE, MAX, a NULL literal)
+    stays a value where one is needed and becomes ``value = 1`` where a
+    predicate is, so no operand is written twice and nesting does not
+    double the SQL at each level."""
+    t = _t()
+    nested = xo.coalesce(xo.coalesce(t.flag, t.x > 0), xo.literal(None, "boolean"))
+    sql = _flat(t.select(v=nested))
+    assert sql.count("[t0].[x] > 0") == 2  # once each in CASE WHEN p / NOT p
+    assert sql.count("[t0].[flag]") == 1
+    where = _flat(t.filter(nested)).split(" WHERE ")[1]
+    assert where.endswith(") = 1") and where.count("[t0].[flag]") == 1
 
 
 def test_negation_is_null_on_null_input() -> None:
@@ -473,11 +511,11 @@ def test_negated_conjunction_keeps_its_parentheses() -> None:
 
 
 def test_aggregate_boolean_cast_to_int() -> None:
-    """Any/All are MAX/MIN over 1/0, a number, so the 1/0/NULL spelling
-    compares it with 0 rather than using it as a predicate."""
+    """Any/All are MAX/MIN over 1/0/NULL, already the integer a cast asks
+    for, so the cast adds nothing around it."""
     t = _t()
     sql = _flat(t.group_by("grp").agg(c=t.flag.any().cast("int8")))
-    assert "CASE WHEN MAX(IIF([t0].[flag] <> 0, 1, 0)) <> 0 THEN 1" in sql
+    assert "MAX(CAST([t0].[flag] AS INTEGER)) AS [c]" in sql
 
 
 def test_uuid_renders_uniqueidentifier() -> None:

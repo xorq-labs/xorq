@@ -5,7 +5,7 @@ SELECT
   [t1].[dec],
   [t1].[s],
   [t1].[grp],
-  CASE WHEN [t1].[flag] <> 0 THEN 1 WHEN NOT [t1].[flag] <> 0 THEN 0 ELSE NULL END AS [flag],
+  [t1].[flag],
   [t1].[d],
   [t1].[ts],
   [t1].[b],

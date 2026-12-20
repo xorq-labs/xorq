@@ -25,6 +25,7 @@ cause, so it fails loudly the day it starts to agree.
 
 from __future__ import annotations
 
+import calendar
 import datetime
 import decimal
 import math
@@ -85,6 +86,11 @@ def _null_int(a: ir.Table) -> ir.IntegerColumn:
 def _null_str(a: ir.Table) -> ir.StringColumn:
     """functional_alltypes.string_col with every third row NULL."""
     return ibis.ifelse(a.id % 3 == 0, ibis.null("string"), a.string_col)
+
+
+def _null_bool(a: ir.Table) -> ir.BooleanColumn:
+    """functional_alltypes.bool_col with every third row NULL."""
+    return ibis.ifelse(a.id % 3 == 0, ibis.null("boolean"), a.bool_col)
 
 
 def _mixed_case(a: ir.Table) -> ir.StringColumn:
@@ -218,6 +224,9 @@ CASES = {
     "floor_division_int": Case(_sel(lambda a: (a.int_col - 5) // 2)),
     "modulo_negative": Case(_sel(lambda a: (a.int_col - 5) % 3)),
     "round_half": Case(_sel(lambda a: (a.int_col + 0.5).round())),
+    "round_to_int_past_int_max": Case(
+        _sel(lambda a: (a.double_col * 1e8 - 0.5).round())
+    ),
     "round_digits": Case(_sel(lambda a: (a.double_col / 7).round(2))),
     "ceil_floor_abs_sign": Case(
         lambda t: _at(t).select(
@@ -242,6 +251,9 @@ CASES = {
     ),
     "cast_decimal": Case(_sel(lambda a: (a.double_col / 3).cast("decimal(10, 2)"))),
     "cast_string": Case(_sel(lambda a: a.int_col.cast("string"))),
+    "cast_decimal_to_string": Case(
+        _sel(lambda a: (a.double_col / 3).cast("decimal(10, 2)").cast("string"))
+    ),
     "cast_string_to_int": Case(_sel(lambda a: a.string_col.cast("int32") * 2)),
     # dates and times
     "extract_date_parts": Case(
@@ -266,6 +278,20 @@ CASES = {
     "day_of_week_name": Case(_sel(lambda a: a.timestamp_col.day_of_week.full_name())),
     "truncate_month": Case(_sel(lambda a: a.timestamp_col.truncate("M"))),
     "truncate_hour": Case(_sel(lambda a: a.timestamp_col.truncate("h"))),
+    "epoch_seconds": Case(_sel(lambda a: a.timestamp_col.epoch_seconds())),
+    "lpad_rpad_trailing_space": Case(
+        lambda t: t.diamonds.select(
+            l=(t.diamonds.cut + "  ").lpad(9, "*"),
+            r=(t.diamonds.cut + "  ").rpad(9, "*"),
+        )
+    ),
+    "truncate_week": Case(
+        lambda t: _at(t).select(
+            "id",
+            w=_at(t).timestamp_col.truncate("W"),
+            dw=_at(t).timestamp_col.date().truncate("W"),
+        )
+    ),
     "timestamp_to_date": Case(_sel(lambda a: a.timestamp_col.date())),
     "timestamp_plus_interval": Case(
         _sel(lambda a: a.timestamp_col + ibis.interval(days=3))
@@ -299,6 +325,83 @@ CASES = {
     ),
     "std_var": Case(
         _agg(s=lambda a: a.double_col.std(), v=lambda a: a.int_col.var(how="pop"))
+    ),
+    "sum_int32_past_int_max": Case(
+        # an int32 column of 2e9s: ibis types the sum int64, SQL Server's
+        # SUM(INT) is INT and overflows at 2**31 - 1
+        lambda t: (
+            _at(t)
+            .group_by("string_col")
+            .aggregate(
+                s=ibis.ifelse(
+                    _at(t).id >= 0, ibis.literal(2_000_000_000, "int32"), _at(t).int_col
+                ).sum(),
+                w=_at(t).int_col.sum(where=_at(t).bool_col),
+            )
+        )
+    ),
+    "bool_value_exprs": Case(
+        lambda t: _at(t).select(
+            "id",
+            nb=_null_bool(_at(t)),
+            fn=_null_bool(_at(t)).fill_null(False),
+            co=ibis.coalesce(_null_bool(_at(t)), _at(t).int_col > 4),
+            cs=ibis.cases(
+                (_at(t).int_col > 5, _null_bool(_at(t))), else_=_at(t).int_col < 2
+            ),
+            nl=ibis.literal(None, "boolean"),
+            eq=_null_bool(_at(t)) == (_at(t).int_col > 4),
+        )
+    ),
+    "filter_bool_value": Case(_filt(lambda a: _null_bool(a).fill_null(True))),
+    "group_by_predicate": Case(
+        lambda t: (
+            _at(t)
+            .group_by(p=_at(t).int_col > 4)
+            .aggregate(n=lambda r: r.count(), s=lambda r: r.double_col.sum())
+        )
+    ),
+    "bool_reductions_null_input": Case(
+        lambda t: (
+            _at(t)
+            .group_by("string_col")
+            .aggregate(
+                mx=_null_bool(_at(t)).max(),
+                mn=_null_bool(_at(t)).min(),
+                m=_null_bool(_at(t)).mean(),
+                s=_null_bool(_at(t)).sum(),
+                a=_null_bool(_at(t)).arbitrary().notnull(),
+            )
+        )
+    ),
+    "order_by_predicate": Case(
+        lambda t: (
+            _at(t)
+            .filter(_at(t).id < 20)
+            .order_by([(_at(t).int_col > 4).desc(), "id"])
+            .select("id")
+        ),
+        ordered=True,
+    ),
+    "any_all_null_input": Case(
+        # each string_col group is one int_col value plus NULLs, so all() of
+        # [True, NULL] must be True: NULL inputs are ignored, not read as False
+        lambda t: (
+            _at(t)
+            .group_by("string_col")
+            .aggregate(
+                a=(_null_int(_at(t)) > 4).any(),
+                l=(_null_int(_at(t)) > 4).all(),
+                n=(_null_int(_at(t)) > 4).all(where=_at(t).id % 3 == 0),
+            )
+        )
+    ),
+    "any_all_window": Case(
+        lambda t: _at(t).select(
+            "id",
+            a=(_null_int(_at(t)) > 4).any().over(group_by=_at(t).string_col),
+            l=(_null_int(_at(t)) > 4).all().over(group_by=_at(t).string_col),
+        )
     ),
     "grouped_aggregate": Case(
         lambda t: t.batting.group_by("lgID").aggregate(
@@ -557,6 +660,52 @@ def test_collation_is_binary(con: Backend) -> None:
     assert collation.endswith("_BIN2") or "_BIN2_" in collation, collation
 
 
+def test_round_to_int_out_of_range_is_a_server_error(con: Backend) -> None:
+    """round() of a float is int64: it compiles to CAST(ROUND(x, 0) AS
+    BIGINT), so a value outside BIGINT fails on the server with an overflow
+    error rather than as a float the client cannot convert."""
+    t = con.table("functional_alltypes")
+    with pytest.raises(Exception, match="data type bigint"):
+        t.limit(1).select(v=(t.double_col + 1e300).round()).execute()
+
+
+def test_epoch_seconds_past_2038(con: Backend) -> None:
+    """DATEDIFF returns INT and overflows on 2038-01-19; DATEDIFF_BIG does
+    not. ibis types epoch_seconds int32 (on every backend), so a later
+    value is only representable once cast to int64."""
+    t = con.table("functional_alltypes")
+    later = ibis.timestamp("2039-06-02 23:59:59").epoch_seconds().cast("int64")
+    [value] = t.limit(1).select(v=later).execute().v.tolist()
+    assert value == 2190671999
+
+
+@pytest.mark.parametrize("datefirst", [7, 1, 3, 6])
+def test_week_parts_ignore_datefirst(con: Backend, datefirst: int) -> None:
+    """day_of_week and truncate("W") are Monday-based under any SET DATEFIRST
+    (a login's language sets it: us_english is 7, most others 1)."""
+    t = con.table("functional_alltypes")
+    expr = (
+        t.filter(t.id < 40)
+        .order_by("id")
+        .select(
+            "timestamp_col",
+            dow=t.timestamp_col.day_of_week.index(),
+            name=t.timestamp_col.day_of_week.full_name(),
+            week=t.timestamp_col.truncate("W"),
+        )
+    )
+    with con.con.cursor() as cur:
+        cur.execute(f"SET DATEFIRST {datefirst}; {con.compile(expr)}")
+        rows = cur.fetchall()
+    assert len(rows) == 40
+    for ts, dow, name, week in rows:
+        assert dow == ts.weekday(), (ts, dow)
+        assert name == calendar.day_name[ts.weekday()], (ts, name)
+        assert week.replace(tzinfo=None) == datetime.datetime.combine(
+            ts.date() - datetime.timedelta(days=ts.weekday()), datetime.time()
+        ), (ts, week)
+
+
 # --- documented differences ---------------------------------------------------
 #
 # Where SQL Server's own semantics differ from DuckDB's and xorq passes them
@@ -615,3 +764,35 @@ def test_cast_float_to_int_truncates(
     # the reason this is not a differential case: DuckDB does not truncate
     duck = run(duckdb_tables)
     assert (duck.pos != duck.double_col.map(math.trunc)).any()
+
+
+def test_float_to_string_is_round_trip_text(con: Backend) -> None:
+    """Documented difference: a float cast to a string is .NET round-trip
+    text, ``FORMAT(x, 'R')``.
+
+    The value survives (``float(text) == x``), but the spelling is not
+    DuckDB's: an integral float has no ``.0`` (0.0 -> ``'0'``), the exponent
+    is upper case with a sign (``'1E+300'``, ``'1E-07'``), and a value may
+    take 17 significant digits where the shortest round trip takes fewer
+    (pi -> ``'3.1415926535897931'``). A plain CAST would keep 6 significant
+    digits, so xorq does not emit it.
+    """
+    values = [0.0, 10.1, -2.5, math.pi, 1e300, 1e-7, 123456789.125, 1e10 + 0.5]
+    t = con.table("functional_alltypes").limit(1)
+    got = (
+        t.select(
+            **{
+                f"v{i}": ibis.literal(v, "float64").cast("string")
+                for i, v in enumerate(values)
+            }
+        )
+        .execute()
+        .iloc[0]
+        .tolist()
+    )
+    assert [float(text) for text in got] == values
+    assert got[0] == "0"
+    assert got[1] == "10.1"
+    assert got[3] == "3.1415926535897931"
+    assert got[4] == "1E+300"
+    assert got[5] == "1E-07"
