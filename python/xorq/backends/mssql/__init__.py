@@ -444,9 +444,54 @@ class Backend(
             out = cur.fetchall()
         return self._filter_with_like(map(itemgetter(0), out), like)
 
+    def table(
+        self,
+        name: str,
+        /,
+        *,
+        database: tuple[str, str] | str | None = None,
+    ) -> ir.Table:
+        """The table ``name``, with any ``hierarchyid`` column read as its
+        string form (``/1/2/``): the ADBC driver cannot read hierarchyid, so
+        those columns are cast server-side over the underlying table."""
+        catalog, db = self._to_catalog_db_tuple(self._to_sqlglot_table(database))
+        schema, hierarchyids = self._describe(name, catalog=catalog, database=db)
+        table = ops.DatabaseTable(
+            name,
+            # a non-string placeholder, so the cast below is not elided
+            schema=sch.Schema(
+                {
+                    col: dt.Binary(nullable=typ.nullable)
+                    if col in hierarchyids
+                    else typ
+                    for col, typ in schema.items()
+                }
+            ),
+            source=self,
+            namespace=ops.Namespace(catalog=catalog, database=db),
+        ).to_expr()
+        if not hierarchyids:
+            return table
+        return table.select(
+            *(
+                table[col].cast(schema[col]).name(col)
+                if col in hierarchyids
+                else table[col]
+                for col in schema.names
+            )
+        )
+
     def get_schema(
         self, name: str, *, catalog: str | None = None, database: str | None = None
     ) -> sch.Schema:
+        schema, _ = self._describe(name, catalog=catalog, database=database)
+        return schema
+
+    def _describe(
+        self, name: str, *, catalog: str | None, database: str | None
+    ) -> tuple[sch.Schema, frozenset[str]]:
+        """The table's schema, and the names of its ``hierarchyid`` columns
+        (in the schema as strings)."""
         columns = (
             "COLUMN_NAME",
             "DATA_TYPE",
@@ -501,7 +546,10 @@ class Backend(
             elif newtyp.is_timestamp():
                 newtyp = newtyp.copy(scale=_driver_scale(datetime_precision))
             mapping[col] = newtyp
-        return sch.Schema(mapping)
+        hierarchyids = frozenset(
+            row[0] for row in meta if row[1].lower() == "hierarchyid"
+        )
+        return sch.Schema(mapping), hierarchyids
 
     def _vector_types(
         self, name: str, *, catalog: str | None, database: str | None

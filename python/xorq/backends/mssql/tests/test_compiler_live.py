@@ -172,11 +172,6 @@ def test_naive_datetimes_read_naive_and_offsets_read_as_utc(
     assert str(df["dto"].dt.tz) == "UTC"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the ADBC mssql driver cannot read hierarchyid (NOT_IMPLEMENTED) "
-    "and nothing casts it to a string yet",
-)
 def test_hierarchyid_reads_as_string(con: Backend, temp_table: str) -> None:
     con.raw_sql(f"CREATE TABLE [{temp_table}] (id BIGINT, h HIERARCHYID)")
     con.raw_sql(f"INSERT INTO [{temp_table}] VALUES (1, '/1/2/')")
