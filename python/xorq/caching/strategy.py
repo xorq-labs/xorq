@@ -202,6 +202,9 @@ class SnapshotStrategy(CacheStrategy):
         from xorq.common.utils.dasher._relations import (  # noqa: PLC0415
             lookup_view_normalizer,
         )
+        from xorq.common.utils.mssql_utils import (  # noqa: PLC0415
+            resolve_mssql_schema,
+        )
         from xorq.common.utils.redshift_utils import (  # noqa: PLC0415
             resolve_redshift_schema,
         )
@@ -227,6 +230,14 @@ class SnapshotStrategy(CacheStrategy):
                 result = (
                     *result,
                     ("resolved_schema", resolve_redshift_schema(dt, memo)),
+                )
+            elif dt.source.name == BackendName.MSSQL:
+                # The same gap on SQL Server: an unqualified name resolves
+                # through the login's default schema, which the connection
+                # identity does not carry.
+                result = (
+                    *result,
+                    ("resolved_schema", resolve_mssql_schema(dt, memo)),
                 )
         if memo is not None:
             memo[dt] = result

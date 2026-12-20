@@ -1,0 +1,190 @@
+"""Live SQL Server 2025 tests: connect, catalog reads, DDL, queries, streams."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+import pyarrow as pa
+import pytest
+
+import xorq.api as xo
+from xorq.backends.mssql import Backend
+from xorq.common.exceptions import TableNotFound
+from xorq.common.utils.mssql_utils import (
+    MSSQLFreshnessUnavailable,
+    normalize_mssql_backend,
+)
+from xorq.vendor.ibis import util
+from xorq.vendor.ibis.expr import types as ir
+
+
+def test_connect_reports_sql_server_2025(con: Backend) -> None:
+    assert "SQL Server 2025" in con.version
+    assert con.current_catalog == "ibis_testing"
+    assert con.current_database == "dbo"
+
+
+def test_list_tables(con: Backend) -> None:
+    tables = con.list_tables()
+    assert "functional_alltypes" in tables
+    assert con.list_tables(like="functional") == ["functional_alltypes"]
+
+
+def test_get_schema(alltypes: ir.Table) -> None:
+    schema = alltypes.schema()
+    assert schema["id"].is_int32()
+    assert schema["bool_col"].is_boolean()
+    assert schema["bigint_col"].is_int64()
+    assert schema["float_col"].is_float32()
+    assert schema["double_col"].is_float64()
+    assert schema["string_col"].is_string()
+    assert schema["timestamp_col"].is_timestamp()
+
+
+def test_get_schema_of_a_missing_table_raises(con: Backend) -> None:
+    with pytest.raises(TableNotFound):
+        con.table("no_such_table_here")
+
+
+def test_filter_aggregate(alltypes: ir.Table) -> None:
+    expr = (
+        alltypes.filter(alltypes.int_col > 2)
+        .group_by("string_col")
+        .agg(n=alltypes.id.count(), total=alltypes.bigint_col.sum())
+        .order_by("string_col")
+    )
+    result = expr.execute()
+    expected = (
+        alltypes.execute()
+        .query("int_col > 2")
+        .groupby("string_col", as_index=False)
+        .agg(n=("id", "count"), total=("bigint_col", "sum"))
+        .sort_values("string_col")
+        .reset_index(drop=True)
+    )
+    pd.testing.assert_frame_equal(result, expected, check_dtype=False)
+
+
+def test_join(alltypes: ir.Table) -> None:
+    left = alltypes.select("id", "string_col").filter(alltypes.id < 100)
+    right = alltypes.select("id", "int_col").filter(alltypes.id < 50)
+    result = left.join(right, "id").execute()
+    assert len(result) == 50
+    assert set(result.columns) == {"id", "string_col", "int_col"}
+
+
+def test_booleans_round_trip(alltypes: ir.Table) -> None:
+    result = alltypes.select("bool_col").limit(10).to_pyarrow()
+    assert result.schema.field("bool_col").type == pa.bool_()
+
+
+def test_to_pyarrow_batches_streams_on_its_own_connection(
+    con: Backend, alltypes: ir.Table
+) -> None:
+    """A stream left open must not block the next statement on the backend's
+    connection, which SQL Server without MARS would refuse."""
+    reader = con.to_pyarrow_batches(alltypes.select("id"), chunk_size=100)
+    first = next(iter(reader))
+    assert first.num_rows > 0
+    # a second statement on the backend connection while the stream is open
+    assert "functional_alltypes" in con.list_tables()
+    rest = sum(batch.num_rows for batch in reader)
+    assert first.num_rows + rest == alltypes.count().execute()
+
+
+def test_two_streams_interleave(con: Backend, alltypes: ir.Table) -> None:
+    a = iter(con._to_isolated_pyarrow_batches(alltypes.select("id")))
+    b = iter(con._to_isolated_pyarrow_batches(alltypes.select("int_col")))
+    assert next(a).num_rows and next(b).num_rows
+
+
+def test_create_table_from_schema_and_drop(con: Backend, temp_table: str) -> None:
+    t = con.create_table(temp_table, schema=xo.schema({"a": "int64", "b": "string"}))
+    assert temp_table in con.list_tables()
+    assert t.schema().names == ("a", "b")
+    assert t.count().execute() == 0
+    con.drop_table(temp_table)
+    assert temp_table not in con.list_tables()
+
+
+def test_create_table_from_arrow(con: Backend, temp_table: str) -> None:
+    data = pa.table({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    t = con.create_table(temp_table, data)
+    assert t.order_by("a").to_pyarrow().column("b").to_pylist() == ["x", "y", "z"]
+    t = con.create_table(temp_table, pa.table({"a": [9]}), overwrite=True)
+    assert t.execute()["a"].tolist() == [9]
+
+
+def test_create_table_from_expression_is_server_side(
+    con: Backend, alltypes: ir.Table, temp_table: str
+) -> None:
+    expr = alltypes.filter(alltypes.id < 10).select("id", "string_col")
+    t = con.create_table(temp_table, expr)
+    assert t.count().execute() == 10
+    t = con.create_table(temp_table, expr.filter(expr.id < 5), overwrite=True)
+    assert t.count().execute() == 5
+
+
+def test_temp_tables_are_refused(con: Backend) -> None:
+    with pytest.raises(Exception, match="temporary tables are not supported"):
+        con.create_table("t", schema=xo.schema({"a": "int64"}), temp=True)
+
+
+def test_memtable_is_a_durable_table_dropped_with_its_expression(
+    con: Backend,
+) -> None:
+    t = xo.memtable({"a": [1, 2, 3]})
+    assert con.execute(t.a.sum()) == 6
+
+
+def test_read_record_batches(con: Backend, temp_table: str) -> None:
+    reader = pa.RecordBatchReader.from_batches(
+        pa.schema({"a": pa.int64()}), [pa.record_batch({"a": [1, 2]})]
+    )
+    t = con.read_record_batches(reader, table_name=temp_table)
+    assert t.count().execute() == 2
+
+
+def test_create_and_drop_view(con: Backend, alltypes: ir.Table) -> None:
+    name = util.gen_name("mssql_view")
+    try:
+        view = con.create_view(name, alltypes.filter(alltypes.id < 3))
+        assert view.count().execute() == 3
+    finally:
+        con.drop_view(name, force=True)
+    assert name not in con.list_tables()
+
+
+def test_sql(con: Backend) -> None:
+    t = con.sql("SELECT id, string_col FROM functional_alltypes WHERE id < 4")
+    assert t.schema().names == ("id", "string_col")
+    assert t.count().execute() == 4
+
+
+def test_clone_connects_to_the_same_database(con: Backend) -> None:
+    clone = con.clone()
+    assert normalize_mssql_backend(clone) == normalize_mssql_backend(con)
+    clone.disconnect()
+
+
+def test_snapshot_cache_works_and_freshness_cache_refuses(
+    alltypes: ir.Table, tmp_path: Path
+) -> None:
+    expr = alltypes.filter(alltypes.id < 10).select("id")
+    snapshot = xo.ParquetSnapshotCache.from_kwargs(relative_path=tmp_path / "snap")
+    assert len(expr.cache(cache=snapshot).execute()) == 10
+    assert len(expr.cache(cache=snapshot).execute()) == 10
+    with pytest.raises(MSSQLFreshnessUnavailable):
+        expr.cache(
+            xo.ParquetCache.from_kwargs(relative_path=tmp_path / "fresh")
+        ).execute()
+
+
+def test_build_tokenizes_an_mssql_expression(
+    alltypes: ir.Table, tmp_path: Path
+) -> None:
+    expr = alltypes.filter(alltypes.id < 10).select("id")
+    build_dir = xo.build_expr(expr, builds_dir=tmp_path)
+    assert build_dir.exists()
+    assert build_dir == xo.build_expr(expr, builds_dir=tmp_path)

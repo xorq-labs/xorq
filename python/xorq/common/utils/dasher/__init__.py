@@ -110,6 +110,9 @@ from xorq.common.utils.dasher._relations import (  # noqa: E402, F401
     _databasetable_dispatcher,
     _normalize_read_xorq,
 )
+from xorq.common.utils.mssql_utils import (  # noqa: E402
+    normalize_mssql_backend,
+)
 from xorq.common.utils.redshift_utils import (  # noqa: E402
     normalize_redshift_backend,
 )
@@ -137,6 +140,8 @@ _EXTRA_RULES: tuple[tuple[str, object], ...] = (
     # so it wins that MRO walk; ``override`` prepends, so it also outranks the
     # base rule on position.
     ("xorq.backends.redshift.Backend", normalize_redshift_backend),
+    # Same story for SQL Server: no ``mssql`` case in xorq_dasher's rule.
+    ("xorq.backends.mssql.Backend", normalize_mssql_backend),
     ("xorq.vendor.ibis.expr.types.core.Expr", _normalize_expr_xorq),
     ("xorq.vendor.ibis.expr.schema.Schema", normalize_ibis_schema),
     ("xorq.vendor.ibis.expr.operations.udf.ScalarUDF", _normalize_scalar_udf_xorq),

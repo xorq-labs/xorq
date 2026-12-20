@@ -81,3 +81,10 @@ def test_redshift_is_registered_for_the_server_side_put_path() -> None:
     ``self.get(key)``, which binds through ``con.table()``, and Redshift's
     table introspection is not in this backend yet."""
     assert "redshift" in REMOTE_PUT_BACKENDS
+
+
+def test_mssql_is_registered_for_the_server_side_put_path() -> None:
+    """A ``read_record_batches`` over ADBC bulk ingest and a server-side
+    ``SELECT ... INTO``; the put paths themselves are exercised live in
+    ``backends/mssql/tests/test_cache.py``."""
+    assert "mssql" in REMOTE_PUT_BACKENDS

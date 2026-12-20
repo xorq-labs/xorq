@@ -187,6 +187,13 @@ bigquery = [
 bsl = [
     "boring-semantic-layer>=0.3.13",
 ]
+mssql = [
+    # >=1.8: manifest-based driver resolution for dbapi.connect(driver="mssql").
+    # The driver itself is installed out of band with `dbc install mssql`
+    # (https://dbc.columnar.tech); the backend names that command when it is
+    # missing.
+    "adbc-driver-manager>=1.8.0",
+]
 databricks = [
     "databricks-sql-connector>=3.0.0",
     "adbc-driver-manager>=1.0.0",
@@ -255,6 +262,7 @@ gizmosql = "xorq.backends.gizmosql"
 databricks = "xorq.backends.databricks"
 bigquery = "xorq.backends.bigquery"
 redshift = "xorq.backends.redshift"
+mssql = "xorq.backends.mssql"
 xorq_flight = "xorq.flight"
 
 [project.scripts]
@@ -370,6 +378,7 @@ markers = [
     "bare_install: tests that build the wheel and drive the CLI against declared dependencies only",
     "bigquery: BigQuery tests",
     "redshift: Redshift tests",
+    "mssql: SQL Server 2025 tests",
     "installs_entry_wheel: catalog test that installs an entry's wheel with uv, so entries carry the full wheel",
 ]
 consider_namespace_packages = true

@@ -1,0 +1,767 @@
+"""The SQL Server 2025 backend, over the ADBC ``mssql`` driver.
+
+Connection layout (kata 1m7c): one ADBC connection per result stream. The
+backend's own connection (``self.con``, autocommit) runs metadata reads, DDL
+and in-memory-table ingests; every ``to_pyarrow_batches`` opens a connection of
+its own, so an open stream never shares a session with the next statement,
+which SQL Server refuses without MARS. That is also why in-memory tables are
+durable ``gen_name()`` tables, dropped when their expression is collected, and
+never ``#temp`` tables: a session-scoped table is invisible to the stream's
+connection.
+
+The driver is installed out of band with ``dbc install mssql``; the ``mssql``
+extra carries only ``adbc-driver-manager``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import inspect
+import json
+from collections.abc import Iterator, Mapping
+from operator import itemgetter
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import ParseResult, parse_qsl, unquote_plus
+
+import pyarrow as pa
+import sqlglot as sg
+import sqlglot.expressions as sge
+from adbc_driver_manager import dbapi
+
+import xorq.common.exceptions as exc
+import xorq.vendor.ibis as ibis
+import xorq.vendor.ibis.backends as ibis_backends
+import xorq.vendor.ibis.backends.sql.compilers as sc
+import xorq.vendor.ibis.expr.datatypes as dt
+import xorq.vendor.ibis.expr.operations as ops
+import xorq.vendor.ibis.expr.schema as sch
+import xorq.vendor.ibis.expr.types as ir
+from xorq.common.utils.defer_utils import read_csv_schema_kwargs
+from xorq.common.utils.enums import IngestMode
+from xorq.common.utils.mssql_utils import (
+    MSSQLADBC,
+    adbc_connect,
+    ingestable,
+    make_uri,
+)
+from xorq.config import default_backend
+from xorq.vendor.ibis import util
+from xorq.vendor.ibis.backends.sql import SQLBackend
+from xorq.vendor.ibis.backends.sql.compilers.base import C
+from xorq.vendor.ibis.formats.pandas import PandasData
+
+
+if TYPE_CHECKING:
+    import pandas as pd
+    import polars as pl
+
+
+__all__ = [
+    "Backend",
+    "connect",
+]
+
+
+DEFAULT_PORT = 1433
+DEFAULT_SCHEMA = "dbo"
+
+
+def _information_schema(view: str, catalog: str | None) -> sge.Table:
+    # Upper case on purpose: under a case-sensitive (BIN2) catalog collation
+    # the INFORMATION_SCHEMA views and their columns match only as spelled.
+    return sg.table(view, db="INFORMATION_SCHEMA", catalog=catalog, quoted=False)
+
+
+def _from_string(typ: str, nullable: bool) -> dt.DataType:
+    return sc.mssql.compiler.type_mapper.from_string(typ, nullable=nullable)
+
+
+def _driver_scale(scale: int | None) -> int | None:
+    """The timestamp scale a read can deliver.
+
+    The ADBC mssql driver returns datetime, datetime2, smalldatetime and
+    datetimeoffset as microsecond Arrow timestamps, so datetime2(7) and
+    datetimeoffset(7) lose their last digit on every read; the schema says
+    so rather than promise nanoseconds. (The driver also tags the naive types
+    tz=UTC; the cast to this schema in the reader drops the tag without
+    shifting, since the driver stored the wall-clock value as the UTC
+    instant. datetimeoffset arrives normalized to UTC with its offset lost,
+    which is what Timestamp(timezone='UTC') describes.)
+    """
+    return scale if scale is None else min(scale, 6)
+
+
+def _decode_vectors(
+    data: pa.RecordBatch | pa.Table, schema: pa.Schema
+) -> pa.RecordBatch | pa.Table:
+    """Parse vector columns the driver delivers as JSON array text.
+
+    The ADBC mssql driver has no vector TDS support, so SQL Server sends a
+    vector as varchar(max) text such as '[1.0000000e+000,2.5000000e+000]';
+    a json column needs nothing, being string-backed in Arrow already.
+    """
+    columns = list(data.columns)
+    changed = False
+    for i, field in enumerate(schema):
+        column = columns[i]
+        if pa.types.is_list(field.type) and pa.types.is_string(column.type):
+            columns[i] = pa.array(
+                [None if v is None else json.loads(v) for v in column.to_pylist()],
+                type=field.type,
+            )
+            changed = True
+    if not changed:
+        return data
+    return type(data).from_arrays(columns, names=data.column_names)
+
+
+def _closing_batches(
+    reader: pa.RecordBatchReader, schema: pa.Schema, *closeables: Any
+) -> Iterator[pa.RecordBatch]:
+    try:
+        for batch in reader:
+            batch = batch.rename_columns(schema.names)
+            yield _decode_vectors(batch, schema).cast(schema)
+    finally:
+        for closeable in closeables:
+            with contextlib.suppress(Exception):
+                closeable.close()
+
+
+class Backend(
+    SQLBackend, ibis_backends.CanCreateDatabase, ibis_backends.CanListCatalog
+):
+    name = "mssql"
+    compiler = sc.mssql.compiler
+    supports_create_or_replace = False
+    supports_temporary_tables = False
+    # One ADBC connection per result stream (kata 1m7c): every stream opens its
+    # own connection, and the backend's connection never carries an open
+    # result, so a SessionPool has nothing it may safely share.
+    supports_shared_sessions = False
+    _secret_keys = ("password",)
+
+    @property
+    def version(self) -> str:
+        with self._safe_raw_sql("SELECT @@VERSION") as cur:
+            [(version,)] = cur.fetchall()
+        return version
+
+    @functools.cached_property
+    def address(self) -> tuple[str, int, str]:
+        """``(host, port, database)``: where this backend connects, and the
+        whole of its cache-key identity (no user, password or TLS option).
+
+        Read from the connect arguments, defaults applied; a database left to
+        the login's default is resolved on the connection, once.
+        """
+        bound = inspect.signature(self.do_connect).bind(
+            *self._con_args, **self._con_kwargs
+        )
+        bound.apply_defaults()
+        arguments = bound.arguments
+        database = arguments["database"]
+        return (
+            arguments["host"],
+            int(arguments["port"]),
+            database if database is not None else self.current_catalog,
+        )
+
+    def do_connect(
+        self,
+        host: str = "localhost",
+        user: str | None = None,
+        password: str | None = None,
+        port: int | str = DEFAULT_PORT,
+        database: str | None = None,
+        trust_server_certificate: bool = False,
+        **params: Any,
+    ) -> None:
+        """Connect to SQL Server 2025.
+
+        Parameters
+        ----------
+        host
+            Server address.
+        user
+            Login name (SQL authentication).
+        password
+            Login password.
+        port
+            Server port.
+        database
+            The database (catalog) to use; the login's default database when
+            ``None``.
+        trust_server_certificate
+            Skip TLS certificate validation. For a local test container with
+            a self-signed certificate only.
+        params
+            Further connection-string parameters for the ADBC driver, passed
+            through as URI query parameters (e.g. ``encrypt="strict"``,
+            ``app_name="xorq"``).
+        """
+        if trust_server_certificate:
+            params = {"TrustServerCertificate": True} | params
+        self._uri = make_uri(
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            database=database,
+            params=params,
+        )
+        self.con = adbc_connect(self._uri)
+
+    def _from_url(self, url: ParseResult, **kwarg_overrides: Any) -> Backend:
+        """Connect from ``mssql://user:password@host:port/database``."""
+        kwargs = {
+            key: value
+            for key, value in (
+                ("user", url.username and unquote_plus(url.username)),
+                ("password", url.password and unquote_plus(url.password)),
+                ("host", url.hostname),
+                ("port", url.port),
+                ("database", url.path[1:].split("/")[0] or None),
+            )
+            if value is not None
+        }
+        kwargs |= dict(parse_qsl(url.query)) | kwarg_overrides
+        self._convert_kwargs(kwargs)
+        return self.connect(**kwargs)
+
+    def _new_connection(self) -> dbapi.Connection:
+        """A fresh autocommit connection with this backend's settings."""
+        return adbc_connect(self._uri)
+
+    @property
+    def adbc(self) -> MSSQLADBC:
+        """Bulk ingest over a connection of its own."""
+        return MSSQLADBC(self._uri)
+
+    def clone(self, **kwargs: Any) -> Backend:
+        """A new backend connected with this one's arguments, ``kwargs`` on top.
+
+        The arguments come from the profile, which holds what the caller
+        passed (an ``$ENV`` reference stays a reference), so the clone's
+        profile carries no secret this one did not.
+        """
+        base = (
+            self._profile.kwargs_dict
+            if self._profile is not None
+            else dict(self._con_kwargs)
+        )
+        return self.connect(**(dict(base) | kwargs))
+
+    # -- raw SQL ---------------------------------------------------------
+
+    def raw_sql(self, query: str | sg.Expression, **kwargs: Any) -> Any:
+        with contextlib.suppress(AttributeError):
+            query = query.sql(self.dialect)
+        cur = self.con.cursor()
+        try:
+            cur.execute(query, **kwargs)
+        except Exception:
+            cur.close()
+            raise
+        return cur
+
+    @contextlib.contextmanager
+    def _safe_raw_sql(
+        self, query: str | sg.Expression, *args: Any, **kwargs: Any
+    ) -> Iterator[dbapi.Cursor]:
+        with contextlib.suppress(AttributeError):
+            query = query.sql(self.dialect)
+        with self.con.cursor() as cur:
+            cur.execute(query, *args, **kwargs)
+            yield cur
+
+    @contextlib.contextmanager
+    def begin(self) -> Iterator[dbapi.Cursor]:
+        with self.con.cursor() as cur:
+            yield cur
+
+    def _execute(self, *statements: str | sg.Expression) -> None:
+        for statement in statements:
+            with self._safe_raw_sql(statement):
+                pass
+
+    # -- catalogs, schemas, tables ----------------------------------------
+
+    @property
+    def current_catalog(self) -> str:
+        with self._safe_raw_sql(sg.select(self.compiler.f.db_name())) as cur:
+            [(catalog,)] = cur.fetchall()
+        return catalog
+
+    @property
+    def current_database(self) -> str:
+        with self._safe_raw_sql(sg.select(self.compiler.f.schema_name())) as cur:
+            [(schema,)] = cur.fetchall()
+        return schema
+
+    def list_catalogs(self, *, like: str | None = None) -> list[str]:
+        query = sg.select(C.name).from_(sg.table("databases", db="sys"))
+        with self._safe_raw_sql(query) as cur:
+            results = list(map(itemgetter(0), cur.fetchall()))
+        return self._filter_with_like(results, like=like)
+
+    def list_databases(
+        self, *, like: str | None = None, catalog: str | None = None
+    ) -> list[str]:
+        query = sg.select(sg.column("SCHEMA_NAME")).from_(
+            _information_schema("SCHEMATA", catalog)
+        )
+        with self._safe_raw_sql(query) as cur:
+            results = list(map(itemgetter(0), cur.fetchall()))
+        return self._filter_with_like(results, like=like)
+
+    def create_database(
+        self, name: str, /, *, catalog: str | None = None, force: bool = False
+    ) -> None:
+        self._check_current_catalog(catalog, "create_database")
+        create = sge.Create(
+            kind="SCHEMA", this=sg.to_identifier(name, quoted=self.compiler.quoted)
+        ).sql(self.dialect)
+        if force:
+            # CREATE SCHEMA must open its batch, hence EXEC
+            create = (
+                f"IF SCHEMA_ID({sge.convert(name).sql(self.dialect)}) IS NULL "
+                f"EXEC({sge.convert(create).sql(self.dialect)})"
+            )
+        self._execute(create)
+
+    def drop_database(
+        self, name: str, /, *, catalog: str | None = None, force: bool = False
+    ) -> None:
+        self._check_current_catalog(catalog, "drop_database")
+        self._execute(
+            sge.Drop(
+                kind="SCHEMA",
+                this=sg.to_identifier(name, quoted=self.compiler.quoted),
+                exists=force,
+            )
+        )
+
+    def _check_current_catalog(self, catalog: str | None, method: str) -> None:
+        if catalog is not None and catalog != self.current_catalog:
+            raise exc.UnsupportedOperationError(
+                f"{method} works in the connected database only; connect with "
+                f"database={catalog!r} to change {catalog!r}"
+            )
+
+    def list_tables(
+        self, *, like: str | None = None, database: tuple[str, str] | str | None = None
+    ) -> list[str]:
+        table_loc = self._to_sqlglot_table(database)
+        catalog, db = self._to_catalog_db_tuple(table_loc)
+        query = (
+            sg.select(sg.column("TABLE_NAME"))
+            .from_(_information_schema("TABLES", catalog))
+            .where(
+                sg.column("TABLE_SCHEMA").eq(
+                    sge.convert(db) if db is not None else self.compiler.f.schema_name()
+                )
+            )
+            .distinct()
+        )
+        with self._safe_raw_sql(query) as cur:
+            out = cur.fetchall()
+        return self._filter_with_like(map(itemgetter(0), out), like)
+
+    def get_schema(
+        self, name: str, *, catalog: str | None = None, database: str | None = None
+    ) -> sch.Schema:
+        columns = (
+            "COLUMN_NAME",
+            "DATA_TYPE",
+            "IS_NULLABLE",
+            "NUMERIC_PRECISION",
+            "NUMERIC_SCALE",
+            "DATETIME_PRECISION",
+        )
+        query = (
+            sg.select(*map(sg.column, columns))
+            .from_(_information_schema("COLUMNS", catalog))
+            .where(
+                sg.column("TABLE_NAME").eq(sge.National(this=name)),
+                sg.column("TABLE_SCHEMA").eq(
+                    sge.National(this=database)
+                    if database is not None
+                    else self.compiler.f.schema_name()
+                ),
+            )
+            .order_by(sg.column("ORDINAL_POSITION"))
+        )
+        with self._safe_raw_sql(query) as cur:
+            meta = cur.fetchall()
+
+        if not meta:
+            fqn = sg.table(name, db=database, catalog=catalog).sql(self.dialect)
+            raise exc.TableNotFound(fqn)
+
+        vectors = (
+            self._vector_types(name, catalog=catalog, database=database)
+            if any(row[1].lower() == "vector" for row in meta)
+            else {}
+        )
+
+        mapping = {}
+        for (
+            col,
+            typ,
+            is_nullable,
+            numeric_precision,
+            numeric_scale,
+            datetime_precision,
+        ) in meta:
+            newtyp = _from_string(vectors.get(col, typ), nullable=is_nullable == "YES")
+            # No string length: the vendored dt.String has none, and
+            # copy(length=...) raised for every bounded (n)varchar column.
+            if typ.lower() == "float":
+                newcls = dt.Float64 if numeric_precision == 53 else dt.Float32
+                newtyp = newcls(nullable=newtyp.nullable)
+            elif newtyp.is_decimal():
+                newtyp = newtyp.copy(precision=numeric_precision, scale=numeric_scale)
+            elif newtyp.is_timestamp():
+                newtyp = newtyp.copy(scale=_driver_scale(datetime_precision))
+            mapping[col] = newtyp
+        return sch.Schema(mapping)
+
+    def _vector_types(
+        self, name: str, *, catalog: str | None, database: str | None
+    ) -> dict[str, str]:
+        """``vector(n, base)`` per vector column, from sys.columns.
+
+        INFORMATION_SCHEMA.COLUMNS reports a vector only as ``vector``, which
+        cannot tell float32 from float16.
+        """
+        fqn = sg.table(name, db=database, catalog=catalog, quoted=True).sql(
+            self.dialect
+        )
+        sys_columns = sg.table("columns", db="sys", catalog=catalog, quoted=False)
+        query = (
+            sg.select(
+                sg.column("name"),
+                sg.column("vector_dimensions"),
+                sg.column("vector_base_type_desc"),
+            )
+            .from_(sys_columns)
+            .where(
+                sg.column("object_id").eq(
+                    self.compiler.f.object_id(sge.National(this=fqn))
+                ),
+                sg.not_(sg.column("vector_dimensions").is_(sge.Null())),
+            )
+        )
+        with self._safe_raw_sql(query) as cur:
+            rows = cur.fetchall()
+        return {
+            col: f"vector({dims}, {base})" if base else f"vector({dims})"
+            for col, dims, base in rows
+        }
+
+    def _get_schema_using_query(self, query: str) -> sch.Schema:
+        # sys.dm_exec_describe_first_result_set rather than the
+        # sp_describe_first_result_set procedure: the same algorithm, and its
+        # columns can be selected. The query is the caller's own SQL, quoted
+        # as an N'' literal.
+        tsql = sge.National(this=str(query)).sql(self.dialect)
+        describe = f"""
+        SELECT name, is_nullable, system_type_name, precision, scale,
+               error_number, error_message
+        FROM sys.dm_exec_describe_first_result_set({tsql}, NULL, 0)
+        ORDER BY column_ordinal
+        """  # noqa: S608
+        with self._safe_raw_sql(describe) as cur:
+            rows = cur.fetchall()
+
+        schema = {}
+        for (
+            name,
+            nullable,
+            system_type_name,
+            precision,
+            scale,
+            err_num,
+            err_msg,
+        ) in rows:
+            if err_num is not None:
+                raise exc.XorqInputError(f".sql failed with message: {err_msg}")
+            newtyp = _from_string(system_type_name, nullable=nullable)
+            if system_type_name == "float":
+                newcls = dt.Float64 if precision == 53 else dt.Float32
+                newtyp = newcls(nullable=newtyp.nullable)
+            elif newtyp.is_decimal():
+                newtyp = newtyp.copy(precision=precision, scale=scale)
+            elif newtyp.is_timestamp():
+                newtyp = newtyp.copy(scale=_driver_scale(scale))
+            schema[name if name is not None else util.gen_name("col")] = newtyp
+        return sch.Schema(schema)
+
+    # -- writing -----------------------------------------------------------
+
+    def _target(
+        self, name: str, database: Any
+    ) -> tuple[sge.Table, str | None, str | None]:
+        catalog, db = self._to_catalog_db_tuple(self._to_sqlglot_table(database))
+        table = sg.table(name, db=db, catalog=catalog, quoted=self.compiler.quoted)
+        return table, catalog, db
+
+    def create_table(
+        self,
+        name: str,
+        /,
+        obj: ir.Table
+        | pd.DataFrame
+        | pa.Table
+        | pa.RecordBatchReader
+        | pl.DataFrame
+        | pl.LazyFrame
+        | None = None,
+        *,
+        schema: sch.IntoSchema | None = None,
+        database: str | tuple[str, str] | None = None,
+        temp: bool = False,
+        overwrite: bool = False,
+    ) -> ir.Table:
+        """Create a table.
+
+        An expression is written server-side (``SELECT ... INTO``); in-memory
+        data (a pyarrow table or reader, a pandas or polars frame) is bulk
+        loaded over ADBC; ``schema`` alone creates an empty table.
+
+        ``temp`` is refused: a ``#temp`` table belongs to one session, and
+        this backend reads each result on a connection of its own.
+        """
+        if temp:
+            raise exc.UnsupportedOperationError(
+                "temporary tables are not supported on mssql: a #temp table is "
+                "visible to one session only, and each result streams on a "
+                "connection of its own"
+            )
+        if obj is None and schema is None:
+            raise ValueError("Either `obj` or `schema` must be specified")
+        if schema is not None:
+            schema = ibis.schema(schema)
+
+        target, catalog, db = self._target(name, database)
+        if obj is None:
+            create = sge.Create(
+                kind="TABLE",
+                this=sge.Schema(
+                    this=target, expressions=schema.to_sqlglot(self.dialect)
+                ),
+            )
+            self._execute(
+                *(
+                    (sge.Drop(kind="TABLE", this=target, exists=True),)
+                    if overwrite
+                    else ()
+                ),
+                create,
+            )
+        elif isinstance(obj, ir.Expr):
+            self._create_table_as(target, name, catalog, db, obj, overwrite)
+        else:
+            self._ingest(name, obj, schema, catalog, db, overwrite)
+        return self.table(name, database=(catalog, db))
+
+    def _create_table_as(
+        self,
+        target: sge.Table,
+        name: str,
+        catalog: str | None,
+        db: str | None,
+        obj: ir.Table,
+        overwrite: bool,
+    ) -> None:
+        self._run_pre_execute_hooks(obj)
+        query = self.compiler.to_sqlglot(obj)
+        if not overwrite:
+            self._execute(sge.Create(kind="TABLE", this=target, expression=query))
+            return
+        # build under a fresh name, then swap it in, so a failing query leaves
+        # the old table in place
+        temp_name = util.gen_name(f"{self.name}_table")
+        temp = sg.table(temp_name, db=db, catalog=catalog, quoted=self.compiler.quoted)
+        self._execute(sge.Create(kind="TABLE", this=temp, expression=query))
+        try:
+            self._execute(sge.Drop(kind="TABLE", this=target, exists=True))
+            self._rename(temp_name, name, catalog, db)
+        except Exception:
+            self._execute(sge.Drop(kind="TABLE", this=temp, exists=True))
+            raise
+
+    def _rename(self, old: str, new: str, catalog: str | None, db: str | None) -> None:
+        source = sg.table(old, db=db, catalog=catalog, quoted=False).sql(self.dialect)
+        rename = (
+            f"EXEC {f'[{catalog}].' if catalog else ''}sys.sp_rename "
+            f"{sge.National(this=source).sql(self.dialect)}, "
+            f"{sge.National(this=new).sql(self.dialect)}"
+        )
+        self._execute(rename)
+
+    def _ingest(
+        self,
+        name: str,
+        obj: Any,
+        schema: sch.Schema | None,
+        catalog: str | None,
+        db: str | None,
+        overwrite: bool,
+    ) -> None:
+        data = self._to_arrow(obj, schema)
+        self.adbc.adbc_ingest(
+            name,
+            data,
+            mode=IngestMode.REPLACE if overwrite else IngestMode.CREATE,
+            catalog_name=catalog,
+            db_schema_name=db,
+        )
+
+    @staticmethod
+    def _to_arrow(
+        obj: Any, schema: sch.Schema | None
+    ) -> pa.Table | pa.RecordBatchReader:
+        match obj:
+            case pa.RecordBatchReader():
+                return obj if schema is None else obj.cast(schema.to_pyarrow())
+            case pa.Table():
+                table = obj
+            case _:
+                op = ibis.memtable(obj).op()
+                table = op.data.to_pyarrow(op.schema)
+        return table if schema is None else table.cast(schema.to_pyarrow())
+
+    def _register_in_memory_table(self, op: ops.InMemoryTable) -> None:
+        # A durable table, not #temp: the stream that reads it runs on a
+        # connection of its own. Dropped by ``_finalize_memtable`` when the
+        # expression is collected.
+        if null_columns := [name for name, typ in op.schema.items() if typ.is_null()]:
+            raise exc.XorqTypeError(
+                "SQL Server cannot hold `null` typed columns; got null typed "
+                f"columns: {null_columns}"
+            )
+        data = op.data.to_pyarrow(schema=op.schema)
+        with self.con.cursor() as cur:
+            cur.adbc_ingest(op.name, ingestable(data), mode=IngestMode.CREATE)
+
+    def read_record_batches(
+        self,
+        record_batches: pa.RecordBatchReader | pa.Table,
+        table_name: str | None = None,
+        mode: str = IngestMode.CREATE,
+        catalog_name: str | None = None,
+        db_schema_name: str | None = None,
+        **kwargs: Any,
+    ) -> ir.Table:
+        """Bulk load ``record_batches`` into a durable table over ADBC.
+
+        ``mode`` is an ``IngestMode``: ``create`` fails on an existing table,
+        ``append`` on an absent one, ``replace`` overwrites it, and
+        ``create_append`` creates the table if it is absent.
+        """
+        table_name = table_name or util.gen_name("mssql_record_batches")
+        self.adbc.adbc_ingest(
+            table_name,
+            record_batches,
+            mode=IngestMode(mode),
+            catalog_name=catalog_name,
+            db_schema_name=db_schema_name,
+            **kwargs,
+        )
+        return self.table(table_name, database=(catalog_name, db_schema_name))
+
+    def read_parquet(
+        self,
+        path: str | Path,
+        table_name: str | None = None,
+        mode: str = IngestMode.CREATE,
+        ingest_kwargs: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> ir.Table:
+        """Read a parquet file through the default backend and bulk load it."""
+        record_batches = (
+            default_backend().read_parquet(path, **kwargs).to_pyarrow_batches()
+        )
+        return self.read_record_batches(
+            record_batches,
+            table_name=table_name or util.gen_name("ls-read-parquet"),
+            mode=mode,
+            **(ingest_kwargs or {}),
+        )
+
+    def read_csv(
+        self,
+        path: str | Path,
+        table_name: str | None = None,
+        schema: sch.Schema | None = None,
+        mode: str = IngestMode.CREATE,
+        ingest_kwargs: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> ir.Table:
+        """Read a csv file through the default backend and bulk load it."""
+        reader = default_backend()
+        record_batches = reader.read_csv(
+            path, **read_csv_schema_kwargs(reader, schema), **kwargs
+        ).to_pyarrow_batches()
+        return self.read_record_batches(
+            record_batches,
+            table_name=table_name or util.gen_name("ls-read-csv"),
+            mode=mode,
+            **(ingest_kwargs or {}),
+        )
+
+    # -- reading -----------------------------------------------------------
+
+    @util.experimental
+    def to_pyarrow_batches(
+        self,
+        expr: ir.Expr,
+        /,
+        *,
+        params: Mapping[ir.Scalar, Any] | None = None,
+        limit: int | str | None = None,
+        chunk_size: int = 1_000_000,
+        **_: Any,
+    ) -> pa.ipc.RecordBatchReader:
+        """Stream the result of ``expr`` on a connection of its own.
+
+        The query runs now, so errors raise here; the connection closes when
+        the reader is exhausted, closed or collected. ``chunk_size`` is
+        advisory: batches are the driver's.
+        """
+        self._run_pre_execute_hooks(expr)
+        table = expr.as_table()
+        sql = self.compile(table, limit=limit, params=params)
+        schema = table.schema().to_pyarrow()
+        con = self._new_connection()
+        cur = con.cursor()
+        try:
+            cur.execute(sql)
+            reader = cur.fetch_record_batch()
+        except Exception:
+            cur.close()
+            con.close()
+            raise
+        return pa.RecordBatchReader.from_batches(
+            schema, _closing_batches(reader, schema, cur, con)
+        )
+
+    # Every stream is already isolated: see ``to_pyarrow_batches``.
+    _to_isolated_pyarrow_batches = to_pyarrow_batches
+
+    def _fetch_from_cursor(
+        self, cursor: dbapi.Cursor, schema: sch.Schema
+    ) -> pd.DataFrame:
+        table = cursor.fetch_arrow_table().rename_columns(list(schema.names))
+        table = _decode_vectors(table, schema.to_pyarrow())
+        df = table.to_pandas(timestamp_as_object=True)
+        return PandasData.convert_table(df, schema)
+
+
+def connect(**kwargs: Any) -> Backend:
+    """Connect to SQL Server; see ``Backend.do_connect``."""
+    return Backend().connect(**kwargs)
