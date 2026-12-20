@@ -45,6 +45,7 @@ from xorq.common.utils.mssql_utils import (  # noqa: E402
     normalize_mssql_backend,
     resolve_mssql_schema,
 )
+from xorq.vendor.ibis.backends.profiles import Profile  # noqa: E402
 
 
 HOST = "example.invalid"
@@ -216,6 +217,47 @@ def test_extra_parameters_reach_the_uri(connect: Connect) -> None:
     _, uri = connect(encrypt="strict", app_name="xorq")
     assert "encrypt=strict" in uri
     assert "app_name=xorq" in uri
+
+
+def test_extra_parameters_are_profile_arguments_of_their_own(
+    connect: Connect,
+) -> None:
+    """Each one is recorded under its own name, not nested under a
+    ``params`` dict the profile cannot hash or pass back (kata 60gy)."""
+    con, _ = connect(encrypt="strict", app_name="xorq")
+    profile = con._profile
+    assert profile.kwargs_dict["encrypt"] == "strict"
+    assert profile.kwargs_dict["app_name"] == "xorq"
+    assert "params" not in profile.kwargs_dict
+    hash(profile)
+
+
+def same_connection(uri: str, other: str) -> bool:
+    """Two URIs naming the same server and parameters, in any order."""
+    (base, _, query), (other_base, _, other_query) = (
+        uri.partition("?"),
+        other.partition("?"),
+    )
+    return base == other_base and sorted(query.split("&")) == sorted(
+        other_query.split("&")
+    )
+
+
+def test_a_clone_keeps_the_extra_parameters(connect: Connect) -> None:
+    con, uri = connect(encrypt="strict", app_name="xorq")
+    con.clone()
+    assert same_connection(connect.uris[-1], uri)
+
+
+def test_a_reloaded_profile_keeps_the_extra_parameters(
+    connect: Connect, tmp_path: Path
+) -> None:
+    con, uri = connect(encrypt="strict", trust_server_certificate=True)
+    profile = con._profile
+    # no password to expose: the fake connection takes none
+    profile.save(profile_dir=tmp_path, check_secrets=False)
+    Profile.load(profile.hash_name, profile_dir=tmp_path).get_con()
+    assert same_connection(connect.uris[-1], uri)
 
 
 # -- connect_env and .env.mssql.template (kata 1vd4) -------------------------

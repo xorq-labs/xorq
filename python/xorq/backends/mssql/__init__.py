@@ -288,7 +288,7 @@ class Backend(
         port: int | str = DEFAULT_PORT,
         database: str | None = None,
         trust_server_certificate: bool = False,
-        **params: Any,
+        **kwargs: Any,
     ) -> None:
         """Connect to SQL Server 2025.
 
@@ -308,11 +308,15 @@ class Backend(
         trust_server_certificate
             Skip TLS certificate validation. For a local test container with
             a self-signed certificate only.
-        params
+        kwargs
             Further connection-string parameters for the ADBC driver, passed
-            through as URI query parameters (e.g. ``encrypt="strict"``,
-            ``app_name="xorq"``).
+            through as URI query parameters (e.g. ``encrypt="strict"``, or
+            ``**{"app name": "xorq"}`` for a key that is not an identifier).
+            Named ``kwargs`` so that a profile records
+            each one as its own argument (``normalize_connect_arguments``
+            flattens ``**kwargs``), and a clone or a reloaded build keeps it.
         """
+        params = kwargs
         if trust_server_certificate:
             params = {"TrustServerCertificate": True} | params
         self._uri = make_uri(

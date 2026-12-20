@@ -308,6 +308,22 @@ def test_clone_connects_to_the_same_database(con: Backend) -> None:
     clone.disconnect()
 
 
+def test_a_clone_keeps_the_extra_connect_parameters(mssql_settings: dict) -> None:
+    """An extra driver parameter reaches the clone's connection (kata 60gy)."""
+    app = util.gen_name("xorq_app")
+    con = xo.mssql.connect(**mssql_settings, encrypt="true", **{"app name": app})
+    clone = con.clone()
+    try:
+        assert clone.fetch_rows("SELECT APP_NAME()") == [(app,)]
+        assert clone.fetch_rows(
+            "SELECT encrypt_option FROM sys.dm_exec_connections"
+            " WHERE session_id = @@SPID"
+        ) == [("TRUE",)]
+    finally:
+        clone.disconnect()
+        con.disconnect()
+
+
 def test_snapshot_cache_works_and_freshness_cache_refuses(
     alltypes: ir.Table, tmp_path: Path
 ) -> None:
