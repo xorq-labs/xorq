@@ -45,6 +45,7 @@ from xorq.common.utils.mssql_utils import (
     MSSQLADBC,
     adbc_connect,
     ingestable,
+    make_connection,
     make_uri,
 )
 from xorq.config import default_backend
@@ -242,6 +243,16 @@ class Backend(
     # result, so a SessionPool has nothing it may safely share.
     supports_shared_sessions = False
     _secret_keys = ("password",)
+    _top_level_methods = ("connect_env",)
+
+    @classmethod
+    def connect_env(cls, **kwargs: Any) -> Backend:
+        """Connect with the MSSQL_* environment variables (``.env.mssql.template``):
+        MSSQL_HOST, MSSQL_PORT, MSSQL_USER, MSSQL_PASSWORD, MSSQL_DATABASE and
+        MSSQL_TRUST_SERVER_CERTIFICATE. An unset or empty one keeps the
+        ``do_connect`` default; keyword arguments override them all.
+        """
+        return make_connection(**kwargs)
 
     @property
     def version(self) -> str:

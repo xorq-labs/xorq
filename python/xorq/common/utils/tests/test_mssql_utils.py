@@ -25,6 +25,7 @@ adbc_driver_manager = pytest.importorskip("adbc_driver_manager")
 
 from adbc_driver_manager import dbapi  # noqa: E402
 
+import xorq.api as xo  # noqa: E402
 import xorq.backends.mssql as mssql_backend  # noqa: E402
 import xorq.common.utils.mssql_utils as mssql_utils  # noqa: E402
 import xorq.vendor.ibis.expr.operations as ops  # noqa: E402
@@ -36,8 +37,10 @@ from xorq.caching.strategy import (  # noqa: E402
 )
 from xorq.common.utils.dasher import HASHER  # noqa: E402
 from xorq.common.utils.mssql_utils import (  # noqa: E402
+    MSSQLConfig,
     MSSQLDriverNotFound,
     MSSQLFreshnessUnavailable,
+    make_connection_kwargs,
     make_uri,
     normalize_mssql_backend,
     resolve_mssql_schema,
@@ -146,6 +149,7 @@ def connect(monkeypatch: pytest.MonkeyPatch) -> Connect:
         kwargs = {"host": HOST, "database": DATABASE, **kwargs}
         return mssql_backend.connect(**kwargs), uris[-1]
 
+    _connect.uris = uris  # every URI connected to, in order
     return _connect
 
 
@@ -212,6 +216,123 @@ def test_extra_parameters_reach_the_uri(connect: Connect) -> None:
     _, uri = connect(encrypt="strict", app_name="xorq")
     assert "encrypt=strict" in uri
     assert "app_name=xorq" in uri
+
+
+# -- connect_env and .env.mssql.template (kata 1vd4) -------------------------
+
+ENV_NAMES = (
+    "MSSQL_HOST",
+    "MSSQL_PORT",
+    "MSSQL_USER",
+    "MSSQL_PASSWORD",
+    "MSSQL_DATABASE",
+    "MSSQL_TRUST_SERVER_CERTIFICATE",
+)
+
+
+@pytest.fixture
+def mssql_env(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
+    """Clear every MSSQL_* variable (the SQL Server CI job sets them), and
+    return a setter: ``mssql_env(HOST="h")`` sets MSSQL_HOST."""
+    for name in ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+    def set_env(**values: str) -> None:
+        for name, value in values.items():
+            monkeypatch.setenv(f"MSSQL_{name}", value)
+
+    return set_env
+
+
+def test_the_template_names_only_connect_parameters() -> None:
+    fields = set(MSSQLConfig.get_defaults()) - {"env_file"}
+    parameters = inspect.signature(mssql_backend.Backend.do_connect).parameters
+    assert {f"MSSQL_{name.upper()}" for name in fields} == set(ENV_NAMES)
+    assert fields <= set(parameters)
+
+
+def test_the_environment_maps_to_connect_arguments(
+    mssql_env: Callable[..., None],
+) -> None:
+    mssql_env(
+        HOST="db.example.invalid",
+        PORT="14330",
+        USER="sa",
+        PASSWORD="pw",
+        DATABASE="sales",
+        TRUST_SERVER_CERTIFICATE="true",
+    )
+    assert make_connection_kwargs() == {
+        "host": "db.example.invalid",
+        "port": 14330,
+        # references, substituted when the backend connects
+        "user": "$MSSQL_USER",
+        "password": "$MSSQL_PASSWORD",
+        "database": "sales",
+        "trust_server_certificate": True,
+    }
+
+
+def test_unset_and_empty_variables_are_left_out(
+    mssql_env: Callable[..., None],
+) -> None:
+    assert make_connection_kwargs() == {}
+    mssql_env(HOST="h", PORT="", PASSWORD="", TRUST_SERVER_CERTIFICATE="")
+    assert make_connection_kwargs() == {"host": "h"}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param("true", True, id="true"),
+        pytest.param("1", True, id="one"),
+        pytest.param("YES", True, id="yes"),
+        pytest.param("false", False, id="false"),
+        pytest.param("0", False, id="zero"),
+        pytest.param("off", False, id="off"),
+    ],
+)
+def test_certificate_trust_is_read_as_a_bool(
+    mssql_env: Callable[..., None], value: str, expected: bool
+) -> None:
+    mssql_env(TRUST_SERVER_CERTIFICATE=value)
+    assert make_connection_kwargs() == {"trust_server_certificate": expected}
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("PORT", id="port"),
+        pytest.param("TRUST_SERVER_CERTIFICATE", id="trust_server_certificate"),
+    ],
+)
+def test_a_malformed_value_raises(mssql_env: Callable[..., None], name: str) -> None:
+    mssql_env(**{name: "maybe"})
+    with pytest.raises(ValueError):
+        make_connection_kwargs()
+
+
+def test_keyword_arguments_override_the_environment(
+    connect: Connect, mssql_env: Callable[..., None]
+) -> None:
+    mssql_env(HOST="env.example.invalid", PORT="14330", USER="sa", PASSWORD="pw")
+    con = mssql_backend.Backend.connect_env(host=HOST, database="kw")
+    assert con.address == (HOST, 14330, "kw")
+    assert connect.uris[-1] == f"sqlserver://sa:pw@{HOST}:14330?database=kw"
+
+
+def test_connect_env_keeps_the_password_out_of_the_profile(
+    connect: Connect, mssql_env: Callable[..., None]
+) -> None:
+    mssql_env(HOST=HOST, USER="sa", PASSWORD="pw")
+    con = mssql_backend.Backend.connect_env()
+    profile = con._profile
+    assert profile.kwargs_dict["password"] == "$MSSQL_PASSWORD"
+    profile.check_for_exposed_secrets()
+
+
+def test_connect_env_is_a_top_level_function() -> None:
+    assert xo.mssql.connect_env.__func__ is mssql_backend.Backend.connect_env.__func__
 
 
 # -- the driver manager floor (kata j34g) ------------------------------------
