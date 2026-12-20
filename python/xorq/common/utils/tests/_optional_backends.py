@@ -27,6 +27,7 @@ import importlib.util
 # The rule key registered in ``dasher._EXTRA_RULES``. A string, so the drift
 # guard can name what it could not check without importing anything.
 REDSHIFT_BACKEND_FQN = "xorq.backends.redshift.Backend"
+MSSQL_BACKEND_FQN = "xorq.backends.mssql.Backend"
 
 
 def redshift_backend() -> type | None:
@@ -41,3 +42,12 @@ def redshift_backend() -> type | None:
     if importlib.util.find_spec("psycopg") is None:
         return None
     return importlib.import_module("xorq.backends.redshift").Backend
+
+
+def mssql_backend() -> type | None:
+    """The SQL Server backend class, or ``None`` when ``adbc_driver_manager``
+    (the ``mssql`` extra) is absent. Importing it does not need the ADBC
+    driver itself, which loads only on connect."""
+    if importlib.util.find_spec("adbc_driver_manager") is None:
+        return None
+    return importlib.import_module("xorq.backends.mssql").Backend
