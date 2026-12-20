@@ -172,14 +172,32 @@ def test_naive_datetimes_read_naive_and_offsets_read_as_utc(
     assert str(df["dto"].dt.tz) == "UTC"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the ADBC mssql driver cannot read hierarchyid (NOT_IMPLEMENTED) "
-    "and nothing casts it to a string yet",
-)
 def test_hierarchyid_reads_as_string(con: Backend, temp_table: str) -> None:
     con.raw_sql(f"CREATE TABLE [{temp_table}] (id BIGINT, h HIERARCHYID)")
     con.raw_sql(f"INSERT INTO [{temp_table}] VALUES (1, '/1/2/')")
     t = con.table(temp_table)
     assert t.schema()["h"] == dt.string
     assert t.to_pyarrow().to_pylist() == [{"id": 1, "h": "/1/2/"}]
+
+
+def test_contains_an_empty_needle(con: Backend, temp_table: str) -> None:
+    """Every non-NULL string contains "" (CHARINDEX alone said no), a blank
+    needle is not empty, and contains on NULL stays NULL."""
+    t = con.create_table(
+        temp_table,
+        pa.table(
+            {
+                "id": [1, 2, 3, 4, 5],
+                "s": ["ab", "", "x y", None, "ab"],
+                "n": ["", "", " ", "", "zz"],
+            }
+        ),
+    )
+    result = (
+        t.select("id", empty=t.s.contains(""), column=t.s.contains(t.n))
+        .order_by("id")
+        .to_pyarrow()
+    )
+    assert result.column("empty").to_pylist() == [True, True, True, None, True]
+    assert result.column("column").to_pylist() == [True, True, True, None, False]
+    assert t.filter(t.s.contains("")).count().execute() == 4

@@ -11,7 +11,6 @@ manager through its manifest. The ``mssql`` extra carries only
 
 from __future__ import annotations
 
-import contextlib
 import urllib.parse
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -305,8 +304,7 @@ def get_mssql_change_signal(dt: ops.DatabaseTable) -> tuple:
     """
     if dt.name.startswith("#"):
         raise _refuse(dt, "it is a temporary table, which belongs to one session.")
-    with contextlib.closing(dt.source.raw_sql(_freshness_statement(dt))) as cur:
-        rows = cur.fetchall()
+    rows = dt.source.fetch_rows(_freshness_statement(dt))
     if not rows:
         raise _refuse(dt, "no such table is visible to this login.")
     [(typ, object_id, create_date, modify_date, min_valid, current, n_rows)] = rows

@@ -369,7 +369,26 @@ class MSSQLCompiler(SQLGlotCompiler):
     def visit_StringContains(self, op, *, haystack, needle):
         # Not the base "contains" mapping: T-SQL CONTAINS is the full-text
         # predicate and fails (Msg 7601) on a table without a full-text index.
-        return self.f.charindex(needle, haystack) > 0
+        # CHARINDEX finds no empty needle (it returns 0), but every non-NULL
+        # string contains "": DATALENGTH, not LEN or = '', because both of
+        # those ignore trailing blanks and would treat "  " as empty.
+        # DATALENGTH(haystack) >= 0 rather than IS NOT NULL: it is NULL for a
+        # NULL haystack, as CHARINDEX is, so the boolean-output CASE keeps
+        # contains on NULL as NULL. A literal needle decides it at compile time.
+        match op.needle:
+            case ops.Literal(value=str() as value) if value:
+                return self.f.charindex(needle, haystack) > 0
+            case ops.Literal(value=""):
+                return self.f.datalength(haystack) >= 0
+        return sge.Paren(
+            this=sg.or_(
+                self.f.charindex(needle, haystack) > 0,
+                sg.and_(
+                    self.f.datalength(needle.copy()).eq(0),
+                    self.f.datalength(haystack.copy()) >= 0,
+                ),
+            )
+        )
 
     def visit_Round(self, op, *, arg, digits):
         return self.f.round(arg, digits if digits is not None else 0)
