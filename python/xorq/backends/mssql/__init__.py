@@ -341,6 +341,14 @@ class Backend(
             raise
         return _OwningCursor(cur, con)
 
+    def fetch_rows(self, query: str | sg.Expression) -> list[tuple]:
+        """Run a short read on the backend's own connection and return every
+        row. The result is read in full here, so the connection carries no
+        open result afterwards (unlike ``raw_sql``'s cursor, which gets a
+        connection of its own for that reason)."""
+        with self._safe_raw_sql(query) as cur:
+            return cur.fetchall()
+
     @contextlib.contextmanager
     def _safe_raw_sql(
         self, query: str | sg.Expression, *args: Any, **kwargs: Any
