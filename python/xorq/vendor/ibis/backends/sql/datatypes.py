@@ -1357,7 +1357,15 @@ class ExasolType(SqlglotType):
 class MSSQLType(SqlglotType):
     dialect = "mssql"
 
-    unknown_type_strings = FrozenDict({"hierarchyid": dt.string})
+    unknown_type_strings = FrozenDict(
+        {
+            "hierarchyid": dt.string,
+            # sqlglot 23 parses smalldatetime as DATETIME, losing its scale.
+            "smalldatetime": dt.Timestamp(
+                scale=0, nullable=SqlglotType.default_nullable
+            ),
+        }
+    )
 
     # SQL Server 2025 vector(n [, float32 | float16]); float32 is the default
     # base type, float16 is a preview feature.
@@ -1385,7 +1393,11 @@ class MSSQLType(SqlglotType):
                 value_type,
                 nullable=cls.default_nullable if nullable is None else nullable,
             )
-        return super().from_string(text, nullable=nullable)
+        dtype = super().from_string(text, nullable=nullable)
+        if nullable is not None and dtype.nullable != nullable:
+            # unknown_type_strings hits return their stored nullability
+            dtype = dtype.copy(nullable=nullable)
+        return dtype
 
     @classmethod
     def _from_sqlglot_VECTOR(cls, *_) -> dt.Array:
@@ -1409,6 +1421,17 @@ class MSSQLType(SqlglotType):
         return dt.Timestamp(
             scale=n if n is None else int(n.this.this), nullable=cls.default_nullable
         )
+
+    @classmethod
+    def _from_sqlglot_DATETIME2(cls, n=None):
+        # sqlglot 28 parses datetime2 and smalldatetime as their own type
+        # codes; sqlglot 23 parsed both as DATETIME.
+        return cls._from_sqlglot_DATETIME(n)
+
+    @classmethod
+    def _from_sqlglot_SMALLDATETIME(cls):
+        # Minute precision; whole seconds are the nearest ibis scale.
+        return dt.Timestamp(scale=0, nullable=cls.default_nullable)
 
     @classmethod
     def _from_sqlglot_TIMESTAMP(cls):

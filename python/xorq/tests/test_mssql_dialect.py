@@ -494,12 +494,17 @@ def test_regex_lowers_to_sql_server_2025_functions() -> None:
         ("vector", dt.Array(dt.float32)),
         ("nvarchar(max)", dt.string),
         ("uniqueidentifier", dt.uuid),
+        ("datetime2", dt.timestamp),
+        ("datetime2(3)", dt.Timestamp(scale=3)),
+        ("smalldatetime", dt.Timestamp(scale=0)),
+        ("hierarchyid", dt.string),
     ],
 )
 def test_type_names_map_to_ibis(type_name: str, expected: dt.DataType) -> None:
-    """SQL Server 2025's json and vector types, at every sqlglot in range
-    (sqlglot 23 cannot parse ``vector(n)``; 28 cannot parse ``vector(n,
-    float16)``)."""
+    """SQL Server 2025's json and vector types, and datetime2/smalldatetime
+    (sqlglot 28 parses those as type codes MSSQLType had no rule for), at
+    every sqlglot in range (sqlglot 23 cannot parse ``vector(n)``; 28 cannot
+    parse ``vector(n, float16)``)."""
     assert MSSQLType.from_string(type_name) == expected
     assert MSSQLType.from_string(type_name, nullable=False) == expected.copy(
         nullable=False
