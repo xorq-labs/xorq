@@ -136,6 +136,29 @@ class MSSQLCompiler(SQLGlotCompiler):
     def _generate_groups(groups):
         return groups
 
+    def visit_WindowFunction(self, op, *, how, func, start, end, group_by, order_by):
+        # The frame rewrites give an unordered window ORDER BY NULL, which
+        # SQL Server rejects as a constant sort key (Msg 5308) once the null
+        # ordering emulation wraps it; (SELECT NULL) is the accepted no-op.
+        # Keep a tuple: sqlglot sets no parent on tuple members, which is what
+        # lets its generator emulate NULLS LAST inside a framed window (it
+        # gives up when it can see the Window ancestor).
+        order_by = tuple(
+            sge.Ordered(this=sg.select(NULL).subquery(), nulls_first=True)
+            if isinstance(key.expr, ops.Literal) and key.expr.value is None
+            else sql
+            for key, sql in zip(op.order_by, order_by)
+        )
+        return super().visit_WindowFunction(
+            op,
+            how=how,
+            func=func,
+            start=start,
+            end=end,
+            group_by=group_by,
+            order_by=order_by,
+        )
+
     @staticmethod
     def _minimize_spec(start, end, spec):
         if (
@@ -582,13 +605,15 @@ class MSSQLCompiler(SQLGlotCompiler):
         return self.agg.max(arg, where=where)
 
     def visit_Any(self, op, *, arg, where):
-        arg = self.if_(arg, 1, 0)
+        # 1 / 0 / NULL, not IIF(arg, 1, 0): MAX and MIN skip NULLs, so any()
+        # and all() ignore NULL inputs as in ibis (all of [True, NULL] is True).
+        arg = self._bool_to_bit(arg)
         if where is not None:
             arg = self.if_(where, arg, NULL)
         return sge.Max(this=arg)
 
     def visit_All(self, op, *, arg, where):
-        arg = self.if_(arg, 1, 0)
+        arg = self._bool_to_bit(arg)
         if where is not None:
             arg = self.if_(where, arg, NULL)
         return sge.Min(this=arg)

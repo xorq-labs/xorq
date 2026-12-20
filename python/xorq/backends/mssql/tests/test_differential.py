@@ -300,6 +300,26 @@ CASES = {
     "std_var": Case(
         _agg(s=lambda a: a.double_col.std(), v=lambda a: a.int_col.var(how="pop"))
     ),
+    "any_all_null_input": Case(
+        # each string_col group is one int_col value plus NULLs, so all() of
+        # [True, NULL] must be True: NULL inputs are ignored, not read as False
+        lambda t: (
+            _at(t)
+            .group_by("string_col")
+            .aggregate(
+                a=(_null_int(_at(t)) > 4).any(),
+                l=(_null_int(_at(t)) > 4).all(),
+                n=(_null_int(_at(t)) > 4).all(where=_at(t).id % 3 == 0),
+            )
+        )
+    ),
+    "any_all_window": Case(
+        lambda t: _at(t).select(
+            "id",
+            a=(_null_int(_at(t)) > 4).any().over(group_by=_at(t).string_col),
+            l=(_null_int(_at(t)) > 4).all().over(group_by=_at(t).string_col),
+        )
+    ),
     "grouped_aggregate": Case(
         lambda t: t.batting.group_by("lgID").aggregate(
             n=t.batting.count(),

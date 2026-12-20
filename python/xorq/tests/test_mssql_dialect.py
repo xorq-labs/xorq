@@ -208,6 +208,11 @@ def _cases() -> dict[str, ir.Table]:
         "window_first_last": t.mutate(
             f=t.x.first().over(w_grp), lst=t.x.last().over(w_grp)
         ),
+        "window_any_all_unordered": t.mutate(
+            a=t.flag.any().over(group_by=t.grp),
+            l=(t.x > 0).all().over(group_by=t.grp),
+            prev=t.x.lag(),
+        ),
         "window_ntile_percent_rank": t.mutate(
             nt=t.x.ntile(4), pr=t.x.percent_rank(), cd=t.x.cume_dist()
         ),
@@ -473,11 +478,14 @@ def test_negated_conjunction_keeps_its_parentheses() -> None:
 
 
 def test_aggregate_boolean_cast_to_int() -> None:
-    """Any/All are MAX/MIN over 1/0, a number, so the 1/0/NULL spelling
+    """Any/All are MAX/MIN over 1/0/NULL, a number, so the 1/0/NULL spelling
     compares it with 0 rather than using it as a predicate."""
     t = _t()
     sql = _flat(t.group_by("grp").agg(c=t.flag.any().cast("int8")))
-    assert "CASE WHEN MAX(IIF([t0].[flag] <> 0, 1, 0)) <> 0 THEN 1" in sql
+    assert (
+        "CASE WHEN MAX(CASE WHEN [t0].[flag] <> 0 THEN 1 "
+        "WHEN NOT [t0].[flag] <> 0 THEN 0 ELSE NULL END) <> 0 THEN 1"
+    ) in sql
 
 
 def test_uuid_renders_uniqueidentifier() -> None:
