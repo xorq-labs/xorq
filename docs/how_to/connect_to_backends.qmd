@@ -1,6 +1,6 @@
 ---
 title: 'Connect to a backend'
-description: "Create a connection to any of Xorq's twelve backends: Snowflake, Databricks, BigQuery, Redshift, PostgreSQL, Trino, DuckDB, DataFusion, SQLite, PyIceberg, GizmoSQL, or pandas"
+description: "Create a connection to any of Xorq's thirteen backends: Snowflake, Databricks, BigQuery, Redshift, SQL Server, PostgreSQL, Trino, DuckDB, DataFusion, SQLite, PyIceberg, GizmoSQL, or pandas"
 execute:
   eval: true
 ---
@@ -186,6 +186,93 @@ rs_con = xo.redshift.connect(
     password="your_password",
 )
 ```
+
+#### SQL Server
+
+Xorq supports SQL Server 2025, at database compatibility level 170 (the
+level that enables `REGEXP_LIKE` and the other `REGEXP_*` functions); Azure SQL
+and Fabric are not supported. The backend talks to the server through the SQL Server ADBC driver,
+which is installed separately from the Python package. Install the `mssql`
+extra, then the driver, once per machine, with
+[`dbc`](https://columnar.tech/dbc):
+
+```bash
+pip install "xorq[mssql]"
+dbc install mssql
+```
+
+Without the driver, `xo.mssql.connect` raises an error that names
+`dbc install mssql`. Connect with SQL authentication; `port` defaults to 1433,
+and `database` to the login's default database:
+
+```python
+import xorq.api as xo
+
+mssql_con = xo.mssql.connect(
+    host="your-server.example.com",
+    user="your_user",
+    password="${MSSQL_PASSWORD}",
+    database="your_database",
+)
+```
+
+A password written as `${MSSQL_PASSWORD}` is read from the environment when
+the connection opens, and saved profiles and builds keep the reference instead
+of the password. Further keyword arguments, such as `encrypt="strict"` or
+`app_name="xorq"`, are passed to the driver as connection-string parameters.
+Unqualified table names resolve in the login's default schema, usually `dbo`.
+
+`trust_server_certificate=True` skips TLS certificate validation. Use it only
+for a local container with a self-signed certificate. From a checkout of the
+Xorq repository, `just up-mssql` starts that container, a SQL Server 2025
+Developer image, with the `ibis_testing` database loaded (sa password
+`1bis_Testing!`, a throwaway constant):
+
+```python
+local_con = xo.mssql.connect(
+    user="sa",
+    password="1bis_Testing!",
+    database="ibis_testing",
+    trust_server_certificate=True,
+)
+```
+
+`into_backend` and `read_parquet`/`read_csv` load data into SQL Server with
+the driver's bulk ingest. Arrow types SQL Server lacks are widened to one that
+holds every value: `int8` and `uint8` to `smallint`, `uint16` to `int`,
+`uint32` to `bigint` and `uint64` to `decimal(20, 0)`. A timezone-aware
+timestamp is stored as its UTC time in a `datetime2`, which has no time zone.
+Nested, `null`-typed and duration columns are refused with an error that names
+the column.
+
+The backend opens a connection of its own for each result stream, and an
+in-memory table (a `memtable`, or the target of `into_backend`) becomes a
+durable table that is dropped when it is no longer needed, not a `#temp`
+table. The login therefore needs `CREATE TABLE` permission, and permission to
+drop its own tables, in its default schema.
+
+Snapshot caches (`ParquetSnapshotCache`, `SourceSnapshotCache`, and
+`SourceStorage`) work on any SQL Server table. Caches keyed on the table's
+freshness (`ParquetCache`, `SourceCache`) need change tracking enabled on
+each table they read; change tracking needs a primary key on the table:
+
+```sql
+ALTER DATABASE your_database SET CHANGE_TRACKING = ON;
+ALTER TABLE dbo.your_table ENABLE CHANGE_TRACKING;
+```
+
+Without change tracking, these caches raise an error that points to
+`--cache-type snapshot`.
+
+Two SQL Server behaviors give different results from other backends:
+
+- String `=` ignores trailing blanks (SQL-92 padding), under every collation
+  including the binary `BIN2` ones, so `t.cut == "Ideal "` matches `"Ideal"`.
+- Casting a float to an integer truncates toward zero. Write
+  `x.round().cast("int64")` for the same result on every backend.
+
+[ADR 2835](https://github.com/xorq-labs/xorq/blob/main/docs/adr/2835-mssql-driver.md)
+records why the backend uses the ADBC driver and one connection per stream.
 
 #### DataFusion
 
