@@ -215,10 +215,10 @@ Where `mssql-python` measured ahead:
   rows, median of 3, two runs: 3.27-3.35 s against 5.62-5.75 s with the compose
   table's `varchar(max)` columns, 1.06-1.40 s against 2.43-2.45 s with
   `varchar(32)`.
-- **Ingest with `table_lock=True`.** `bulkcopy_arrow` took 5.85-5.90 s
-  (`varchar(max)`) and 1.75-1.78 s (`varchar(32)`) against `adbc_ingest`'s
-  5.30-5.37 s and 3.27-3.31 s. Without `table_lock` it is slower on
-  `varchar(max)` (7.59-7.68 s) and still faster on `varchar(32)` (2.87-2.95 s).
+- **Ingest of narrow strings.** With `varchar(32)` columns, `bulkcopy_arrow`
+  took 1.75-1.78 s with `table_lock=True` and 2.87-2.95 s without, against
+  `adbc_ingest`'s 3.27-3.31 s: about 1.9x faster with the lock. With the
+  compose table's `varchar(max)` columns it is behind either way (below).
 - **Naive timestamps stay naive.** `datetime`, `datetime2`, `smalldatetime`
   arrive as `timestamp[us]` with no UTC tag (`datetime2(7)` still loses its last
   100 ns digit).
@@ -235,6 +235,11 @@ Where `mssql-python` measured ahead:
   unknown.
 
 Where the ADBC driver is ahead:
+
+- **Ingest into `varchar(max)`.** On the compose table as it is,
+  `adbc_ingest` took 5.30-5.37 s against `bulkcopy_arrow`'s 5.85-5.90 s with
+  `table_lock=True` and 7.59-7.68 s without. A later rerun agreed (5.31 s
+  against 6.03 s and 7.36 s).
 
 - **It fits the backend as built.** The backend's ingest is the shared
   `ADBCBase.adbc_ingest` (`MSSQLADBC` in `python/xorq/common/utils/mssql_utils.py`),
@@ -338,8 +343,14 @@ identity instead of the server's.
   to `decimal(20,0)`, `date64` to `date32` and a `decimal256` of at most 38
   digits to `decimal128`, and refuses nested, `null` and `duration` columns
   with `XorqTypeError`. `MSSQLADBC.adbc_ingest` and in-memory-table
-  registration both apply it, so the round trip of an unsigned column comes
-  back as a wider signed type.
+  registration both apply it, so storage is widened on both paths, but what a
+  query returns differs. An in-memory table comes back as its own type: a
+  `uint8` memtable is stored as `smallint`, yet `execute()` returns `uint8`,
+  because each stream is cast to the expression's schema (`_closing_batches`).
+  A table read back by name, as `read_record_batches`, `read_parquet`,
+  `read_csv` and `into_backend` placeholders are, takes its schema from the
+  server, so it comes back widened (`uint8` as `int16`, `uint64` as
+  `decimal(20,0)`).
 
 ## How to revisit
 
