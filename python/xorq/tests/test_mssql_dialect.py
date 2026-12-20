@@ -253,6 +253,10 @@ def _cases() -> dict[str, ir.Table]:
             ends=t.s.endswith("z"),
             has=t.s.contains("q"),
         ),
+        "string_contains_empty_and_column_needles": t.select(
+            empty=t.s.contains(""),
+            column=t.s.contains(t.grp),
+        ),
         # -- regex (SQL Server 2025 REGEXP_*) ----------------------------------
         "regex_project": t.select(
             found=t.s.re_search(r"\d+"),
@@ -444,6 +448,22 @@ def test_negation_is_null_on_null_input() -> None:
         "AND NOT REGEXP_LIKE([t0].[s], 'x')"
     ) in sql
     assert "IIF(" not in sql
+
+
+def test_contains_an_empty_needle() -> None:
+    """``CHARINDEX('', s)`` is 0, so ``contains("")`` was FALSE. Every
+    non-NULL string contains "", and contains on NULL stays NULL: hence
+    ``DATALENGTH(s) >= 0``, which is NULL for NULL, not ``s IS NOT NULL``."""
+    t = _t()
+    assert (
+        "CASE WHEN DATALENGTH([t0].[s]) >= 0 THEN 1 "
+        "WHEN NOT DATALENGTH([t0].[s]) >= 0 THEN 0 ELSE NULL END AS [e]"
+    ) in _flat(t.select(e=t.s.contains("")))
+    assert "WHERE CHARINDEX('q', [t0].[s]) > 0" in _flat(t.filter(t.s.contains("q")))
+    assert (
+        "WHERE ( CHARINDEX([t0].[grp], [t0].[s]) > 0 OR "
+        "( DATALENGTH([t0].[grp]) = 0 AND DATALENGTH([t0].[s]) >= 0 ) )"
+    ) in _flat(t.filter(t.s.contains(t.grp)))
 
 
 def test_negated_conjunction_keeps_its_parentheses() -> None:

@@ -4,6 +4,12 @@ Settings come from MSSQL_HOST, MSSQL_PORT, MSSQL_USER, MSSQL_PASSWORD and
 MSSQL_DATABASE, which the CI job sets; each defaults to the compose service
 (``just up-mssql``), whose ``ibis_testing`` database holds the ibis testing
 tables. The ADBC driver comes from ``dbc install mssql``.
+
+The defaults live here, not in ``.env.mssql.template``: the template ships in
+the wheel, and ``connect_env`` must not log in as ``sa`` with a known password
+when nothing is set. ``con`` uses ``connect``, not ``connect_env``, because
+``connect_env``'s keyword arguments override the environment, so it cannot take
+these defaults without overriding the CI job's variables.
 """
 
 from __future__ import annotations
