@@ -123,6 +123,13 @@ def _u() -> ir.Table:
     return xo.table({"id": "int64", "v": "string", "flag": "boolean"}, name="u")
 
 
+def _docs() -> ir.Table:
+    return xo.table(
+        {"id": "int64", "j": "json", "v": "array<float32>", "s": "string"},
+        name="docs",
+    )
+
+
 def _cases() -> dict[str, ir.Table]:
     t = _t()
     u = _u()
@@ -244,6 +251,10 @@ def _cases() -> dict[str, ir.Table]:
             replaced=t.s.re_replace(r"(\w)\s+", r"\1_"),
         ),
         "regex_filter": t.filter(t.s.re_search("^ab"), ~t.grp.re_search("x|y")),
+        # -- json and vector columns (SQL Server 2025) -------------------------
+        "json_vector_columns": _docs()
+        .select("id", "j", "v", js=_docs().s.cast("json"))
+        .filter(_docs().j.notnull()),
         # -- temporal ---------------------------------------------------------
         "temporal_extract": t.select(
             y=t.ts.year(),
@@ -428,6 +439,41 @@ def test_regex_lowers_to_sql_server_2025_functions() -> None:
     assert "REGEXP_SUBSTR([t0].[s], '(a)(b)', 1, 1, 'c', 2)" in sql
     sql = _flat(t.select(r=t.s.re_replace("a", "b")))
     assert "REGEXP_REPLACE([t0].[s], 'a', 'b')" in sql
+
+
+@pytest.mark.parametrize(
+    ("type_name", "expected"),
+    [
+        ("json", dt.json),
+        ("JSON", dt.json),
+        ("vector(3)", dt.Array(dt.float32)),
+        ("VECTOR(1998, float32)", dt.Array(dt.float32)),
+        ("vector(3, float16)", dt.Array(dt.float16)),
+        ("vector", dt.Array(dt.float32)),
+        ("nvarchar(max)", dt.string),
+        ("uniqueidentifier", dt.uuid),
+    ],
+)
+def test_type_names_map_to_ibis(type_name: str, expected: dt.DataType) -> None:
+    """SQL Server 2025's json and vector types, at every sqlglot in range
+    (sqlglot 23 cannot parse ``vector(n)``; 28 cannot parse ``vector(n,
+    float16)``)."""
+    assert MSSQLType.from_string(type_name) == expected
+    assert MSSQLType.from_string(type_name, nullable=False) == expected.copy(
+        nullable=False
+    )
+
+
+def test_json_round_trips_through_the_type_mapper() -> None:
+    assert MSSQLType.to_string(dt.json) == "JSON"
+    assert MSSQLType.from_string(MSSQLType.to_string(dt.json)) == dt.json
+
+
+def test_vector_has_no_ddl_spelling() -> None:
+    """An ibis array cannot name its dimension count, so array<float32> does
+    not map back to vector(n): creating a vector column stays explicit DDL."""
+    with pytest.raises(com.UnsupportedBackendType):
+        MSSQLType.to_string(dt.Array(dt.float32))
 
 
 # Ops the compiler rejects today, one expression each. The full list is the

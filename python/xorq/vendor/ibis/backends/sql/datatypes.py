@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from functools import partial
 from typing import NoReturn
 
@@ -1357,6 +1358,43 @@ class MSSQLType(SqlglotType):
     dialect = "mssql"
 
     unknown_type_strings = FrozenDict({"hierarchyid": dt.string})
+
+    # SQL Server 2025 vector(n [, float32 | float16]); float32 is the default
+    # base type, float16 is a preview feature.
+    _VECTOR_RE = re.compile(
+        r"^\s*vector\s*(?:\(\s*\d+\s*(?:,\s*(float32|float16)\s*)?\))?\s*$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def from_string(cls, text: str, nullable: bool | None = None) -> dt.DataType:
+        # sqlglot 23 cannot parse vector(n) and sqlglot 28 cannot parse
+        # vector(n, float16), so match it before sqlglot sees it.
+        #
+        # Type names as the catalog spells them map here: TYPE_NAME on
+        # sys.columns gives 'json' and 'vector', and a vector's max_length is
+        # 8 + 4 * dimensions (measured on 2025-CU11). A result set described
+        # by sp_describe_first_result_set, or read by a driver without the
+        # JSONSUPPORT / vector TDS extensions, reports both as varchar(max)
+        # (Latin1_General_100_BIN2_UTF8) and reads as a string; the reader
+        # has to parse those back (vector arrives as JSON array text, e.g.
+        # '[1.0000000e+000,2.5000000e+000]').
+        if (match := cls._VECTOR_RE.match(text)) is not None:
+            value_type = dt.float16 if match.group(1) == "float16" else dt.float32
+            return dt.Array(
+                value_type,
+                nullable=cls.default_nullable if nullable is None else nullable,
+            )
+        return super().from_string(text, nullable=nullable)
+
+    @classmethod
+    def _from_sqlglot_VECTOR(cls, *_) -> dt.Array:
+        return dt.Array(dt.float32, nullable=cls.default_nullable)
+
+    @classmethod
+    def _from_sqlglot_JSON(cls) -> dt.JSON:
+        # SQL Server 2025's native json type.
+        return dt.JSON(nullable=cls.default_nullable)
 
     @classmethod
     def _from_sqlglot_BIT(cls):
