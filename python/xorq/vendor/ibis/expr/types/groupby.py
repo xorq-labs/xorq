@@ -184,7 +184,7 @@ class GroupedTable(Concrete):
 
         See Also
         --------
-        [`GroupedTable.mutate`](#ibis.expr.types.groupby.GroupedTable.mutate)
+        `GroupedTable.mutate`
         """
         exprs = self._selectables(*exprs, **kwexprs)
         return self.table.to_expr().select(exprs)
@@ -194,7 +194,7 @@ class GroupedTable(Concrete):
 
         See Also
         --------
-        [`GroupedTable.mutate`](#ibis.expr.types.groupby.GroupedTable.mutate)
+        `GroupedTable.mutate`
         """
         table = self.table.to_expr()
         values = table.bind(*exprs, **kwexprs)

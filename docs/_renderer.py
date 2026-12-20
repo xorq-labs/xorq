@@ -11,6 +11,24 @@ class Renderer(qd.MdRenderer):
     style = "ibis"
 
     @dispatch
+    def summarize(
+        self, el: qd.layout.Doc, path: str | None = None, shorten: bool = False
+    ) -> str:
+        # Summary-table rows. Two cases where quartodoc's link has no target:
+        # - Attributes are listed in the table but never rendered as sections,
+        #   so `#<attr path>` does not exist; show the name without a link.
+        # - A row with `path` links to the object's own page. Its anchor sits
+        #   on the page's H1, which Quarto lifts into the title block (dropping
+        #   the id) on pages with executable examples; link to the page itself.
+        if el.obj.is_attribute:
+            link = f"`{el.name}`"
+        elif path is None:
+            link = f"[{el.name}](#{el.anchor})"
+        else:
+            link = f"[{el.name}]({path}.qmd)"
+        return self._summary_row(link, self.summarize(el.obj))
+
+    @dispatch
     def render(self, el: qd.ast.ExampleCode) -> str:
         doc = el.value.replace('x.cast("uint16")', 'x.cast("int8")')
         lines = doc.splitlines()
