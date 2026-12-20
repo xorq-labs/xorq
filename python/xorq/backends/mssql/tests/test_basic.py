@@ -266,6 +266,63 @@ def test_create_table_from_expression_is_server_side(
     assert t.count().execute() == 5
 
 
+def test_create_table_from_an_ordered_expression(
+    con: Backend, alltypes: ir.Table, temp_table: str
+) -> None:
+    """SQL Server refuses ORDER BY in a derived table without TOP (Msg 1033);
+    a table keeps no order, so the ordering is dropped (kata mk72)."""
+    expr = alltypes.filter(alltypes.id < 10).order_by("id").select("id")
+    t = con.create_table(temp_table, expr)
+    assert sorted(t.id.execute().tolist()) == list(range(10))
+    t = con.create_table(temp_table, expr.mutate(j=expr.id + 1), overwrite=True)
+    assert t.count().execute() == 10
+
+
+def test_an_ordered_limit_keeps_the_rows_it_selects(
+    con: Backend, alltypes: ir.Table, temp_table: str
+) -> None:
+    expr = alltypes.order_by(alltypes.id.desc()).limit(3).select("id")
+    t = con.create_table(temp_table, expr)
+    expected = alltypes.order_by(alltypes.id.desc()).limit(3).id.execute().tolist()
+    assert sorted(t.id.execute().tolist()) == sorted(expected)
+
+
+def test_an_ordered_expression_caches_in_sql_server(
+    con: Backend, alltypes: ir.Table
+) -> None:
+    expr = alltypes.filter(alltypes.id < 10).order_by("id").select("id", "bool_col")
+    before = set(con.list_tables(like="xorq_cache"))
+    try:
+        cached = expr.cache(xo.SourceSnapshotCache.from_kwargs(source=con))
+        assert cached.execute()["id"].tolist() == list(range(10))
+    finally:
+        for name in set(con.list_tables(like="xorq_cache")) - before:
+            con.drop_table(name, force=True)
+
+
+def test_a_failed_overwrite_keeps_the_old_table(
+    con: Backend,
+    alltypes: ir.Table,
+    temp_table: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The drop and the rename run in one transaction: a rename that fails
+    after the drop leaves the old table, and no build table (kata mk72)."""
+    con.create_table(temp_table, pa.table({"a": [1, 2, 3]}))
+    real_rename = Backend._rename
+
+    def failing_rename(self: Backend, *args: Any) -> None:
+        real_rename(self, *args)
+        raise RuntimeError("injected rename failure")
+
+    monkeypatch.setattr(Backend, "_rename", failing_rename)
+    before = set(con.list_tables(like="mssql_table"))
+    with pytest.raises(RuntimeError, match="injected rename failure"):
+        con.create_table(temp_table, alltypes.select("id"), overwrite=True)
+    assert con.table(temp_table).a.execute().tolist() == [1, 2, 3]
+    assert set(con.list_tables(like="mssql_table")) == before
+
+
 def test_temp_tables_are_refused(con: Backend) -> None:
     with pytest.raises(Exception, match="temporary tables are not supported"):
         con.create_table("t", schema=xo.schema({"a": "int64"}), temp=True)

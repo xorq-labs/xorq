@@ -119,6 +119,24 @@ def _decode_vectors(
     return type(data).from_arrays(columns, names=data.column_names)
 
 
+def _without_ordering(query: sge.Expression) -> sge.Expression:
+    """``query`` without its top-level ``ORDER BY``, for ``SELECT ... INTO``.
+
+    SQL Server refuses an ``ORDER BY`` in a derived table unless ``TOP`` or
+    ``OFFSET`` goes with it (Msg 1033), and a table keeps no row order, so
+    the ordering means nothing there. With a limit or offset it selects the
+    rows, and stays.
+    """
+    if (
+        isinstance(query, sge.Select)
+        and query.args.get("order")
+        and not (query.args.get("limit") or query.args.get("offset"))
+    ):
+        query = query.copy()
+        query.set("order", None)
+    return query
+
+
 def _close_all(closeables: tuple[Any, ...]) -> None:
     for closeable in closeables:
         with contextlib.suppress(Exception):
@@ -759,21 +777,26 @@ class Backend(
         overwrite: bool,
     ) -> None:
         self._run_pre_execute_hooks(obj)
-        query = self.compiler.to_sqlglot(obj)
+        query = _without_ordering(self.compiler.to_sqlglot(obj))
         if not overwrite:
             self._execute(sge.Create(kind="TABLE", this=target, expression=query))
             return
-        # build under a fresh name, then swap it in, so a failing query leaves
-        # the old table in place
+        # Build under a fresh name, then swap it in within one transaction:
+        # a failing query, drop or rename leaves the old table in place.
         temp_name = util.gen_name(f"{self.name}_table")
         temp = sg.table(temp_name, db=db, catalog=catalog, quoted=self.compiler.quoted)
         self._execute(sge.Create(kind="TABLE", this=temp, expression=query))
         try:
+            self._execute("SET XACT_ABORT ON", "BEGIN TRANSACTION")
             self._execute(sge.Drop(kind="TABLE", this=target, exists=True))
             self._rename(temp_name, name, catalog, db)
+            self._execute("COMMIT TRANSACTION")
         except Exception:
+            self._execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
             self._execute(sge.Drop(kind="TABLE", this=temp, exists=True))
             raise
+        finally:
+            self._execute("SET XACT_ABORT OFF")
 
     def _rename(self, old: str, new: str, catalog: str | None, db: str | None) -> None:
         source = sg.table(old, db=db, catalog=catalog, quoted=False).sql(self.dialect)
