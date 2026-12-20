@@ -1,9 +1,9 @@
 ---
 title: Supported backends
-description: "The twelve engines Xorq runs on, the extra each one needs, and how to connect"
+description: "The thirteen engines Xorq runs on, the extra each one needs, and how to connect"
 ---
 
-Xorq runs on twelve engines, plus its own embedded engine. Each one is a
+Xorq runs on thirteen engines, plus its own embedded engine. Each one is a
 backend under `xo.<name>`, and every backend exposes the same expression API.
 Install the extra in the table to add a backend, for example
 `python -m pip install "xorq[databricks]"`.
@@ -17,6 +17,7 @@ ships in the base package and needs no setup.
 | Databricks | Warehouse | `databricks` | `xo.databricks.connect(...)` or `xo.databricks.connect_env()` |
 | BigQuery | Warehouse | `bigquery` | `xo.bigquery.connect(project_id=...)` |
 | Redshift | Warehouse | `redshift` | `xo.redshift.connect(...)` |
+| SQL Server 2025 | Database | `mssql`, plus the driver: `dbc install mssql` | `xo.mssql.connect(...)` |
 | PostgreSQL | Database | `postgres` | `xo.postgres.connect(...)` or `xo.postgres.connect_env()` |
 | Trino | Distributed query engine | `trino` | `xo.trino.connect(...)` |
 | DuckDB | In-process | `duckdb` | `xo.duckdb.connect()` |
@@ -45,13 +46,17 @@ For Databricks and BigQuery, install the driver once with
 [`dbc`](https://columnar.tech/dbc): `dbc install databricks` or
 `dbc install bigquery`.
 
+SQL Server uses its ADBC driver for every connection, reads as well as
+writes, so install it before connecting: `dbc install mssql`. Only SQL Server
+2025 is supported.
+
 ## Choosing a backend
 
 - **Embedded or DuckDB**: local processing, files, AsOf joins.
 - **DataFusion**: custom UDFs and streaming.
 - **Snowflake, Databricks, BigQuery, Redshift**: data that already lives in
   the warehouse; push the work to it instead of moving the data out.
-- **PostgreSQL, SQLite**: operational databases and small local stores.
+- **PostgreSQL, SQL Server, SQLite**: operational databases and small local stores.
 - **Trino**: federated queries across catalogs.
 - **PyIceberg**: tables in Apache Iceberg format, in a local or SQL-backed catalog.
 - **GizmoSQL**: DuckDB as a client-server service over Arrow Flight SQL.
