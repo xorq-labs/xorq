@@ -36,6 +36,11 @@ if TYPE_CHECKING:
     import xorq.vendor.ibis.expr.operations as ir
 
 y = var("y")
+
+# The meta key under which a predicate keeps the BIT value it compares with 1.
+_BIT = "xorq_mssql_bit"
+# Marks the CASE _bool_to_bit spells a predicate with: an INT, not a BIT.
+_INT = "xorq_mssql_int"
 start = var("start")
 end = var("end")
 
@@ -124,8 +129,6 @@ class MSSQLCompiler(SQLGlotCompiler):
         ops.Reverse: "reverse",
         ops.StringAscii: "ascii",
         ops.TimestampNow: "sysdatetime",
-        ops.Min: "min",
-        ops.Max: "max",
     }
 
     NAN = sg.func("double", sge.convert("NaN"))
@@ -149,15 +152,18 @@ class MSSQLCompiler(SQLGlotCompiler):
             else sql
             for key, sql in zip(op.order_by, order_by)
         )
-        return super().visit_WindowFunction(
+        # A boolean reduction is ``MAX(bit) = 1``: window the MAX, not the =.
+        bit = func.meta.get(_BIT)
+        window = super().visit_WindowFunction(
             op,
             how=how,
-            func=func,
+            func=func if bit is None else bit,
             start=start,
             end=end,
             group_by=group_by,
             order_by=order_by,
         )
+        return window if bit is None else self._bit_pred(window)
 
     @staticmethod
     def _minimize_spec(start, end, spec):
@@ -504,23 +510,31 @@ class MSSQLCompiler(SQLGlotCompiler):
         from_ = op.arg.dtype
 
         if to.is_boolean():
-            # no such thing as a boolean in MSSQL
-            return arg
-        elif from_.is_boolean() and to.is_integer():
-            return self._bool_to_bit(arg)
+            if from_.is_boolean():
+                return arg
+            if isinstance(op.arg, ops.Cast) and op.arg.arg.dtype.is_boolean():
+                # a boolean cast to an integer and back: the BIT it went through
+                return self._bit_pred(arg)
+            # the predicate x <> 0, so 2 is True rather than projected as 2
+            return arg.neq(0)
+        elif from_.is_boolean():
+            arg = self._bool_to_bit(arg)
+            if to.is_integer():
+                return arg
         elif from_.is_integer() and to.is_timestamp():
             return self.f.dateadd(self.v.s, arg, "1970-01-01 00:00:00")
         return super().visit_Cast(op, arg=arg, to=to)
 
     def visit_Sum(self, op, *, arg, where):
         if op.arg.dtype.is_boolean():
-            arg = self.if_(arg, 1, 0)
+            arg = self._bool_to_int(arg, dt.int64)
         return self.agg.sum(arg, where=where)
 
     def visit_Mean(self, op, *, arg, where):
         dtype = op.arg.dtype
         if dtype.is_boolean():
-            arg = self.if_(arg, 1, 0)
+            # 1 / 0 / NULL: a NULL input is skipped, not averaged in as 0
+            arg = self._bool_to_bit(arg)
         if dtype.is_boolean() or dtype.is_integer():
             # AVG over an integer returns an integer in SQL Server (4.5 -> 4)
             arg = self.cast(arg, dt.float64)
@@ -529,18 +543,6 @@ class MSSQLCompiler(SQLGlotCompiler):
     def visit_Not(self, op, *, arg):
         if isinstance(arg, sge.Boolean):
             return FALSE if arg == TRUE else TRUE
-        elif isinstance(arg, (sge.Window, sge.Max, sge.Min)):
-            # special case Window, Max, and Min.
-            # These are used for NOT ANY or NOT ALL and friends.
-            # We are working around MSSQL's rather unfriendly boolean handling rules
-            # and because Max or Min don't return booleans, we have to handle the equality check
-            # in a case statement instead.
-            # e.g.
-            # IFF(MAX(IFF(condition, 1, 0)) = 0, true_case, false_case)
-            # is invalid
-            # Needs to be
-            # CASE WHEN MAX(IFF(condition, 1, 0)) = 0 THEN true_case ELSE false_case END
-            return sge.Case(ifs=[self.if_(arg.eq(0), 1)], default=0)
         return self._not(arg)
 
     @staticmethod
@@ -586,39 +588,179 @@ class MSSQLCompiler(SQLGlotCompiler):
         any_args_null = (a.is_(NULL) for a in arg)
         return self.if_(sg.or_(*any_args_null), NULL, self.f.concat(*arg))
 
-    def _bool_to_bit(self, arg):
-        """A predicate as 1 / 0, and NULL when it is unknown.
+    # Booleans. T-SQL has predicates (x > 1, which only a WHERE, ON, WHEN or
+    # IIF condition accepts) and BIT values (1 / 0 / NULL, which only a value
+    # position accepts), and an ibis boolean can land in either. Every
+    # boolean compiles to a predicate; one computed as a value (COALESCE,
+    # CASE, MAX, a NULL literal, ...) is the predicate ``bit = 1`` carrying
+    # its BIT in ``meta``, so _bool_to_bit gets the value back without
+    # re-deriving it. A boolean column is a BIT, which sqlglot's T-SQL
+    # generator compares with 0 where a predicate is needed.
 
-        A predicate cannot be CAST, and IIF(pred, 1, 0) reads unknown as 0.
+    @staticmethod
+    def _bit_pred(bit):
+        """The predicate of a 1 / 0 / NULL value, remembering the value."""
+        pred = sge.EQ(this=bit, expression=sge.convert(1))
+        pred.meta[_BIT] = bit
+        return pred
+
+    def _bool_to_bit(self, arg):
+        """A boolean as 1 / 0, and NULL when it is unknown.
+
+        A predicate cannot be CAST, and IIF(pred, 1, 0) reads unknown as 0,
+        so a predicate is spelled CASE WHEN p THEN 1 WHEN NOT p THEN 0 END,
+        the one place p is written twice; a boolean that is already a value
+        is returned as it is.
         """
-        if isinstance(arg, (sge.Window, sge.Max, sge.Min)):
-            # Any/All compile to MAX/MIN over 1/0, a number, not a predicate.
-            arg = arg.neq(0)
-        return sge.Case(
+        if (bit := arg.meta.get(_BIT)) is not None:
+            return bit
+        if isinstance(arg, sge.Column):
+            return arg
+        if isinstance(arg, sge.Boolean):
+            return sge.convert(int(arg.this))
+        case = sge.Case(
             ifs=[self.if_(arg, 1), self.if_(self._not(arg.copy()), 0)],
             default=NULL,
         )
+        case.meta[_INT] = True
+        return case
 
-    def visit_Arbitrary(self, op, *, arg, where):
-        # No ANY_VALUE; MAX returns one of the values. MAX rejects bit, so a
-        # boolean goes through 1/0 as visit_Any does.
+    def _bool_to_int(self, arg, to=dt.int32):
+        """A boolean as an integer 1 / 0 / NULL: SUM, AVG, MAX and MIN
+        reject the BIT type a boolean column or COALESCE of them has."""
+        bit = self._bool_to_bit(arg)
+        if bit.meta.get(_INT) or isinstance(bit, sge.Literal):
+            return bit
+        return self.cast(bit, to)
+
+    def _bool_values_to_bits(self, values, exprs):
+        """Boolean projections as BIT values: a predicate is no column."""
+        return {
+            name: self._bool_to_bit(expr) if values[name].dtype.is_boolean() else expr
+            for name, expr in exprs.items()
+        }
+
+    def visit_Literal(self, op, *, value, dtype):
+        if value is None and dtype.is_boolean():
+            return self._bit_pred(self.cast(NULL, dtype))
+        return super().visit_Literal(op, value=value, dtype=dtype)
+
+    def visit_Coalesce(self, op, *, arg):
+        if op.dtype.is_boolean():
+            return self._bit_pred(self.f.coalesce(*map(self._bool_to_bit, arg)))
+        return self.f.coalesce(*arg)
+
+    def visit_IfElse(self, op, *, bool_expr, true_expr, false_null_expr):
+        if op.dtype.is_boolean():
+            return self._bit_pred(
+                self.if_(
+                    bool_expr,
+                    self._bool_to_bit(true_expr),
+                    self._bool_to_bit(false_null_expr),
+                )
+            )
+        return self.if_(bool_expr, true_expr, false_null_expr)
+
+    def visit_SimpleCase(self, op, *, base=None, cases, results, default):
+        if base is not None and op.base.dtype.is_boolean():
+            base = self._bool_to_bit(base)
+            cases = list(map(self._bool_to_bit, cases))
+        if op.dtype.is_boolean():
+            results = list(map(self._bool_to_bit, results))
+            if default is not None:
+                default = self._bool_to_bit(default)
+        case = sge.Case(
+            this=base, ifs=list(map(self.if_, cases, results)), default=default
+        )
+        return self._bit_pred(case) if op.dtype.is_boolean() else case
+
+    visit_SearchedCase = visit_SimpleCase
+
+    def _bool_reduction(self, agg, arg, where):
+        # MAX and MIN reject bit and skip NULLs, so they run over 1 / 0 / NULL
+        # (any() and all() ignore NULL inputs, as in ibis).
+        bit = self._bool_to_int(arg)
+        if where is not None:
+            bit = self.if_(where, bit, NULL)
+        return self._bit_pred(agg(this=bit))
+
+    def visit_Max(self, op, *, arg, where):
         if op.arg.dtype.is_boolean():
-            arg = self._bool_to_bit(arg)
+            return self._bool_reduction(sge.Max, arg, where)
         return self.agg.max(arg, where=where)
 
+    def visit_Min(self, op, *, arg, where):
+        if op.arg.dtype.is_boolean():
+            return self._bool_reduction(sge.Min, arg, where)
+        return self.agg.min(arg, where=where)
+
+    def visit_Arbitrary(self, op, *, arg, where):
+        # No ANY_VALUE; MAX returns one of the values.
+        return self.visit_Max(op, arg=arg, where=where)
+
     def visit_Any(self, op, *, arg, where):
-        # 1 / 0 / NULL, not IIF(arg, 1, 0): MAX and MIN skip NULLs, so any()
-        # and all() ignore NULL inputs as in ibis (all of [True, NULL] is True).
-        arg = self._bool_to_bit(arg)
-        if where is not None:
-            arg = self.if_(where, arg, NULL)
-        return sge.Max(this=arg)
+        return self._bool_reduction(sge.Max, arg, where)
 
     def visit_All(self, op, *, arg, where):
-        arg = self._bool_to_bit(arg)
-        if where is not None:
-            arg = self.if_(where, arg, NULL)
-        return sge.Min(this=arg)
+        return self._bool_reduction(sge.Min, arg, where)
+
+    def _bool_operands(self, op, left, right):
+        # a predicate cannot be compared with = or <>; its BIT can
+        if op.left.dtype.is_boolean():
+            left = self._bool_to_bit(left)
+        if op.right.dtype.is_boolean():
+            right = self._bool_to_bit(right)
+        return left, right
+
+    def visit_Equals(self, op, *, left, right):
+        left, right = self._bool_operands(op, left, right)
+        return super().visit_Equals(op, left=left, right=right)
+
+    def visit_NotEquals(self, op, *, left, right):
+        left, right = self._bool_operands(op, left, right)
+        return super().visit_NotEquals(op, left=left, right=right)
+
+    def visit_IdenticalTo(self, op, *, left, right):
+        left, right = self._bool_operands(op, left, right)
+        return super().visit_IdenticalTo(op, left=left, right=right)
+
+    def visit_IsNull(self, op, *, arg):
+        if op.arg.dtype.is_boolean():
+            arg = self._bool_to_bit(arg)
+        return super().visit_IsNull(op, arg=arg)
+
+    def visit_NotNull(self, op, *, arg):
+        if op.arg.dtype.is_boolean():
+            arg = self._bool_to_bit(arg)
+        return super().visit_NotNull(op, arg=arg)
+
+    def visit_SortKey(self, op, *, expr, ascending: bool, nulls_first: bool):
+        if op.expr.dtype.is_boolean():
+            expr = self._bool_to_bit(expr)
+        return super().visit_SortKey(
+            op, expr=expr, ascending=ascending, nulls_first=nulls_first
+        )
+
+    def visit_Aggregate(self, op, *, parent, groups, metrics):
+        return super().visit_Aggregate(
+            op,
+            parent=parent,
+            groups=self._bool_values_to_bits(op.groups, groups),
+            metrics=self._bool_values_to_bits(op.metrics, metrics),
+        )
+
+    def visit_JoinChain(self, op, *, first, rest, values):
+        return super().visit_JoinChain(
+            op,
+            first=first,
+            rest=rest,
+            values=self._bool_values_to_bits(op.values, values),
+        )
+
+    def visit_DummyTable(self, op, *, values):
+        return super().visit_DummyTable(
+            op, values=self._bool_values_to_bits(op.values, values)
+        )
 
     def visit_Select(
         self, op, *, parent, selections, predicates, qualified, sort_keys, distinct
@@ -630,6 +772,7 @@ class MSSQLCompiler(SQLGlotCompiler):
         result = parent
 
         if selections:
+            selections = self._bool_values_to_bits(op.selections, selections)
             result = sg.select(*self._cleanup_names(selections), copy=False).from_(
                 result, copy=False
             )

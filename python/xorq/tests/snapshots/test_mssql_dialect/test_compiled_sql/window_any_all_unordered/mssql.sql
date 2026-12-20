@@ -5,12 +5,12 @@ SELECT
   [t1].[dec],
   [t1].[s],
   [t1].[grp],
-  CASE WHEN [t1].[flag] <> 0 THEN 1 WHEN NOT [t1].[flag] <> 0 THEN 0 ELSE NULL END AS [flag],
+  [t1].[flag],
   [t1].[d],
   [t1].[ts],
   [t1].[b],
-  CASE WHEN [t1].[a] <> 0 THEN 1 WHEN NOT [t1].[a] <> 0 THEN 0 ELSE NULL END AS [a],
-  CASE WHEN [t1].[l] <> 0 THEN 1 WHEN NOT [t1].[l] <> 0 THEN 0 ELSE NULL END AS [l],
+  [t1].[a],
+  [t1].[l],
   [t1].[prev]
 FROM (
   SELECT
@@ -24,7 +24,7 @@ FROM (
     [t0].[d],
     [t0].[ts],
     [t0].[b],
-    MAX(CASE WHEN [t0].[flag] <> 0 THEN 1 WHEN NOT [t0].[flag] <> 0 THEN 0 ELSE NULL END) OVER (PARTITION BY [t0].[grp] ORDER BY (
+    MAX(CAST([t0].[flag] AS INTEGER)) OVER (PARTITION BY [t0].[grp] ORDER BY (
       SELECT
         NULL
     )) AS [a],

@@ -88,6 +88,11 @@ def _null_str(a: ir.Table) -> ir.StringColumn:
     return ibis.ifelse(a.id % 3 == 0, ibis.null("string"), a.string_col)
 
 
+def _null_bool(a: ir.Table) -> ir.BooleanColumn:
+    """functional_alltypes.bool_col with every third row NULL."""
+    return ibis.ifelse(a.id % 3 == 0, ibis.null("boolean"), a.bool_col)
+
+
 def _mixed_case(a: ir.Table) -> ir.StringColumn:
     """'a' on even ids, 'A' on odd: one group only under a CI collation."""
     return ibis.ifelse(a.id % 2 == 0, "a", "A")
@@ -307,6 +312,49 @@ CASES = {
     ),
     "std_var": Case(
         _agg(s=lambda a: a.double_col.std(), v=lambda a: a.int_col.var(how="pop"))
+    ),
+    "bool_value_exprs": Case(
+        lambda t: _at(t).select(
+            "id",
+            nb=_null_bool(_at(t)),
+            fn=_null_bool(_at(t)).fill_null(False),
+            co=ibis.coalesce(_null_bool(_at(t)), _at(t).int_col > 4),
+            cs=ibis.cases(
+                (_at(t).int_col > 5, _null_bool(_at(t))), else_=_at(t).int_col < 2
+            ),
+            nl=ibis.literal(None, "boolean"),
+            eq=_null_bool(_at(t)) == (_at(t).int_col > 4),
+        )
+    ),
+    "filter_bool_value": Case(_filt(lambda a: _null_bool(a).fill_null(True))),
+    "group_by_predicate": Case(
+        lambda t: (
+            _at(t)
+            .group_by(p=_at(t).int_col > 4)
+            .aggregate(n=lambda r: r.count(), s=lambda r: r.double_col.sum())
+        )
+    ),
+    "bool_reductions_null_input": Case(
+        lambda t: (
+            _at(t)
+            .group_by("string_col")
+            .aggregate(
+                mx=_null_bool(_at(t)).max(),
+                mn=_null_bool(_at(t)).min(),
+                m=_null_bool(_at(t)).mean(),
+                s=_null_bool(_at(t)).sum(),
+                a=_null_bool(_at(t)).arbitrary().notnull(),
+            )
+        )
+    ),
+    "order_by_predicate": Case(
+        lambda t: (
+            _at(t)
+            .filter(_at(t).id < 20)
+            .order_by([(_at(t).int_col > 4).desc(), "id"])
+            .select("id")
+        ),
+        ordered=True,
     ),
     "any_all_null_input": Case(
         # each string_col group is one int_col value plus NULLs, so all() of
