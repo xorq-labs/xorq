@@ -5,7 +5,7 @@ SELECT
   [t0].[dec],
   [t0].[s],
   [t0].[grp],
-  IIF([t0].[flag] <> 0, 1, 0) AS [flag],
+  CASE WHEN [t0].[flag] <> 0 THEN 1 WHEN NOT [t0].[flag] <> 0 THEN 0 ELSE NULL END AS [flag],
   [t0].[d],
   [t0].[ts],
   [t0].[b]

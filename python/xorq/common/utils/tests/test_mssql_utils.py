@@ -8,10 +8,15 @@ tests are under ``python/xorq/backends/mssql/tests/``.
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Callable, Iterator
+import datetime
+import inspect
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
+import tomlkit
+from packaging.requirements import Requirement
+from packaging.version import Version
 
 
 # The backend module imports adbc_driver_manager (the ``mssql`` extra) at
@@ -20,6 +25,7 @@ adbc_driver_manager = pytest.importorskip("adbc_driver_manager")
 
 from adbc_driver_manager import dbapi  # noqa: E402
 
+import xorq.api as xo  # noqa: E402
 import xorq.backends.mssql as mssql_backend  # noqa: E402
 import xorq.common.utils.mssql_utils as mssql_utils  # noqa: E402
 import xorq.vendor.ibis.expr.operations as ops  # noqa: E402
@@ -30,10 +36,11 @@ from xorq.caching.strategy import (  # noqa: E402
     SnapshotStrategy,
 )
 from xorq.common.utils.dasher import HASHER  # noqa: E402
-from xorq.common.utils.dasher._relations import _databasetable_dispatcher  # noqa: E402
 from xorq.common.utils.mssql_utils import (  # noqa: E402
+    MSSQLConfig,
     MSSQLDriverNotFound,
     MSSQLFreshnessUnavailable,
+    make_connection_kwargs,
     make_uri,
     normalize_mssql_backend,
     resolve_mssql_schema,
@@ -47,20 +54,36 @@ SESSION_SCHEMA = "dbo"
 Connect = Callable[..., tuple[mssql_backend.Backend, str]]
 
 
+TRACKED = (
+    "U ",
+    1221579390,
+    datetime.datetime(2026, 12, 20, 17, 32, 33, 753000),
+    datetime.datetime(2026, 12, 20, 17, 32, 33, 943000),
+    4,
+    5,
+    3,
+)
+
+
 class RecordingConnection:
-    """Answers only what a cache key may ask: the database and the schema.
+    """Answers only what a cache key may ask: the database, the schema, and
+    the freshness probe (with ``freshness_rows``).
 
     Any other statement raises, so a key that started reading table data or
     issuing DDL fails here rather than against a live server.
     """
 
-    def __init__(self, current_schema: str = SESSION_SCHEMA) -> None:
+    def __init__(
+        self,
+        current_schema: str = SESSION_SCHEMA,
+        freshness_rows: list[tuple] | None = None,
+    ) -> None:
         self.statements: list[str] = []
         self._current_schema = current_schema
+        self.freshness_rows = [TRACKED] if freshness_rows is None else freshness_rows
 
-    @contextlib.contextmanager
-    def cursor(self) -> Iterator[_RecordingCursor]:
-        yield _RecordingCursor(self)
+    def cursor(self) -> _RecordingCursor:
+        return _RecordingCursor(self)
 
     def close(self) -> None:
         pass
@@ -74,13 +97,31 @@ class _RecordingCursor:
     def execute(self, sql: str, *args: object, **kwargs: object) -> None:
         self._last = sql.upper()
         self._con.statements.append(sql)
-        if "SCHEMA_NAME()" not in self._last and "DB_NAME()" not in self._last:
+        if not any(
+            marker in self._last
+            for marker in (
+                "SCHEMA_NAME()",
+                "DB_NAME()",
+                "CHANGE_TRACKING_CURRENT_VERSION()",
+            )
+        ):
             raise AssertionError(f"unexpected statement sent to SQL Server: {sql!r}")
 
     def fetchall(self) -> list[tuple]:
+        if "CHANGE_TRACKING_CURRENT_VERSION()" in self._last:
+            return self._con.freshness_rows
         if "SCHEMA_NAME()" in self._last:
             return [(self._con._current_schema,)]
         return [(DATABASE,)]
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self) -> _RecordingCursor:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        pass
 
 
 @pytest.fixture
@@ -96,11 +137,19 @@ def connect(monkeypatch: pytest.MonkeyPatch) -> Connect:
     fake_adbc_connect.kwargs = {}
     monkeypatch.setattr(mssql_backend, "adbc_connect", fake_adbc_connect)
 
-    def _connect(current_schema: str = SESSION_SCHEMA, **kwargs: object):
-        fake_adbc_connect.kwargs = {"current_schema": current_schema}
+    def _connect(
+        current_schema: str = SESSION_SCHEMA,
+        freshness_rows: list[tuple] | None = None,
+        **kwargs: object,
+    ):
+        fake_adbc_connect.kwargs = {
+            "current_schema": current_schema,
+            "freshness_rows": freshness_rows,
+        }
         kwargs = {"host": HOST, "database": DATABASE, **kwargs}
         return mssql_backend.connect(**kwargs), uris[-1]
 
+    _connect.uris = uris  # every URI connected to, in order
     return _connect
 
 
@@ -169,6 +218,149 @@ def test_extra_parameters_reach_the_uri(connect: Connect) -> None:
     assert "app_name=xorq" in uri
 
 
+# -- connect_env and .env.mssql.template (kata 1vd4) -------------------------
+
+ENV_NAMES = (
+    "MSSQL_HOST",
+    "MSSQL_PORT",
+    "MSSQL_USER",
+    "MSSQL_PASSWORD",
+    "MSSQL_DATABASE",
+    "MSSQL_TRUST_SERVER_CERTIFICATE",
+)
+
+
+@pytest.fixture
+def mssql_env(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
+    """Clear every MSSQL_* variable (the SQL Server CI job sets them), and
+    return a setter: ``mssql_env(HOST="h")`` sets MSSQL_HOST."""
+    for name in ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+    def set_env(**values: str) -> None:
+        for name, value in values.items():
+            monkeypatch.setenv(f"MSSQL_{name}", value)
+
+    return set_env
+
+
+def test_the_template_names_only_connect_parameters() -> None:
+    fields = set(MSSQLConfig.get_defaults()) - {"env_file"}
+    parameters = inspect.signature(mssql_backend.Backend.do_connect).parameters
+    assert {f"MSSQL_{name.upper()}" for name in fields} == set(ENV_NAMES)
+    assert fields <= set(parameters)
+
+
+def test_the_environment_maps_to_connect_arguments(
+    mssql_env: Callable[..., None],
+) -> None:
+    mssql_env(
+        HOST="db.example.invalid",
+        PORT="14330",
+        USER="sa",
+        PASSWORD="pw",
+        DATABASE="sales",
+        TRUST_SERVER_CERTIFICATE="true",
+    )
+    assert make_connection_kwargs() == {
+        "host": "db.example.invalid",
+        "port": 14330,
+        # references, substituted when the backend connects
+        "user": "$MSSQL_USER",
+        "password": "$MSSQL_PASSWORD",
+        "database": "sales",
+        "trust_server_certificate": True,
+    }
+
+
+def test_unset_and_empty_variables_are_left_out(
+    mssql_env: Callable[..., None],
+) -> None:
+    assert make_connection_kwargs() == {}
+    mssql_env(HOST="h", PORT="", PASSWORD="", TRUST_SERVER_CERTIFICATE="")
+    assert make_connection_kwargs() == {"host": "h"}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param("true", True, id="true"),
+        pytest.param("1", True, id="one"),
+        pytest.param("YES", True, id="yes"),
+        pytest.param("false", False, id="false"),
+        pytest.param("0", False, id="zero"),
+        pytest.param("off", False, id="off"),
+    ],
+)
+def test_certificate_trust_is_read_as_a_bool(
+    mssql_env: Callable[..., None], value: str, expected: bool
+) -> None:
+    mssql_env(TRUST_SERVER_CERTIFICATE=value)
+    assert make_connection_kwargs() == {"trust_server_certificate": expected}
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("PORT", id="port"),
+        pytest.param("TRUST_SERVER_CERTIFICATE", id="trust_server_certificate"),
+    ],
+)
+def test_a_malformed_value_raises(mssql_env: Callable[..., None], name: str) -> None:
+    mssql_env(**{name: "maybe"})
+    with pytest.raises(ValueError):
+        make_connection_kwargs()
+
+
+def test_keyword_arguments_override_the_environment(
+    connect: Connect, mssql_env: Callable[..., None]
+) -> None:
+    mssql_env(HOST="env.example.invalid", PORT="14330", USER="sa", PASSWORD="pw")
+    con = mssql_backend.Backend.connect_env(host=HOST, database="kw")
+    assert con.address == (HOST, 14330, "kw")
+    assert connect.uris[-1] == f"sqlserver://sa:pw@{HOST}:14330?database=kw"
+
+
+def test_connect_env_keeps_the_password_out_of_the_profile(
+    connect: Connect, mssql_env: Callable[..., None]
+) -> None:
+    mssql_env(HOST=HOST, USER="sa", PASSWORD="pw")
+    con = mssql_backend.Backend.connect_env()
+    profile = con._profile
+    assert profile.kwargs_dict["password"] == "$MSSQL_PASSWORD"
+    profile.check_for_exposed_secrets()
+
+
+def test_connect_env_is_a_top_level_function() -> None:
+    assert xo.mssql.connect_env.__func__ is mssql_backend.Backend.connect_env.__func__
+
+
+# -- the driver manager floor (kata j34g) ------------------------------------
+
+# The first adbc-driver-manager whose dbapi.connect takes ``uri=``; 1.7 and
+# 1.8 raise TypeError on it (measured against SQL Server 2025).
+URI_KEYWORD_FLOOR = Version("1.9.0")
+
+
+def test_the_mssql_extra_floor_takes_the_uri_keyword(root_dir: Path) -> None:
+    """``adbc_connect`` passes ``uri=``, so the extra must not admit a
+    driver manager without it: lowest-direct resolution picks the floor."""
+    pyproject = tomlkit.parse(root_dir.joinpath("pyproject.toml").read_text())
+    [requirement] = (
+        Requirement(str(dep))
+        for dep in pyproject["project"]["optional-dependencies"]["mssql"]
+        if Requirement(str(dep)).name == "adbc-driver-manager"
+    )
+    floor = min(
+        Version(spec.version) for spec in requirement.specifier if spec.operator == ">="
+    )
+    assert floor >= URI_KEYWORD_FLOOR
+
+
+def test_the_installed_driver_manager_takes_the_uri_keyword() -> None:
+    assert "uri" in inspect.signature(dbapi.connect).parameters
+
+
 # -- the missing driver -----------------------------------------------------
 
 
@@ -200,33 +392,117 @@ def test_a_driver_error_is_not_mistaken_for_a_missing_driver(
 # -- cache keys (kata ytjc) ---------------------------------------------------
 
 
+# -- the freshness key (kata 6wbd) ----------------------------------------------
+
+
+def freshness_token(con: mssql_backend.Backend, **kwargs: object) -> str:
+    return HASHER.tokenize(make_dt(con, **kwargs))
+
+
 @pytest.mark.parametrize(
     "database",
     (pytest.param("sales", id="qualified"), pytest.param(None, id="unqualified")),
 )
-def test_a_freshness_key_is_refused_before_any_statement(
+def test_the_freshness_key_is_one_metadata_statement(
     connect: Connect, database: str | None
 ) -> None:
+    """Catalog metadata only: the table's rows are never read."""
     con, _ = connect()
-    with pytest.raises(MSSQLFreshnessUnavailable):
-        _databasetable_dispatcher(make_dt(con, database=database))
-    assert not con.con.statements
+    assert freshness_token(con, database=database)
+    [statement] = con.con.statements
+    assert "CHANGE_TRACKING_MIN_VALID_VERSION" in statement
+    assert "FROM sys.objects" in statement
+    name = "[sales].[offers]" if database else "[offers]"
+    assert f"OBJECT_ID(N'{name}')" in statement
 
 
-def test_the_freshness_refusal_reaches_the_cache_strategy(connect: Connect) -> None:
+@pytest.mark.parametrize(
+    "index",
+    (
+        pytest.param(1, id="object_id"),
+        pytest.param(2, id="create_date"),
+        pytest.param(3, id="modify_date"),
+        pytest.param(4, id="min_valid_version"),
+        pytest.param(5, id="current_version"),
+        pytest.param(6, id="row_count"),
+    ),
+)
+def test_every_part_of_the_change_signal_moves_the_key(
+    connect: Connect, index: int
+) -> None:
+    """Each part covers a write the others miss (see ``_FRESHNESS_QUERY``)."""
+    changed = list(TRACKED)
+    changed[index] = (
+        changed[index] + datetime.timedelta(milliseconds=3)
+        if isinstance(changed[index], datetime.datetime)
+        else changed[index] + 1
+    )
+    before = freshness_token(connect()[0])
+    after = freshness_token(connect(freshness_rows=[tuple(changed)])[0])
+    assert before != after
+
+
+def test_the_same_change_signal_keeps_its_key(connect: Connect) -> None:
+    assert freshness_token(connect()[0]) == freshness_token(connect()[0])
+
+
+def test_a_table_in_another_database_is_probed_in_its_own(connect: Connect) -> None:
+    """The change-tracking version is per database."""
     con, _ = connect()
+    HASHER.tokenize(
+        ops.DatabaseTable(
+            name="offers",
+            schema=sch.Schema({"id": "int64"}),
+            source=con,
+            namespace=ops.Namespace(catalog="other", database="sales"),
+        )
+    )
+    [statement] = con.con.statements
+    assert statement.startswith("EXEC [other].[sys].[sp_executesql] N'")
+    assert "OBJECT_ID(N''[sales].[offers]'')" in statement
+
+
+def test_an_untracked_table_is_refused(connect: Connect) -> None:
+    untracked = (*TRACKED[:4], None, None, 3)
+    con, _ = connect(freshness_rows=[untracked])
+    with pytest.raises(MSSQLFreshnessUnavailable) as excinfo:
+        freshness_token(con)
+    message = str(excinfo.value)
+    assert "'offers'" in message
+    assert "change tracking is not enabled" in message
+    assert "ENABLE CHANGE_TRACKING" in message
+    assert "ParquetSnapshotCache" in message
+    assert "--cache-type snapshot" in message
+
+
+def test_the_refusal_reaches_the_cache_strategy(connect: Connect) -> None:
+    con, _ = connect(freshness_rows=[(*TRACKED[:4], None, None, 3)])
     with pytest.raises(MSSQLFreshnessUnavailable):
         ModificationTimeStrategy().calc_key(make_dt(con).to_expr())
 
 
-def test_the_freshness_refusal_names_the_cache_that_works(connect: Connect) -> None:
+def test_a_view_is_refused(connect: Connect) -> None:
+    con, _ = connect(freshness_rows=[("V ", *TRACKED[1:4], None, 7, None)])
+    with pytest.raises(MSSQLFreshnessUnavailable, match="not a user table"):
+        freshness_token(con)
+
+
+def test_a_missing_table_is_refused(connect: Connect) -> None:
+    con, _ = connect(freshness_rows=[])
+    with pytest.raises(MSSQLFreshnessUnavailable, match="no such table"):
+        freshness_token(con)
+
+
+def test_a_temp_table_freshness_key_is_refused_without_a_statement(
+    connect: Connect,
+) -> None:
     con, _ = connect()
-    with pytest.raises(MSSQLFreshnessUnavailable) as excinfo:
-        HASHER.tokenize(make_dt(con))
-    message = str(excinfo.value)
-    assert "'offers'" in message
-    assert "ParquetSnapshotCache" in message
-    assert "--cache-type snapshot" in message
+    with pytest.raises(MSSQLFreshnessUnavailable, match="temporary table"):
+        freshness_token(con, name="#offers", database=None)
+    assert not con.con.statements
+
+
+# -- the snapshot key (kata ytjc) ---------------------------------------------
 
 
 def test_the_snapshot_key_computes_through_the_strategy(connect: Connect) -> None:

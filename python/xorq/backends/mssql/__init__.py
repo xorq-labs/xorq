@@ -18,6 +18,8 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import json
+import weakref
 from collections.abc import Iterator, Mapping
 from operator import itemgetter
 from pathlib import Path
@@ -39,7 +41,13 @@ import xorq.vendor.ibis.expr.schema as sch
 import xorq.vendor.ibis.expr.types as ir
 from xorq.common.utils.defer_utils import read_csv_schema_kwargs
 from xorq.common.utils.enums import IngestMode
-from xorq.common.utils.mssql_utils import MSSQLADBC, adbc_connect, make_uri
+from xorq.common.utils.mssql_utils import (
+    MSSQLADBC,
+    adbc_connect,
+    ingestable,
+    make_connection,
+    make_uri,
+)
 from xorq.config import default_backend
 from xorq.vendor.ibis import util
 from xorq.vendor.ibis.backends.sql import SQLBackend
@@ -68,28 +76,159 @@ def _information_schema(view: str, catalog: str | None) -> sge.Table:
     return sg.table(view, db="INFORMATION_SCHEMA", catalog=catalog, quoted=False)
 
 
-# Types the vendored type mapper reads as ``unknown`` (sqlglot parses them as
-# their own type codes, which MSSQLType has no rule for). The scale is set by
-# the caller from the column's precision.
-_TIMESTAMP_TYPES = frozenset(("datetime2", "smalldatetime"))
-
-
 def _from_string(typ: str, nullable: bool) -> dt.DataType:
-    if typ.lower().split("(", 1)[0] in _TIMESTAMP_TYPES:
-        return dt.Timestamp(nullable=nullable)
     return sc.mssql.compiler.type_mapper.from_string(typ, nullable=nullable)
 
 
+def _driver_scale(scale: int | None) -> int | None:
+    """The timestamp scale a read can deliver.
+
+    The ADBC mssql driver returns datetime, datetime2, smalldatetime and
+    datetimeoffset as microsecond Arrow timestamps, so datetime2(7) and
+    datetimeoffset(7) lose their last digit on every read; the schema says
+    so rather than promise nanoseconds. (The driver also tags the naive types
+    tz=UTC; the cast to this schema in the reader drops the tag without
+    shifting, since the driver stored the wall-clock value as the UTC
+    instant. datetimeoffset arrives normalized to UTC with its offset lost,
+    which is what Timestamp(timezone='UTC') describes.)
+    """
+    return scale if scale is None else min(scale, 6)
+
+
+def _decode_vectors(
+    data: pa.RecordBatch | pa.Table, schema: pa.Schema
+) -> pa.RecordBatch | pa.Table:
+    """Parse vector columns the driver delivers as JSON array text.
+
+    The ADBC mssql driver has no vector TDS support, so SQL Server sends a
+    vector as varchar(max) text such as '[1.0000000e+000,2.5000000e+000]';
+    a json column needs nothing, being string-backed in Arrow already.
+    """
+    columns = list(data.columns)
+    changed = False
+    for i, field in enumerate(schema):
+        column = columns[i]
+        if pa.types.is_list(field.type) and pa.types.is_string(column.type):
+            columns[i] = pa.array(
+                [None if v is None else json.loads(v) for v in column.to_pylist()],
+                type=field.type,
+            )
+            changed = True
+    if not changed:
+        return data
+    return type(data).from_arrays(columns, names=data.column_names)
+
+
+def _close_all(closeables: tuple[Any, ...]) -> None:
+    for closeable in closeables:
+        with contextlib.suppress(Exception):
+            closeable.close()
+
+
+class _StreamResources:
+    """The cursor and connection one stream owns, closed exactly once: by the
+    stream's end, or when the last reference (the generator's frame) goes,
+    which covers a generator that never started."""
+
+    __slots__ = ("__weakref__", "_finalizer")
+
+    def __init__(self, *closeables: Any) -> None:
+        self._finalizer = weakref.finalize(self, _close_all, closeables)
+
+    def close(self) -> None:
+        self._finalizer()
+
+
+# Cursor methods whose result streams from the connection after they return.
+_STREAMING_FETCHES = frozenset(("fetch_record_batch", "fetch_arrow"))
+
+
+def _owned_reader(reader: pa.RecordBatchReader, owner: Any) -> pa.RecordBatchReader:
+    """``reader``, keeping ``owner`` (and so its connection) alive for as
+    long as the returned reader is."""
+
+    def batches(owner: Any = owner) -> Iterator[pa.RecordBatch]:
+        yield from reader
+
+    return pa.RecordBatchReader.from_stream(
+        pa.RecordBatchReader.from_batches(reader.schema, batches())
+    )
+
+
+class _OwningCursor:
+    """An ADBC cursor that owns its connection: closing the cursor (or
+    leaving a ``with`` block, or dropping the last reference) closes both.
+    Everything else is the cursor's own API."""
+
+    __slots__ = ("__weakref__", "_cursor", "_resources")
+
+    def __init__(self, cursor: dbapi.Cursor, con: dbapi.Connection) -> None:
+        self._cursor = cursor
+        self._resources = _StreamResources(cursor, con)
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._cursor, name)
+        if not callable(attr):
+            return attr
+        # A method bound to the inner cursor would not keep this wrapper
+        # alive, so in ``con.raw_sql(q).fetchall()`` the wrapper is collected
+        # (closing the cursor and connection) before ``fetchall`` runs. These
+        # closures hold ``self`` for the call; a streaming result holds it
+        # for as long as the reader lives.
+        if name in _STREAMING_FETCHES:
+
+            def call(*args: Any, **kwargs: Any) -> pa.RecordBatchReader:
+                stream = getattr(self._cursor, name)(*args, **kwargs)
+                return _owned_reader(pa.RecordBatchReader.from_stream(stream), self)
+
+        else:
+
+            def call(*args: Any, **kwargs: Any) -> Any:
+                return getattr(self._cursor, name)(*args, **kwargs)
+
+        return functools.wraps(attr)(call)
+
+    def __iter__(self) -> Iterator[tuple]:
+        # a generator, so iteration holds ``self`` (see ``__getattr__``)
+        yield from self._cursor
+
+    def __enter__(self) -> _OwningCursor:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._resources.close()
+
+
 def _closing_batches(
-    reader: pa.RecordBatchReader, schema: pa.Schema, *closeables: Any
+    reader: pa.RecordBatchReader, schema: pa.Schema, resources: _StreamResources
 ) -> Iterator[pa.RecordBatch]:
     try:
         for batch in reader:
-            yield batch.rename_columns(schema.names).cast(schema)
+            batch = batch.rename_columns(schema.names)
+            yield _decode_vectors(batch, schema).cast(schema)
     finally:
-        for closeable in closeables:
-            with contextlib.suppress(Exception):
-                closeable.close()
+        resources.close()
+
+
+def _closing_reader(
+    reader: pa.RecordBatchReader, schema: pa.Schema, *closeables: Any
+) -> pa.RecordBatchReader:
+    """``reader`` cast to ``schema``, releasing ``closeables`` on exhaustion,
+    ``close()`` or collection.
+
+    ``from_batches`` alone keeps its generator alive through ``close()``
+    (pyarrow 21), so the connection would stay open until the reader is
+    collected. Re-importing it through the C stream interface makes
+    ``close()`` release the exported stream, which drops the generator and
+    with it ``_StreamResources``.
+    """
+    batches = _closing_batches(reader, schema, _StreamResources(*closeables))
+    return pa.RecordBatchReader.from_stream(
+        pa.RecordBatchReader.from_batches(schema, batches)
+    )
 
 
 class Backend(
@@ -104,6 +243,16 @@ class Backend(
     # result, so a SessionPool has nothing it may safely share.
     supports_shared_sessions = False
     _secret_keys = ("password",)
+    _top_level_methods = ("connect_env",)
+
+    @classmethod
+    def connect_env(cls, **kwargs: Any) -> Backend:
+        """Connect with the MSSQL_* environment variables (``.env.mssql.template``):
+        MSSQL_HOST, MSSQL_PORT, MSSQL_USER, MSSQL_PASSWORD, MSSQL_DATABASE and
+        MSSQL_TRUST_SERVER_CERTIFICATE. An unset or empty one keeps the
+        ``do_connect`` default; keyword arguments override them all.
+        """
+        return make_connection(**kwargs)
 
     @property
     def version(self) -> str:
@@ -218,16 +367,34 @@ class Backend(
 
     # -- raw SQL ---------------------------------------------------------
 
-    def raw_sql(self, query: str | sg.Expression, **kwargs: Any) -> Any:
+    def raw_sql(self, query: str | sg.Expression, **kwargs: Any) -> _OwningCursor:
+        """Run ``query`` and return its cursor, on a connection of its own.
+
+        Not on the backend's connection: an unread result left there blocks
+        the next statement on it, silently, as SQL Server does without MARS.
+        The returned cursor owns its connection and closes it with
+        ``close()`` (or ``with``, or collection). Being a separate session,
+        it does not see ``#temp`` tables or ``SET`` options of the
+        backend's; with autocommit, what it writes is visible at once.
+        """
         with contextlib.suppress(AttributeError):
             query = query.sql(self.dialect)
-        cur = self.con.cursor()
+        con = self._new_connection()
         try:
+            cur = con.cursor()
             cur.execute(query, **kwargs)
         except Exception:
-            cur.close()
+            con.close()
             raise
-        return cur
+        return _OwningCursor(cur, con)
+
+    def fetch_rows(self, query: str | sg.Expression) -> list[tuple]:
+        """Run a short read on the backend's own connection and return every
+        row. The result is read in full here, so the connection carries no
+        open result afterwards (unlike ``raw_sql``'s cursor, which gets a
+        connection of its own for that reason)."""
+        with self._safe_raw_sql(query) as cur:
+            return cur.fetchall()
 
     @contextlib.contextmanager
     def _safe_raw_sql(
@@ -332,9 +499,54 @@ class Backend(
             out = cur.fetchall()
         return self._filter_with_like(map(itemgetter(0), out), like)
 
+    def table(
+        self,
+        name: str,
+        /,
+        *,
+        database: tuple[str, str] | str | None = None,
+    ) -> ir.Table:
+        """The table ``name``, with any ``hierarchyid`` column read as its
+        string form (``/1/2/``): the ADBC driver cannot read hierarchyid, so
+        those columns are cast server-side over the underlying table."""
+        catalog, db = self._to_catalog_db_tuple(self._to_sqlglot_table(database))
+        schema, hierarchyids = self._describe(name, catalog=catalog, database=db)
+        table = ops.DatabaseTable(
+            name,
+            # a non-string placeholder, so the cast below is not elided
+            schema=sch.Schema(
+                {
+                    col: dt.Binary(nullable=typ.nullable)
+                    if col in hierarchyids
+                    else typ
+                    for col, typ in schema.items()
+                }
+            ),
+            source=self,
+            namespace=ops.Namespace(catalog=catalog, database=db),
+        ).to_expr()
+        if not hierarchyids:
+            return table
+        return table.select(
+            *(
+                table[col].cast(schema[col]).name(col)
+                if col in hierarchyids
+                else table[col]
+                for col in schema.names
+            )
+        )
+
     def get_schema(
         self, name: str, *, catalog: str | None = None, database: str | None = None
     ) -> sch.Schema:
+        schema, _ = self._describe(name, catalog=catalog, database=database)
+        return schema
+
+    def _describe(
+        self, name: str, *, catalog: str | None, database: str | None
+    ) -> tuple[sch.Schema, frozenset[str]]:
+        """The table's schema, and the names of its ``hierarchyid`` columns
+        (in the schema as strings)."""
         columns = (
             "COLUMN_NAME",
             "DATA_TYPE",
@@ -342,7 +554,6 @@ class Backend(
             "NUMERIC_PRECISION",
             "NUMERIC_SCALE",
             "DATETIME_PRECISION",
-            "CHARACTER_MAXIMUM_LENGTH",
         )
         query = (
             sg.select(*map(sg.column, columns))
@@ -364,6 +575,12 @@ class Backend(
             fqn = sg.table(name, db=database, catalog=catalog).sql(self.dialect)
             raise exc.TableNotFound(fqn)
 
+        vectors = (
+            self._vector_types(name, catalog=catalog, database=database)
+            if any(row[1].lower() == "vector" for row in meta)
+            else {}
+        )
+
         mapping = {}
         for (
             col,
@@ -372,25 +589,55 @@ class Backend(
             numeric_precision,
             numeric_scale,
             datetime_precision,
-            character_maximum_length,
         ) in meta:
-            newtyp = _from_string(typ, nullable=is_nullable == "YES")
-            if (
-                typ.lower() != "hierarchyid"
-                and character_maximum_length is not None
-                and character_maximum_length != -1
-                and newtyp.is_string()
-            ):
-                newtyp = newtyp.copy(length=character_maximum_length)
-            elif typ.lower() == "float":
+            newtyp = _from_string(vectors.get(col, typ), nullable=is_nullable == "YES")
+            # No string length: the vendored dt.String has none, and
+            # copy(length=...) raised for every bounded (n)varchar column.
+            if typ.lower() == "float":
                 newcls = dt.Float64 if numeric_precision == 53 else dt.Float32
                 newtyp = newcls(nullable=newtyp.nullable)
             elif newtyp.is_decimal():
                 newtyp = newtyp.copy(precision=numeric_precision, scale=numeric_scale)
             elif newtyp.is_timestamp():
-                newtyp = newtyp.copy(scale=datetime_precision)
+                newtyp = newtyp.copy(scale=_driver_scale(datetime_precision))
             mapping[col] = newtyp
-        return sch.Schema(mapping)
+        hierarchyids = frozenset(
+            row[0] for row in meta if row[1].lower() == "hierarchyid"
+        )
+        return sch.Schema(mapping), hierarchyids
+
+    def _vector_types(
+        self, name: str, *, catalog: str | None, database: str | None
+    ) -> dict[str, str]:
+        """``vector(n, base)`` per vector column, from sys.columns.
+
+        INFORMATION_SCHEMA.COLUMNS reports a vector only as ``vector``, which
+        cannot tell float32 from float16.
+        """
+        fqn = sg.table(name, db=database, catalog=catalog, quoted=True).sql(
+            self.dialect
+        )
+        sys_columns = sg.table("columns", db="sys", catalog=catalog, quoted=False)
+        query = (
+            sg.select(
+                sg.column("name"),
+                sg.column("vector_dimensions"),
+                sg.column("vector_base_type_desc"),
+            )
+            .from_(sys_columns)
+            .where(
+                sg.column("object_id").eq(
+                    self.compiler.f.object_id(sge.National(this=fqn))
+                ),
+                sg.not_(sg.column("vector_dimensions").is_(sge.Null())),
+            )
+        )
+        with self._safe_raw_sql(query) as cur:
+            rows = cur.fetchall()
+        return {
+            col: f"vector({dims}, {base})" if base else f"vector({dims})"
+            for col, dims, base in rows
+        }
 
     def _get_schema_using_query(self, query: str) -> sch.Schema:
         # sys.dm_exec_describe_first_result_set rather than the
@@ -426,7 +673,7 @@ class Backend(
             elif newtyp.is_decimal():
                 newtyp = newtyp.copy(precision=precision, scale=scale)
             elif newtyp.is_timestamp():
-                newtyp = newtyp.copy(scale=scale)
+                newtyp = newtyp.copy(scale=_driver_scale(scale))
             schema[name if name is not None else util.gen_name("col")] = newtyp
         return sch.Schema(schema)
 
@@ -576,7 +823,7 @@ class Backend(
             )
         data = op.data.to_pyarrow(schema=op.schema)
         with self.con.cursor() as cur:
-            cur.adbc_ingest(op.name, data, mode=IngestMode.CREATE)
+            cur.adbc_ingest(op.name, ingestable(data), mode=IngestMode.CREATE)
 
     def read_record_batches(
         self,
@@ -676,9 +923,7 @@ class Backend(
             cur.close()
             con.close()
             raise
-        return pa.RecordBatchReader.from_batches(
-            schema, _closing_batches(reader, schema, cur, con)
-        )
+        return _closing_reader(reader, schema, cur, con)
 
     # Every stream is already isolated: see ``to_pyarrow_batches``.
     _to_isolated_pyarrow_batches = to_pyarrow_batches
@@ -686,10 +931,9 @@ class Backend(
     def _fetch_from_cursor(
         self, cursor: dbapi.Cursor, schema: sch.Schema
     ) -> pd.DataFrame:
-        table = cursor.fetch_arrow_table()
-        df = table.rename_columns(list(schema.names)).to_pandas(
-            timestamp_as_object=True
-        )
+        table = cursor.fetch_arrow_table().rename_columns(list(schema.names))
+        table = _decode_vectors(table, schema.to_pyarrow())
+        df = table.to_pandas(timestamp_as_object=True)
         return PandasData.convert_table(df, schema)
 
 

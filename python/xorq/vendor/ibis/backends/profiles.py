@@ -498,6 +498,10 @@ con_name_to_secret_keys = MappingProxyType(
             "private_key_path",
             "oauth_token",
         ),
+        # mssql's do_connect takes no URI or connection-string argument (the
+        # backend builds its ADBC URI internally), so the password is its one
+        # secret.
+        "mssql": ("password",),
     }
 )
 

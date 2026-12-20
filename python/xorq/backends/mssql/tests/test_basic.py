@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import gc
+import os
+import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pyarrow as pa
@@ -23,6 +29,24 @@ def test_connect_reports_sql_server_2025(con: Backend) -> None:
     assert "SQL Server 2025" in con.version
     assert con.current_catalog == "ibis_testing"
     assert con.current_database == "dbo"
+
+
+def test_connect_env_reads_the_mssql_variables(
+    mssql_settings: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in mssql_settings.items():
+        monkeypatch.setenv(f"MSSQL_{name.upper()}", str(value))
+    con = xo.mssql.connect_env()
+    try:
+        assert con.address == (
+            mssql_settings["host"],
+            mssql_settings["port"],
+            mssql_settings["database"],
+        )
+        assert "SQL Server 2025" in con.version
+        assert con.table("functional_alltypes").count().execute() > 0
+    finally:
+        con.disconnect()
 
 
 def test_list_tables(con: Backend) -> None:
@@ -97,6 +121,122 @@ def test_two_streams_interleave(con: Backend, alltypes: ir.Table) -> None:
     a = iter(con._to_isolated_pyarrow_batches(alltypes.select("id")))
     b = iter(con._to_isolated_pyarrow_batches(alltypes.select("int_col")))
     assert next(a).num_rows and next(b).num_rows
+
+
+SESSIONS_OF_THIS_PROCESS = (
+    f"SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE host_process_id = {os.getpid()}"
+)
+# a result too large for the driver to have buffered by the first batch
+LARGE_RESULT = (
+    "SELECT TOP 500000 a.id FROM functional_alltypes AS a "
+    "CROSS JOIN functional_alltypes AS b"
+)
+
+
+def count_sessions(con: Backend) -> int:
+    cur = con.raw_sql(SESSIONS_OF_THIS_PROCESS)
+    try:
+        [(n,)] = cur.fetchall()
+    finally:
+        cur.close()
+    return n
+
+
+def wait_for_sessions(con: Backend, expected: int, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while (n := count_sessions(con)) != expected and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return n
+
+
+@pytest.mark.parametrize(
+    "read_first",
+    (pytest.param(True, id="started"), pytest.param(False, id="unstarted")),
+)
+def test_closing_a_reader_closes_its_connection(con: Backend, read_first: bool) -> None:
+    """``reader.close()`` releases the stream's own session (kata asj3), not
+    only exhaustion or garbage collection."""
+    baseline = count_sessions(con)
+    reader = con.to_pyarrow_batches(con.sql(LARGE_RESULT))
+    if read_first:
+        assert reader.read_next_batch().num_rows
+    assert count_sessions(con) == baseline + 1
+    reader.close()
+    assert wait_for_sessions(con, baseline) == baseline
+
+
+def test_an_open_raw_sql_cursor_does_not_block_the_backend(con: Backend) -> None:
+    """An unread ``raw_sql`` result must not hold the backend's connection
+    (kata wdkh): ``list_tables`` used to hang silently until it was closed."""
+    cur = con.raw_sql(LARGE_RESULT)
+    # not ``with``: on a hang, its exit would wait for the blocked thread,
+    # which only closing the cursor below releases
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        assert cur.fetchone() is not None
+        tables = pool.submit(con.list_tables).result(timeout=10)
+        assert "functional_alltypes" in tables
+    finally:
+        cur.close()
+        pool.shutdown(wait=True)
+
+
+RAW_SQL_QUERY = "SELECT TOP 3 id FROM functional_alltypes ORDER BY id"
+
+
+@pytest.mark.parametrize(
+    ("method", "check"),
+    (
+        pytest.param("fetchall", lambda r: r == [(0,), (1,), (2,)], id="fetchall"),
+        pytest.param("fetchone", lambda r: r == (0,), id="fetchone"),
+        pytest.param("fetchmany", lambda r: len(r) >= 1, id="fetchmany"),
+        pytest.param(
+            "fetch_arrow_table", lambda r: r.num_rows == 3, id="fetch_arrow_table"
+        ),
+        pytest.param("fetch_df", lambda r: len(r) == 3, id="fetch_df"),
+    ),
+)
+def test_a_chained_raw_sql_fetch_reads_its_result(
+    con: Backend, method: str, check: Callable[[Any], bool]
+) -> None:
+    """``con.raw_sql(q).fetchall()`` holds no reference to the returned
+    cursor while ``fetchall`` runs; it must not be closed under the call.
+    Called outside ``assert``: pytest's assertion rewriting keeps the
+    intermediate cursor alive and would hide the bug."""
+    result = getattr(con.raw_sql(RAW_SQL_QUERY), method)()
+    assert check(result)
+
+
+def test_a_chained_raw_sql_cursor_keeps_its_metadata_and_rows(con: Backend) -> None:
+    # outside ``assert``, as above
+    description = con.raw_sql(RAW_SQL_QUERY).description
+    rows = list(con.raw_sql(RAW_SQL_QUERY))
+    assert description[0][0] == "id"
+    assert rows == [(0,), (1,), (2,)]
+
+
+@pytest.mark.parametrize("method", ("fetch_record_batch", "fetch_arrow"))
+def test_a_raw_sql_stream_outlives_its_cursor(con: Backend, method: str) -> None:
+    """A streaming fetch keeps the connection open for as long as its reader."""
+    reader = getattr(con.raw_sql(RAW_SQL_QUERY), method)()
+    gc.collect()
+    assert pa.RecordBatchReader.from_stream(reader).read_all().num_rows == 3
+
+
+def test_raw_sql_writes_are_visible_to_the_backend(
+    con: Backend, temp_table: str
+) -> None:
+    con.raw_sql(f"CREATE TABLE [{temp_table}] (a INT)")
+    con.raw_sql(f"INSERT INTO [{temp_table}] VALUES (1), (2)")
+    assert con.table(temp_table).count().execute() == 2
+
+
+def test_a_raw_sql_cursor_closes_its_connection(con: Backend) -> None:
+    baseline = count_sessions(con)
+    with con.raw_sql("SELECT 1") as cur:
+        assert cur.fetchall() == [(1,)]
+        assert count_sessions(con) == baseline + 1
+    assert wait_for_sessions(con, baseline) == baseline
 
 
 def test_create_table_from_schema_and_drop(con: Backend, temp_table: str) -> None:

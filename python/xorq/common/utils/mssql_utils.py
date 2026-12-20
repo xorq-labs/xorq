@@ -15,11 +15,17 @@ import urllib.parse
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from xorq.common.exceptions import XorqError
+from xorq.common.exceptions import XorqError, XorqTypeError
 from xorq.common.utils.adbc_utils import ADBCBase
+from xorq.common.utils.env_utils import (
+    EnvConfigable,
+    env_templates_dir,
+    parse_bool_env,
+)
 
 
 if TYPE_CHECKING:
+    import pyarrow as pa
     from adbc_driver_manager import dbapi
 
     import xorq.vendor.ibis.expr.operations as ops
@@ -30,9 +36,15 @@ __all__ = [
     "DRIVER_NAME",
     "INSTALL_HINT",
     "MSSQLADBC",
+    "MSSQLConfig",
     "MSSQLDriverNotFound",
     "MSSQLFreshnessUnavailable",
     "adbc_connect",
+    "get_mssql_change_signal",
+    "ingestable",
+    "ingestable_type",
+    "make_connection",
+    "make_connection_kwargs",
     "make_uri",
     "normalize_mssql_backend",
     "normalize_mssql_databasetable",
@@ -52,10 +64,11 @@ class MSSQLDriverNotFound(XorqError, RuntimeError):
 
 
 class MSSQLFreshnessUnavailable(XorqError):
-    """No data-sensitive cache key can be built for a SQL Server table yet.
+    """No data-sensitive cache key can be built for a SQL Server table.
 
-    Raised by the global (freshness) rule for every SQL Server table, and by
-    the snapshot rule for a ``#temp`` table, which no key can describe.
+    Raised by the global (freshness) rule for a table change tracking does
+    not cover, and by both rules for a ``#temp`` table, which no key can
+    describe.
     """
 
 
@@ -97,6 +110,56 @@ def _uri_value(value: Any) -> str:
             return str(value)
 
 
+ENV_PREFIX = "MSSQL_"
+
+# One field per line of the template, named without the prefix: ``host`` is
+# read from MSSQL_HOST, ``trust_server_certificate`` from
+# MSSQL_TRUST_SERVER_CERTIFICATE.
+MSSQLConfig = EnvConfigable.subclass_from_env_file(
+    env_templates_dir.joinpath(".env.mssql.template"), prefix=ENV_PREFIX
+)
+
+# Passed to the backend as ``$MSSQL_USER`` / ``$MSSQL_PASSWORD``, not as their
+# values: the backend substitutes them when it connects, and a saved profile
+# keeps the reference, so the password is never written to it.
+_BY_REFERENCE = frozenset({"user", "password"})
+
+
+def make_connection_kwargs() -> dict[str, Any]:
+    """``Backend.do_connect`` keyword arguments from the MSSQL_* variables.
+
+    An unset or empty variable is left out, so ``do_connect``'s default
+    applies. ``port`` becomes an int and ``trust_server_certificate`` a bool
+    (true/false, 1/0, yes/no, on/off); any other value raises ``ValueError``.
+    """
+    config = MSSQLConfig.from_env()
+
+    def convert(name: str, value: str) -> Any:
+        match name:
+            case "port":
+                return int(value)
+            case "trust_server_certificate":
+                return parse_bool_env(value)
+            case _ if name in _BY_REFERENCE:
+                return f"${ENV_PREFIX}{name.upper()}"
+            case _:
+                return value
+
+    return {
+        name: convert(name, value)
+        for name in config.varnames
+        if name != "env_file" and (value := config[name])
+    }
+
+
+def make_connection(**kwargs: Any) -> MSSQLBackend:
+    """Connect to SQL Server with the MSSQL_* variables; ``kwargs`` override
+    them. See ``.env.mssql.template`` for the variables."""
+    from xorq.backends.mssql import connect  # noqa: PLC0415
+
+    return connect(**(make_connection_kwargs() | kwargs))
+
+
 def adbc_connect(uri: str, *, autocommit: bool = True) -> dbapi.Connection:
     """Open an ADBC connection to SQL Server.
 
@@ -118,8 +181,82 @@ def adbc_connect(uri: str, *, autocommit: bool = True) -> dbapi.Connection:
         ) from e
 
 
+def ingestable_type(typ: pa.DataType, name: str) -> pa.DataType:
+    """The Arrow type ``typ`` is bulk loaded into SQL Server as.
+
+    The ADBC driver refuses the Arrow types SQL Server has no column type for.
+    The ones a wider type holds exactly are widened (SQL Server's ``tinyint``
+    is unsigned, so ``int8`` widens too):
+
+    ============  ======================
+    ``int8``      ``int16`` (smallint)
+    ``uint8``     ``int16`` (smallint)
+    ``uint16``    ``int32`` (int)
+    ``uint32``    ``int64`` (bigint)
+    ``uint64``    ``decimal(20, 0)``
+    ``date64``    ``date32`` (date)
+    ``decimal256`` with precision <= 38: ``decimal128``
+    ============  ======================
+
+    Nested types (struct, list, map, union), ``null``, ``duration`` and a
+    ``decimal256`` wider than 38 digits raise ``XorqTypeError`` naming the
+    column. A timezone-aware timestamp is loaded as its UTC wall-clock time
+    (``datetime2`` has no zone).
+    """
+    import pyarrow as pa  # noqa: PLC0415
+    import pyarrow.types as pat  # noqa: PLC0415
+
+    def refuse(why: str) -> XorqTypeError:
+        return XorqTypeError(
+            f"cannot load column {name!r} of Arrow type {typ} into SQL Server: "
+            f"{why}; cast or drop the column before moving it"
+        )
+
+    if pat.is_int8(typ) or pat.is_uint8(typ):
+        return pa.int16()
+    if pat.is_uint16(typ):
+        return pa.int32()
+    if pat.is_uint32(typ):
+        return pa.int64()
+    if pat.is_uint64(typ):
+        return pa.decimal128(20, 0)
+    if pat.is_date64(typ):
+        return pa.date32()
+    if pat.is_decimal256(typ):
+        if typ.precision > 38:
+            raise refuse("SQL Server decimals hold at most 38 digits")
+        return pa.decimal128(typ.precision, typ.scale)
+    if pat.is_nested(typ):
+        raise refuse("SQL Server has no nested column type")
+    if pat.is_null(typ):
+        raise refuse("SQL Server has no null-typed column; give it a type")
+    if pat.is_duration(typ):
+        raise refuse("SQL Server has no interval type")
+    return typ
+
+
+def ingestable(data: Any) -> pa.Table | pa.RecordBatchReader:
+    """``data`` (a table, a reader or any Arrow stream) with every column cast
+    to its ``ingestable_type``; unchanged when no column needs it. A stream
+    stays a stream: batches are cast as they are read.
+    """
+    import pyarrow as pa  # noqa: PLC0415
+
+    if not isinstance(data, (pa.Table, pa.RecordBatchReader)):
+        data = pa.RecordBatchReader.from_stream(data)
+    schema = data.schema
+    target = pa.schema(
+        [field.with_type(ingestable_type(field.type, field.name)) for field in schema],
+        metadata=schema.metadata,
+    )
+    return data if target.equals(schema) else data.cast(target)
+
+
 class MSSQLADBC(ADBCBase):
-    """Bulk ingest over a connection of its own, from a backend's settings."""
+    """Bulk ingest over a connection of its own, from a backend's settings.
+
+    Columns are cast to what SQL Server can hold first (``ingestable``).
+    """
 
     __slots__ = ("uri",)
 
@@ -131,6 +268,15 @@ class MSSQLADBC(ADBCBase):
     def get_conn(self, **kwargs: Any) -> dbapi.Connection:
         # autocommit off: ADBCBase.adbc_ingest commits once at the end
         return adbc_connect(self.uri, autocommit=False)
+
+    def adbc_ingest(
+        self, table_name: str, record_batch_reader: Any, **kwargs: Any
+    ) -> None:
+        # cast before the connection opens: a refused column fails with no
+        # table created and no login spent
+        return super().adbc_ingest(
+            table_name, ingestable(record_batch_reader), **kwargs
+        )
 
 
 def normalize_mssql_backend(con: MSSQLBackend) -> tuple:
@@ -145,25 +291,116 @@ def normalize_mssql_backend(con: MSSQLBackend) -> tuple:
     return ("backend.mssql", host, port, database)
 
 
-def normalize_mssql_databasetable(dt: ops.DatabaseTable) -> tuple:
-    """Always raises, until a SQL Server freshness signal is implemented.
+# The freshness probe. One statement, catalog metadata only: it never reads
+# the table's rows, and a login with nothing but SELECT on the table may run
+# it (measured on SQL Server 2025: CHANGETABLE would need VIEW CHANGE
+# TRACKING, the index usage and partition-stats DMVs VIEW ... PERFORMANCE
+# STATE). Each column covers a change the others miss (kata 6wbd):
+#
+# - CHANGE_TRACKING_CURRENT_VERSION(): the database's change-tracking
+#   version, bumped by every committed INSERT, UPDATE, DELETE, MERGE or bulk
+#   load on a tracked table (not by a read, nor by a rolled-back write). It
+#   is database-wide, so a write to ANOTHER tracked table is a spurious miss,
+#   never a stale hit.
+# - CHANGE_TRACKING_MIN_VALID_VERSION(object_id): TRUNCATE TABLE does not
+#   bump the current version; it raises this one to it. NULL when the table
+#   is not tracked, which is how an untracked table is recognised.
+# - the row count (sys.partitions, heap or clustered index): a table tracked
+#   since version v with no write after it has min-valid = current = v, and
+#   TRUNCATE leaves both there; only the count (and modify_date) moves.
+# - modify_date: ALTER TABLE ... DISABLE/ENABLE CHANGE_TRACKING bumps it,
+#   and nothing else in the key sees a write made while tracking was off.
+# - object_id and create_date: a dropped and recreated table.
+#
+# Run in the table's own database (sp_executesql there), because the
+# change-tracking version is per database.
+_FRESHNESS_QUERY = """\
+SELECT o.type, o.object_id, o.create_date, o.modify_date,
+  CHANGE_TRACKING_MIN_VALID_VERSION(o.object_id),
+  CHANGE_TRACKING_CURRENT_VERSION(),
+  (SELECT SUM(p.rows) FROM sys.partitions AS p
+   WHERE p.object_id = o.object_id AND p.index_id IN (0, 1))
+FROM sys.objects AS o
+WHERE o.object_id = OBJECT_ID({name})"""
 
-    This is the global (data-sensitive) rule, reached by ``ParquetCache`` and
-    every other ``ModificationTimeStrategy`` cache, and by anything else that
-    hashes through the global ``HASHER``. Without it ``xorq_dasher``'s
-    per-backend dispatch raises ``KeyError: 'mssql'``; routing to an
-    identity-only key instead would let those caches serve stale results
-    forever, so refuse before any statement is sent.
-    """
-    raise MSSQLFreshnessUnavailable(
+
+def _freshness_statement(dt: ops.DatabaseTable) -> str:
+    import sqlglot as sg  # noqa: PLC0415
+    import sqlglot.expressions as sge  # noqa: PLC0415
+
+    catalog, schema = dt.namespace.catalog, dt.namespace.database
+    name = sg.table(dt.name, db=schema, quoted=True).sql("tsql")
+    query = _FRESHNESS_QUERY.format(name=sge.National(this=name).sql("tsql"))
+    if catalog is None:
+        return query
+    procedure = sg.table("sp_executesql", db="sys", catalog=catalog, quoted=True)
+    return f"EXEC {procedure.sql('tsql')} {sge.National(this=query).sql('tsql')}"
+
+
+def _refuse(dt: ops.DatabaseTable, why: str) -> MSSQLFreshnessUnavailable:
+    return MSSQLFreshnessUnavailable(
         f"cannot compute a data-sensitive hash of SQL Server table "
-        f"{dt.name!r}: no SQL Server change signal is implemented yet. If "
-        f"this came from a cache (`ParquetCache`, or `xorq run-cached` by "
-        f"default), use `.cache(ParquetSnapshotCache.from_kwargs())` instead "
-        f"-- from the command line, `xorq run-cached --cache-type snapshot` "
-        f"-- and drop the cached entry when the table's data changes. To "
-        f"handle this in code, catch "
-        f"`xorq.common.utils.mssql_utils.MSSQLFreshnessUnavailable`."
+        f"{dt.name!r}: {why} If this came from a cache (`ParquetCache`, "
+        f"`SourceCache`, or `xorq run-cached` by default), either enable "
+        f"change tracking on the table (`ALTER DATABASE ... SET "
+        f"CHANGE_TRACKING = ON`, then `ALTER TABLE ... ENABLE "
+        f"CHANGE_TRACKING`, which needs a primary key), or use "
+        f"`.cache(ParquetSnapshotCache.from_kwargs())` instead -- from the "
+        f"command line, `xorq run-cached --cache-type snapshot` -- and drop "
+        f"the cached entry when the table's data changes. To handle this in "
+        f"code, catch `xorq.common.utils.mssql_utils.MSSQLFreshnessUnavailable`."
+    )
+
+
+def get_mssql_change_signal(dt: ops.DatabaseTable) -> tuple:
+    """The change-tracking state of ``dt``: a tuple that moves whenever its
+    data does (see ``_FRESHNESS_QUERY`` for what each part covers).
+
+    Raises ``MSSQLFreshnessUnavailable`` for a ``#temp`` table (before any
+    statement), for a name that is not a user table, and for a table that
+    change tracking does not cover.
+    """
+    if dt.name.startswith("#"):
+        raise _refuse(dt, "it is a temporary table, which belongs to one session.")
+    rows = dt.source.fetch_rows(_freshness_statement(dt))
+    if not rows:
+        raise _refuse(dt, "no such table is visible to this login.")
+    [(typ, object_id, create_date, modify_date, min_valid, current, n_rows)] = rows
+    if typ.strip() != "U":
+        raise _refuse(dt, f"it is not a user table (sys.objects type {typ!r}).")
+    if min_valid is None or current is None:
+        raise _refuse(dt, "change tracking is not enabled on it.")
+    return (
+        int(object_id),
+        create_date.isoformat(),
+        modify_date.isoformat(),
+        int(min_valid),
+        int(current),
+        int(n_rows or 0),
+    )
+
+
+def normalize_mssql_databasetable(dt: ops.DatabaseTable) -> tuple:
+    """The global (data-sensitive) rule for a SQL Server table.
+
+    Reached by ``ParquetCache``, ``SourceCache`` and every other
+    ``ModificationTimeStrategy`` cache, and by anything else that hashes
+    through the global ``HASHER``. Keyed on the table's change-tracking state
+    (``get_mssql_change_signal``), so an INSERT, UPDATE, DELETE or TRUNCATE
+    changes the key and a read does not. A table without change tracking is
+    refused: a name-only key would serve stale results after any write.
+    """
+    from xorq.common.utils.dasher._gap_rules import (  # noqa: PLC0415
+        normalize_ibis_schema,
+    )
+
+    return (
+        "ibis.DatabaseTable.mssql",
+        dt.name,
+        normalize_ibis_schema(dt.schema),
+        dt.namespace,
+        dt.source,
+        get_mssql_change_signal(dt),
     )
 
 
