@@ -8,8 +8,12 @@ SELECT
   DATEPART(millisecond, [t0].[ts]) AS [ms],
   DATEPART(dayofyear, [t0].[ts]) AS [doy],
   DATEPART(iso_week, [t0].[ts]) AS [wk],
-  DATEPART(weekday, [t0].[ts]) - 1 AS [dow],
-  CASE DATEPART(weekday, [t0].[ts]) - 1
+  (
+    DATEPART(weekday, [t0].[ts]) + @@DATEFIRST + 5
+  ) % 7 AS [dow],
+  CASE (
+      DATEPART(weekday, [t0].[ts]) + @@DATEFIRST + 5
+    ) % 7
     WHEN 0
     THEN 'Monday'
     WHEN 1

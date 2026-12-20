@@ -5,7 +5,7 @@ SELECT
   [t1].[dec],
   [t1].[s],
   [t1].[grp],
-  IIF([t1].[flag] <> 0, 1, 0) AS [flag],
+  CASE WHEN [t1].[flag] <> 0 THEN 1 WHEN NOT [t1].[flag] <> 0 THEN 0 ELSE NULL END AS [flag],
   [t1].[d],
   [t1].[ts],
   [t1].[b],
@@ -23,13 +23,7 @@ FROM (
     [t0].[d],
     [t0].[ts],
     [t0].[b],
-    RANK() OVER (
-      ORDER BY CASE WHEN [t0].[x] IS NULL THEN 1 ELSE 0 END, [t0].[x] ASC
-      ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-    ) - 1 AS [r],
-    DENSE_RANK() OVER (
-      ORDER BY CASE WHEN [t0].[x] IS NULL THEN 1 ELSE 0 END, [t0].[x] ASC
-      ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-    ) - 1 AS [dr]
+    RANK() OVER (ORDER BY CASE WHEN [t0].[x] IS NULL THEN 1 ELSE 0 END, [t0].[x] ASC) - 1 AS [r],
+    DENSE_RANK() OVER (ORDER BY CASE WHEN [t0].[x] IS NULL THEN 1 ELSE 0 END, [t0].[x] ASC) - 1 AS [dr]
   FROM [t] AS [t0]
 ) AS [t1]

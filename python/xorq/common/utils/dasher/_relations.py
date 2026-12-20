@@ -549,9 +549,9 @@ def _dispatch_databasetable(dt: ops.DatabaseTable) -> tuple:
     if dt.source.name == BackendName.REDSHIFT:
         return normalize_redshift_databasetable(dt)
     # SQL Server is absent from dasher's dispatch dict too (KeyError: 'mssql').
-    # Until a SQL Server freshness signal is implemented the rule refuses,
-    # before any SQL is sent, rather than fall back to an identity-only key
-    # that would let freshness caches serve stale results forever.
+    # The rule keys on the table's change-tracking state and refuses a table
+    # change tracking does not cover, rather than fall back to an
+    # identity-only key that would let freshness caches serve stale results.
     if dt.source.name == BackendName.MSSQL:
         return normalize_mssql_databasetable(dt)
     # pandas-backend tables and in-memory sqlite are memory-resident:
