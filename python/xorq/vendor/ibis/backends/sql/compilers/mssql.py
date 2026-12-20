@@ -423,7 +423,13 @@ class MSSQLCompiler(SQLGlotCompiler):
         )
 
     def visit_Round(self, op, *, arg, digits):
-        return self.f.round(arg, digits if digits is not None else 0)
+        result = self.f.round(arg, digits if digits is not None else 0)
+        if op.dtype.is_integer():
+            # ROUND keeps the argument's type; ibis types round() of a float
+            # int64, so the server returns BIGINT (or raises on overflow)
+            # instead of a float the client cannot convert
+            result = self.cast(result, op.dtype)
+        return result
 
     def visit_TimestampFromUNIX(self, op, *, arg, unit):
         unit = unit.short

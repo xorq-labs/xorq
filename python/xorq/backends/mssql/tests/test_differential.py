@@ -224,6 +224,9 @@ CASES = {
     "floor_division_int": Case(_sel(lambda a: (a.int_col - 5) // 2)),
     "modulo_negative": Case(_sel(lambda a: (a.int_col - 5) % 3)),
     "round_half": Case(_sel(lambda a: (a.int_col + 0.5).round())),
+    "round_to_int_past_int_max": Case(
+        _sel(lambda a: (a.double_col * 1e8 - 0.5).round())
+    ),
     "round_digits": Case(_sel(lambda a: (a.double_col / 7).round(2))),
     "ceil_floor_abs_sign": Case(
         lambda t: _at(t).select(
@@ -652,6 +655,15 @@ def test_collation_is_binary(con: Backend) -> None:
         .itertuples(index=False)
     )
     assert collation.endswith("_BIN2") or "_BIN2_" in collation, collation
+
+
+def test_round_to_int_out_of_range_is_a_server_error(con: Backend) -> None:
+    """round() of a float is int64: it compiles to CAST(ROUND(x, 0) AS
+    BIGINT), so a value outside BIGINT fails on the server with an overflow
+    error rather than as a float the client cannot convert."""
+    t = con.table("functional_alltypes")
+    with pytest.raises(Exception, match="data type bigint"):
+        t.limit(1).select(v=(t.double_col + 1e300).round()).execute()
 
 
 def test_epoch_seconds_past_2038(con: Backend) -> None:
