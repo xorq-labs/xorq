@@ -219,8 +219,29 @@ mssql_con = xo.mssql.connect(
 A password written as `${MSSQL_PASSWORD}` is read from the environment when
 the connection opens, and saved profiles and builds keep the reference instead
 of the password. Further keyword arguments, such as `encrypt="strict"` or
-`app_name="xorq"`, are passed to the driver as connection-string parameters.
+`**{"app name": "xorq"}`, are passed to the driver as connection-string
+parameters, and a clone, a saved profile or a reloaded build keeps them.
 Unqualified table names resolve in the login's default schema, usually `dbo`.
+
+To connect from environment variables instead, set these and call
+[`connect_env`](../reference/connect.qmd):
+
+- `MSSQL_HOST`
+- `MSSQL_PORT`
+- `MSSQL_USER`
+- `MSSQL_PASSWORD`
+- `MSSQL_DATABASE`
+- `MSSQL_TRUST_SERVER_CERTIFICATE` (`true` or `false`)
+
+```python
+mssql_con = xo.mssql.connect_env()
+```
+
+A variable that is unset or empty keeps the `connect` default, and keyword
+arguments override the variables, as in `xo.mssql.connect_env(database="sales")`.
+The user and password are passed as `$MSSQL_USER` and `$MSSQL_PASSWORD`
+references, so saved profiles do not hold them. The package ships an empty
+template of these variables at `xorq/env_templates/.env.mssql.template`.
 
 `trust_server_certificate=True` skips TLS certificate validation. Use it only
 for a local container with a self-signed certificate. From a checkout of the

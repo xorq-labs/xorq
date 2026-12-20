@@ -2,7 +2,7 @@ SELECT
   ABS([t0].[x]) AS [ab],
   CAST(CEILING([t0].[x]) AS BIGINT) AS [ce],
   CAST(FLOOR([t0].[x]) AS BIGINT) AS [fl],
-  ROUND([t0].[x], 0) AS [r0],
+  CAST(ROUND([t0].[x], 0) AS BIGINT) AS [r0],
   ROUND([t0].[x], 2) AS [r2],
   LOG([t0].[x]) AS [ln],
   LOG([t0].[x], 2) AS [lg2],

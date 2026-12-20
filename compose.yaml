@@ -53,7 +53,8 @@ services:
         - CMD-SHELL
         - /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$$MSSQL_SA_PASSWORD" -Q "SELECT 1"
     ports:
-      - 1433:1433
+      # MSSQL_PORT moves the host port, for a second engine beside this one
+      - ${MSSQL_PORT:-1433}:1433
     networks:
       - mssql
     # read by `just up-mssql`, which loads them after the engine is healthy

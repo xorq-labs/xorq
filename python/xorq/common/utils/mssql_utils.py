@@ -12,11 +12,19 @@ manager through its manifest. The ``mssql`` extra carries only
 from __future__ import annotations
 
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
-from xorq.common.exceptions import XorqError, XorqTypeError
+import sqlglot as sg
+import sqlglot.expressions as sge
+
+from xorq.common.exceptions import XorqError, XorqInputError, XorqTypeError
 from xorq.common.utils.adbc_utils import ADBCBase
+from xorq.common.utils.env_utils import (
+    EnvConfigable,
+    env_templates_dir,
+    parse_bool_env,
+)
 
 
 if TYPE_CHECKING:
@@ -31,15 +39,19 @@ __all__ = [
     "DRIVER_NAME",
     "INSTALL_HINT",
     "MSSQLADBC",
+    "MSSQLConfig",
     "MSSQLDriverNotFound",
     "MSSQLFreshnessUnavailable",
     "adbc_connect",
     "get_mssql_change_signal",
     "ingestable",
     "ingestable_type",
+    "make_connection",
+    "make_connection_kwargs",
     "make_uri",
     "normalize_mssql_backend",
     "normalize_mssql_databasetable",
+    "rename_statement",
     "resolve_mssql_schema",
 ]
 
@@ -78,6 +90,10 @@ def make_uri(
     User and password are percent-encoded, so any character may appear in
     them; ``params`` become the query string (``database`` among them).
     """
+    if password is not None and user is None:
+        raise XorqInputError(
+            "a SQL Server password was given without a user; pass `user` too"
+        )
     userinfo = ""
     if user is not None:
         userinfo = urllib.parse.quote(str(user), safe="")
@@ -88,6 +104,9 @@ def make_uri(
         **({"database": database} if database is not None else {}),
         **{key: _uri_value(value) for key, value in (params or {}).items()},
     }
+    # an IPv6 address is bracketed in a URI, so its colons are not the port's
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
     netloc = f"{userinfo}{host}:{int(port)}"
     return urllib.parse.urlunsplit(
         ("sqlserver", netloc, "", urllib.parse.urlencode(query), "")
@@ -100,6 +119,74 @@ def _uri_value(value: Any) -> str:
             return "true" if value else "false"
         case _:
             return str(value)
+
+
+ENV_PREFIX = "MSSQL_"
+
+# One field per line of the template, named without the prefix: ``host`` is
+# read from MSSQL_HOST, ``trust_server_certificate`` from
+# MSSQL_TRUST_SERVER_CERTIFICATE.
+MSSQLConfig = EnvConfigable.subclass_from_env_file(
+    env_templates_dir.joinpath(".env.mssql.template"), prefix=ENV_PREFIX
+)
+
+# Passed to the backend as ``$MSSQL_USER`` / ``$MSSQL_PASSWORD``, not as their
+# values: the backend substitutes them when it connects, and a saved profile
+# keeps the reference, so the password is never written to it.
+_BY_REFERENCE = frozenset({"user", "password"})
+
+
+def make_connection_kwargs() -> dict[str, Any]:
+    """``Backend.do_connect`` keyword arguments from the MSSQL_* variables.
+
+    An unset or empty variable is left out, so ``do_connect``'s default
+    applies. ``port`` becomes an int and ``trust_server_certificate`` a bool
+    (true/false, 1/0, yes/no, on/off); any other value raises ``ValueError``.
+    """
+    config = MSSQLConfig.from_env()
+
+    def convert(name: str, value: str) -> Any:
+        match name:
+            case "port":
+                return int(value)
+            case "trust_server_certificate":
+                return parse_bool_env(value)
+            case _ if name in _BY_REFERENCE:
+                return f"${ENV_PREFIX}{name.upper()}"
+            case _:
+                return value
+
+    return {
+        name: convert(name, value)
+        for name in config.varnames
+        if name != "env_file" and (value := config[name])
+    }
+
+
+def make_connection(**kwargs: Any) -> MSSQLBackend:
+    """Connect to SQL Server with the MSSQL_* variables; ``kwargs`` override
+    them. See ``.env.mssql.template`` for the variables."""
+    from xorq.backends.mssql import connect  # noqa: PLC0415
+
+    return connect(**(make_connection_kwargs() | kwargs))
+
+
+def rename_statement(old: str, new: str, catalog: str | None, db: str | None) -> str:
+    """``sp_rename`` of table ``old`` to ``new``, run in ``catalog``.
+
+    Every identifier is bracket-quoted (``]`` doubled), so any name is taken
+    literally; ``old`` names the table as ``schema.table`` (the procedure
+    resolves it in the database it runs in), ``new`` is the bare new name.
+    """
+    procedure = "sys.sp_rename"
+    if catalog:
+        procedure = f"{sg.to_identifier(catalog, quoted=True).sql('tsql')}.{procedure}"
+    source = sg.table(old, db=db, quoted=True).sql("tsql")
+    return (
+        f"EXEC {procedure} "
+        f"{sge.National(this=source).sql('tsql')}, "
+        f"{sge.National(this=new).sql('tsql')}"
+    )
 
 
 def adbc_connect(uri: str, *, autocommit: bool = True) -> dbapi.Connection:
@@ -138,12 +225,19 @@ def ingestable_type(typ: pa.DataType, name: str) -> pa.DataType:
     ``uint64``    ``decimal(20, 0)``
     ``date64``    ``date32`` (date)
     ``decimal256`` with precision <= 38: ``decimal128``
+    ``timestamp[ns]``  ``timestamp[us]``, see below
     ============  ======================
 
     Nested types (struct, list, map, union), ``null``, ``duration`` and a
     ``decimal256`` wider than 38 digits raise ``XorqTypeError`` naming the
     column. A timezone-aware timestamp is loaded as its UTC wall-clock time
     (``datetime2`` has no zone).
+
+    A nanosecond timestamp loads as microseconds because the driver reads
+    every timestamp back at microseconds: a value with sub-microsecond
+    digits would return zeroed under a type that claims them, so
+    ``ingestable`` refuses it (the cast is a checked one) and a value of
+    whole microseconds round-trips exactly.
     """
     import pyarrow as pa  # noqa: PLC0415
     import pyarrow.types as pat  # noqa: PLC0415
@@ -164,6 +258,8 @@ def ingestable_type(typ: pa.DataType, name: str) -> pa.DataType:
         return pa.decimal128(20, 0)
     if pat.is_date64(typ):
         return pa.date32()
+    if pat.is_timestamp(typ) and typ.unit == "ns":
+        return pa.timestamp("us", tz=typ.tz)
     if pat.is_decimal256(typ):
         if typ.precision > 38:
             raise refuse("SQL Server decimals hold at most 38 digits")
@@ -179,11 +275,29 @@ def ingestable_type(typ: pa.DataType, name: str) -> pa.DataType:
 
 def ingestable(data: Any) -> pa.Table | pa.RecordBatchReader:
     """``data`` (a table, a reader or any Arrow stream) with every column cast
-    to its ``ingestable_type``; unchanged when no column needs it. A stream
-    stays a stream: batches are cast as they are read.
+    to its ``ingestable_type``, and checked for values SQL Server cannot
+    hold; unchanged when no column needs either. A stream stays a stream:
+    its batches are checked and cast as they are read, so a refused value
+    in a later batch fails the load midway.
+
+    Refused, with ``XorqTypeError`` naming the column: a float NaN or
+    infinity (a SQL Server ``float`` holds neither, and the driver's bulk
+    load otherwise fails with an opaque Msg 7339), and a nanosecond
+    timestamp with sub-microsecond digits (see ``ingestable_type``).
     """
+    data, _ = _ingestable(data)
+    return data
+
+
+def _ingestable(
+    data: Any,
+) -> tuple[pa.Table | pa.RecordBatchReader, list[XorqTypeError]]:
+    """``ingestable``, and the list a stream's refusal is recorded in: the
+    driver reports an error raised while it reads a stream as its own
+    OperationalError, so ``MSSQLADBC.adbc_ingest`` re-raises the refusal."""
     import pyarrow as pa  # noqa: PLC0415
 
+    refusals: list[XorqTypeError] = []
     if not isinstance(data, (pa.Table, pa.RecordBatchReader)):
         data = pa.RecordBatchReader.from_stream(data)
     schema = data.schema
@@ -191,7 +305,65 @@ def ingestable(data: Any) -> pa.Table | pa.RecordBatchReader:
         [field.with_type(ingestable_type(field.type, field.name)) for field in schema],
         metadata=schema.metadata,
     )
-    return data if target.equals(schema) else data.cast(target)
+    if target.equals(schema) and not any(map(_is_float, schema.types)):
+        return data, refusals
+    if isinstance(data, pa.Table):
+        return _checked_cast(data, target), refusals
+
+    def batches() -> Iterator[pa.RecordBatch]:
+        for batch in data:
+            try:
+                yield _checked_cast(batch, target)
+            except XorqTypeError as e:
+                refusals.append(e)
+                raise
+
+    return pa.RecordBatchReader.from_batches(target, batches()), refusals
+
+
+def _is_float(typ: pa.DataType) -> bool:
+    import pyarrow.types as pat  # noqa: PLC0415
+
+    return pat.is_floating(typ)
+
+
+def _checked_cast(
+    data: pa.Table | pa.RecordBatch, target: pa.Schema
+) -> pa.Table | pa.RecordBatch:
+    """``data`` cast to ``target``, column by column, so a refusal names its
+    column."""
+    import pyarrow as pa  # noqa: PLC0415
+    import pyarrow.compute as pc  # noqa: PLC0415
+
+    def refuse(name: str, typ: pa.DataType, why: str) -> XorqTypeError:
+        return XorqTypeError(
+            f"cannot load column {name!r} of Arrow type {typ} into SQL Server: {why}"
+        )
+
+    columns = []
+    for column, field, to in zip(data.columns, data.schema, target):
+        if _is_float(field.type) and column.null_count < len(column):
+            finite = column if field.type.bit_width > 16 else column.cast(pa.float32())
+            if not pc.all(pc.is_finite(finite)).as_py():
+                raise refuse(
+                    field.name,
+                    field.type,
+                    "it holds NaN or infinity, which a SQL Server float cannot "
+                    "store; replace them (with NULL, say) before loading",
+                )
+        try:
+            columns.append(column.cast(to.type))
+        except pa.ArrowInvalid as e:
+            if not (pa.types.is_timestamp(field.type) and field.type.unit == "ns"):
+                raise
+            raise refuse(
+                field.name,
+                field.type,
+                "it holds sub-microsecond digits, and SQL Server timestamps "
+                "read back at microsecond precision; truncate it to "
+                "microseconds (cast to timestamp[us]) before loading",
+            ) from e
+    return type(data).from_arrays(columns, schema=target)
 
 
 class MSSQLADBC(ADBCBase):
@@ -216,9 +388,13 @@ class MSSQLADBC(ADBCBase):
     ) -> None:
         # cast before the connection opens: a refused column fails with no
         # table created and no login spent
-        return super().adbc_ingest(
-            table_name, ingestable(record_batch_reader), **kwargs
-        )
+        data, refusals = _ingestable(record_batch_reader)
+        try:
+            return super().adbc_ingest(table_name, data, **kwargs)
+        except Exception as e:
+            if refusals:
+                raise refusals[0] from e
+            raise
 
 
 def normalize_mssql_backend(con: MSSQLBackend) -> tuple:
