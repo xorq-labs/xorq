@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -97,6 +99,48 @@ def test_two_streams_interleave(con: Backend, alltypes: ir.Table) -> None:
     a = iter(con._to_isolated_pyarrow_batches(alltypes.select("id")))
     b = iter(con._to_isolated_pyarrow_batches(alltypes.select("int_col")))
     assert next(a).num_rows and next(b).num_rows
+
+
+SESSIONS_OF_THIS_PROCESS = (
+    f"SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE host_process_id = {os.getpid()}"
+)
+# a result too large for the driver to have buffered by the first batch
+LARGE_RESULT = (
+    "SELECT TOP 500000 a.id FROM functional_alltypes AS a "
+    "CROSS JOIN functional_alltypes AS b"
+)
+
+
+def count_sessions(con: Backend) -> int:
+    cur = con.raw_sql(SESSIONS_OF_THIS_PROCESS)
+    try:
+        [(n,)] = cur.fetchall()
+    finally:
+        cur.close()
+    return n
+
+
+def wait_for_sessions(con: Backend, expected: int, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while (n := count_sessions(con)) != expected and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return n
+
+
+@pytest.mark.parametrize(
+    "read_first",
+    (pytest.param(True, id="started"), pytest.param(False, id="unstarted")),
+)
+def test_closing_a_reader_closes_its_connection(con: Backend, read_first: bool) -> None:
+    """``reader.close()`` releases the stream's own session (kata asj3), not
+    only exhaustion or garbage collection."""
+    baseline = count_sessions(con)
+    reader = con.to_pyarrow_batches(con.sql(LARGE_RESULT))
+    if read_first:
+        assert reader.read_next_batch().num_rows
+    assert count_sessions(con) == baseline + 1
+    reader.close()
+    assert wait_for_sessions(con, baseline) == baseline
 
 
 def test_create_table_from_schema_and_drop(con: Backend, temp_table: str) -> None:

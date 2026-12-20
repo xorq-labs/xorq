@@ -19,6 +19,7 @@ import contextlib
 import functools
 import inspect
 import json
+import weakref
 from collections.abc import Iterator, Mapping
 from operator import itemgetter
 from pathlib import Path
@@ -112,17 +113,53 @@ def _decode_vectors(
     return type(data).from_arrays(columns, names=data.column_names)
 
 
+def _close_all(closeables: tuple[Any, ...]) -> None:
+    for closeable in closeables:
+        with contextlib.suppress(Exception):
+            closeable.close()
+
+
+class _StreamResources:
+    """The cursor and connection one stream owns, closed exactly once: by the
+    stream's end, or when the last reference (the generator's frame) goes,
+    which covers a generator that never started."""
+
+    __slots__ = ("__weakref__", "_finalizer")
+
+    def __init__(self, *closeables: Any) -> None:
+        self._finalizer = weakref.finalize(self, _close_all, closeables)
+
+    def close(self) -> None:
+        self._finalizer()
+
+
 def _closing_batches(
-    reader: pa.RecordBatchReader, schema: pa.Schema, *closeables: Any
+    reader: pa.RecordBatchReader, schema: pa.Schema, resources: _StreamResources
 ) -> Iterator[pa.RecordBatch]:
     try:
         for batch in reader:
             batch = batch.rename_columns(schema.names)
             yield _decode_vectors(batch, schema).cast(schema)
     finally:
-        for closeable in closeables:
-            with contextlib.suppress(Exception):
-                closeable.close()
+        resources.close()
+
+
+def _closing_reader(
+    reader: pa.RecordBatchReader, schema: pa.Schema, *closeables: Any
+) -> pa.RecordBatchReader:
+    """``reader`` cast to ``schema``, releasing ``closeables`` on exhaustion,
+    ``close()`` or collection.
+
+    ``from_batches`` alone keeps its generator alive through ``close()``
+    (pyarrow 21), so the connection would stay open until the reader is
+    collected. Re-importing it through the C stream interface makes
+    ``close()`` release the exported stream, which drops the generator and
+    with it ``_StreamResources``.
+    """
+    batches = _closing_batches(reader, schema, _StreamResources(*closeables))
+    return pa.RecordBatchReader.from_stream(
+        pa.RecordBatchReader.from_batches(schema, batches)
+    )
 
 
 class Backend(
@@ -741,9 +778,7 @@ class Backend(
             cur.close()
             con.close()
             raise
-        return pa.RecordBatchReader.from_batches(
-            schema, _closing_batches(reader, schema, cur, con)
-        )
+        return _closing_reader(reader, schema, cur, con)
 
     # Every stream is already isolated: see ``to_pyarrow_batches``.
     _to_isolated_pyarrow_batches = to_pyarrow_batches
