@@ -20,8 +20,9 @@ GO
 
 -- BULK INSERT: CSV mode reads quoted fields with embedded newlines
 -- (astronauts has some); the row terminator is a bare LF (a '\n' here would
--- mean CRLF); CODEPAGE 65001 reads the files as UTF-8; an empty field loads
--- as NULL, as postgres's COPY ... CSV does.
+-- mean CRLF); an empty field loads as NULL, as postgres's COPY ... CSV does.
+-- No CODEPAGE: SQL Server on Linux rejects it, and the UTF-8 collation's
+-- VARCHAR columns take the files' UTF-8 bytes as they are.
 
 DROP TABLE IF EXISTS diamonds;
 
@@ -39,7 +40,7 @@ CREATE TABLE diamonds (
 );
 
 BULK INSERT diamonds FROM '/data/diamonds.csv'
-WITH (FORMAT = 'CSV', FIRSTROW = 2, FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0a', CODEPAGE = '65001', TABLOCK);
+WITH (FORMAT = 'CSV', FIRSTROW = 2, FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0a', TABLOCK);
 GO
 
 DROP TABLE IF EXISTS astronauts;
@@ -72,7 +73,7 @@ CREATE TABLE astronauts (
 );
 
 BULK INSERT astronauts FROM '/data/astronauts.csv'
-WITH (FORMAT = 'CSV', FIRSTROW = 2, FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0a', CODEPAGE = '65001', TABLOCK);
+WITH (FORMAT = 'CSV', FIRSTROW = 2, FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0a', TABLOCK);
 GO
 
 DROP TABLE IF EXISTS batting;
@@ -103,7 +104,7 @@ CREATE TABLE batting (
 );
 
 BULK INSERT batting FROM '/data/batting.csv'
-WITH (FORMAT = 'CSV', FIRSTROW = 2, FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0a', CODEPAGE = '65001', TABLOCK);
+WITH (FORMAT = 'CSV', FIRSTROW = 2, FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0a', TABLOCK);
 GO
 
 DROP TABLE IF EXISTS awards_players;
@@ -118,7 +119,7 @@ CREATE TABLE awards_players (
 );
 
 BULK INSERT awards_players FROM '/data/awards_players.csv'
-WITH (FORMAT = 'CSV', FIRSTROW = 2, FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0a', CODEPAGE = '65001', TABLOCK);
+WITH (FORMAT = 'CSV', FIRSTROW = 2, FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0a', TABLOCK);
 GO
 
 DROP TABLE IF EXISTS functional_alltypes;
@@ -140,5 +141,5 @@ CREATE TABLE functional_alltypes (
 );
 
 BULK INSERT functional_alltypes FROM '/data/functional_alltypes.csv'
-WITH (FORMAT = 'CSV', FIRSTROW = 2, FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0a', CODEPAGE = '65001', TABLOCK);
+WITH (FORMAT = 'CSV', FIRSTROW = 2, FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0a', TABLOCK);
 GO

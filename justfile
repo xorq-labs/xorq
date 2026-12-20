@@ -66,7 +66,7 @@ up-mssql:
     fi
     # single quotes: the container's shell expands the password, not this one
     docker compose exec -T mssql sh -c \
-        '/opt/mssql-tools18/bin/sqlcmd -C -b -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -i /schema/mssql.sql'
+        '/opt/mssql-tools18/bin/sqlcmd -C -b -I -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -i /schema/mssql.sql'
 
 # generate API documentation
 docs-apigen *args:

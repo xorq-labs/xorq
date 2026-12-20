@@ -59,7 +59,9 @@ services:
     # read by `just up-mssql`, which loads them after the engine is healthy
     volumes:
       - ./ci/ibis-testing-data/csv:/data:ro
-      - ./db/mssql.sql:/schema/mssql.sql:ro
+      # the directory, not the file: an editor that replaces db/mssql.sql
+      # would leave a running container reading the old one
+      - ./db:/schema:ro
 
   hive-metastore-db:
     image: postgres:17.9-alpine
