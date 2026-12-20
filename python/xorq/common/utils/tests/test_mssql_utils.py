@@ -41,6 +41,7 @@ from xorq.common.utils.mssql_utils import (  # noqa: E402
     MSSQLConfig,
     MSSQLDriverNotFound,
     MSSQLFreshnessUnavailable,
+    bracket_quote,
     make_connection_kwargs,
     make_uri,
     normalize_mssql_backend,
@@ -646,3 +647,9 @@ def test_a_temp_table_is_refused_without_a_statement(
     with pytest.raises(MSSQLFreshnessUnavailable, match="temporary table"):
         snapshot_token(make_dt(con, name=name, database=None))
     assert not con.con.statements
+
+
+def test_bracket_quote_doubles_closing_brackets() -> None:
+    assert bracket_quote("t") == "[t]"
+    assert bracket_quote("a]b]]") == "[a]]b]]]]]"
+    assert bracket_quote("[x") == "[[x]"

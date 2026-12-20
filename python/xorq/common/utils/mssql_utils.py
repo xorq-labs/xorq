@@ -15,7 +15,6 @@ import urllib.parse
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
-import sqlglot as sg
 import sqlglot.expressions as sge
 
 from xorq.common.exceptions import XorqError, XorqInputError, XorqTypeError
@@ -43,6 +42,7 @@ __all__ = [
     "MSSQLDriverNotFound",
     "MSSQLFreshnessUnavailable",
     "adbc_connect",
+    "bracket_quote",
     "get_mssql_change_signal",
     "ingestable",
     "ingestable_type",
@@ -171,6 +171,16 @@ def make_connection(**kwargs: Any) -> MSSQLBackend:
     return connect(**(make_connection_kwargs() | kwargs))
 
 
+def bracket_quote(name: str) -> str:
+    """Bracket-quote a T-SQL identifier, doubling any ``]`` in it.
+
+    Done by hand because the supported sqlglot floor (23.6.3) does not double
+    ``]`` when it quotes a T-SQL identifier, so a name holding ``]`` would end
+    its quoting early.
+    """
+    return "[" + name.replace("]", "]]") + "]"
+
+
 def rename_statement(old: str, new: str, catalog: str | None, db: str | None) -> str:
     """``sp_rename`` of table ``old`` to ``new``, run in ``catalog``.
 
@@ -180,8 +190,8 @@ def rename_statement(old: str, new: str, catalog: str | None, db: str | None) ->
     """
     procedure = "sys.sp_rename"
     if catalog:
-        procedure = f"{sg.to_identifier(catalog, quoted=True).sql('tsql')}.{procedure}"
-    source = sg.table(old, db=db, quoted=True).sql("tsql")
+        procedure = f"{bracket_quote(catalog)}.{procedure}"
+    source = ".".join(bracket_quote(part) for part in (db, old) if part is not None)
     return (
         f"EXEC {procedure} "
         f"{sge.National(this=source).sql('tsql')}, "
@@ -443,16 +453,15 @@ WHERE o.object_id = OBJECT_ID({name})"""
 
 
 def _freshness_statement(dt: ops.DatabaseTable) -> str:
-    import sqlglot as sg  # noqa: PLC0415
-    import sqlglot.expressions as sge  # noqa: PLC0415
-
     catalog, schema = dt.namespace.catalog, dt.namespace.database
-    name = sg.table(dt.name, db=schema, quoted=True).sql("tsql")
+    name = ".".join(
+        bracket_quote(part) for part in (schema, dt.name) if part is not None
+    )
     query = _FRESHNESS_QUERY.format(name=sge.National(this=name).sql("tsql"))
     if catalog is None:
         return query
-    procedure = sg.table("sp_executesql", db="sys", catalog=catalog, quoted=True)
-    return f"EXEC {procedure.sql('tsql')} {sge.National(this=query).sql('tsql')}"
+    procedure = f"{bracket_quote(catalog)}.[sys].[sp_executesql]"
+    return f"EXEC {procedure} {sge.National(this=query).sql('tsql')}"
 
 
 def _refuse(dt: ops.DatabaseTable, why: str) -> MSSQLFreshnessUnavailable:
