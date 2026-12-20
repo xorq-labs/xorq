@@ -12,15 +12,16 @@ else in it, and each could reasonably go the other way:
 
 1. **Which driver.** Every Arrow path (`to_pyarrow_batches`, `read_record_batches`
    for `into_backend` placeholders and cache puts, `read_parquet` and `read_csv`)
-   goes through one driver. The two candidates trade an install model against
-   Arrow coverage and code shared with the other ADBC backends:
+   goes through one driver. Both candidates were measured on the same tests
+   (*Alternatives*); they trade fetch speed and type handling against the fit
+   with the ADBC paths the backend is built on:
 
    | | ADBC `mssql` (Columnar) | `mssql-python` (Microsoft) |
    |---|---|---|
-   | Distribution | not on PyPI; installed out of band by `dbc install mssql` | PyPI wheel that bundles its driver |
+   | Distribution | not on PyPI; installed out of band by `dbc install mssql` (one Go shared library) | PyPI; pulls the `mssql-python-odbc` wheel (Microsoft ODBC Driver 18.7) and `mssql-python-rs` (bulk copy). Needs system `libltdl7 libkrb5-3 libgssapi-krb5-2` on Debian/Ubuntu (`libtool-ltdl krb5-libs` on RHEL) |
    | Lockable by `uv.lock` | no | yes |
-   | Arrow read / ingest surface | `fetch_record_batch`, and `adbc_ingest` through `ADBCBase` (`python/xorq/common/utils/adbc_utils.py`), the ingest the sqlite, postgres and bigquery backends already use (redshift ingests over psycopg: ADR-2332) | `cursor.arrow()` and friends, `bulkcopy_arrow()` |
-   | `vector` and `json` over Arrow | readable as text (measured below) | v1.20.0 README: `vector` as a fixed-size `list<float32>` (opt-in, `VectorTypeSupport`), `json` as `large_string`; typed JSON bulk input still release-gated (not measured here) |
+   | Arrow read / ingest surface | `fetch_record_batch`, and `adbc_ingest` (with a create mode) through `ADBCBase` (`python/xorq/common/utils/adbc_utils.py`), the ingest the sqlite, postgres and bigquery backends already use (redshift ingests over psycopg: ADR-2332) | `cursor.arrow()` / `arrow_reader()`, `bulkcopy_arrow()` (no create mode) |
+   | `vector` and `json` over Arrow (measured) | both as text | `vector` as `fixed_size_list<float32>` (opt-in, `VectorTypeSupport`), `json` as text; both bulk-copy back into their own types |
 
 2. **Which servers.** SQL Server 2025 adds `json` and `vector(n)` types and new
    functions the compiler wants to emit. Supporting 2022 too means either avoiding
@@ -178,29 +179,76 @@ from `sql_variant` cannot be ingested.
 Microsoft's PyPI driver bundles its native library, so it installs with `uv sync`
 and is captured in `uv.lock`: the property ADR-2332 treats as load-bearing.
 
-Rejected, on narrower grounds than the decision was first argued. Planning
-rejected it because its README said Arrow fetch could not read `vector` and that
-`json` was deferred for Arrow and bulk copy; that claim was recorded without a
-release number. The README at the v1.20.0 tag (the PyPI release current on
-2026-12-20) no longer says so: `arrow()`, `arrow_batch()` and `arrow_reader()`
-return a native `vector` as a fixed-size `list<float32>` (opt-in with
-`VectorTypeSupport`, and a result holding one falls back to row-wise ODBC
-retrieval), and `json` as `large_string` text. On `vector` reads it is now ahead
-of the ADBC driver, which returns text.
+Rejected for v1, on integration cost rather than driver quality: on the
+measurements below `mssql-python` is the better driver on most axes.
 
-What still holds:
-- **One ingest and stream surface.** The backend's ingest is the shared
-  `ADBCBase.adbc_ingest` (`MSSQLADBC` in
-  `python/xorq/common/utils/mssql_utils.py`), as for sqlite, postgres and
-  bigquery, and its streams are `fetch_record_batch` readers like postgres's.
-  `mssql-python` would bring its own fetch API and a second bulk path,
-  `bulkcopy_arrow()`, that only this backend uses.
-- **JSON bulk input.** The v1.20.0 README states that typed JSON bulk input is
-  release-gated; ingest of a `json` column is not a documented path there.
+An earlier draft rejected it because its README said Arrow fetch could not read
+`vector` and that `json` was deferred for Arrow and bulk copy. That claim carried
+no release number and is false of v1.20.0 (the newest on PyPI on 2026-12-20).
+`scripts/mssql_python_probe.py` then ran `mssql-python` 1.20.0 through the same
+MARS, type, ingest and throughput tests as `scripts/mssql_adbc_probe.py` (it
+imports that probe's type table and helpers), on the compose engine, with
+pyarrow 26.0.1, adbc-driver-manager 1.13.0 and driver 1.9.0 on the ADBC side.
 
-Neither of these is a measurement: the two drivers were never benchmarked
-against each other, and `mssql-python` was not probed for MARS, types or
-ingest. The comparison was dropped from the probe once the driver was decided.
+Where `mssql-python` measured ahead:
+
+- **Arrow fetch, about 1.7-2.3x faster.** 1,000,000 `functional_alltypes`-shaped
+  rows, median of 3, two runs: 3.27-3.35 s against 5.62-5.75 s with the compose
+  table's `varchar(max)` columns, 1.06-1.40 s against 2.43-2.45 s with
+  `varchar(32)`.
+- **Ingest with `table_lock=True`.** `bulkcopy_arrow` took 5.85-5.90 s
+  (`varchar(max)`) and 1.75-1.78 s (`varchar(32)`) against `adbc_ingest`'s
+  5.30-5.37 s and 3.27-3.31 s. Without `table_lock` it is slower on
+  `varchar(max)` (7.59-7.68 s) and still faster on `varchar(32)` (2.87-2.95 s).
+- **Naive timestamps stay naive.** `datetime`, `datetime2`, `smalldatetime`
+  arrive as `timestamp[us]` with no UTC tag (`datetime2(7)` still loses its last
+  100 ns digit).
+- **`vector` as an array.** With `VectorTypeSupport=v1`, `vector(3)` arrives as
+  `fixed_size_list<float32>[3]`, exact at float32, and bulk-copies back into a
+  `vector` column.
+- **`uint8` ingest.** `tinyint` read as `uint8` bulk-copies back; `adbc_ingest`
+  rejects it.
+- **MARS, and a busy connection fails fast.** Without MARS, a second statement
+  on a streaming connection errors at once ("Connection is busy with results
+  for another command") instead of blocking. MARS works when set with
+  `attrs_before={1224: 1}` (`SQL_COPT_SS_MARS_ENABLED`); the connection-string
+  keywords `MARS_Connection` and `MultipleActiveResultSets` are rejected as
+  unknown.
+
+Where the ADBC driver is ahead:
+
+- **It fits the backend as built.** The backend's ingest is the shared
+  `ADBCBase.adbc_ingest` (`MSSQLADBC` in `python/xorq/common/utils/mssql_utils.py`),
+  as for sqlite, postgres and bigquery, with a create mode that in-memory
+  tables, `read_record_batches` and `read_parquet` rely on, and its streams are
+  `fetch_record_batch` readers. `bulkcopy_arrow` has no create mode, so a switch
+  means generating DDL from Arrow schemas, plus a stream wrapper in place of
+  `fetch_record_batch`.
+- **`uniqueidentifier` as the `arrow.uuid` extension type**; `mssql-python`
+  returns upper-case text.
+- **`datetimeoffset` options.** ADBC can keep the instant at ns or the offset as
+  a struct; `mssql-python` normalizes to `+00:00` at µs with no option seen.
+- Each fails on one exotic type: ADBC cannot read `hierarchyid`; `mssql-python`
+  returns it as raw CLR bytes and cannot read `sql_variant`. Either failure
+  breaks a `SELECT *` of the table holding it.
+
+`json` is a draw: both read it as minified text, and both ingest it into a
+`json` column. The earlier ground that `mssql-python`'s JSON bulk input is
+release-gated did not hold: bulk-copying a `large_string` column into `json`
+worked, whatever the README says.
+
+Packaging is not the win it looks like for `mssql-python`. It is lockable, but
+it still needs system libraries (the Kerberos and libltdl packages in the
+table above; on Ubuntu 24.04 they were already present). The ADBC driver needs
+`dbc install mssql` and nothing else.
+
+Not measured: memory, concurrent streams, row counts beyond 1,000,000,
+`mssql-python`'s alternative Rust ODBC provider (`MSSQL_PYTHON_NATIVE_PROVIDER`),
+and whether ADBC has a table-lock or batch-size ingest option.
+
+So the decision to keep ADBC for v1 rests on what a switch would cost in the
+backend already built and tested on it, not on ADBC being the better driver.
+Moving to `mssql-python` is tracked as kata fs23.
 
 ### A shared connection relying on MARS
 
@@ -213,7 +261,8 @@ without error until the stream ends. Under this layout a single-threaded
 `RemoteTable` read that issues an outer query while its stream is open would hang
 forever. Even if a future driver release added MARS, sharing would make one
 session carry every stream's state, which the postgres backend already found
-unsafe for psycopg.
+unsafe for psycopg. `mssql-python` does support MARS (above), so a switch to it
+would reopen this question, but not settle it: the shared-state objection stands.
 
 ### Supporting SQL Server 2022 through version detection
 
@@ -262,13 +311,12 @@ identity instead of the server's.
 Rerun `scripts/mssql_adbc_probe.py` when the driver, dbc or the engine image is
 bumped, and compare against the tables above.
 
-- **Driver choice:** reopen if Columnar publishes the driver as a lockable
-  wheel (removes the lockfile cost), or if `mssql-python`'s JSON bulk input
-  ships and a native `vector` column matters more than one shared ingest
-  surface. Its v1.20.0 read path already returns `vector` as `list<float32>`,
-  so that half of the original trigger is met; measure it with the probe's
-  type table before deciding. A new driver is a new decision recorded in a new
-  ADR.
+- **Driver choice:** kata fs23 evaluates moving to `mssql-python`, measuring
+  what this comparison did not (memory, concurrency, larger loads, its Rust
+  provider, an ADBC table-lock option) against the cost of a switch (DDL for
+  ingest, a stream wrapper, `uuid` as text, `sql_variant` unreadable). Rerun
+  both probes, `scripts/mssql_adbc_probe.py` and `scripts/mssql_python_probe.py`,
+  on any driver bump; a switch is a new decision recorded in a new ADR.
 - **Connection layout:** a shared connection is worth reconsidering only if the
   probe's MARS table changes, that is, the driver gains a MARS option and a
   second statement succeeds while a stream is open.
