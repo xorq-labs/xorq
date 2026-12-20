@@ -188,11 +188,12 @@ bsl = [
     "boring-semantic-layer>=0.3.13",
 ]
 mssql = [
-    # >=1.8: manifest-based driver resolution for dbapi.connect(driver="mssql").
+    # >=1.9: the first release whose dbapi.connect takes `uri=`, which
+    # mssql_utils.adbc_connect passes (1.7 and 1.8 raise TypeError on it).
     # The driver itself is installed out of band with `dbc install mssql`
     # (https://dbc.columnar.tech); the backend names that command when it is
     # missing.
-    "adbc-driver-manager>=1.8.0",
+    "adbc-driver-manager>=1.9.0",
 ]
 databricks = [
     "databricks-sql-connector>=3.0.0",
