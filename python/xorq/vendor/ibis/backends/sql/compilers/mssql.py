@@ -528,6 +528,10 @@ class MSSQLCompiler(SQLGlotCompiler):
     def visit_Sum(self, op, *, arg, where):
         if op.arg.dtype.is_boolean():
             arg = self._bool_to_int(arg, dt.int64)
+        elif op.arg.dtype.is_integer() and op.arg.dtype != op.dtype:
+            # SUM keeps its argument's type (INT overflows past 2**31 - 1);
+            # ibis types the sum of a narrower integer as int64
+            arg = self.cast(arg, op.dtype)
         return self.agg.sum(arg, where=where)
 
     def visit_Mean(self, op, *, arg, where):

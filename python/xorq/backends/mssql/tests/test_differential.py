@@ -313,6 +313,20 @@ CASES = {
     "std_var": Case(
         _agg(s=lambda a: a.double_col.std(), v=lambda a: a.int_col.var(how="pop"))
     ),
+    "sum_int32_past_int_max": Case(
+        # an int32 column of 2e9s: ibis types the sum int64, SQL Server's
+        # SUM(INT) is INT and overflows at 2**31 - 1
+        lambda t: (
+            _at(t)
+            .group_by("string_col")
+            .aggregate(
+                s=ibis.ifelse(
+                    _at(t).id >= 0, ibis.literal(2_000_000_000, "int32"), _at(t).int_col
+                ).sum(),
+                w=_at(t).int_col.sum(where=_at(t).bool_col),
+            )
+        )
+    ),
     "bool_value_exprs": Case(
         lambda t: _at(t).select(
             "id",

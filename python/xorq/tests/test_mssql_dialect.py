@@ -203,6 +203,9 @@ def _cases() -> dict[str, ir.Table]:
         "agg_boolean_values": t.group_by(p=t.x > 1)
         .agg(mx=t.flag.max(), mn=(t.x > 0).min(), m=t.flag.mean(), s=t.flag.sum())
         .order_by("p"),
+        "agg_sum_widens": t.agg(
+            si=t.i32.sum(), sl=t.id.sum(), sw=t.i32.sum(where=t.flag)
+        ),
         "agg_group_concat": t.group_by("grp").agg(ss=t.s.group_concat(",")),
         "agg_approx": t.agg(q=t.x.approx_quantile(0.5), nd=t.id.approx_nunique()),
         "agg_having": t.group_by("grp").having(t.count() > 1).agg(total=t.x.sum()),
