@@ -46,6 +46,28 @@ up *backends:
 up-ci *backends:
     docker compose up --wait --pull missing {{ backends }}
 
+# start SQL Server 2025 alone (one logged retry) and load the testing data into ibis_testing
+up-mssql:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{ justfile_directory() }}"
+    if [ ! -d ci/ibis-testing-data/csv ]; then
+        echo "ci/ibis-testing-data/csv is missing: run 'just download-data' first" >&2
+        exit 1
+    fi
+    # The 2025 image crashes during startup on a few percent of starts
+    # (microsoft/mssql-docker#974, #977), and restart: on-failure does not
+    # cover a crash during the first `up --wait`: so retry once, by hand.
+    if ! docker compose up --wait --pull missing mssql; then
+        echo "::warning::mssql did not become healthy; its logs follow, then one retry" >&2
+        docker compose logs mssql >&2 || true
+        docker compose rm -sf mssql
+        docker compose up --wait --pull missing mssql
+    fi
+    # single quotes: the container's shell expands the password, not this one
+    docker compose exec -T mssql sh -c \
+        '/opt/mssql-tools18/bin/sqlcmd -C -b -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -i /schema/mssql.sql'
+
 # generate API documentation
 docs-apigen *args:
     cd docs && uv run --no-sync quartodoc interlinks
