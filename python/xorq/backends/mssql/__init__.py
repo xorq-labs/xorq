@@ -26,7 +26,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import ParseResult, parse_qsl, unquote_plus
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import sqlglot as sg
 import sqlglot.expressions as sge
 from adbc_driver_manager import dbapi
@@ -95,28 +97,109 @@ def _driver_scale(scale: int | None) -> int | None:
     return scale if scale is None else min(scale, 6)
 
 
-def _decode_vectors(
-    data: pa.RecordBatch | pa.Table, schema: pa.Schema
-) -> pa.RecordBatch | pa.Table:
-    """Parse vector columns the driver delivers as JSON array text.
+def _decode_vector(column: pa.Array, typ: pa.DataType) -> pa.Array:
+    """Parse a vector column the driver delivers as JSON array text.
 
     The ADBC mssql driver has no vector TDS support, so SQL Server sends a
     vector as varchar(max) text such as '[1.0000000e+000,2.5000000e+000]';
     a json column needs nothing, being string-backed in Arrow already.
     """
-    columns = list(data.columns)
-    changed = False
-    for i, field in enumerate(schema):
-        column = columns[i]
-        if pa.types.is_list(field.type) and pa.types.is_string(column.type):
-            columns[i] = pa.array(
-                [None if v is None else json.loads(v) for v in column.to_pylist()],
-                type=field.type,
-            )
-            changed = True
-    if not changed:
-        return data
-    return type(data).from_arrays(columns, names=data.column_names)
+    return pa.array(
+        [None if v is None else json.loads(v) for v in column.to_pylist()], type=typ
+    )
+
+
+_HEX_DIGITS = np.frombuffer(b"0123456789abcdef", dtype=np.uint8)
+# where the 32 hex digits go in the 36-character 8-4-4-4-12 form
+_UUID_DIGIT_POSITIONS = np.array([i for i in range(36) if i not in (8, 13, 18, 23)])
+
+
+def _uuid_text(column: pa.ExtensionArray) -> pa.StringArray:
+    """An ``arrow.uuid`` column as canonical lowercase 8-4-4-4-12 text.
+
+    The driver delivers ``uniqueidentifier`` as the ``arrow.uuid`` extension
+    with its 16 bytes already in RFC 4122 order (it undoes SQL Server's
+    mixed-endian GUID layout), so the text is the bytes in hex, in order:
+    what ``str(uuid.UUID(bytes=...))``, postgres and duckdb give. A plain
+    cast would reinterpret the bytes as UTF-8, failing or returning garbage.
+    """
+    storage = column.storage
+    n = len(storage)
+    if n == 0:
+        return pa.array([], pa.string())
+    start = storage.offset * 16
+    raw = np.frombuffer(storage.buffers()[1], dtype=np.uint8)[start : start + n * 16]
+    raw = raw.reshape(n, 16)
+    digits = np.empty((n, 32), dtype=np.uint8)
+    digits[:, 0::2] = _HEX_DIGITS[raw >> 4]
+    digits[:, 1::2] = _HEX_DIGITS[raw & 0x0F]
+    text = np.full((n, 36), ord("-"), dtype=np.uint8)
+    text[:, _UUID_DIGIT_POSITIONS] = digits
+    offsets = np.arange(0, 36 * (n + 1), 36, dtype=np.int32)
+    validity = storage.is_valid().buffers()[1] if storage.null_count else None
+    return pa.Array.from_buffers(
+        pa.string(),
+        n,
+        [validity, pa.py_buffer(offsets), pa.py_buffer(text)],
+        null_count=storage.null_count,
+    )
+
+
+def _is_uuid(typ: pa.DataType) -> bool:
+    return isinstance(typ, pa.BaseExtensionType) and typ.extension_name == "arrow.uuid"
+
+
+def _conform_column(column: pa.Array, typ: pa.DataType) -> pa.Array:
+    """``column`` as the driver delivered it, as the schema's ``typ``."""
+    if pa.types.is_list(typ) and pa.types.is_string(column.type):
+        return _decode_vector(column, typ)
+    if _is_uuid(column.type):
+        if pa.types.is_string(typ) or pa.types.is_large_string(typ):
+            return _uuid_text(column).cast(typ)
+        return column.storage.cast(typ)
+    if (
+        pa.types.is_decimal(column.type)
+        and pa.types.is_decimal(typ)
+        and column.type.scale > typ.scale
+    ):
+        return _narrow_decimal(column, typ)
+    return column.cast(typ)
+
+
+def _narrow_decimal(column: pa.Array, typ: pa.DataType) -> pa.Array:
+    """A decimal column the server typed wider than the expression, as ``typ``.
+
+    SQL Server sizes arithmetic and AVG results by its own rules (avg of
+    decimal(10,2) is decimal(38,6), d * d decimal(21,4)) and ibis types them
+    narrower. The extra digits are rounded half away from zero, as
+    ``CAST(... AS decimal(p, s))`` does on SQL Server, postgres and duckdb,
+    so ``to_pyarrow`` and ``execute`` agree with each other and with duckdb's
+    ``execute``. A value too large for ``typ``'s precision raises rather than
+    wrap, as the unchecked cast ibis's ``PyArrowData`` makes would.
+    """
+    rounded = pc.round(column, ndigits=typ.scale, round_mode="half_towards_infinity")
+    return rounded.cast(typ)
+
+
+def _conform(
+    data: pa.RecordBatch | pa.Table, schema: pa.Schema
+) -> pa.RecordBatch | pa.Table:
+    """``data`` (the driver's columns, in order) as ``schema``.
+
+    Column by column, so a type the driver delivers differently from the
+    schema's Arrow type gets its own conversion (``_conform_column``).
+    """
+
+    def conform(column: pa.Array | pa.ChunkedArray, typ: pa.DataType) -> Any:
+        if isinstance(column, pa.ChunkedArray):
+            chunks = [_conform_column(chunk, typ) for chunk in column.chunks]
+            return pa.chunked_array(chunks, type=typ)
+        return _conform_column(column, typ)
+
+    return type(data).from_arrays(
+        [conform(column, field.type) for column, field in zip(data.columns, schema)],
+        schema=schema,
+    )
 
 
 def _close_all(closeables: tuple[Any, ...]) -> None:
@@ -207,8 +290,7 @@ def _closing_batches(
 ) -> Iterator[pa.RecordBatch]:
     try:
         for batch in reader:
-            batch = batch.rename_columns(schema.names)
-            yield _decode_vectors(batch, schema).cast(schema)
+            yield _conform(batch, schema)
     finally:
         resources.close()
 
@@ -931,8 +1013,7 @@ class Backend(
     def _fetch_from_cursor(
         self, cursor: dbapi.Cursor, schema: sch.Schema
     ) -> pd.DataFrame:
-        table = cursor.fetch_arrow_table().rename_columns(list(schema.names))
-        table = _decode_vectors(table, schema.to_pyarrow())
+        table = _conform(cursor.fetch_arrow_table(), schema.to_pyarrow())
         df = table.to_pandas(timestamp_as_object=True)
         return PandasData.convert_table(df, schema)
 
