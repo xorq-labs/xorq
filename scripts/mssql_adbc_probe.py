@@ -37,8 +37,13 @@ Recipe (any container runtime; the SA password is a throwaway)::
     docker rm -f mssql-probe
 
 ``--uri`` defaults to the URI above. The probe creates a database
-``xorq_adbc_probe`` (``--database``), works only inside it, and drops it at the
-end.
+``xorq_adbc_probe`` (``--database``) with collation
+``SQL_Latin1_General_CP1_CI_AS``, works only inside it, and drops it at the
+end, so it also runs against the repo's compose engine, whose UTF-8 server
+collation would otherwise refuse the text/ntext columns::
+
+    python scripts/mssql_adbc_probe.py \\
+      --uri 'mssql://sa:1bis_Testing%21@localhost:1433?database=master'
 """
 
 from __future__ import annotations
@@ -58,6 +63,11 @@ from adbc_driver_manager import dbapi
 
 
 DEFAULT_URI = "mssql://sa:Probe%21Passw0rd123@localhost:14333?database=master"
+# The probe database's collation, fixed whatever the server's: text and ntext
+# columns are refused under a UTF-8 collation (error 4188, "The legacy LOB types
+# do not support UTF-8 or UTF-16 encodings"), and compose.yaml's engine defaults
+# to Latin1_General_100_BIN2_UTF8. This is SQL Server's own default collation.
+PROBE_COLLATION = "SQL_Latin1_General_CP1_CI_AS"
 MARS_ROWS = 500_000
 MARS_SQL = (
     f"SELECT TOP ({MARS_ROWS}) a.object_id, b.name "
@@ -495,7 +505,7 @@ def main() -> None:
         f"ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}] END"
     )
     run(admin, drop)
-    run(admin, f"CREATE DATABASE [{db}]")
+    run(admin, f"CREATE DATABASE [{db}] COLLATE {PROBE_COLLATION}")
     uri = with_query(args.uri, database=db)
     try:
         if not args.skip_mars:
