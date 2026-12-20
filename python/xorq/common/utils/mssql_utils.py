@@ -17,6 +17,11 @@ from typing import TYPE_CHECKING, Any
 
 from xorq.common.exceptions import XorqError, XorqTypeError
 from xorq.common.utils.adbc_utils import ADBCBase
+from xorq.common.utils.env_utils import (
+    EnvConfigable,
+    env_templates_dir,
+    parse_bool_env,
+)
 
 
 if TYPE_CHECKING:
@@ -31,12 +36,15 @@ __all__ = [
     "DRIVER_NAME",
     "INSTALL_HINT",
     "MSSQLADBC",
+    "MSSQLConfig",
     "MSSQLDriverNotFound",
     "MSSQLFreshnessUnavailable",
     "adbc_connect",
     "get_mssql_change_signal",
     "ingestable",
     "ingestable_type",
+    "make_connection",
+    "make_connection_kwargs",
     "make_uri",
     "normalize_mssql_backend",
     "normalize_mssql_databasetable",
@@ -100,6 +108,56 @@ def _uri_value(value: Any) -> str:
             return "true" if value else "false"
         case _:
             return str(value)
+
+
+ENV_PREFIX = "MSSQL_"
+
+# One field per line of the template, named without the prefix: ``host`` is
+# read from MSSQL_HOST, ``trust_server_certificate`` from
+# MSSQL_TRUST_SERVER_CERTIFICATE.
+MSSQLConfig = EnvConfigable.subclass_from_env_file(
+    env_templates_dir.joinpath(".env.mssql.template"), prefix=ENV_PREFIX
+)
+
+# Passed to the backend as ``$MSSQL_USER`` / ``$MSSQL_PASSWORD``, not as their
+# values: the backend substitutes them when it connects, and a saved profile
+# keeps the reference, so the password is never written to it.
+_BY_REFERENCE = frozenset({"user", "password"})
+
+
+def make_connection_kwargs() -> dict[str, Any]:
+    """``Backend.do_connect`` keyword arguments from the MSSQL_* variables.
+
+    An unset or empty variable is left out, so ``do_connect``'s default
+    applies. ``port`` becomes an int and ``trust_server_certificate`` a bool
+    (true/false, 1/0, yes/no, on/off); any other value raises ``ValueError``.
+    """
+    config = MSSQLConfig.from_env()
+
+    def convert(name: str, value: str) -> Any:
+        match name:
+            case "port":
+                return int(value)
+            case "trust_server_certificate":
+                return parse_bool_env(value)
+            case _ if name in _BY_REFERENCE:
+                return f"${ENV_PREFIX}{name.upper()}"
+            case _:
+                return value
+
+    return {
+        name: convert(name, value)
+        for name in config.varnames
+        if name != "env_file" and (value := config[name])
+    }
+
+
+def make_connection(**kwargs: Any) -> MSSQLBackend:
+    """Connect to SQL Server with the MSSQL_* variables; ``kwargs`` override
+    them. See ``.env.mssql.template`` for the variables."""
+    from xorq.backends.mssql import connect  # noqa: PLC0415
+
+    return connect(**(make_connection_kwargs() | kwargs))
 
 
 def adbc_connect(uri: str, *, autocommit: bool = True) -> dbapi.Connection:

@@ -31,6 +31,24 @@ def test_connect_reports_sql_server_2025(con: Backend) -> None:
     assert con.current_database == "dbo"
 
 
+def test_connect_env_reads_the_mssql_variables(
+    mssql_settings: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in mssql_settings.items():
+        monkeypatch.setenv(f"MSSQL_{name.upper()}", str(value))
+    con = xo.mssql.connect_env()
+    try:
+        assert con.address == (
+            mssql_settings["host"],
+            mssql_settings["port"],
+            mssql_settings["database"],
+        )
+        assert "SQL Server 2025" in con.version
+        assert con.table("functional_alltypes").count().execute() > 0
+    finally:
+        con.disconnect()
+
+
 def test_list_tables(con: Backend) -> None:
     tables = con.list_tables()
     assert "functional_alltypes" in tables
