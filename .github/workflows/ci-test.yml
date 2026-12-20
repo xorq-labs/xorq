@@ -16,6 +16,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # the dbc CLI and the ADBC mssql driver it installs, for the mssql entry
+  DBC_VERSION: "0.3.1"
+  MSSQL_DRIVER_VERSION: "1.9.0"
 
 jobs:
   changes:
@@ -135,6 +139,14 @@ jobs:
             extras:
               - --extra trino
               - --extra duckdb
+          # not parallel: one engine and one database, until each xdist
+          # worker gets its own database
+          - name: mssql
+            services: mssql
+            extras:
+              - --extra mssql
+              - --extra duckdb
+              - --extra datafusion
     steps:
       - uses: actions/checkout@v6
 
@@ -196,9 +208,41 @@ jobs:
       - uses: ./.github/actions/postgres
         if: ${{ contains(matrix.backend.services, 'postgres') }}
 
+      # mssql starts in its own step below: up-ci does not retry
       - name: start services
-        if: ${{ matrix.backend.services && matrix.backend.services != 'postgres' }}
+        if: ${{ matrix.backend.services && matrix.backend.services != 'postgres' && matrix.backend.name != 'mssql' }}
         run: just up-ci ${{ matrix.backend.services }}
+
+      # The backend loads the driver through the ADBC driver manager, which
+      # finds what dbc installs under ~/.config/adbc. Both versions pinned:
+      # this job runs on fork pull requests. dbc comes from PyPI rather than
+      # the curl | sh installer, so uv pins and verifies it.
+      - name: Cache the ADBC mssql driver
+        id: mssql-driver
+        if: matrix.backend.name == 'mssql'
+        uses: actions/cache@v5
+        with:
+          path: ~/.config/adbc
+          key: adbc-mssql-${{ env.MSSQL_DRIVER_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install the ADBC mssql driver
+        if: matrix.backend.name == 'mssql' && steps.mssql-driver.outputs.cache-hit != 'true'
+        run: uvx "dbc@$DBC_VERSION" install "mssql=$MSSQL_DRIVER_VERSION"
+
+      # The 2025 engine starts alone, with nothing else starting beside it
+      # (its startup-crash rate rises under concurrency), and up-mssql retries
+      # a failed start once, then loads the testing data.
+      - name: start mssql
+        if: matrix.backend.name == 'mssql'
+        run: |
+          just up-mssql
+          cat >> "$GITHUB_ENV" <<'ENV'
+          MSSQL_HOST=localhost
+          MSSQL_PORT=1433
+          MSSQL_USER=sa
+          MSSQL_PASSWORD=1bis_Testing!
+          MSSQL_DATABASE=ibis_testing
+          ENV
 
       # Leaves out what other steps already run: bare_install (the bare-install
       # step below), scripts/tests (ci-adr) and scripts/style_tests (ci-lint),

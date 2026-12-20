@@ -27,6 +27,42 @@ services:
       - postgres:/data
       - ./db/postgres.sql:/docker-entrypoint-initdb.d/create_tables.sql
 
+  mssql:
+    # SQL Server 2025 on the ubuntu-22.04 base, pinned by digest: the
+    # ubuntu-24.04 images (and 2025-latest, which resolves to one) crash at
+    # startup more often (microsoft/mssql-docker#974, #977). Bump to 2025 CU12
+    # when it is published (#974's promised fix). amd64 only.
+    image: mcr.microsoft.com/mssql/server:2025-CU11-GDR1-ubuntu-22.04@sha256:f37f7e7a69b4a2b009a838d72cc4327a8a54352e241e9cc245db95c85d166e3f
+    platform: linux/amd64
+    # No cpus: limit: a visible CPU count not divisible by the cores per
+    # socket crashes the engine (microsoft/mssql-docker#951).
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      # a throwaway constant for a local test engine, not a secret
+      MSSQL_SA_PASSWORD: 1bis_Testing!
+      # Case-sensitive and UTF-8, as upstream ibis tests against: the default
+      # SQL_Latin1_General_CP1_CI_AS is case-insensitive, which would hide
+      # bugs for users of case-sensitive collations.
+      MSSQL_COLLATION: Latin1_General_100_BIN2_UTF8
+    healthcheck:
+      # ~90 s: interval 2s x 45 retries
+      interval: 2s
+      retries: 45
+      test:
+        - CMD-SHELL
+        - /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$$MSSQL_SA_PASSWORD" -Q "SELECT 1"
+    ports:
+      - 1433:1433
+    networks:
+      - mssql
+    # read by `just up-mssql`, which loads them after the engine is healthy
+    volumes:
+      - ./ci/ibis-testing-data/csv:/data:ro
+      # the directory, not the file: an editor that replaces db/mssql.sql
+      # would leave a running container reading the old one
+      - ./db:/schema:ro
+
   hive-metastore-db:
     image: postgres:17.9-alpine
     environment:
@@ -117,6 +153,7 @@ services:
       - $PWD/docker/trino/jvm.config:/etc/trino/jvm.config:ro
 
 networks:
+  mssql:
   postgres:
   trino:
 

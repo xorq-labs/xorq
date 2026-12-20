@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from functools import partial
 from typing import NoReturn
 
@@ -1356,7 +1357,56 @@ class ExasolType(SqlglotType):
 class MSSQLType(SqlglotType):
     dialect = "mssql"
 
-    unknown_type_strings = FrozenDict({"hierarchyid": dt.string})
+    unknown_type_strings = FrozenDict(
+        {
+            "hierarchyid": dt.string,
+            # sqlglot 23 parses smalldatetime as DATETIME, losing its scale.
+            "smalldatetime": dt.Timestamp(
+                scale=0, nullable=SqlglotType.default_nullable
+            ),
+        }
+    )
+
+    # SQL Server 2025 vector(n [, float32 | float16]); float32 is the default
+    # base type, float16 is a preview feature.
+    _VECTOR_RE = re.compile(
+        r"^\s*vector\s*(?:\(\s*\d+\s*(?:,\s*(float32|float16)\s*)?\))?\s*$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def from_string(cls, text: str, nullable: bool | None = None) -> dt.DataType:
+        # sqlglot 23 cannot parse vector(n) and sqlglot 28 cannot parse
+        # vector(n, float16), so match it before sqlglot sees it.
+        #
+        # Type names as the catalog spells them map here: TYPE_NAME on
+        # sys.columns gives 'json' and 'vector', and a vector's max_length is
+        # 8 + 4 * dimensions (measured on 2025-CU11). A result set described
+        # by sp_describe_first_result_set, or read by a driver without the
+        # JSONSUPPORT / vector TDS extensions, reports both as varchar(max)
+        # (Latin1_General_100_BIN2_UTF8) and reads as a string; the reader
+        # has to parse those back (vector arrives as JSON array text, e.g.
+        # '[1.0000000e+000,2.5000000e+000]').
+        if (match := cls._VECTOR_RE.match(text)) is not None:
+            value_type = dt.float16 if match.group(1) == "float16" else dt.float32
+            return dt.Array(
+                value_type,
+                nullable=cls.default_nullable if nullable is None else nullable,
+            )
+        dtype = super().from_string(text, nullable=nullable)
+        if nullable is not None and dtype.nullable != nullable:
+            # unknown_type_strings hits return their stored nullability
+            dtype = dtype.copy(nullable=nullable)
+        return dtype
+
+    @classmethod
+    def _from_sqlglot_VECTOR(cls, *_) -> dt.Array:
+        return dt.Array(dt.float32, nullable=cls.default_nullable)
+
+    @classmethod
+    def _from_sqlglot_JSON(cls) -> dt.JSON:
+        # SQL Server 2025's native json type.
+        return dt.JSON(nullable=cls.default_nullable)
 
     @classmethod
     def _from_sqlglot_BIT(cls):
@@ -1373,6 +1423,17 @@ class MSSQLType(SqlglotType):
         )
 
     @classmethod
+    def _from_sqlglot_DATETIME2(cls, n=None):
+        # sqlglot 28 parses datetime2 and smalldatetime as their own type
+        # codes; sqlglot 23 parsed both as DATETIME.
+        return cls._from_sqlglot_DATETIME(n)
+
+    @classmethod
+    def _from_sqlglot_SMALLDATETIME(cls):
+        # Minute precision; whole seconds are the nearest ibis scale.
+        return dt.Timestamp(scale=0, nullable=cls.default_nullable)
+
+    @classmethod
     def _from_sqlglot_TIMESTAMP(cls):
         return dt.Binary(nullable=False)
 
@@ -1382,6 +1443,12 @@ class MSSQLType(SqlglotType):
             this=typecode.VARCHAR,
             expressions=[sge.DataTypeParam(this=sge.Var(this="max"))],
         )
+
+    @classmethod
+    def _from_ibis_UUID(cls, dtype: dt.UUID) -> sge.DataType:
+        # Parsed rather than named: sqlglot 28 dropped Type.UNIQUEIDENTIFIER
+        # for Type.UUID, which sqlglot 23's T-SQL generator prints as UUID.
+        return sge.DataType.build("uniqueidentifier", dialect="tsql")
 
     @classmethod
     def _from_ibis_Array(cls, dtype: dt.String) -> sge.DataType:
