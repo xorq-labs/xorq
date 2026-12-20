@@ -52,6 +52,10 @@ _NOT_REMOTE_PUT = frozenset(
         "pyiceberg",
         "gizmosql",
         "xorq_flight",
+        # remote, with a ``read_record_batches`` and a server-side
+        # ``SELECT ... INTO``, but its put path is not tested yet; the
+        # mssql caching change moves it to ``REMOTE_PUT_BACKENDS``
+        "mssql",
     )
 )
 
