@@ -12,5 +12,5 @@ SELECT
   ) AS [rp],
   CHARINDEX('x', [t0].[s]) - 1 AS [pos],
   IIF([t0].[s] LIKE CONCAT('%', 'z'), 1, 0) AS [ends],
-  IIF(CONTAINS([t0].[s], 'q'), 1, 0) AS [has]
+  IIF(CHARINDEX('q', [t0].[s]) > 0, 1, 0) AS [has]
 FROM [t] AS [t0]

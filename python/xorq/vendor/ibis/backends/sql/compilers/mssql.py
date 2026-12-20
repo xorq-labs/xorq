@@ -357,6 +357,11 @@ class MSSQLCompiler(SQLGlotCompiler):
             return self.f.charindex(substr, arg, start)
         return self.f.charindex(substr, arg)
 
+    def visit_StringContains(self, op, *, haystack, needle):
+        # Not the base "contains" mapping: T-SQL CONTAINS is the full-text
+        # predicate and fails (Msg 7601) on a table without a full-text index.
+        return self.f.charindex(needle, haystack) > 0
+
     def visit_Round(self, op, *, arg, digits):
         return self.f.round(arg, digits if digits is not None else 0)
 

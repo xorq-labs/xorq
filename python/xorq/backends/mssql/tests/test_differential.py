@@ -212,11 +212,6 @@ CASES = {
         lambda t: t.awards_players.filter(
             t.awards_players.awardID.contains("Star")
         ).select("playerID", "yearID", "awardID"),
-        xfail=(
-            "StringContains renders as the full-text predicate CONTAINS(col, "
-            "'Star'), Msg 7601 on a table without a full-text index; needs "
-            "CHARINDEX(needle, haystack) > 0"
-        ),
     ),
     "startswith_endswith": Case(
         lambda t: t.awards_players.select(
