@@ -922,11 +922,21 @@ def test_http_head_local_failure_text(monkeypatch, make_error, reason):
     assert str(excinfo.value).endswith(f"metadata: {reason}")
 
 
-def test_http_head_malformed_url_raises_the_head_failure():
-    """A URL the Request constructor rejects still raises the failed-HEAD
-    error, its secret redacted, rather than urllib's own ValueError."""
+@pytest.mark.parametrize(
+    "url",
+    (
+        # urllib's Request rejects it with a ValueError
+        pytest.param("http://[::1/a?sig=SECRET", id="value-error"),
+        # http.client reads PASS as a port and raises InvalidURL before
+        # connecting
+        pytest.param("http://user:PASS/SECRET@127.0.0.1:9/a.csv", id="invalid-url"),
+    ),
+)
+def test_http_head_malformed_url_raises_the_head_failure(url):
+    """A URL urllib or http.client rejects still raises the failed-HEAD
+    error, its secret redacted, rather than their own exception."""
     with pytest.raises(OSError, match="failed to HEAD") as excinfo:
-        _normalize_path_stat("http://[::1/a?sig=SECRET")
+        _normalize_path_stat(url)
 
     assert str(excinfo.value).endswith("invalid URL")
     assert "SECRET" not in str(excinfo.value)
