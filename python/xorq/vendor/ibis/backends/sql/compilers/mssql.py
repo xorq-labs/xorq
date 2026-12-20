@@ -101,9 +101,6 @@ class MSSQLCompiler(SQLGlotCompiler):
         ops.Median,
         ops.Mode,
         ops.NthValue,
-        ops.RegexExtract,
-        ops.RegexReplace,
-        ops.RegexSearch,
         ops.RegexSplit,
         ops.RowID,
         ops.StringSplit,
@@ -168,6 +165,34 @@ class MSSQLCompiler(SQLGlotCompiler):
         if conversions:
             table_expr = table_expr.mutate(**conversions)
         return super().to_sqlglot(table_expr, limit=limit, params=params)
+
+    # SQL Server 2025 regular expressions (RE2 syntax). REGEXP_LIKE needs
+    # database compatibility level 170 or above: below it the server answers
+    # "'REGEXP_LIKE' is not a recognized built-in function name" (Msg 195,
+    # measured at level 160 on 2025-CU11). REGEXP_SUBSTR and REGEXP_REPLACE
+    # work at every level. The table-valued REGEXP_MATCHES and
+    # REGEXP_SPLIT_TO_TABLE also need 170 (or the
+    # ALLOW_BUILTIN_TVF_IN_ALL_COMPAT_LEVELS scoped configuration), but
+    # nothing here emits them: RegexSplit returns an array, which SQL Server
+    # lacks. A new database on SQL Server 2025 inherits 170 from model; a
+    # restored or attached one keeps its old level.
+    # https://learn.microsoft.com/sql/t-sql/functions/regexp-like-transact-sql
+    # A T-SQL string literal has no backslash escapes, so a pattern such as
+    # '\d+' reaches the engine unchanged.
+
+    def visit_RegexSearch(self, op, *, arg, pattern):
+        return sge.RegexpLike(this=arg, expression=pattern)
+
+    def visit_RegexExtract(self, op, *, arg, pattern, index):
+        # REGEXP_SUBSTR(s, pattern, start, occurrence, flags, group): group 0
+        # is the whole match, as in ibis; no match gives NULL.
+        return self.f.regexp_substr(arg, pattern, 1, 1, "c", index)
+
+    def visit_RegexReplace(self, op, *, arg, pattern, replacement):
+        # The default occurrence, 0, replaces every match. \1..\9 in the
+        # replacement insert a group. The docs say `&` inserts the whole
+        # match; on 2025-CU11 it is kept literally ('a' -> 'x&y' gives 'x&y').
+        return self.f.regexp_replace(arg, pattern, replacement)
 
     def visit_RandomUUID(self, op, **_):
         return self.f.newid()
@@ -375,8 +400,7 @@ class MSSQLCompiler(SQLGlotCompiler):
             )
         elif dtype.is_uuid():
             return sge.Cast(
-                this=sge.convert(str(value)),
-                to=sge.DataType(this=sge.DataType.Type.UNIQUEIDENTIFIER),
+                this=sge.convert(str(value)), to=self.type_mapper.from_ibis(dtype)
             )
         elif dtype.is_binary():
             return self.f.convert(
