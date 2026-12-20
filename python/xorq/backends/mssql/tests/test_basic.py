@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import time
 from pathlib import Path
@@ -140,6 +141,30 @@ def test_closing_a_reader_closes_its_connection(con: Backend, read_first: bool) 
         assert reader.read_next_batch().num_rows
     assert count_sessions(con) == baseline + 1
     reader.close()
+    assert wait_for_sessions(con, baseline) == baseline
+
+
+def test_an_open_raw_sql_cursor_does_not_block_the_backend(con: Backend) -> None:
+    """An unread ``raw_sql`` result must not hold the backend's connection
+    (kata wdkh): ``list_tables`` used to hang silently until it was closed."""
+    cur = con.raw_sql(LARGE_RESULT)
+    # not ``with``: on a hang, its exit would wait for the blocked thread,
+    # which only closing the cursor below releases
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        assert cur.fetchone() is not None
+        tables = pool.submit(con.list_tables).result(timeout=10)
+        assert "functional_alltypes" in tables
+    finally:
+        cur.close()
+        pool.shutdown(wait=True)
+
+
+def test_a_raw_sql_cursor_closes_its_connection(con: Backend) -> None:
+    baseline = count_sessions(con)
+    with con.raw_sql("SELECT 1") as cur:
+        assert cur.fetchall() == [(1,)]
+        assert count_sessions(con) == baseline + 1
     assert wait_for_sessions(con, baseline) == baseline
 
 

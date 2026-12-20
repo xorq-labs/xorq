@@ -138,6 +138,33 @@ class _StreamResources:
         self._finalizer()
 
 
+class _OwningCursor:
+    """An ADBC cursor that owns its connection: closing the cursor (or
+    leaving a ``with`` block, or dropping the last reference) closes both.
+    Everything else is the cursor's own API."""
+
+    __slots__ = ("__weakref__", "_cursor", "_resources")
+
+    def __init__(self, cursor: dbapi.Cursor, con: dbapi.Connection) -> None:
+        self._cursor = cursor
+        self._resources = _StreamResources(cursor, con)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+    def __iter__(self) -> Iterator[tuple]:
+        return iter(self._cursor)
+
+    def __enter__(self) -> _OwningCursor:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._resources.close()
+
+
 def _closing_batches(
     reader: pa.RecordBatchReader, schema: pa.Schema, resources: _StreamResources
 ) -> Iterator[pa.RecordBatch]:
@@ -293,16 +320,26 @@ class Backend(
 
     # -- raw SQL ---------------------------------------------------------
 
-    def raw_sql(self, query: str | sg.Expression, **kwargs: Any) -> Any:
+    def raw_sql(self, query: str | sg.Expression, **kwargs: Any) -> _OwningCursor:
+        """Run ``query`` and return its cursor, on a connection of its own.
+
+        Not on the backend's connection: an unread result left there blocks
+        the next statement on it, silently, as SQL Server does without MARS.
+        The returned cursor owns its connection and closes it with
+        ``close()`` (or ``with``, or collection). Being a separate session,
+        it does not see ``#temp`` tables or ``SET`` options of the
+        backend's; with autocommit, what it writes is visible at once.
+        """
         with contextlib.suppress(AttributeError):
             query = query.sql(self.dialect)
-        cur = self.con.cursor()
+        con = self._new_connection()
         try:
+            cur = con.cursor()
             cur.execute(query, **kwargs)
         except Exception:
-            cur.close()
+            con.close()
             raise
-        return cur
+        return _OwningCursor(cur, con)
 
     @contextlib.contextmanager
     def _safe_raw_sql(
