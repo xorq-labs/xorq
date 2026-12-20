@@ -28,6 +28,7 @@ from urllib.parse import ParseResult, parse_qsl, unquote_plus
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import sqlglot as sg
 import sqlglot.expressions as sge
 from adbc_driver_manager import dbapi
@@ -156,7 +157,28 @@ def _conform_column(column: pa.Array, typ: pa.DataType) -> pa.Array:
         if pa.types.is_string(typ) or pa.types.is_large_string(typ):
             return _uuid_text(column).cast(typ)
         return column.storage.cast(typ)
+    if (
+        pa.types.is_decimal(column.type)
+        and pa.types.is_decimal(typ)
+        and column.type.scale > typ.scale
+    ):
+        return _narrow_decimal(column, typ)
     return column.cast(typ)
+
+
+def _narrow_decimal(column: pa.Array, typ: pa.DataType) -> pa.Array:
+    """A decimal column the server typed wider than the expression, as ``typ``.
+
+    SQL Server sizes arithmetic and AVG results by its own rules (avg of
+    decimal(10,2) is decimal(38,6), d * d decimal(21,4)) and ibis types them
+    narrower. The extra digits are rounded half away from zero, as
+    ``CAST(... AS decimal(p, s))`` does on SQL Server, postgres and duckdb,
+    so ``to_pyarrow`` and ``execute`` agree with each other and with duckdb's
+    ``execute``. A value too large for ``typ``'s precision raises rather than
+    wrap, as the unchecked cast ibis's ``PyArrowData`` makes would.
+    """
+    rounded = pc.round(column, ndigits=typ.scale, round_mode="half_towards_infinity")
+    return rounded.cast(typ)
 
 
 def _conform(

@@ -8,9 +8,11 @@ typed as the expression's schema says.
 
 from __future__ import annotations
 
+import decimal
 import uuid
 from collections.abc import Callable, Iterator
 
+import pandas as pd
 import pyarrow as pa
 import pytest
 
@@ -142,3 +144,106 @@ def test_a_uuid_typed_memtable_round_trips(con: Backend) -> None:
     mt = xo.memtable({"u": [str(UUIDS[0]), None]}, schema={"u": "uuid"})
     assert con.to_pyarrow(mt).column("u").to_pylist() == [str(UUIDS[0]), None]
     assert con.execute(mt).u.tolist() == [UUIDS[0], None]
+
+
+# -- decimals (d519) ----------------------------------------------------------
+
+D = decimal.Decimal
+
+DECIMALS = pa.table(
+    {
+        "id": pa.array([1, 2, 3], pa.int32()),
+        "d": pa.array([D("1.10"), D("-2.55"), D("3.34")], pa.decimal128(10, 2)),
+        "e": pa.array([D("3.000"), D("7.125"), None], pa.decimal128(12, 3)),
+    }
+)
+
+# SQL Server types each result wider than ibis does (avg(decimal(10,2)) is
+# decimal(38,6), d * d decimal(21,4), d + e decimal(13,3)), so the reader
+# narrows it to the expression's type, rounding half away from zero as a
+# SQL CAST does on SQL Server, postgres and duckdb.
+DECIMAL_CASES: dict[str, tuple[Callable[[ir.Table], ir.Table], list]] = {
+    "sum": (lambda t: t.aggregate(v=t.d.sum()), [D("1.89")]),
+    "mean": (lambda t: t.aggregate(v=t.d.mean()), [D("0.63")]),
+    # avg(e) = 5.0625
+    "mean_wider_scale": (lambda t: t.aggregate(v=t.e.mean()), [D("5.063")]),
+    # 1.21, 6.5025, 11.1556
+    "product": (
+        lambda t: t.order_by("id").select(v=t.d * t.d),
+        [D("1.21"), D("6.50"), D("11.16")],
+    ),
+    # 3.3, -18.16875
+    "product_mixed": (
+        lambda t: t.order_by("id").select(v=t.d * t.e),
+        [D("3.30"), D("-18.17"), None],
+    ),
+    # 4.1, 4.575
+    "sum_mixed": (
+        lambda t: t.order_by("id").select(v=t.d + t.e),
+        [D("4.10"), D("4.58"), None],
+    ),
+    "division": (
+        lambda t: t.order_by("id").select(v=t.d / 3),
+        [1.1 / 3, -2.55 / 3, 3.34 / 3],
+    ),
+    "division_by_decimal": (
+        lambda t: t.order_by("id").select(v=t.d / t.e),
+        [1.1 / 3, -2.55 / 7.125, None],
+    ),
+}
+
+
+@pytest.fixture(scope="module")
+def decimal_tables(con: Backend) -> Iterator[tuple[ir.Table, ir.Table]]:
+    name = util.gen_name("mssql_decimal")
+    try:
+        yield (
+            con.create_table(name, DECIMALS),
+            xo.duckdb.connect().create_table(name, DECIMALS),
+        )
+    finally:
+        con.drop_table(name, force=True)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"), DECIMAL_CASES.values(), ids=DECIMAL_CASES.keys()
+)
+def test_decimal_results(
+    decimal_tables: tuple[ir.Table, ir.Table], case: Callable, expected: list
+) -> None:
+    mssql, duckdb = decimal_tables
+    expr = case(mssql)
+    typ = expr.schema()["v"].to_pyarrow()
+    for result in (expr.to_pyarrow(), expr.to_pyarrow_batches().read_all()):
+        assert result.schema.field("v").type == typ
+        assert result.column("v").to_pylist() == pytest.approx(expected)
+    assert _nulls_as_none(expr.execute().v) == pytest.approx(expected)
+    # duckdb's execute agrees, but for a tie, which its pandas conversion
+    # rounds half to even; its to_pyarrow drops the extra digits instead
+    # (an unchecked pyarrow cast)
+    if case is not DECIMAL_CASES["mean_wider_scale"][0]:
+        assert _nulls_as_none(case(duckdb).execute().v) == pytest.approx(expected)
+
+
+def _nulls_as_none(series: pd.Series) -> list:
+    return [None if pd.isna(v) else v for v in series]
+
+
+def test_decimal_narrowing_rounds_like_a_server_cast(con: Backend) -> None:
+    rows = con.fetch_rows(
+        "SELECT CAST(3.34 * 3.34 AS decimal(10, 2)), "
+        "CAST(-2.55 * 7.125 AS decimal(10, 2)), CAST(5.0625 AS decimal(12, 3))"
+    )
+    assert rows == [(D("11.16"), D("-18.17"), D("5.063"))]
+
+
+def test_a_decimal_too_wide_for_its_type_raises(con: Backend) -> None:
+    # never silently wrapped: 99999999.99 squared has no decimal(10, 2) form
+    data = pa.table({"d": pa.array([D("99999999.99")], pa.decimal128(10, 2))})
+    name = util.gen_name("mssql_decimal_wide")
+    try:
+        t = con.create_table(name, data)
+        with pytest.raises(pa.ArrowInvalid, match="precision"):
+            t.select(v=t.d * t.d).to_pyarrow()
+    finally:
+        con.drop_table(name, force=True)
