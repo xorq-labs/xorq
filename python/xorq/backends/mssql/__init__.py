@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import json
 from collections.abc import Iterator, Mapping
 from operator import itemgetter
 from pathlib import Path
@@ -68,16 +69,47 @@ def _information_schema(view: str, catalog: str | None) -> sge.Table:
     return sg.table(view, db="INFORMATION_SCHEMA", catalog=catalog, quoted=False)
 
 
-# Types the vendored type mapper reads as ``unknown`` (sqlglot parses them as
-# their own type codes, which MSSQLType has no rule for). The scale is set by
-# the caller from the column's precision.
-_TIMESTAMP_TYPES = frozenset(("datetime2", "smalldatetime"))
-
-
 def _from_string(typ: str, nullable: bool) -> dt.DataType:
-    if typ.lower().split("(", 1)[0] in _TIMESTAMP_TYPES:
-        return dt.Timestamp(nullable=nullable)
     return sc.mssql.compiler.type_mapper.from_string(typ, nullable=nullable)
+
+
+def _driver_scale(scale: int | None) -> int | None:
+    """The timestamp scale a read can deliver.
+
+    The ADBC mssql driver returns datetime, datetime2, smalldatetime and
+    datetimeoffset as microsecond Arrow timestamps, so datetime2(7) and
+    datetimeoffset(7) lose their last digit on every read; the schema says
+    so rather than promise nanoseconds. (The driver also tags the naive types
+    tz=UTC; the cast to this schema in the reader drops the tag without
+    shifting, since the driver stored the wall-clock value as the UTC
+    instant. datetimeoffset arrives normalized to UTC with its offset lost,
+    which is what Timestamp(timezone='UTC') describes.)
+    """
+    return scale if scale is None else min(scale, 6)
+
+
+def _decode_vectors(
+    data: pa.RecordBatch | pa.Table, schema: pa.Schema
+) -> pa.RecordBatch | pa.Table:
+    """Parse vector columns the driver delivers as JSON array text.
+
+    The ADBC mssql driver has no vector TDS support, so SQL Server sends a
+    vector as varchar(max) text such as '[1.0000000e+000,2.5000000e+000]';
+    a json column needs nothing, being string-backed in Arrow already.
+    """
+    columns = list(data.columns)
+    changed = False
+    for i, field in enumerate(schema):
+        column = columns[i]
+        if pa.types.is_list(field.type) and pa.types.is_string(column.type):
+            columns[i] = pa.array(
+                [None if v is None else json.loads(v) for v in column.to_pylist()],
+                type=field.type,
+            )
+            changed = True
+    if not changed:
+        return data
+    return type(data).from_arrays(columns, names=data.column_names)
 
 
 def _closing_batches(
@@ -85,7 +117,8 @@ def _closing_batches(
 ) -> Iterator[pa.RecordBatch]:
     try:
         for batch in reader:
-            yield batch.rename_columns(schema.names).cast(schema)
+            batch = batch.rename_columns(schema.names)
+            yield _decode_vectors(batch, schema).cast(schema)
     finally:
         for closeable in closeables:
             with contextlib.suppress(Exception):
@@ -342,7 +375,6 @@ class Backend(
             "NUMERIC_PRECISION",
             "NUMERIC_SCALE",
             "DATETIME_PRECISION",
-            "CHARACTER_MAXIMUM_LENGTH",
         )
         query = (
             sg.select(*map(sg.column, columns))
@@ -364,6 +396,12 @@ class Backend(
             fqn = sg.table(name, db=database, catalog=catalog).sql(self.dialect)
             raise exc.TableNotFound(fqn)
 
+        vectors = (
+            self._vector_types(name, catalog=catalog, database=database)
+            if any(row[1].lower() == "vector" for row in meta)
+            else {}
+        )
+
         mapping = {}
         for (
             col,
@@ -372,25 +410,52 @@ class Backend(
             numeric_precision,
             numeric_scale,
             datetime_precision,
-            character_maximum_length,
         ) in meta:
-            newtyp = _from_string(typ, nullable=is_nullable == "YES")
-            if (
-                typ.lower() != "hierarchyid"
-                and character_maximum_length is not None
-                and character_maximum_length != -1
-                and newtyp.is_string()
-            ):
-                newtyp = newtyp.copy(length=character_maximum_length)
-            elif typ.lower() == "float":
+            newtyp = _from_string(vectors.get(col, typ), nullable=is_nullable == "YES")
+            # No string length: the vendored dt.String has none, and
+            # copy(length=...) raised for every bounded (n)varchar column.
+            if typ.lower() == "float":
                 newcls = dt.Float64 if numeric_precision == 53 else dt.Float32
                 newtyp = newcls(nullable=newtyp.nullable)
             elif newtyp.is_decimal():
                 newtyp = newtyp.copy(precision=numeric_precision, scale=numeric_scale)
             elif newtyp.is_timestamp():
-                newtyp = newtyp.copy(scale=datetime_precision)
+                newtyp = newtyp.copy(scale=_driver_scale(datetime_precision))
             mapping[col] = newtyp
         return sch.Schema(mapping)
+
+    def _vector_types(
+        self, name: str, *, catalog: str | None, database: str | None
+    ) -> dict[str, str]:
+        """``vector(n, base)`` per vector column, from sys.columns.
+
+        INFORMATION_SCHEMA.COLUMNS reports a vector only as ``vector``, which
+        cannot tell float32 from float16.
+        """
+        fqn = sg.table(name, db=database, catalog=catalog, quoted=True).sql(
+            self.dialect
+        )
+        sys_columns = sg.table("columns", db="sys", catalog=catalog, quoted=False)
+        query = (
+            sg.select(
+                sg.column("name"),
+                sg.column("vector_dimensions"),
+                sg.column("vector_base_type_desc"),
+            )
+            .from_(sys_columns)
+            .where(
+                sg.column("object_id").eq(
+                    self.compiler.f.object_id(sge.National(this=fqn))
+                ),
+                sg.not_(sg.column("vector_dimensions").is_(sge.Null())),
+            )
+        )
+        with self._safe_raw_sql(query) as cur:
+            rows = cur.fetchall()
+        return {
+            col: f"vector({dims}, {base})" if base else f"vector({dims})"
+            for col, dims, base in rows
+        }
 
     def _get_schema_using_query(self, query: str) -> sch.Schema:
         # sys.dm_exec_describe_first_result_set rather than the
@@ -426,7 +491,7 @@ class Backend(
             elif newtyp.is_decimal():
                 newtyp = newtyp.copy(precision=precision, scale=scale)
             elif newtyp.is_timestamp():
-                newtyp = newtyp.copy(scale=scale)
+                newtyp = newtyp.copy(scale=_driver_scale(scale))
             schema[name if name is not None else util.gen_name("col")] = newtyp
         return sch.Schema(schema)
 
@@ -686,10 +751,9 @@ class Backend(
     def _fetch_from_cursor(
         self, cursor: dbapi.Cursor, schema: sch.Schema
     ) -> pd.DataFrame:
-        table = cursor.fetch_arrow_table()
-        df = table.rename_columns(list(schema.names)).to_pandas(
-            timestamp_as_object=True
-        )
+        table = cursor.fetch_arrow_table().rename_columns(list(schema.names))
+        table = _decode_vectors(table, schema.to_pyarrow())
+        df = table.to_pandas(timestamp_as_object=True)
         return PandasData.convert_table(df, schema)
 
 
