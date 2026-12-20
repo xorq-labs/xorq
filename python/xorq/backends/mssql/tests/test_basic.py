@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import concurrent.futures
+import gc
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pyarrow as pa
@@ -158,6 +161,56 @@ def test_an_open_raw_sql_cursor_does_not_block_the_backend(con: Backend) -> None
     finally:
         cur.close()
         pool.shutdown(wait=True)
+
+
+RAW_SQL_QUERY = "SELECT TOP 3 id FROM functional_alltypes ORDER BY id"
+
+
+@pytest.mark.parametrize(
+    ("method", "check"),
+    (
+        pytest.param("fetchall", lambda r: r == [(0,), (1,), (2,)], id="fetchall"),
+        pytest.param("fetchone", lambda r: r == (0,), id="fetchone"),
+        pytest.param("fetchmany", lambda r: len(r) >= 1, id="fetchmany"),
+        pytest.param(
+            "fetch_arrow_table", lambda r: r.num_rows == 3, id="fetch_arrow_table"
+        ),
+        pytest.param("fetch_df", lambda r: len(r) == 3, id="fetch_df"),
+    ),
+)
+def test_a_chained_raw_sql_fetch_reads_its_result(
+    con: Backend, method: str, check: Callable[[Any], bool]
+) -> None:
+    """``con.raw_sql(q).fetchall()`` holds no reference to the returned
+    cursor while ``fetchall`` runs; it must not be closed under the call.
+    Called outside ``assert``: pytest's assertion rewriting keeps the
+    intermediate cursor alive and would hide the bug."""
+    result = getattr(con.raw_sql(RAW_SQL_QUERY), method)()
+    assert check(result)
+
+
+def test_a_chained_raw_sql_cursor_keeps_its_metadata_and_rows(con: Backend) -> None:
+    # outside ``assert``, as above
+    description = con.raw_sql(RAW_SQL_QUERY).description
+    rows = list(con.raw_sql(RAW_SQL_QUERY))
+    assert description[0][0] == "id"
+    assert rows == [(0,), (1,), (2,)]
+
+
+@pytest.mark.parametrize("method", ("fetch_record_batch", "fetch_arrow"))
+def test_a_raw_sql_stream_outlives_its_cursor(con: Backend, method: str) -> None:
+    """A streaming fetch keeps the connection open for as long as its reader."""
+    reader = getattr(con.raw_sql(RAW_SQL_QUERY), method)()
+    gc.collect()
+    assert pa.RecordBatchReader.from_stream(reader).read_all().num_rows == 3
+
+
+def test_raw_sql_writes_are_visible_to_the_backend(
+    con: Backend, temp_table: str
+) -> None:
+    con.raw_sql(f"CREATE TABLE [{temp_table}] (a INT)")
+    con.raw_sql(f"INSERT INTO [{temp_table}] VALUES (1), (2)")
+    assert con.table(temp_table).count().execute() == 2
 
 
 def test_a_raw_sql_cursor_closes_its_connection(con: Backend) -> None:
