@@ -35,6 +35,7 @@ from xorq.caching.strategy import (  # noqa: E402
     ModificationTimeStrategy,
     SnapshotStrategy,
 )
+from xorq.common.exceptions import XorqInputError  # noqa: E402
 from xorq.common.utils.dasher import HASHER  # noqa: E402
 from xorq.common.utils.mssql_utils import (  # noqa: E402
     MSSQLConfig,
@@ -43,6 +44,7 @@ from xorq.common.utils.mssql_utils import (  # noqa: E402
     make_connection_kwargs,
     make_uri,
     normalize_mssql_backend,
+    rename_statement,
     resolve_mssql_schema,
 )
 from xorq.vendor.ibis.backends.profiles import Profile  # noqa: E402
@@ -203,6 +205,34 @@ def test_the_uri_percent_encodes_credentials() -> None:
     )
     assert uri == (
         "sqlserver://s%20a:p%40ss%3A%2Fw%3Fd%23@h:1433?database=ibis_testing"
+    )
+
+
+@pytest.mark.parametrize(
+    ("host", "netloc"),
+    [
+        pytest.param("::1", "[::1]:1433", id="ipv6"),
+        pytest.param("[::1]", "[::1]:1433", id="ipv6-bracketed"),
+        pytest.param("10.0.0.5", "10.0.0.5:1433", id="ipv4"),
+        pytest.param("db.example.invalid", "db.example.invalid:1433", id="name"),
+    ],
+)
+def test_an_ipv6_host_is_bracketed(host: str, netloc: str) -> None:
+    uri = make_uri(host=host, port=1433, user=None, password=None, database=None)
+    assert uri == f"sqlserver://{netloc}"
+
+
+def test_a_password_without_a_user_is_refused() -> None:
+    with pytest.raises(XorqInputError, match="without a user"):
+        make_uri(host="h", port=1433, user=None, password="pw", database=None)
+
+
+def test_the_rename_quotes_every_identifier() -> None:
+    assert rename_statement("o]ld", "n]ew", "cat]x", "dbo") == (
+        "EXEC [cat]]x].sys.sp_rename N'[dbo].[o]]ld]', N'n]ew'"
+    )
+    assert rename_statement("old", "new", None, None) == (
+        "EXEC sys.sp_rename N'[old]', N'new'"
     )
 
 

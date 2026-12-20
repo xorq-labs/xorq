@@ -324,6 +324,28 @@ def test_a_failed_overwrite_keeps_the_old_table(
     assert set(con.list_tables(like="mssql_table")) == before
 
 
+def test_overwrite_in_a_named_catalog(
+    con: Backend, alltypes: ir.Table, temp_table: str
+) -> None:
+    database = (con.current_catalog, con.current_database)
+    expr = alltypes.filter(alltypes.id < 5).select("id")
+    con.create_table(temp_table, expr, database=database)
+    t = con.create_table(
+        temp_table, expr.filter(expr.id < 2), database=database, overwrite=True
+    )
+    assert sorted(t.id.execute().tolist()) == [0, 1]
+
+
+def test_an_ipv6_host_connects(mssql_settings: dict) -> None:
+    if mssql_settings["host"] not in ("localhost", "127.0.0.1"):
+        pytest.skip("the server is not on this machine")
+    con = xo.mssql.connect(**(mssql_settings | {"host": "::1"}))
+    try:
+        assert "SQL Server 2025" in con.version
+    finally:
+        con.disconnect()
+
+
 def test_temp_tables_are_refused(con: Backend) -> None:
     with pytest.raises(Exception, match="temporary tables are not supported"):
         con.create_table("t", schema=xo.schema({"a": "int64"}), temp=True)
@@ -333,7 +355,17 @@ def test_memtable_is_a_durable_table_dropped_with_its_expression(
     con: Backend,
 ) -> None:
     t = xo.memtable({"a": [1, 2, 3]})
+    name = t.op().name
     assert con.execute(t.a.sum()) == 6
+    # durable: another session sees it (a #temp table it would not)
+    other = con.clone()
+    try:
+        assert name in other.list_tables()
+    finally:
+        other.disconnect()
+    del t
+    gc.collect()
+    assert name not in con.list_tables()
 
 
 def collect_in_a_thread(holder: list, timeout: float = 30) -> None:
@@ -395,6 +427,16 @@ def test_collecting_a_memtable_under_an_open_cursor_does_not_wait(
             reader.read_all()
     finally:
         other.disconnect()
+
+
+def test_disconnect_drops_the_memtable_tables(con: Backend) -> None:
+    other = con.clone()
+    t = xo.memtable({"a": [1, 2, 3]})
+    name = t.op().name
+    assert other.execute(t.a.sum()) == 6
+    assert name in con.list_tables()
+    other.disconnect()
+    assert name not in con.list_tables()
 
 
 def test_read_record_batches(con: Backend, temp_table: str) -> None:

@@ -48,6 +48,7 @@ from xorq.common.utils.mssql_utils import (
     ingestable,
     make_connection,
     make_uri,
+    rename_statement,
 )
 from xorq.config import default_backend
 from xorq.vendor.ibis import util
@@ -232,7 +233,8 @@ class _Memtables:
     stream's schema lock, without end (the driver has no timeout). So each
     drop runs on a connection of its own (the backend's may carry an open
     result) with ``LOCK_TIMEOUT 0``; one that would wait stays pending, and
-    is tried again when a stream closes and at the next drop.
+    is tried again when a stream closes, at the next drop and at
+    ``disconnect``.
     """
 
     def __init__(self, try_drop: Callable[[str], bool]) -> None:
@@ -252,6 +254,11 @@ class _Memtables:
         with self._lock:
             if name in self._live:
                 self._pending.add(name)
+        self.flush()
+
+    def release_all(self) -> None:
+        with self._lock:
+            self._pending |= self._live
         self.flush()
 
     def flush(self) -> None:
@@ -450,6 +457,14 @@ class Backend(
 
     def _finalize_memtable(self, name: str) -> None:
         self._memtables.release(name)
+
+    def disconnect(self) -> None:
+        """Drop the tables made for memtables, then close the connection.
+
+        A table an open stream still reads is dropped when that stream
+        closes."""
+        self._memtables.release_all()
+        super().disconnect()
 
     def _new_connection(self) -> dbapi.Connection:
         """A fresh autocommit connection with this backend's settings."""
@@ -886,13 +901,7 @@ class Backend(
             self._execute("SET XACT_ABORT OFF")
 
     def _rename(self, old: str, new: str, catalog: str | None, db: str | None) -> None:
-        source = sg.table(old, db=db, catalog=catalog, quoted=False).sql(self.dialect)
-        rename = (
-            f"EXEC {f'[{catalog}].' if catalog else ''}sys.sp_rename "
-            f"{sge.National(this=source).sql(self.dialect)}, "
-            f"{sge.National(this=new).sql(self.dialect)}"
-        )
-        self._execute(rename)
+        self._execute(rename_statement(old, new, catalog, db))
 
     def _ingest(
         self,
@@ -929,7 +938,7 @@ class Backend(
     def _register_in_memory_table(self, op: ops.InMemoryTable) -> None:
         # A durable table, not #temp: the stream that reads it runs on a
         # connection of its own. Dropped (see ``_Memtables``) when the
-        # expression is collected.
+        # expression is collected, or at ``disconnect``.
         if null_columns := [name for name, typ in op.schema.items() if typ.is_null()]:
             raise exc.XorqTypeError(
                 "SQL Server cannot hold `null` typed columns; got null typed "
