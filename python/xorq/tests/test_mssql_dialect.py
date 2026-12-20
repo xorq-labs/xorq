@@ -45,11 +45,11 @@ import datetime
 import decimal
 import pathlib
 import uuid
+from typing import TYPE_CHECKING
 
 import pytest
 import sqlglot
 from packaging.version import Version
-from pytest_snapshot.plugin import Snapshot
 
 import xorq.api as xo
 import xorq.common.exceptions as com
@@ -59,6 +59,11 @@ from xorq.expr.api import to_sql
 from xorq.vendor.ibis.backends.sql.compilers.mssql import MSSQLCompiler
 from xorq.vendor.ibis.backends.sql.datatypes import MSSQLType
 
+
+if TYPE_CHECKING:
+    # pytest-snapshot is a test-group dependency; the library job collects
+    # this file with only pytest installed.
+    from pytest_snapshot.plugin import Snapshot
 
 compiler = MSSQLCompiler()
 
