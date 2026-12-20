@@ -349,6 +349,7 @@ def _cases() -> dict[str, ir.Table]:
             a=t.id.cast("string"),
             b=t.x.cast("int32"),
             c=t.s.cast("float64"),
+            fs=t.x.cast("string"),
             dd=t.ts.cast("date"),
             e=t.id.cast("timestamp"),
             f=t.x.cast("decimal(10, 2)"),

@@ -251,6 +251,9 @@ CASES = {
     ),
     "cast_decimal": Case(_sel(lambda a: (a.double_col / 3).cast("decimal(10, 2)"))),
     "cast_string": Case(_sel(lambda a: a.int_col.cast("string"))),
+    "cast_decimal_to_string": Case(
+        _sel(lambda a: (a.double_col / 3).cast("decimal(10, 2)").cast("string"))
+    ),
     "cast_string_to_int": Case(_sel(lambda a: a.string_col.cast("int32") * 2)),
     # dates and times
     "extract_date_parts": Case(
@@ -761,3 +764,35 @@ def test_cast_float_to_int_truncates(
     # the reason this is not a differential case: DuckDB does not truncate
     duck = run(duckdb_tables)
     assert (duck.pos != duck.double_col.map(math.trunc)).any()
+
+
+def test_float_to_string_is_round_trip_text(con: Backend) -> None:
+    """Documented difference: a float cast to a string is .NET round-trip
+    text, ``FORMAT(x, 'R')``.
+
+    The value survives (``float(text) == x``), but the spelling is not
+    DuckDB's: an integral float has no ``.0`` (0.0 -> ``'0'``), the exponent
+    is upper case with a sign (``'1E+300'``, ``'1E-07'``), and a value may
+    take 17 significant digits where the shortest round trip takes fewer
+    (pi -> ``'3.1415926535897931'``). A plain CAST would keep 6 significant
+    digits, so xorq does not emit it.
+    """
+    values = [0.0, 10.1, -2.5, math.pi, 1e300, 1e-7, 123456789.125, 1e10 + 0.5]
+    t = con.table("functional_alltypes").limit(1)
+    got = (
+        t.select(
+            **{
+                f"v{i}": ibis.literal(v, "float64").cast("string")
+                for i, v in enumerate(values)
+            }
+        )
+        .execute()
+        .iloc[0]
+        .tolist()
+    )
+    assert [float(text) for text in got] == values
+    assert got[0] == "0"
+    assert got[1] == "10.1"
+    assert got[3] == "3.1415926535897931"
+    assert got[4] == "1E+300"
+    assert got[5] == "1E-07"

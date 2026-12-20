@@ -530,6 +530,12 @@ class MSSQLCompiler(SQLGlotCompiler):
                 return arg
         elif from_.is_integer() and to.is_timestamp():
             return self.f.dateadd(self.v.s, arg, "1970-01-01 00:00:00")
+        elif from_.is_floating() and to.is_string():
+            # CAST(float AS VARCHAR) keeps 6 significant digits (3.14159,
+            # 1.23457e+008); the round-trip format keeps the value. 'R' gives
+            # NULL for anything but FLOAT/REAL, and a float literal (or a
+            # column projected from one) is NUMERIC, hence the inner CAST.
+            return self.f.format(self.cast(arg, from_), "R")
         return super().visit_Cast(op, arg=arg, to=to)
 
     def visit_Sum(self, op, *, arg, where):
