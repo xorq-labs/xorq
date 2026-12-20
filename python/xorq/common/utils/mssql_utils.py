@@ -11,6 +11,7 @@ manager through its manifest. The ``mssql`` extra carries only
 
 from __future__ import annotations
 
+import contextlib
 import urllib.parse
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,7 @@ __all__ = [
     "MSSQLDriverNotFound",
     "MSSQLFreshnessUnavailable",
     "adbc_connect",
+    "get_mssql_change_signal",
     "make_uri",
     "normalize_mssql_backend",
     "normalize_mssql_databasetable",
@@ -52,10 +54,11 @@ class MSSQLDriverNotFound(XorqError, RuntimeError):
 
 
 class MSSQLFreshnessUnavailable(XorqError):
-    """No data-sensitive cache key can be built for a SQL Server table yet.
+    """No data-sensitive cache key can be built for a SQL Server table.
 
-    Raised by the global (freshness) rule for every SQL Server table, and by
-    the snapshot rule for a ``#temp`` table, which no key can describe.
+    Raised by the global (freshness) rule for a table change tracking does
+    not cover, and by both rules for a ``#temp`` table, which no key can
+    describe.
     """
 
 
@@ -145,25 +148,117 @@ def normalize_mssql_backend(con: MSSQLBackend) -> tuple:
     return ("backend.mssql", host, port, database)
 
 
-def normalize_mssql_databasetable(dt: ops.DatabaseTable) -> tuple:
-    """Always raises, until a SQL Server freshness signal is implemented.
+# The freshness probe. One statement, catalog metadata only: it never reads
+# the table's rows, and a login with nothing but SELECT on the table may run
+# it (measured on SQL Server 2025: CHANGETABLE would need VIEW CHANGE
+# TRACKING, the index usage and partition-stats DMVs VIEW ... PERFORMANCE
+# STATE). Each column covers a change the others miss (kata 6wbd):
+#
+# - CHANGE_TRACKING_CURRENT_VERSION(): the database's change-tracking
+#   version, bumped by every committed INSERT, UPDATE, DELETE, MERGE or bulk
+#   load on a tracked table (not by a read, nor by a rolled-back write). It
+#   is database-wide, so a write to ANOTHER tracked table is a spurious miss,
+#   never a stale hit.
+# - CHANGE_TRACKING_MIN_VALID_VERSION(object_id): TRUNCATE TABLE does not
+#   bump the current version; it raises this one to it. NULL when the table
+#   is not tracked, which is how an untracked table is recognised.
+# - the row count (sys.partitions, heap or clustered index): a table tracked
+#   since version v with no write after it has min-valid = current = v, and
+#   TRUNCATE leaves both there; only the count (and modify_date) moves.
+# - modify_date: ALTER TABLE ... DISABLE/ENABLE CHANGE_TRACKING bumps it,
+#   and nothing else in the key sees a write made while tracking was off.
+# - object_id and create_date: a dropped and recreated table.
+#
+# Run in the table's own database (sp_executesql there), because the
+# change-tracking version is per database.
+_FRESHNESS_QUERY = """\
+SELECT o.type, o.object_id, o.create_date, o.modify_date,
+  CHANGE_TRACKING_MIN_VALID_VERSION(o.object_id),
+  CHANGE_TRACKING_CURRENT_VERSION(),
+  (SELECT SUM(p.rows) FROM sys.partitions AS p
+   WHERE p.object_id = o.object_id AND p.index_id IN (0, 1))
+FROM sys.objects AS o
+WHERE o.object_id = OBJECT_ID({name})"""
 
-    This is the global (data-sensitive) rule, reached by ``ParquetCache`` and
-    every other ``ModificationTimeStrategy`` cache, and by anything else that
-    hashes through the global ``HASHER``. Without it ``xorq_dasher``'s
-    per-backend dispatch raises ``KeyError: 'mssql'``; routing to an
-    identity-only key instead would let those caches serve stale results
-    forever, so refuse before any statement is sent.
-    """
-    raise MSSQLFreshnessUnavailable(
+
+def _freshness_statement(dt: ops.DatabaseTable) -> str:
+    import sqlglot as sg  # noqa: PLC0415
+    import sqlglot.expressions as sge  # noqa: PLC0415
+
+    catalog, schema = dt.namespace.catalog, dt.namespace.database
+    name = sg.table(dt.name, db=schema, quoted=True).sql("tsql")
+    query = _FRESHNESS_QUERY.format(name=sge.National(this=name).sql("tsql"))
+    if catalog is None:
+        return query
+    procedure = sg.table("sp_executesql", db="sys", catalog=catalog, quoted=True)
+    return f"EXEC {procedure.sql('tsql')} {sge.National(this=query).sql('tsql')}"
+
+
+def _refuse(dt: ops.DatabaseTable, why: str) -> MSSQLFreshnessUnavailable:
+    return MSSQLFreshnessUnavailable(
         f"cannot compute a data-sensitive hash of SQL Server table "
-        f"{dt.name!r}: no SQL Server change signal is implemented yet. If "
-        f"this came from a cache (`ParquetCache`, or `xorq run-cached` by "
-        f"default), use `.cache(ParquetSnapshotCache.from_kwargs())` instead "
-        f"-- from the command line, `xorq run-cached --cache-type snapshot` "
-        f"-- and drop the cached entry when the table's data changes. To "
-        f"handle this in code, catch "
-        f"`xorq.common.utils.mssql_utils.MSSQLFreshnessUnavailable`."
+        f"{dt.name!r}: {why} If this came from a cache (`ParquetCache`, "
+        f"`SourceCache`, or `xorq run-cached` by default), either enable "
+        f"change tracking on the table (`ALTER DATABASE ... SET "
+        f"CHANGE_TRACKING = ON`, then `ALTER TABLE ... ENABLE "
+        f"CHANGE_TRACKING`, which needs a primary key), or use "
+        f"`.cache(ParquetSnapshotCache.from_kwargs())` instead -- from the "
+        f"command line, `xorq run-cached --cache-type snapshot` -- and drop "
+        f"the cached entry when the table's data changes. To handle this in "
+        f"code, catch `xorq.common.utils.mssql_utils.MSSQLFreshnessUnavailable`."
+    )
+
+
+def get_mssql_change_signal(dt: ops.DatabaseTable) -> tuple:
+    """The change-tracking state of ``dt``: a tuple that moves whenever its
+    data does (see ``_FRESHNESS_QUERY`` for what each part covers).
+
+    Raises ``MSSQLFreshnessUnavailable`` for a ``#temp`` table (before any
+    statement), for a name that is not a user table, and for a table that
+    change tracking does not cover.
+    """
+    if dt.name.startswith("#"):
+        raise _refuse(dt, "it is a temporary table, which belongs to one session.")
+    with contextlib.closing(dt.source.raw_sql(_freshness_statement(dt))) as cur:
+        rows = cur.fetchall()
+    if not rows:
+        raise _refuse(dt, "no such table is visible to this login.")
+    [(typ, object_id, create_date, modify_date, min_valid, current, n_rows)] = rows
+    if typ.strip() != "U":
+        raise _refuse(dt, f"it is not a user table (sys.objects type {typ!r}).")
+    if min_valid is None or current is None:
+        raise _refuse(dt, "change tracking is not enabled on it.")
+    return (
+        int(object_id),
+        create_date.isoformat(),
+        modify_date.isoformat(),
+        int(min_valid),
+        int(current),
+        int(n_rows or 0),
+    )
+
+
+def normalize_mssql_databasetable(dt: ops.DatabaseTable) -> tuple:
+    """The global (data-sensitive) rule for a SQL Server table.
+
+    Reached by ``ParquetCache``, ``SourceCache`` and every other
+    ``ModificationTimeStrategy`` cache, and by anything else that hashes
+    through the global ``HASHER``. Keyed on the table's change-tracking state
+    (``get_mssql_change_signal``), so an INSERT, UPDATE, DELETE or TRUNCATE
+    changes the key and a read does not. A table without change tracking is
+    refused: a name-only key would serve stale results after any write.
+    """
+    from xorq.common.utils.dasher._gap_rules import (  # noqa: PLC0415
+        normalize_ibis_schema,
+    )
+
+    return (
+        "ibis.DatabaseTable.mssql",
+        dt.name,
+        normalize_ibis_schema(dt.schema),
+        dt.namespace,
+        dt.source,
+        get_mssql_change_signal(dt),
     )
 
 

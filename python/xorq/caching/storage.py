@@ -144,7 +144,7 @@ _VERIFY_BATCH_SIZE = 8192
 # ``defer_utils._ADBC_BACKENDS``. ``caching/tests/test_storage.py`` now
 # requires every registered backend to be classified for it, in or out.
 # FIXME: add pyiceberg, trino
-REMOTE_PUT_BACKENDS = frozenset(("postgres", "snowflake", "redshift"))
+REMOTE_PUT_BACKENDS = frozenset(("postgres", "snowflake", "redshift", "mssql"))
 
 
 def _corruption_types() -> tuple[type[BaseException], ...]:
