@@ -476,6 +476,33 @@ def test_vector_has_no_ddl_spelling() -> None:
         MSSQLType.to_string(dt.Array(dt.float32))
 
 
+@pytest.mark.parametrize(
+    ("value", "type_", "expected"),
+    [
+        ("12.3400", None, "CAST('12.34' AS NUMERIC(4, 2))"),
+        ("100", None, "CAST('100' AS NUMERIC(3, 0))"),
+        ("0.001", None, "CAST('0.001' AS NUMERIC(3, 3))"),
+        ("-5", None, "CAST('-5' AS NUMERIC(1, 0))"),
+        ("12.34", "decimal(10, 4)", "CAST('12.34' AS NUMERIC(10, 4))"),
+    ],
+)
+def test_decimal_literal_keeps_its_scale(
+    value: str, type_: str | None, expected: str
+) -> None:
+    """Bare NUMERIC is NUMERIC(18, 0) on SQL Server: CAST('12.34' AS NUMERIC)
+    is 12. A literal without a declared precision gets the smallest that
+    holds its digits; a declared one is kept."""
+    t = _t()
+    lit = xo.literal(decimal.Decimal(value), type=type_)
+    assert f"{expected} AS [o]" in _flat(t.select(o=lit))
+
+
+def test_non_finite_decimal_literal_raises() -> None:
+    t = _t()
+    with pytest.raises(com.UnsupportedOperationError):
+        compile_(t.select(o=xo.literal(decimal.Decimal("NaN"))))
+
+
 # Ops the compiler rejects today, one expression each. The full list is the
 # inventory in ``test_mssql_dialect_inventory.py``; these are the ones a user
 # is most likely to write, checked end to end through ``to_sql``.

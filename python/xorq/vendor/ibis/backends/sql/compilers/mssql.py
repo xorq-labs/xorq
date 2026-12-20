@@ -368,9 +368,30 @@ class MSSQLCompiler(SQLGlotCompiler):
             return self.f.dateadd(self.v.s, arg / 1_000, "1970-01-01 00:00:00")
         raise com.UnsupportedOperationError(f"{unit!r} unit is not supported!")
 
+    def _decimal_literal(self, value, dtype):
+        # Bare NUMERIC is NUMERIC(18, 0) on SQL Server, so CAST('12.34' AS
+        # NUMERIC) is 12: a literal without a declared precision takes the
+        # smallest one that holds its digits. Fixed notation, because
+        # Decimal('100').normalize() prints as 1E+2.
+        if not value.is_finite():
+            raise com.UnsupportedOperationError(
+                f"SQL Server NUMERIC cannot hold {value}"
+            )
+        text = format(value.normalize(), "f")
+        if dtype.precision is None:
+            integral, _, fraction = text.lstrip("-").partition(".")
+            scale = len(fraction)
+            precision = max(len(integral.lstrip("0")) + scale, 1)
+            if precision > 38:
+                raise com.UnsupportedOperationError(
+                    f"{value} needs {precision} digits; SQL Server NUMERIC holds 38"
+                )
+            dtype = dt.Decimal(precision, scale, nullable=dtype.nullable)
+        return self.cast(text, dtype)
+
     def visit_NonNullLiteral(self, op, *, value, dtype):
         if dtype.is_decimal():
-            return self.cast(str(value.normalize()), dtype)
+            return self._decimal_literal(value, dtype)
         elif dtype.is_date():
             return self.f.datefromparts(value.year, value.month, value.day)
         elif dtype.is_timestamp():
