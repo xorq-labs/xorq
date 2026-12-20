@@ -9,8 +9,9 @@ closed: when a part *may* be a credential, it is redacted.
 
 - **userinfo** (``scheme://user:password@host``), on every scheme including
   ``jdbc:postgresql://``: everything from the start of the authority to the
-  *last* ``@`` that is followed by host text (anything up to ``/``, ``\\``,
-  ``?``, ``#`` or the end, so an IDN, multi-host or malformed host counts too).
+  *last* ``@`` that is not followed by another ``@`` before the next ``/``,
+  ``\\``, ``?``, ``#`` or the end -- so any host counts (IDN, multi-host,
+  malformed), and so does none (``postgresql://user:pw@/db``).
   A password or a token used as the user may hold an unencoded ``/ ? # @``,
   so the authority's usual end is not trusted. Not userinfo: on ``file://`` and
   without a scheme only, an empty authority (``file:///home/me@x/``) or a
@@ -37,8 +38,8 @@ whose key is not a credential key.
 
 Known limits:
 
-- over-redaction: an ``@`` followed by a host-like segment inside an object
-  key (``s3://bucket/dir/user@example.com/f``,
+- over-redaction: an ``@`` anywhere in an object key or path
+  (``s3://bucket/dir/user@example.com/f``, ``s3://bucket/a@2024-01-01/x``,
   ``https://host/users/@me/x``) reads as the end of a userinfo, so everything
   before it prints as one ``<redacted:...>``; a credential-looking key in an
   object key (``s3://bucket/a?token=1.parquet``) has its value redacted; a
@@ -124,10 +125,10 @@ _SCHEME_RE = re.compile(
     re.DOTALL,
 )
 
-# an ``@`` followed by host text: anything up to a delimiter or the end. Any
-# host shape counts (IDN, multi-host, IPv6 zone, a stray space or comma), so a
-# host the pattern did not anticipate cannot leave its userinfo printed
-_AT_BEFORE_HOST_RE = re.compile(r"@(?=[^/\\?#@]+(?:[/\\?#]|$))")
+# an ``@`` with no further ``@`` before the next delimiter or the end: what
+# follows is a host of any shape, or none, so no host shape (IDN, multi-host,
+# IPv6 zone, a unix-socket DSN's empty host) leaves its userinfo printed
+_AT_BEFORE_HOST_RE = re.compile(r"@(?=[^/\\?#@]*(?:[/\\?#]|$))")
 
 _DRIVE_RE = re.compile(r"[A-Za-z]:[/\\]")
 
@@ -233,7 +234,7 @@ def _redact_text(text: str) -> str:
             return f"{scheme}://{_redact_query_pieces(rest)}"
         case _ if text.startswith("\\\\"):
             rest = _strip_userinfo(
-                text[2:], password_only=True, container=False, local=True
+                text[2:], password_only=True, container=False, local=False
             )
             return f"\\\\{_redact_query_pieces(rest)}"
         case _:

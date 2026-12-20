@@ -25,16 +25,20 @@ from __future__ import annotations
 
 import decimal
 import functools
+import hashlib
 import importlib
 import numbers
 import operator
 import pathlib
 import pickle
 import re
+import socket
 import tempfile
 import threading
 import traceback
 import types
+import urllib.error
+import urllib.request
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -740,6 +744,9 @@ class _NotFoundHandler(BaseHTTPRequestHandler):
             case "/drop.csv":
                 self.close_connection = True
                 return
+            case echoed if echoed.startswith("/echo-reason.csv"):
+                # a reason phrase that echoes the request target, query included
+                self.send_response(404, f"no such key {self.path}")
             case _:
                 self.send_response(404)
         self.end_headers()
@@ -760,6 +767,9 @@ def not_found_server():
         server.server_close()
         thread.join(timeout=5)
 
+
+# how the query of http://host/a.csv?sig=SECRET prints, redacted
+_HEAD_MARKER = f"<redacted:{hashlib.sha256(b'sig=SECRET').hexdigest()[:8]}>"
 
 _HEAD_SECRETS = frozenset(
     (
@@ -829,8 +839,87 @@ def test_http_head_dropped_connection_is_not_an_invalid_url(not_found_server):
     with pytest.raises(OSError, match="failed to HEAD") as excinfo:
         _normalize_path_stat(f"http://{host}:{port}/drop.csv")
 
-    assert "invalid URL" not in str(excinfo.value)
+    assert str(excinfo.value).endswith("metadata: RemoteDisconnected")
     assert excinfo.value.__context__ is None
+
+
+@pytest.fixture
+def echo_peer():
+    """A peer that is not an HTTP server: it answers with the request line."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def answer():
+        conn, _ = listener.accept()
+        with conn:
+            conn.sendall(conn.recv(65536).split(b"\r\n")[0] + b"\r\n")
+
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    try:
+        yield listener.getsockname()
+    finally:
+        listener.close()
+        thread.join(timeout=5)
+
+
+def test_http_head_echoed_request_line_is_not_printed(echo_peer):
+    """A garbage status line that echoes the request line (query and all) is
+    named by its kind, not printed."""
+    host, port = echo_peer
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(f"http://{host}:{port}/a.csv?X-Amz-Signature=SIGSECRET")
+
+    assert str(excinfo.value).endswith("metadata: BadStatusLine")
+    assert "SIGSECRET" not in str(excinfo.value)
+
+
+def test_http_head_reason_phrase_is_not_printed(not_found_server):
+    """An HTTP error is named by its status code: the reason phrase, which the
+    server chooses and can echo the request target, is left out."""
+    host, port = not_found_server.server_address
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(
+            f"http://{host}:{port}/echo-reason.csv?X-Amz-Signature=SIGSECRET"
+        )
+
+    assert str(excinfo.value).endswith("metadata: HTTP Error 404")
+    assert "SIGSECRET" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("make_error", "reason"),
+    (
+        pytest.param(
+            lambda url: urllib.error.URLError(f"cannot reach {url}"),
+            f"<urlopen error cannot reach http://host/a.csv?{_HEAD_MARKER}>",
+            id="url-error-naming-the-path",
+        ),
+        pytest.param(
+            # a file name other than the path: redacted on its own
+            lambda url: OSError(2, "No such file", "/cache/a.csv?sig=OTHER"),
+            "[Errno 2] No such file: '/cache/a.csv?sig="
+            f"<redacted:{hashlib.sha256(b'OTHER').hexdigest()[:8]}>'",
+            id="os-error-naming-a-file",
+        ),
+        pytest.param(lambda url: OSError(), "OSError", id="os-error-without-text"),
+    ),
+)
+def test_http_head_local_failure_text(monkeypatch, make_error, reason):
+    """A local failure keeps its own text, any URL in it redacted, and falls
+    back to its class name when it has none."""
+    url = "http://host/a.csv?sig=SECRET"
+
+    def fail(*args, **kwargs):
+        raise make_error(url)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(url)
+
+    assert str(excinfo.value).endswith(f"metadata: {reason}")
 
 
 def test_http_head_malformed_url_raises_the_head_failure():

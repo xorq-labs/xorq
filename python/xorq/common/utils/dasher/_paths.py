@@ -47,18 +47,21 @@ def _canonicalize_catalog_path(s: str) -> tuple[str, bool]:
 
 
 def _describe_head_failure(path: str, exc: Exception) -> str:
-    """``exc``'s text with every URL it names shown redacted."""
-    urls = (path, getattr(exc, "url", None), getattr(exc, "filename", None))
-    return functools.reduce(
+    """A local failure's text (``exc``), with ``path`` and any file name it
+    names shown redacted, or its class name when it has no text."""
+    urls = (path, getattr(exc, "filename", None))
+    text = functools.reduce(
         lambda text, url: text.replace(url, redact_location(url)),
         (url for url in urls if isinstance(url, str) and url),
         str(exc),
     )
+    return text or type(exc).__name__
 
 
 def _head(path: str):
-    """The HEAD response for ``path``, or why it failed, with no URL in the
-    reason."""
+    """The HEAD response for ``path``, or why it failed. The reason carries no
+    text the server chose, which can echo the request line or a redirect
+    target with its signature."""
     try:
         req = urllib.request.Request(
             path, method="HEAD", headers={"User-Agent": "xorq-cache"}
@@ -69,10 +72,15 @@ def _head(path: str):
         # unencoded / reads as a port) and urllib's own ValueErrors quote the
         # whole URL: name the kind only
         return "invalid URL"
-    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
-        # a dropped connection or a garbage status line is a server failure,
-        # not a bad URL: report its own text, any URL in it redacted
-        return _describe_head_failure(path, exc) or type(exc).__name__
+    except urllib.error.HTTPError as exc:
+        # the reason phrase and a refused redirect's target are the server's
+        return f"HTTP Error {exc.code}"
+    except http.client.HTTPException as exc:
+        # a dropped connection or a garbage status line (which may echo the
+        # request line): a server failure, named by its kind only
+        return type(exc).__name__
+    except (urllib.error.URLError, OSError) as exc:
+        return _describe_head_failure(path, exc)
 
 
 def _normalize_path_stat(path: str, **kwargs) -> tuple:

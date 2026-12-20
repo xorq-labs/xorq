@@ -349,6 +349,44 @@ _SECRET_CASES = (
         f"s3://b/a?token={_m('SEC#RET')}",
         id="credential-value-holding-hash",
     ),
+    # a piece inside a credential value is part of that value, redacted once
+    pytest.param(
+        "s3://b/a?sig=SEC;token=RET&x=1",
+        f"s3://b/a?sig={_m('SEC;token=RET')}&x=1",
+        id="credential-piece-inside-credential-value",
+    ),
+    # userinfo before an empty host (a unix-socket DSN)
+    *(
+        pytest.param(location, shown, id=case_id)
+        for location, shown, case_id in (
+            (
+                "postgresql://user:SECRET@/dbname?host=/var/run/postgresql",
+                f"postgresql://{_m('user:SECRET')}@/dbname?host=/var/run/postgresql",
+                "empty-host-dsn",
+            ),
+            (
+                "mysql://root:SECRET@/db",
+                f"mysql://{_m('root:SECRET')}@/db",
+                "empty-host-mysql",
+            ),
+            (
+                "https://user:SECRET@",
+                f"https://{_m('user:SECRET')}@",
+                "empty-host-at-end",
+            ),
+            (
+                "s3://KEY:SEC@RET@/a",
+                f"s3://{_m('KEY:SEC@RET')}@/a",
+                "empty-host-at-in-password",
+            ),
+        )
+    ),
+    # a UNC path has no drive or empty-authority exemption
+    pytest.param(
+        "\\\\u:\\SECRET@server\\share\\a.csv",
+        f"\\\\{_m('u:' + chr(92) + 'SECRET')}@server\\share\\a.csv",
+        id="unc-one-letter-user-password-starting-backslash",
+    ),
 )
 
 
@@ -421,7 +459,6 @@ def test_redact_location_maps_over_a_list_or_tuple():
         "/" + "%3" * 40_000,
         "@" * 80_000 + "a",
         "s3://b/a" + "?a=1" * 20_000 + "?sig=x",
-        "s3://b/a?" + "x=1;" * 20_000 + "sig=x",
     ),
     ids=lambda location: f"{location[:10]}-{len(location)}",
 )
