@@ -219,7 +219,8 @@ mssql_con = xo.mssql.connect(
 A password written as `${MSSQL_PASSWORD}` is read from the environment when
 the connection opens, and saved profiles and builds keep the reference instead
 of the password. Further keyword arguments, such as `encrypt="strict"` or
-`app_name="xorq"`, are passed to the driver as connection-string parameters.
+`**{"app name": "xorq"}`, are passed to the driver as connection-string
+parameters, and a clone, a saved profile or a reloaded build keeps them.
 Unqualified table names resolve in the login's default schema, usually `dbo`.
 
 To connect from environment variables instead, set these and call

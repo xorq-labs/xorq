@@ -35,6 +35,7 @@ from xorq.caching.strategy import (  # noqa: E402
     ModificationTimeStrategy,
     SnapshotStrategy,
 )
+from xorq.common.exceptions import XorqInputError  # noqa: E402
 from xorq.common.utils.dasher import HASHER  # noqa: E402
 from xorq.common.utils.mssql_utils import (  # noqa: E402
     MSSQLConfig,
@@ -43,8 +44,10 @@ from xorq.common.utils.mssql_utils import (  # noqa: E402
     make_connection_kwargs,
     make_uri,
     normalize_mssql_backend,
+    rename_statement,
     resolve_mssql_schema,
 )
+from xorq.vendor.ibis.backends.profiles import Profile  # noqa: E402
 
 
 HOST = "example.invalid"
@@ -205,6 +208,34 @@ def test_the_uri_percent_encodes_credentials() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("host", "netloc"),
+    [
+        pytest.param("::1", "[::1]:1433", id="ipv6"),
+        pytest.param("[::1]", "[::1]:1433", id="ipv6-bracketed"),
+        pytest.param("10.0.0.5", "10.0.0.5:1433", id="ipv4"),
+        pytest.param("db.example.invalid", "db.example.invalid:1433", id="name"),
+    ],
+)
+def test_an_ipv6_host_is_bracketed(host: str, netloc: str) -> None:
+    uri = make_uri(host=host, port=1433, user=None, password=None, database=None)
+    assert uri == f"sqlserver://{netloc}"
+
+
+def test_a_password_without_a_user_is_refused() -> None:
+    with pytest.raises(XorqInputError, match="without a user"):
+        make_uri(host="h", port=1433, user=None, password="pw", database=None)
+
+
+def test_the_rename_quotes_every_identifier() -> None:
+    assert rename_statement("o]ld", "n]ew", "cat]x", "dbo") == (
+        "EXEC [cat]]x].sys.sp_rename N'[dbo].[o]]ld]', N'n]ew'"
+    )
+    assert rename_statement("old", "new", None, None) == (
+        "EXEC sys.sp_rename N'[old]', N'new'"
+    )
+
+
 def test_certificate_trust_is_off_unless_asked(connect: Connect) -> None:
     _, uri = connect(user="sa", password="pw")
     assert "TrustServerCertificate" not in uri
@@ -216,6 +247,47 @@ def test_extra_parameters_reach_the_uri(connect: Connect) -> None:
     _, uri = connect(encrypt="strict", app_name="xorq")
     assert "encrypt=strict" in uri
     assert "app_name=xorq" in uri
+
+
+def test_extra_parameters_are_profile_arguments_of_their_own(
+    connect: Connect,
+) -> None:
+    """Each one is recorded under its own name, not nested under a
+    ``params`` dict the profile cannot hash or pass back (kata 60gy)."""
+    con, _ = connect(encrypt="strict", app_name="xorq")
+    profile = con._profile
+    assert profile.kwargs_dict["encrypt"] == "strict"
+    assert profile.kwargs_dict["app_name"] == "xorq"
+    assert "params" not in profile.kwargs_dict
+    hash(profile)
+
+
+def same_connection(uri: str, other: str) -> bool:
+    """Two URIs naming the same server and parameters, in any order."""
+    (base, _, query), (other_base, _, other_query) = (
+        uri.partition("?"),
+        other.partition("?"),
+    )
+    return base == other_base and sorted(query.split("&")) == sorted(
+        other_query.split("&")
+    )
+
+
+def test_a_clone_keeps_the_extra_parameters(connect: Connect) -> None:
+    con, uri = connect(encrypt="strict", app_name="xorq")
+    con.clone()
+    assert same_connection(connect.uris[-1], uri)
+
+
+def test_a_reloaded_profile_keeps_the_extra_parameters(
+    connect: Connect, tmp_path: Path
+) -> None:
+    con, uri = connect(encrypt="strict", trust_server_certificate=True)
+    profile = con._profile
+    # no password to expose: the fake connection takes none
+    profile.save(profile_dir=tmp_path, check_secrets=False)
+    Profile.load(profile.hash_name, profile_dir=tmp_path).get_con()
+    assert same_connection(connect.uris[-1], uri)
 
 
 # -- connect_env and .env.mssql.template (kata 1vd4) -------------------------
