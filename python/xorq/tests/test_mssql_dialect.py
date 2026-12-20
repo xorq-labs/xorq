@@ -45,11 +45,11 @@ import datetime
 import decimal
 import pathlib
 import uuid
+from typing import TYPE_CHECKING
 
 import pytest
 import sqlglot
 from packaging.version import Version
-from pytest_snapshot.plugin import Snapshot
 
 import xorq.api as xo
 import xorq.common.exceptions as com
@@ -59,6 +59,11 @@ from xorq.expr.api import to_sql
 from xorq.vendor.ibis.backends.sql.compilers.mssql import MSSQLCompiler
 from xorq.vendor.ibis.backends.sql.datatypes import MSSQLType
 
+
+if TYPE_CHECKING:
+    # pytest-snapshot is a test-group dependency; the library job collects
+    # this file with only pytest installed.
+    from pytest_snapshot.plugin import Snapshot
 
 compiler = MSSQLCompiler()
 
@@ -178,6 +183,9 @@ def _cases() -> dict[str, ir.Table]:
             sdp=t.x.std(how="pop"),
             var=t.x.var(),
             varp=t.x.var(how="pop"),
+        ),
+        "agg_arbitrary": t.group_by("grp").agg(
+            a=t.s.arbitrary(), b=t.flag.arbitrary(), c=t.x.arbitrary(where=t.flag)
         ),
         "agg_group_concat": t.group_by("grp").agg(ss=t.s.group_concat(",")),
         "agg_approx": t.agg(q=t.x.approx_quantile(0.5), nd=t.id.approx_nunique()),
@@ -410,10 +418,44 @@ def test_limit_without_offset_is_top() -> None:
 
 def test_boolean_columns_are_projected_as_bit() -> None:
     """SQL Server has no boolean in a projection: a boolean output column
-    becomes ``IIF(..., 1, 0)`` (``MSSQLCompiler.to_sqlglot``)."""
+    becomes 1 / 0, and NULL when the predicate is unknown
+    (``MSSQLCompiler.to_sqlglot``). ``IIF(pred, 1, 0)`` would read unknown
+    as 0."""
     t = _t()
-    assert "IIF([t0].[x] > 1, 1, 0) AS [gt]" in _flat(t.select(gt=t.x > 1))
-    assert "IIF([t0].[flag] <> 0, 1, 0) AS [flag]" in _flat(t.select("flag"))
+    assert (
+        "CASE WHEN [t0].[x] > 1 THEN 1 WHEN NOT [t0].[x] > 1 THEN 0 "
+        "ELSE NULL END AS [gt]"
+    ) in _flat(t.select(gt=t.x > 1))
+    assert (
+        "CASE WHEN [t0].[flag] <> 0 THEN 1 WHEN NOT [t0].[flag] <> 0 THEN 0 "
+        "ELSE NULL END AS [flag]"
+    ) in _flat(t.select("flag"))
+
+
+def test_negation_is_null_on_null_input() -> None:
+    """``~pred`` is ``NOT pred``, which is unknown when pred is, so a filter
+    drops the row. It used to be ``IIF(pred, 1, 0) = 0``: TRUE on NULL."""
+    t = _t()
+    sql = _flat(t.filter(~t.flag, ~t.grp.isin(["a"]), ~t.s.re_search("x")))
+    assert (
+        "WHERE NOT [t0].[flag] <> 0 AND NOT [t0].[grp] IN ('a') "
+        "AND NOT REGEXP_LIKE([t0].[s], 'x')"
+    ) in sql
+    assert "IIF(" not in sql
+
+
+def test_negated_conjunction_keeps_its_parentheses() -> None:
+    t = _t()
+    sql = _flat(t.filter(~((t.x > 1) & t.flag)))
+    assert "WHERE NOT ( ( [t0].[x] > 1 ) AND [t0].[flag] <> 0 )" in sql
+
+
+def test_aggregate_boolean_cast_to_int() -> None:
+    """Any/All are MAX/MIN over 1/0, a number, so the 1/0/NULL spelling
+    compares it with 0 rather than using it as a predicate."""
+    t = _t()
+    sql = _flat(t.group_by("grp").agg(c=t.flag.any().cast("int8")))
+    assert "CASE WHEN MAX(IIF([t0].[flag] <> 0, 1, 0)) <> 0 THEN 1" in sql
 
 
 def test_uuid_renders_uniqueidentifier() -> None:
@@ -427,14 +469,14 @@ def test_uuid_renders_uniqueidentifier() -> None:
 
 
 def test_regex_lowers_to_sql_server_2025_functions() -> None:
-    """RegexSearch is a REGEXP_LIKE predicate (wrapped in IIF only when
+    """RegexSearch is a REGEXP_LIKE predicate (wrapped in CASE only when
     projected); RegexExtract passes the group as REGEXP_SUBSTR's sixth
     argument; RegexReplace keeps the default occurrence 0, replace-all."""
     t = _t()
     sql = _flat(t.filter(t.s.re_search(r"\d")).select("id"))
     assert "WHERE REGEXP_LIKE([t0].[s], '\\d')" in sql
     sql = _flat(t.select(m=t.s.re_search("a")))
-    assert "IIF(REGEXP_LIKE([t0].[s], 'a'), 1, 0) AS [m]" in sql
+    assert "WHEN REGEXP_LIKE([t0].[s], 'a') THEN 1" in sql
     sql = _flat(t.select(g=t.s.re_extract("(a)(b)", 2)))
     assert "REGEXP_SUBSTR([t0].[s], '(a)(b)', 1, 1, 'c', 2)" in sql
     sql = _flat(t.select(r=t.s.re_replace("a", "b")))
@@ -452,12 +494,17 @@ def test_regex_lowers_to_sql_server_2025_functions() -> None:
         ("vector", dt.Array(dt.float32)),
         ("nvarchar(max)", dt.string),
         ("uniqueidentifier", dt.uuid),
+        ("datetime2", dt.timestamp),
+        ("datetime2(3)", dt.Timestamp(scale=3)),
+        ("smalldatetime", dt.Timestamp(scale=0)),
+        ("hierarchyid", dt.string),
     ],
 )
 def test_type_names_map_to_ibis(type_name: str, expected: dt.DataType) -> None:
-    """SQL Server 2025's json and vector types, at every sqlglot in range
-    (sqlglot 23 cannot parse ``vector(n)``; 28 cannot parse ``vector(n,
-    float16)``)."""
+    """SQL Server 2025's json and vector types, and datetime2/smalldatetime
+    (sqlglot 28 parses those as type codes MSSQLType had no rule for), at
+    every sqlglot in range (sqlglot 23 cannot parse ``vector(n)``; 28 cannot
+    parse ``vector(n, float16)``)."""
     assert MSSQLType.from_string(type_name) == expected
     assert MSSQLType.from_string(type_name, nullable=False) == expected.copy(
         nullable=False
@@ -474,6 +521,33 @@ def test_vector_has_no_ddl_spelling() -> None:
     not map back to vector(n): creating a vector column stays explicit DDL."""
     with pytest.raises(com.UnsupportedBackendType):
         MSSQLType.to_string(dt.Array(dt.float32))
+
+
+@pytest.mark.parametrize(
+    ("value", "type_", "expected"),
+    [
+        ("12.3400", None, "CAST('12.34' AS NUMERIC(4, 2))"),
+        ("100", None, "CAST('100' AS NUMERIC(3, 0))"),
+        ("0.001", None, "CAST('0.001' AS NUMERIC(3, 3))"),
+        ("-5", None, "CAST('-5' AS NUMERIC(1, 0))"),
+        ("12.34", "decimal(10, 4)", "CAST('12.34' AS NUMERIC(10, 4))"),
+    ],
+)
+def test_decimal_literal_keeps_its_scale(
+    value: str, type_: str | None, expected: str
+) -> None:
+    """Bare NUMERIC is NUMERIC(18, 0) on SQL Server: CAST('12.34' AS NUMERIC)
+    is 12. A literal without a declared precision gets the smallest that
+    holds its digits; a declared one is kept."""
+    t = _t()
+    lit = xo.literal(decimal.Decimal(value), type=type_)
+    assert f"{expected} AS [o]" in _flat(t.select(o=lit))
+
+
+def test_non_finite_decimal_literal_raises() -> None:
+    t = _t()
+    with pytest.raises(com.UnsupportedOperationError):
+        compile_(t.select(o=xo.literal(decimal.Decimal("NaN"))))
 
 
 # Ops the compiler rejects today, one expression each. The full list is the
