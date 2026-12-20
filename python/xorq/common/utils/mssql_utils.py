@@ -15,11 +15,12 @@ import urllib.parse
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from xorq.common.exceptions import XorqError
+from xorq.common.exceptions import XorqError, XorqTypeError
 from xorq.common.utils.adbc_utils import ADBCBase
 
 
 if TYPE_CHECKING:
+    import pyarrow as pa
     from adbc_driver_manager import dbapi
 
     import xorq.vendor.ibis.expr.operations as ops
@@ -33,6 +34,8 @@ __all__ = [
     "MSSQLDriverNotFound",
     "MSSQLFreshnessUnavailable",
     "adbc_connect",
+    "ingestable",
+    "ingestable_type",
     "make_uri",
     "normalize_mssql_backend",
     "normalize_mssql_databasetable",
@@ -118,8 +121,82 @@ def adbc_connect(uri: str, *, autocommit: bool = True) -> dbapi.Connection:
         ) from e
 
 
+def ingestable_type(typ: pa.DataType, name: str) -> pa.DataType:
+    """The Arrow type ``typ`` is bulk loaded into SQL Server as.
+
+    The ADBC driver refuses the Arrow types SQL Server has no column type for.
+    The ones a wider type holds exactly are widened (SQL Server's ``tinyint``
+    is unsigned, so ``int8`` widens too):
+
+    ============  ======================
+    ``int8``      ``int16`` (smallint)
+    ``uint8``     ``int16`` (smallint)
+    ``uint16``    ``int32`` (int)
+    ``uint32``    ``int64`` (bigint)
+    ``uint64``    ``decimal(20, 0)``
+    ``date64``    ``date32`` (date)
+    ``decimal256`` with precision <= 38: ``decimal128``
+    ============  ======================
+
+    Nested types (struct, list, map, union), ``null``, ``duration`` and a
+    ``decimal256`` wider than 38 digits raise ``XorqTypeError`` naming the
+    column. A timezone-aware timestamp is loaded as its UTC wall-clock time
+    (``datetime2`` has no zone).
+    """
+    import pyarrow as pa  # noqa: PLC0415
+    import pyarrow.types as pat  # noqa: PLC0415
+
+    def refuse(why: str) -> XorqTypeError:
+        return XorqTypeError(
+            f"cannot load column {name!r} of Arrow type {typ} into SQL Server: "
+            f"{why}; cast or drop the column before moving it"
+        )
+
+    if pat.is_int8(typ) or pat.is_uint8(typ):
+        return pa.int16()
+    if pat.is_uint16(typ):
+        return pa.int32()
+    if pat.is_uint32(typ):
+        return pa.int64()
+    if pat.is_uint64(typ):
+        return pa.decimal128(20, 0)
+    if pat.is_date64(typ):
+        return pa.date32()
+    if pat.is_decimal256(typ):
+        if typ.precision > 38:
+            raise refuse("SQL Server decimals hold at most 38 digits")
+        return pa.decimal128(typ.precision, typ.scale)
+    if pat.is_nested(typ):
+        raise refuse("SQL Server has no nested column type")
+    if pat.is_null(typ):
+        raise refuse("SQL Server has no null-typed column; give it a type")
+    if pat.is_duration(typ):
+        raise refuse("SQL Server has no interval type")
+    return typ
+
+
+def ingestable(data: Any) -> pa.Table | pa.RecordBatchReader:
+    """``data`` (a table, a reader or any Arrow stream) with every column cast
+    to its ``ingestable_type``; unchanged when no column needs it. A stream
+    stays a stream: batches are cast as they are read.
+    """
+    import pyarrow as pa  # noqa: PLC0415
+
+    if not isinstance(data, (pa.Table, pa.RecordBatchReader)):
+        data = pa.RecordBatchReader.from_stream(data)
+    schema = data.schema
+    target = pa.schema(
+        [field.with_type(ingestable_type(field.type, field.name)) for field in schema],
+        metadata=schema.metadata,
+    )
+    return data if target.equals(schema) else data.cast(target)
+
+
 class MSSQLADBC(ADBCBase):
-    """Bulk ingest over a connection of its own, from a backend's settings."""
+    """Bulk ingest over a connection of its own, from a backend's settings.
+
+    Columns are cast to what SQL Server can hold first (``ingestable``).
+    """
 
     __slots__ = ("uri",)
 
@@ -131,6 +208,15 @@ class MSSQLADBC(ADBCBase):
     def get_conn(self, **kwargs: Any) -> dbapi.Connection:
         # autocommit off: ADBCBase.adbc_ingest commits once at the end
         return adbc_connect(self.uri, autocommit=False)
+
+    def adbc_ingest(
+        self, table_name: str, record_batch_reader: Any, **kwargs: Any
+    ) -> None:
+        # cast before the connection opens: a refused column fails with no
+        # table created and no login spent
+        return super().adbc_ingest(
+            table_name, ingestable(record_batch_reader), **kwargs
+        )
 
 
 def normalize_mssql_backend(con: MSSQLBackend) -> tuple:
