@@ -67,20 +67,23 @@ the manager cannot load raises
 `MSSQLDriverNotFound` whose message names `dbc install mssql`; every other
 connect failure propagates as the driver reported it, told apart by the driver
 manager's `[Driver Manager]` prefix (`adbc_connect` and `INSTALL_HINT` in
-`python/xorq/common/utils/mssql_utils.py:105` and `:48`, following
+`python/xorq/common/utils/mssql_utils.py:192` and `:60`, following
 `python/xorq/common/utils/bigquery_utils.py:111`). `mssql-python` is not used.
 
 CI pins both halves of the out-of-band install: `DBC_VERSION: "0.3.1"` and
 `MSSQL_DRIVER_VERSION: "1.9.0"` in `.github/workflows/ci-test.yml:21`, installed
-with `uvx "dbc@$DBC_VERSION" install "mssql=$MSSQL_DRIVER_VERSION"` and cached per
-version (`.github/workflows/ci-test.yml:228`).
+with `uvx "dbc@$DBC_VERSION" install "mssql=$MSSQL_DRIVER_VERSION"`
+(`.github/workflows/ci-test.yml:237`). dbc verifies the driver's signature but
+pins no checksum, and a cache hit skips dbc, so every run checks the installed
+library against `MSSQL_DRIVER_SHA256` (`:25`, checked at `:239`).
 
 ### Version floor: SQL Server 2025 only; Azure SQL and Fabric out
 
-The compiler emits 2025 SQL unconditionally and nothing detects the server
-version. A 2022 backend, if one is ever wanted, is a separate compiler subclass,
-so its expressions hash differently by construction rather than by what they
-were connected to. Azure SQL Database and Fabric speak the same protocol with
+The compiler emits 2025 SQL unconditionally and nothing branches on the server
+version (the backend's `version` only reports `@@VERSION`). A 2022 backend, if
+one is ever wanted, is a separate compiler subclass, so its expressions hash
+differently by construction rather than by what they were connected to.
+Azure SQL Database and Fabric speak the same protocol with
 different feature gating and are out of scope for v1. The test engine is SQL
 Server 2025 on the ubuntu-22.04 base, digest-pinned in `compose.yaml:35`.
 
@@ -88,31 +91,38 @@ Server 2025 on the ubuntu-22.04 base, digest-pinned in `compose.yaml:35`.
 
 Every `to_pyarrow_batches` opens an ADBC connection of its own, runs the query,
 and closes the session when the reader is exhausted, closed or collected
-(`python/xorq/backends/mssql/__init__.py:850`). The cursor and connection are
-owned by a `weakref.finalize` holder (`_StreamResources`, `:127`), and the
+(`python/xorq/backends/mssql/__init__.py:1103`). The cursor and connection are
+owned by a `weakref.finalize` holder (`_StreamResources`, `:231`), and the
 reader is re-imported with `RecordBatchReader.from_stream` (`_closing_reader`,
-`:179`), so `close()` drops the generator that owns them; a `from_batches`
+`:383`), so `close()` drops the generator that owns them; a `from_batches`
 reader alone keeps it alive through `close()`. One caveat sits above the
 backend: a reader re-wrapped with `from_batches` (`_widen_reader` and
 `bind_scope_to_reader`, which `python/xorq/expr/api.py` applies) releases the
 session only on exhaustion or collection. `_to_isolated_pyarrow_batches` is the
-same method (`:882`), since every stream is already isolated.
+same method (`:1137`), since every stream is already isolated.
 
-`raw_sql` also runs on a connection of its own (`:323`) and returns a cursor
+`raw_sql` also runs on a connection of its own (`:576`) and returns a cursor
 that closes that connection on `close()`, `with` exit or collection. So each
 `raw_sql` and each stream is a separate session and login: a `raw_sql` cursor
 does not see the backend connection's `#temp` tables or `SET` options. The
 backend's own connection runs metadata reads, DDL and in-memory-table ingests,
 and every read on it is fetched in full before the call returns
-(`_safe_raw_sql`, and `fetch_rows` at `:344`, which the change-tracking probe
+(`_safe_raw_sql`, and `fetch_rows` at `:597`, which the change-tracking probe
 uses), so it holds no open result between calls. Hence
-`supports_shared_sessions = False` (`:207`): a session pool has nothing it may
+`supports_shared_sessions = False` (`:411`): a session pool has nothing it may
 safely share.
 
 In-memory tables are durable `gen_name()` tables, ingested with
-`IngestMode.CREATE` and dropped when their expression is collected
-(`_register_in_memory_table`, `:768`), never `#temp` tables: a session-scoped
-table is invisible to the stream's connection.
+`IngestMode.CREATE` (`_register_in_memory_table`, `:1020`), never `#temp`
+tables: a session-scoped table is invisible to the stream's connection. One
+session per stream does not mean no contention between them: a `DROP TABLE`
+waits, with no timeout in the driver, for the schema lock of a stream still
+reading the table, and the finalizer that drops a collected memtable's table
+can run while such a stream is open. So each drop runs on a connection of its
+own with `SET LOCK_TIMEOUT 0` (`_try_drop_table`, `:520`); a drop a lock
+refuses stays pending and is retried when a stream or `raw_sql` cursor closes,
+at the next drop, and at `disconnect`, which also drops every live memtable
+table (`_Memtables`, `:310`; `disconnect`, `:543`).
 
 ### What the decision rests on: the 1fgp probe
 
@@ -170,12 +180,13 @@ findings that shape the backend:
 
 | Finding | Detail |
 |---|---|
-| Naive datetimes come back tagged UTC | `datetime`, `datetime2(3)`, `smalldatetime` arrive as `timestamp[us, tz=UTC]`; the value is exact, the tag is wrong. The backend casts every batch to the ibis schema (`_closing_batches`), which drops the tag without shifting the value |
+| Naive datetimes come back tagged UTC | `datetime`, `datetime2(3)`, `smalldatetime` arrive as `timestamp[us, tz=UTC]`; the value is exact, the tag is wrong. The backend conforms every batch to the ibis schema column by column (`_conform`), which drops the tag without shifting the value |
 | `datetime2(7)` is truncated to microseconds | the last 100 ns digit is lost; no driver option changes it |
 | `datetimeoffset` loses its offset | default: normalized to UTC and truncated to µs. `datetimeoffset_precision=preserve_precision` keeps the instant at ns but not the offset; `datetimeoffset_type=timestamp_with_offset` keeps the offset as a struct, at µs. The backend uses the default and types the column `timestamp('UTC', 6)` (`_driver_scale`) |
 | `hierarchyid` is unreadable | `NotSupportedError: NOT_IMPLEMENTED: [mssql] Unsupported type 'HIERARCHYID'`; one such column fails a whole `SELECT *` |
-| `json` and `vector(n)` arrive as text | both are Arrow `string` with no CAST in the generated SQL. `json` is minified by the server; `vector` is float32 text in scientific notation (below), not `list<float32>`, so an array must be parsed on the client; the backend does, for columns its schema types as arrays (`_decode_vectors`) |
+| `json` and `vector(n)` arrive as text | both are Arrow `string` with no CAST in the generated SQL. `json` is minified by the server; `vector` is float32 text in scientific notation (below), not `list<float32>`, so an array must be parsed on the client; the backend does, for columns its schema types as arrays (`_decode_vector`) |
 | `sql_variant` is raw bytes | `struct<metadata: binary, value: binary>`, not usable as a value |
+| `uniqueidentifier` arrives as `arrow.uuid` | 16 bytes in RFC 4122 order (the driver undoes SQL Server's mixed-endian GUID layout). The backend types the column `uuid`, and its Arrow reads (`to_pyarrow`, `to_pyarrow_batches`, `into_backend`) return it as lowercase 8-4-4-4-12 text, as postgres and duckdb do (`_uuid_text`); `execute()` returns `uuid.UUID` objects |
 | `uint8` cannot be ingested | `tinyint` reads as `uint8`, but `adbc_ingest` of `uint8` fails: `NOT_IMPLEMENTED: [mssql] Unsupported bulk ingest type uint8`. It must be cast to `int16` before ingest; the backend does (`ingestable_type`) |
 
 The `vector(3)` value `[0.1, -2.5, 3e10]` reads back as this string (a fenced
@@ -186,10 +197,18 @@ block, so the ADR check does not take its digits for commit hashes):
 ```
 
 On ingest, `bool`, the signed integers, floats, `decimal128(p,s)`, `date32`,
-`time64[ns]` and `uuid` round trip equal; `timestamp[us, UTC]` lands as
+`time64[ns]` and `uuid` round trip equal through the driver (the backend then
+reads `uuid` back as text, above); `timestamp[us, UTC]` lands as
 `datetime2(7)`, `string` as `nvarchar(max)` (so `json`, `vector` and `xml` lose
 their own types) and `binary` as `varbinary(max)`. Besides `uint8`, the `struct`
 from `sql_variant` cannot be ingested.
+
+Not a driver finding, but conformed in the same place (`_conform_column`):
+SQL Server types arithmetic and `AVG` results as wider decimals than ibis does
+(the average of a `decimal(10,2)` is `decimal(38,6)`), so a decimal column with
+more scale than the expression's type is rounded half away from zero to it, as
+a server-side `CAST` would (`_narrow_decimal`), and a value too large for the
+type raises.
 
 ## Alternatives considered
 
@@ -248,8 +267,10 @@ Where the ADBC driver is ahead:
   `fetch_record_batch` readers. `bulkcopy_arrow` has no create mode, so a switch
   means generating DDL from Arrow schemas, plus a stream wrapper in place of
   `fetch_record_batch`.
-- **`uniqueidentifier` as the `arrow.uuid` extension type**; `mssql-python`
-  returns upper-case text.
+- **`uniqueidentifier` in RFC byte order**, as the `arrow.uuid` extension
+  type; `mssql-python` returns upper-case text. Little rides on it: the backend
+  formats those bytes as lowercase text anyway, so under `mssql-python` it
+  would only lower-case the driver's text.
 - **`datetimeoffset` options.** ADBC can keep the instant at ns or the offset as
   a struct; `mssql-python` normalizes to `+00:00` at µs with no option seen.
 - Each fails on one exotic type: ADBC cannot read `hierarchyid`; `mssql-python`
@@ -310,7 +331,9 @@ identity instead of the server's.
   `_safe_raw_sql` block, a second statement on the backend's connection before
   the first result is consumed would still block silently, as the probe
   showed; the code keeps those blocks to one statement by convention, not by
-  enforcement.
+  enforcement. Locks also still cross sessions: a `DROP TABLE` of a table an
+  open stream reads waits for it, which is why memtable drops never wait and
+  are retried instead.
 - A missing driver fails at connect with the command that fixes it.
 - Expression hashes depend on the backend, not on the server version.
 
@@ -326,11 +349,13 @@ identity instead of the server's.
   tables, `into_backend` placeholders and `read_*` targets are durable tables,
   so a read-only login cannot use them.
 - **Durable tables can leak.** A `gen_name()` table outlives a process that dies
-  before its expression is collected; nothing sweeps it.
+  before its expression is collected or its backend disconnected, and so does
+  one whose drop a lock still refuses when the process exits; nothing sweeps
+  them.
 - **One connection per stream costs a login per read.** Each `to_pyarrow_batches`
-  and each `raw_sql` dials, authenticates and closes; a fan-out of N streams holds
-  N connections. A `raw_sql` cursor, being its own session, cannot see the
-  backend's `#temp` tables or `SET` options.
+  and each `raw_sql` dials, authenticates and closes, as does each memtable
+  drop; a fan-out of N streams holds N connections. A `raw_sql` cursor, being
+  its own session, cannot see the backend's `#temp` tables or `SET` options.
 - **Types the driver gets wrong stay wrong.** `datetime2(7)` loses its last
   digit, `hierarchyid` cannot be selected, `vector` costs a client-side JSON
   parse per value, and ingested `json`/`vector` land as `nvarchar(max)`.
@@ -340,18 +365,37 @@ identity instead of the server's.
 - **Ingest widens or refuses what SQL Server has no type for.**
   `ingestable_type` in `python/xorq/common/utils/mssql_utils.py` widens
   `int8`/`uint8` to `int16`, `uint16` to `int32`, `uint32` to `int64`, `uint64`
-  to `decimal(20,0)`, `date64` to `date32` and a `decimal256` of at most 38
-  digits to `decimal128`, and refuses nested, `null` and `duration` columns
-  with `XorqTypeError`. `MSSQLADBC.adbc_ingest` and in-memory-table
-  registration both apply it, so storage is widened on both paths, but what a
-  query returns differs. An in-memory table comes back as its own type: a
-  `uint8` memtable is stored as `smallint`, yet `execute()` returns `uint8`,
-  because each stream is cast to the expression's schema (`_closing_batches`).
+  to `decimal(20,0)`, `date64` to `date32`, a `decimal256` of at most 38
+  digits to `decimal128` and `timestamp[ns]` to `timestamp[us]`, and refuses
+  nested, `null` and `duration` columns with `XorqTypeError`. `ingestable` also
+  refuses, naming the column, values the server cannot hold or the driver
+  cannot return: a float NaN or infinity (which otherwise fails the bulk load
+  with an opaque Msg 7339) and a nanosecond timestamp with sub-microsecond
+  digits (the driver reads every timestamp back at microseconds); a stream is
+  checked batch by batch, so a refusal in a later batch fails the load midway.
+  `MSSQLADBC.adbc_ingest` and in-memory-table registration both apply it, so
+  storage is widened on both paths, but what a query returns differs.
+  An in-memory table comes back as its own type: a `uint8` memtable is stored
+  as `smallint`, yet `execute()` returns `uint8`, because each stream is
+  conformed to the expression's schema (`_conform`).
   An `into_backend` placeholder behaves the same: its expression keeps the
   source schema, so `uint8` and `uint64` survive filters and aggregates. Only
   the tables `read_record_batches`, `read_parquet` and `read_csv` return take
   their schema from the server, so they come back widened (`uint8` as
   `int16`, `uint64` as `decimal(20,0)`).
+- **Some results are spelled the SQL Server way, or limited, outside the
+  driver's reach.** A `uuid` column reads back as text over Arrow, not as an
+  Arrow `uuid`; an Arrow `uuid` or `fixed_size_binary` column cannot become a
+  memtable on any backend (`PyArrowType.to_ibis` raises `KeyError`; kata
+  sevx); a `uuid.UUID` literal is not inferred, so `t.u == uuid.UUID(...)`
+  compiles to `WHERE (1 = 0)` and matches nothing (kata mnxk; write
+  `xo.literal(str(u), "uuid")`). `epoch_seconds` is computed with
+  `DATEDIFF_BIG`, but ibis types it `int32` on every backend, so a timestamp
+  after 2038-01-19 fails on the client unless cast to `int64` (kata c6ef). A
+  float cast to a string is `FORMAT(CAST(x AS FLOAT), 'R')`: the value round
+  trips, but the spelling differs from DuckDB's (`'0'` for 0.0, `'1E+300'`),
+  asserted by `test_float_to_string_is_round_trip_text` in
+  `python/xorq/backends/mssql/tests/test_differential.py`.
 
 ## How to revisit
 
@@ -361,9 +405,10 @@ bumped, and compare against the tables above.
 - **Driver choice:** kata fs23 evaluates moving to `mssql-python`, measuring
   what this comparison did not (memory, concurrency, larger loads, its Rust
   provider, an ADBC table-lock option) against the cost of a switch (DDL for
-  ingest, a stream wrapper, `uuid` as text, `sql_variant` unreadable). Rerun
-  both probes, `scripts/mssql_adbc_probe.py` and `scripts/mssql_python_probe.py`,
-  on any driver bump; a switch is a new decision recorded in a new ADR.
+  ingest, a stream wrapper, `uuid` as upper-case text, `sql_variant`
+  unreadable). Rerun both probes, `scripts/mssql_adbc_probe.py` and
+  `scripts/mssql_python_probe.py`, on any driver bump; a switch is a new
+  decision recorded in a new ADR.
 - **Connection layout:** a shared connection is worth reconsidering only if the
   probe's MARS table changes, that is, the driver gains a MARS option and a
   second statement succeeds while a stream is open.
@@ -377,8 +422,10 @@ bumped, and compare against the tables above.
 
 - `python/xorq/backends/mssql/__init__.py`: the backend, its connection-per-stream
   reads and durable in-memory tables
-- `python/xorq/common/utils/mssql_utils.py`: `adbc_connect`, `MSSQLDriverNotFound`
-  and the install hint
+- `python/xorq/common/utils/mssql_utils.py`: `adbc_connect`, `MSSQLDriverNotFound`,
+  the install hint, and `ingestable`
+- `python/xorq/env_templates/.env.mssql.template`: the `MSSQL_*` variables
+  `xo.mssql.connect_env()` reads
 - `scripts/mssql_adbc_probe.py`: the MARS and type probe these measurements come from
 - `compose.yaml`: the digest-pinned SQL Server 2025 test engine
 - `.github/workflows/ci-test.yml`: the pinned dbc and driver install
