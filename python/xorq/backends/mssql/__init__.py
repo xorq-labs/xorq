@@ -138,6 +138,22 @@ class _StreamResources:
         self._finalizer()
 
 
+# Cursor methods whose result streams from the connection after they return.
+_STREAMING_FETCHES = frozenset(("fetch_record_batch", "fetch_arrow"))
+
+
+def _owned_reader(reader: pa.RecordBatchReader, owner: Any) -> pa.RecordBatchReader:
+    """``reader``, keeping ``owner`` (and so its connection) alive for as
+    long as the returned reader is."""
+
+    def batches(owner: Any = owner) -> Iterator[pa.RecordBatch]:
+        yield from reader
+
+    return pa.RecordBatchReader.from_stream(
+        pa.RecordBatchReader.from_batches(reader.schema, batches())
+    )
+
+
 class _OwningCursor:
     """An ADBC cursor that owns its connection: closing the cursor (or
     leaving a ``with`` block, or dropping the last reference) closes both.
@@ -150,10 +166,30 @@ class _OwningCursor:
         self._resources = _StreamResources(cursor, con)
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._cursor, name)
+        attr = getattr(self._cursor, name)
+        if not callable(attr):
+            return attr
+        # A method bound to the inner cursor would not keep this wrapper
+        # alive, so in ``con.raw_sql(q).fetchall()`` the wrapper is collected
+        # (closing the cursor and connection) before ``fetchall`` runs. These
+        # closures hold ``self`` for the call; a streaming result holds it
+        # for as long as the reader lives.
+        if name in _STREAMING_FETCHES:
+
+            def call(*args: Any, **kwargs: Any) -> pa.RecordBatchReader:
+                stream = getattr(self._cursor, name)(*args, **kwargs)
+                return _owned_reader(pa.RecordBatchReader.from_stream(stream), self)
+
+        else:
+
+            def call(*args: Any, **kwargs: Any) -> Any:
+                return getattr(self._cursor, name)(*args, **kwargs)
+
+        return functools.wraps(attr)(call)
 
     def __iter__(self) -> Iterator[tuple]:
-        return iter(self._cursor)
+        # a generator, so iteration holds ``self`` (see ``__getattr__``)
+        yield from self._cursor
 
     def __enter__(self) -> _OwningCursor:
         return self
