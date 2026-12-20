@@ -31,7 +31,9 @@ else in it, and each could reasonably go the other way:
    durable `gen_name()` table on a separate ADBC connection
    (`python/xorq/common/utils/adbc_utils.py:44`) and drops it afterwards
    (`python/xorq/expr/remote_table_exec.py:232`); `RemoteTable` reads call
-   `to_pyarrow_batches(isolated=True)` (`python/xorq/expr/api.py:997`). If a
+   `to_pyarrow_batches(isolated=True)` (`python/xorq/expr/remote_table_exec.py:501`),
+   which dispatches to the backend's `_to_isolated_pyarrow_batches`
+   (`python/xorq/expr/api.py:997`). If a
    stream and a second statement can share one connection only with MARS
    (Multiple Active Result Sets), the backend either depends on MARS or opens a
    connection per stream, as postgres does
@@ -260,10 +262,14 @@ Where the ADBC driver is ahead:
   `table_lock=True` and 7.59-7.68 s without. A later rerun agreed (5.31 s
   against 6.03 s and 7.36 s).
 
-- **It fits the backend as built.** The backend's ingest is the shared
-  `ADBCBase.adbc_ingest` (`MSSQLADBC` in `python/xorq/common/utils/mssql_utils.py`),
-  as for sqlite, postgres and bigquery, with a create mode that in-memory
-  tables, `read_record_batches` and `read_parquet` rely on, and its streams are
+- **It fits the backend as built.** The backend's ingest is the driver's
+  `adbc_ingest`: through the shared `ADBCBase.adbc_ingest` (`MSSQLADBC` in
+  `python/xorq/common/utils/mssql_utils.py`), as for sqlite, postgres and
+  bigquery, for `read_record_batches`, `read_parquet`, `into_backend` and
+  `create_table` from data, and
+  directly on the backend's connection for in-memory tables
+  (`python/xorq/backends/mssql/__init__.py:1030`). Both rely on its create
+  mode, and its streams are
   `fetch_record_batch` readers. `bulkcopy_arrow` has no create mode, so a switch
   means generating DDL from Arrow schemas, plus a stream wrapper in place of
   `fetch_record_batch`.
