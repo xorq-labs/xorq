@@ -52,8 +52,6 @@ TABLES = (
     "astronauts",
 )
 
-R23E = "r23e: NOT(pred) compiles to IIF(pred, 1, 0) = 0, TRUE on NULL input"
-VNEA = "vnea: decimal literal renders as bare NUMERIC, i.e. NUMERIC(18, 0)"
 AVG_INT = (
     "AVG over an integer column returns an integer in SQL Server (4.5 -> 4); "
     "visit_Mean does not cast the argument to float"
@@ -170,13 +168,9 @@ CASES = {
     ),
     "filter_isin": Case(_filt(lambda a: a.int_col.isin([1, 3, 5]))),
     "filter_notin": Case(_filt(lambda a: ~a.int_col.isin([1, 3, 5]))),
-    "filter_notin_null_input": Case(
-        _filt(lambda a: ~_null_int(a).isin([1, 3, 5])), xfail=R23E
-    ),
+    "filter_notin_null_input": Case(_filt(lambda a: ~_null_int(a).isin([1, 3, 5]))),
     "filter_between": Case(_filt(lambda a: a.double_col.between(20, 50))),
-    "filter_not_null_comparison": Case(
-        _filt(lambda a: ~(_null_int(a) > 4)), xfail=R23E
-    ),
+    "filter_not_null_comparison": Case(_filt(lambda a: ~(_null_int(a) > 4))),
     "filter_ne_null_input": Case(_filt(lambda a: _null_int(a) != 4)),
     "filter_string_case_sensitive": Case(
         lambda t: t.diamonds.filter(t.diamonds.cut == "ideal").aggregate(
@@ -231,9 +225,7 @@ CASES = {
             t.awards_players.awardID.re_search(r"^[A-Z]{2,}")
         ).select("playerID", "yearID", "awardID")
     ),
-    "not_re_search_null_input": Case(
-        _filt(lambda a: ~_null_str(a).re_search("[0-4]")), xfail=R23E
-    ),
+    "not_re_search_null_input": Case(_filt(lambda a: ~_null_str(a).re_search("[0-4]"))),
     "re_extract": Case(
         lambda t: t.awards_players.select(
             v=t.awards_players.awardID.re_extract(r"([A-Za-z]+) ([A-Za-z]+)", 2)
@@ -269,7 +261,7 @@ CASES = {
         )
     ),
     "decimal_literal": Case(
-        _sel(lambda a: a.int_col + ibis.literal(decimal.Decimal("12.34"))), xfail=VNEA
+        _sel(lambda a: a.int_col + ibis.literal(decimal.Decimal("12.34")))
     ),
     "cast_decimal": Case(_sel(lambda a: (a.double_col / 3).cast("decimal(10, 2)"))),
     "cast_string": Case(_sel(lambda a: a.int_col.cast("string"))),
