@@ -163,7 +163,7 @@ def test_a_snapshot_key_of_one_sessions_table_read_twice(
 
 @pytest.mark.sqlite
 def test_a_snapshot_key_keeps_two_in_memory_sqlite_sessions_apart() -> None:
-    # sqlite keys on its data, not on the name alone, so it is not refused
+    # an in-memory sqlite key tells two sessions apart, so it is not refused
     expr, _ = _union_of_two_sessions(lambda: xo.sqlite.connect())
     assert ParquetSnapshotCache.from_kwargs().calc_key(expr)
 

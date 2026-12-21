@@ -74,7 +74,7 @@ def snapshot_normalize_read(read: Read) -> tuple:
 
 
 def _name_keyed_session_tables(expr: Expr) -> tuple[ops.DatabaseTable, ...]:
-    """The backend tables of *expr* whose snapshot key is their name alone.
+    """The backend tables of *expr* whose snapshot key does not name a session.
 
     A name-only backend normalizes to its name, and a table to its name,
     schema and namespace, so where the session holds the data
