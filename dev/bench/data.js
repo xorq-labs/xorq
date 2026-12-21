@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797873702892,
+  "lastUpdate": 1797875887178,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -117090,6 +117090,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.11511411907788557",
             "extra": "mean: 1.1908589986000038 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e5a48efaaad490d9139073d38d86096b61db0ad1",
+          "message": "fix(ibis_yaml): two RemoteTables of one remote expression load apart (#2831)\n\n## What breaks\n\nexpr.yaml names a RemoteTable by `tokenize(op)`, which leaves out the\ngenerated name. Two `into_backend` calls of one table on one backend\ntherefore share a name, load as **one** table, and a correlated subquery\nbetween them compares each row with itself:\n\n```python\nl, r = con.table(\"t\").into_backend(into), con.table(\"t\").into_backend(into)\nexpr = l.filter((r.b == l.a).any())\nexpr.execute()                                  # 4 rows\nload_expr(build_expr(expr)).execute()           # 0 rows\n```\n\n`l.filter(r.filter(r.b == l.a).count() > 0)` breaks the same way. On\nmain, `isin`, difference, union, joins (`l.join(r, l.b == r.a)`,\n`l.join(r, \"a\")`) and semi/anti joins of the two load with the live\nrows, the joins since #2827 made a join of one relation to itself load;\nthe correlated shapes above do not. Re-checked at main `b614c82b9`: this\nPR's correlated and rebuild tests fail there (4 of 6, the one-connection\ncorrelated cases and both rebuild cases) and pass here.\n\nTwo loads of one upstream on two same-config connections are the same\nshape once their connections are one (the \"one connection per config\"\nwork this unblocks), and that is how a composed catalog entry is built.\n\n## The change\n\n`TranslationContext.remote_table_name(op, token)`: the first RemoteTable\nof a token keeps the bare token, and each later distinct one is named\n`{token}_{ordinal}`.\n- A self-join reuses one op, so it stays one table.\n- A build with no such pair writes the same expr.yaml as before: the\nfirst RemoteTable of each token gets the bare token, which is main's\nname. A build with one keeps its build name; see Hashes.\n- The ordinal counts the RemoteTables of the whole expression, so it is\nno property of the node: it is an `OrdinalName`, which the ref keeps and\n`node_hash` leaves out, as a view's counter (`LocalCounter`) is left\nout. The two tables are two definitions in expr.yaml under one\n`node_hash`, which is main's value, so a `node_hash` copied from\nexpr.yaml finds a node above the second table when `find_by_expr_hash`\nhashes it on its own, unless an equal node sits above the first. A\n`node_hash` names the twins, and equal nodes above them, together: a\nlookup of one raises \"found multiple nodes\", live as on main, and now\nloaded too, where main's loaded build had collapsed the twins into one\ntable. A twin expression also shares its `node_hash` with its one-table\nform (`l.union(r)` with `l.union(l)`), as on main, though their rows can\ndiffer; build names, and so cache keys, still differ.\n- Translation order is fixed by the graph. A loaded build's RemoteTables\ncarry these names and share the token, so they are named alike again:\nbuild, then load, then build writes the same expr.yaml and hash, for\ntwins over one connection. On main, these builds' hashes moved on each\nrebuild (`48a1cd430b0a` → `fd84e94d5a87`, the author's run).\n\n## Tests\n\nNew `ibis_yaml/tests/test_remote_table_names.py`:\n- `test_a_correlated_subquery_between_two_remote_tables_loads_its_rows`,\nfor exists and correlated count, on one connection and on two\nsame-config connections\n- `test_two_remote_tables_of_one_token_rebuild_alike`: names `(token,\ntoken_1)`; rebuild gives the same expr.yaml; live, build and rebuild\nhashes are equal\n-\n`test_a_hash_from_expr_yaml_finds_a_node_over_the_second_remote_table`,\nlive and loaded: a Filter's `node_hash` read from expr.yaml finds the\nFilter\n- `test_a_self_join_of_one_remote_table_keeps_one_name`: a control\n\nElsewhere: a `RemoteTable-twins` node-token golden pins the token of a\nunion of two twins, and `OrdinalName` joins the markers\n`test_a_yaml_with_every_marker_survives_copy_and_pickle` copies and\npickles.\n\nMoved from #2828, which this PR supersedes, into\n`ibis_yaml/tests/test_compiler.py`, each over two RemoteTables of one\ntoken (\"twins\"):\n- `test_a_join_of_twin_remote_tables_is_load_rebuild_hash_stable`\n- `test_a_cached_join_of_twin_remote_tables_keeps_its_cache_key`\n- `test_a_join_of_two_remote_tables_hashes_apart_from_a_twin_join`, a\ncontrol\n\n#2828 changed dasher to count the two RemoteTables once. Keeping them\ntwo in expr.yaml makes that unnecessary, and avoids its snapshot-cache\ncollision.\n\nChanged: `test_build_lineage_collapses_twin_tables_as_expr_yaml_does`\npinned lineage's one RemoteTable over twin in-memory tables. It is now\n`test_build_lineage_shows_twin_tables_once_by_node_hash`: expr.yaml\nstores two RemoteTable definitions sharing one `node_hash`, and lineage,\nwhich is keyed by `node_hash`, shows one Read and one RemoteTable, as on\nmain.\n\nRevert probes:\n- `remote_table_name` monkeypatched to return the bare token (review\nrun, before the marker, 16 selected tests from the two files above): 7\nfail — the two one-connection correlated cases, both rebuild cases, the\nlineage test, and the first two moved tests. The two-connection\ncorrelated cases, the self-join control and the hashes-apart control\npass either way; they guard shapes main gets right.\n- `tuplify`'s `OrdinalName` arm changed to hash the full name (`return\nobj.token if snapshot else str(obj)` → `return str(obj)`): the\n`RemoteTable-twins` golden, both lookup cases and the lineage test fail;\nthe other 7 tests of `test_remote_table_names.py` pass.\n- `OrdinalName.__getnewargs__` removed: 6 of the 8 copy/pickle cases\nfail.\n\nThe check that keeps one op to one name (`if op not in seen`) is pinned\nby no test: `translate_to_yaml` is cached per op and context, so only\nits uncached fallback could reach the check twice, and a comment there\nsays so.\n\nSuite, on this branch merged with main `b614c82b9`: `pytest\npython/xorq/ibis_yaml/tests python/xorq/common/utils/tests -n 8`, no\npostgres server: `13 failed, 2296 passed, 11 skipped, 5 xfailed, 1\nxpassed, 1 error`; all 14 are postgres connection refused.\n`python/xorq/catalog` was not re-run on that merge; on the previous main\nit left only the two default-cache-dir tests failing once xdist\nworker-order flakes were run alone. CI is green.\n\n## Hashes\n\nNo build hash changes: the build name is dasher's token of the live\nexpression (`get_expr_hash`), and the live expression already had two\nRemoteTables; a review probe gave build name `155e667f0838` with this\nbranch's naming and with main's, over one sqlite file. What changes:\n\n- **expr.yaml of a build with such a pair:** the second RemoteTable is\nnamed `{token}_1`, under the same build name. chargeoff-dash-roc has one\nsuch pair. Its build name (`2f7703d3e952`) and all 91 cache keys are the\nsame as on main (the author's run; not re-run in review).\n- **`node_hash`:** main's value: its hashed view reads the bare token,\nwhich is main's name (reasoned from `tuplify`). Measured in one process\nover one sqlite file: `compute_expr_hash(expr, SnapshotStrategy())` and\n`content_hash(expr.op())` are equal with this branch's naming and with\nmain's, for a join over the second table and for the exists shape.\nBefore the marker they differed (`c66632454613…` vs `51ed63c66b5c…` in a\nreview probe), and a lookup by a stored hash above the second table\nfound nothing.\n- **Rebuild of a loaded build:** now the build's own hash. On main it\ndrifted, e.g. exists `79213cf0e491` → `20e443017f9c` and union\n`12e98b6dd7cf` → `b3d8431f8988`, with one sqlite file on both trees (the\nauthor's run). On #2828's reviewer's eight shapes, each over a sqlite\nfile and an in-memory table, the live, built, loaded and rebuilt hashes\nare all equal (the author's run). A review run over exists, a nested\npair, three twins, the second twin reached first, a pair under\n`ParquetCache` and `ParquetSnapshotCache`, and named twins found the\nsame: loaded rows equal live, identical expr.yaml on rebuild, live =\nbuild = rebuild hash. Not for twin in-memory tables on two connections:\nthe two bundle to one Read, so the loaded expression has one source\nwhere the live one had two, and the rebuild hash moves (join\n`100eb855bdb7` → `4a7d132a65e4`); it moves on main too (union\n`97f6d5c2cae0` → `32a6ccbdee4d`), and the cause is reasoned, not\nverified (review run).\n- **Cache keys:** a cache key is dasher's, not expr.yaml's, so the\nnaming cannot move it; for a file-backed source it is the same live and\nloaded.\n- **Builds made before this change** keep the collapsed name, so they\nload as they did on main. Rebuilding one from its live expression gives\nthe same build name and the corrected expr.yaml.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-21T12:52:04-05:00",
+          "tree_id": "d8bc6465e311b86db4f455f273ea00f010aca58b",
+          "url": "https://github.com/xorq-labs/xorq/commit/e5a48efaaad490d9139073d38d86096b61db0ad1"
+        },
+        "date": 1797875880495,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 7.802629890895951,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006697490498143774",
+            "extra": "mean: 128.16191642856114 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.235410132592677,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06306447839817704",
+            "extra": "mean: 447.34520319999547 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8573413957071162,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1346348262221354",
+            "extra": "mean: 1.1663964962000022 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.4913250715691295,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05600017593909437",
+            "extra": "mean: 401.3928216000181 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.683032322434531,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04238257627982019",
+            "extra": "mean: 372.712617600007 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.9154167366480577,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008748259005754273",
+            "extra": "mean: 343.00413639997487 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 175.4901385840076,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02361068854122173",
+            "extra": "mean: 5.698325889242473 msec\nrounds: 316"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.096036025127328,
+            "unit": "iter/sec",
+            "range": "stddev: 0.16270618203087586",
+            "extra": "mean: 196.23095187499473 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 30.29986172165487,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00772866194181279",
+            "extra": "mean: 33.00345094595974 msec\nrounds: 37"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 8.62077170609286,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11675932078867655",
+            "extra": "mean: 115.99889593332288 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 23.04099357473329,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008387015625312137",
+            "extra": "mean: 43.400906161294984 msec\nrounds: 31"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 10.51493867326648,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014964353714430782",
+            "extra": "mean: 95.10278957141541 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 8.128757262635235,
+            "unit": "iter/sec",
+            "range": "stddev: 0.018996035904913697",
+            "extra": "mean: 123.0200346363662 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 6.016473549798089,
+            "unit": "iter/sec",
+            "range": "stddev: 0.020327773500328647",
+            "extra": "mean: 166.21032100000832 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.2263465333229115,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05314980165242987",
+            "extra": "mean: 236.6109811666964 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.500724135457615,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011267986346036101",
+            "extra": "mean: 222.1864682000387 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.390967665169805,
+            "unit": "iter/sec",
+            "range": "stddev: 0.052775712377558695",
+            "extra": "mean: 418.2407041999795 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.1724310684565737,
+            "unit": "iter/sec",
+            "range": "stddev: 0.016321828697023873",
+            "extra": "mean: 315.2156747999925 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.7323514969292435,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08553749119128713",
+            "extra": "mean: 577.2500568000169 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.7572642188053949,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11933019373715315",
+            "extra": "mean: 569.0663870000208 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.5094218663839323,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11199650345290932",
+            "extra": "mean: 662.505308999971 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.4981154227827462,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10765651543853355",
+            "extra": "mean: 667.5053101999993 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.2301279388067596,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09502086193454201",
+            "extra": "mean: 812.9235736000055 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1204286450219603,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13260685744010353",
+            "extra": "mean: 892.515560400011 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 0.9951838893715169,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1646483036663103",
+            "extra": "mean: 1.0048394177999853 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.579147919609424,
+            "unit": "iter/sec",
+            "range": "stddev: 0.2861384060766373",
+            "extra": "mean: 1.7266745957999774 sec\nrounds: 5"
           }
         ]
       }
