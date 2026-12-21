@@ -92,7 +92,8 @@ def test_asof_join_roundtrip(compiler, con, build):
 
 def _rows(expr: xo.Table) -> tuple[tuple[str, ...], tuple[tuple, ...]]:
     # the column names, then the rows; nulls compare unequal to themselves, so
-    # spell them, and sort by repr so a spelled null sorts beside numbers
+    # spell them, and sort by repr so a spelled null sorts beside numbers. No
+    # case below produces a null, so neither of those two is exercised.
     df = expr.execute()
     return tuple(df.columns), tuple(
         sorted(

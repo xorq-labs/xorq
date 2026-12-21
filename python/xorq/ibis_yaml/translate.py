@@ -1253,6 +1253,9 @@ def _join_chain_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Ex
         name: context.translate_from_yaml(val).op()
         for name, val in yaml_dict["values"].items()
     }
+    # always a Join: expr.yaml does not record whether the live expression was
+    # a Join or a Table over this chain, so a later .select() on the loaded
+    # expression can fold into the chain where the live one adds a Project
     return ops.JoinChain(first, rest=rest, values=values).to_expr()
 
 
