@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,10 +24,12 @@ from click.testing import CliRunner
 
 import xorq.api as xo
 from xorq.caching import ParquetCache
+from xorq.catalog import catalog as catalog_mod
 from xorq.catalog import cli as cli_mod
-from xorq.catalog.catalog import Catalog
+from xorq.catalog.catalog import Catalog, _ensure_wheel_artifacts
 from xorq.catalog.cli import USE_THIS_VENV_ENVVAR, cli
 from xorq.catalog.tests.conftest import alias_target_hash, git_storage_only
+from xorq.catalog.zip_utils import bundle_members
 
 
 COMMANDS = ("pin", "unpin", "rebase")
@@ -40,12 +43,15 @@ def _add_cached_entry(catalog: Catalog) -> str:
 
 
 def _fake_uv_tool_run(
-    captured: dict, returncode: int = 0
+    captured: dict, returncode: int = 0, stdout: str = ""
 ) -> Callable[..., SimpleNamespace]:
     def fake(*args: str, **kwargs: Any) -> SimpleNamespace:
         captured["args"] = args
         captured["kwargs"] = kwargs
-        return SimpleNamespace(returncode=returncode, stdout=None, stderr=None)
+        captured_stdout = stdout if kwargs.get("capture_stdout") else None
+        return SimpleNamespace(
+            returncode=returncode, stdout=captured_stdout, stderr=None
+        )
 
     return fake
 
@@ -209,6 +215,52 @@ def test_pin_in_this_venv_runs_in_process(
     assert len(Catalog.from_kwargs(path=catalog_path, init=False).list()) == 2
 
 
+def _entry_bundle(catalog_path: str, name: str) -> tuple[tuple[bytes, ...], bytes]:
+    """The wheels and requirements.txt entry ``name`` carries, as bytes."""
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    with zipfile.ZipFile(catalog.get_catalog_entry(name).catalog_path) as zf:
+        wheels, requirements, _ = bundle_members(zf)
+        assert wheels and requirements is not None
+        return tuple(sorted(map(zf.read, wheels))), zf.read(requirements)
+
+
+def test_pin_and_unpin_outside_a_project_keep_the_entry_bundle(
+    bare_runner: CliRunner,
+    catalog: Catalog,
+    catalog_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """In-process, as the rerun runs them, from a directory with no
+    pyproject.toml: the new entry carries the source entry's own wheels and
+    requirements rather than a build of the cwd's project."""
+    name = _add_cached_entry(catalog)
+    bundle = _entry_bundle(catalog_path, name)
+    # The real one, which builds from the cwd's project whatever the build
+    # lacks; `_entry_wheel` stands a copier in for it.
+    monkeypatch.setattr(catalog_mod, "_ensure_wheel_artifacts", _ensure_wheel_artifacts)
+    cwd = tmp_path / "no-project"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr("xorq.ibis_yaml.packager.uv_tool_run", _must_not_call)
+    common = ["--cache-dir", str(tmp_path / "cache"), "--no-sync", "--use-this-venv"]
+
+    pinned = bare_runner.invoke(
+        cli, ["--path", catalog_path, "pin", name, "-e", *common]
+    )
+    assert pinned.exit_code == 0, pinned.output
+    pinned_name = pinned.stdout.strip().splitlines()[-1]
+    unpinned = bare_runner.invoke(
+        cli, ["--path", catalog_path, "unpin", pinned_name, *common]
+    )
+    assert unpinned.exit_code == 0, unpinned.output
+    unpinned_name = unpinned.stdout.strip().splitlines()[-1]
+
+    assert pinned_name != name
+    assert _entry_bundle(catalog_path, pinned_name) == bundle
+    assert _entry_bundle(catalog_path, unpinned_name) == bundle
+
+
 def test_pin_alias_round_trips_through_the_rerun(
     bare_runner: CliRunner,
     catalog: Catalog,
@@ -288,6 +340,86 @@ def test_rerun_exit_status(
 
     assert result.exit_code == exit_code
     assert ("--use-this-venv" in result.stderr) is hinted
+
+
+def test_rebase_json_without_a_document_from_the_rerun_prints_one(
+    bare_runner: CliRunner,
+    catalog: Catalog,
+    catalog_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """uv's own exit 2 (it could not build the environment) is no rebase
+    outcome: the rerun printed no document, so this process prints one."""
+    name = _add_cached_entry(catalog)
+    captured: dict = {}
+    monkeypatch.setattr(
+        "xorq.ibis_yaml.packager.uv_tool_run",
+        _fake_uv_tool_run(captured, returncode=2),
+    )
+
+    result = bare_runner.invoke(
+        cli, ["--path", catalog_path, "rebase", name, "--no-sync", "--json"]
+    )
+
+    assert captured["kwargs"]["capture_stdout"] is True
+    document = json.loads(result.stdout)
+    assert document["exit_code"] == result.exit_code == 2, result.output
+    assert document["state"] == "unreachable"
+    assert "exited 2 without a document" in document["error"]
+    assert "--use-this-venv" in document["error"]
+
+
+@pytest.mark.parametrize(
+    "returncode",
+    (
+        pytest.param(0, id="rebased"),
+        pytest.param(2, id="unreachable"),
+        pytest.param(4, id="conflict"),
+    ),
+)
+def test_rebase_json_document_from_the_rerun_passes_through(
+    returncode: int,
+    bare_runner: CliRunner,
+    catalog: Catalog,
+    catalog_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rerun's own document, and its exit code, are rebase's outcome."""
+    name = _add_cached_entry(catalog)
+    document = json.dumps({"state": "x", "exit_code": returncode}) + "\n"
+    monkeypatch.setattr(
+        "xorq.ibis_yaml.packager.uv_tool_run",
+        _fake_uv_tool_run({}, returncode=returncode, stdout=document),
+    )
+
+    result = bare_runner.invoke(
+        cli, ["--path", catalog_path, "rebase", name, "--no-sync", "--json"]
+    )
+
+    assert result.exit_code == returncode
+    assert result.stdout == document
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_rerun_without_json_leaves_stdout_to_the_child(
+    command: str,
+    bare_runner: CliRunner,
+    catalog: Catalog,
+    catalog_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = _add_cached_entry(catalog)
+    captured: dict = {}
+    monkeypatch.setattr(
+        "xorq.ibis_yaml.packager.uv_tool_run",
+        _fake_uv_tool_run(captured, returncode=2),
+    )
+
+    result = bare_runner.invoke(cli, ["--path", catalog_path, command, name])
+
+    assert captured["kwargs"]["capture_stdout"] is False
+    assert result.exit_code == 2
+    assert result.stdout == ""
 
 
 def _no_environment(catalog: Catalog, entries: tuple[str, ...]) -> None:

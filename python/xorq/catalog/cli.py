@@ -558,6 +558,26 @@ def add_alias(ctx, name, alias, sync):
         click.echo(f"Added alias {catalog_alias.alias!r} -> {name}")
 
 
+def _stage_entry_bundle(catalog_entry: CatalogEntry, build_path: Path) -> None:
+    """Copy the entry's own wheels and requirements into ``build_path``.
+
+    ``catalog.add`` then packages nothing from the cwd, which need not be a
+    project, as rebase's ``stage_bundle`` has it. An archive lacking either
+    stages neither: ``catalog.add`` then builds both from the cwd's project,
+    as it did before.
+    """
+    from xorq.catalog.zip_utils import (  # noqa: PLC0415
+        bundle_members,
+        harvest_entry_from_zip,
+    )
+
+    with zipfile.ZipFile(catalog_entry.catalog_path) as zf:
+        wheels, requirements, _ = bundle_members(zf)
+        if wheels and requirements is not None:
+            harvest_entry_from_zip(zf, build_path)
+            (build_path / DumpFiles.requirements).write_bytes(zf.read(requirements))
+
+
 @_lazy_span("catalog.pin_command")
 def _catalog_pin_command(
     ctx: click.Context,
@@ -618,6 +638,7 @@ def _catalog_pin_command(
                     relocate_reads=relocate_reads,
                     internal_dirs=(cache_dir, *_live_extract_dirs),
                 )
+            _stage_entry_bundle(catalog_entry, build)
             plan = AliasPlan.read(
                 catalog_entry,
                 new=build.name,
@@ -705,18 +726,25 @@ def _run_in_entry_env(
     *,
     exit_2_is_usage: bool = True,
     in_process_without_env: bool = False,
+    without_document: Callable[[CatalogEntry, int], int] | None = None,
 ) -> None:
     """Rerun this command in ENTRY's own environment and exit with its code.
 
     The environment is the one `catalog run` uses: the Python minor the entry
     recorded, with its wheels and requirements, through `uv tool run`. Its
-    output, stdout included, and its exit code pass through unchanged.
+    output, stdout included, and its exit code pass through unchanged, but
+    as ``without_document`` says.
 
     ``exit_2_is_usage`` says the command has no exit 2 of its own, so one
     from the rerun is hinted as a usage error; rebase's exit 2 is an outcome.
     ``in_process_without_env`` returns, for the caller to run in-process, when
     the entry carries no environment to run in, rather than refusing: rebase
     reports that itself, with its own exit code and --json document.
+    ``without_document``, given for a --json the command answers with one
+    document for every outcome, captures the rerun's stdout: a rerun that
+    failed without printing one (uv could not build the environment, or the
+    entry's Xorq never reached an outcome) is handed to it, and the process
+    exits with the code it returns.
 
     The rerun is the entry's Xorq, which may be older than this one: what the
     command does there, its refusals and writes included, is that version's.
@@ -727,7 +755,7 @@ def _run_in_entry_env(
         catalog = ctx.obj.make_catalog(init=False)
         # Resolve ENTRY first, so an unknown name is refused as such; past
         # this, an error means the entry carries no environment to run in.
-        _get_catalog_entry(catalog, entry)
+        catalog_entry = _get_catalog_entry(catalog, entry)
         # Top-level options (--pdb) are not forwarded, and uv's own install
         # output goes to stderr, under --json too: stdout stays the child's.
         inner_cmd = (
@@ -749,6 +777,7 @@ def _run_in_entry_env(
                     check=False,
                     capture_output=False,
                     env_overrides=((USE_THIS_VENV_ENVVAR, "1"),),
+                    capture_stdout=without_document is not None,
                 )
         except click.ClickException as e:
             # The entry carries no environment to run in (no wheel or no
@@ -759,10 +788,16 @@ def _run_in_entry_env(
                 f"{e.message}; pass --use-this-venv to run in this environment"
             ) from e
     code = result.returncode
+    if without_document is not None:
+        if result.stdout:
+            click.echo(result.stdout, nl=False)
+        elif code != 0:
+            code = without_document(catalog_entry, code)
     if code == 2 and exit_2_is_usage:
         # This process accepted the arguments, so a usage error there most
         # likely means the entry's Xorq predates this command or an option;
-        # uv exits 2 too when it cannot build the environment.
+        # uv exits 2 too when it cannot build the environment (no interpreter
+        # for the recorded minor, say; an unresolvable requirement exits 1).
         click.echo(
             "hint: if the error above is a usage error, the entry's Xorq may "
             "predate this command or one of its options. Pass "
@@ -771,6 +806,27 @@ def _run_in_entry_env(
         )
     # A child killed by signal N reports -N; exit as a shell would, 128 + N.
     ctx.exit(code if code >= 0 else 128 - code)
+
+
+def _rebase_rerun_document(catalog_entry: CatalogEntry, code: int) -> int:
+    """Print rebase's --json document for a rerun that printed none; its code.
+
+    Nothing was rebased there: uv could not build the entry's environment,
+    or the entry's Xorq ended before an outcome, its error on stderr above.
+    """
+    from xorq.catalog.enums import RebaseFailure  # noqa: PLC0415
+    from xorq.catalog.exceptions import RebaseError  # noqa: PLC0415
+    from xorq.catalog.rebase import rebase_document  # noqa: PLC0415
+
+    error = RebaseError(
+        f"{catalog_entry.name}: the rerun in its environment exited {code} "
+        "without a document (its error is on stderr); pass --use-this-venv "
+        "to rebase in this environment",
+        RebaseFailure.UNREACHABLE,
+    )
+    document = rebase_document(catalog_entry, error)
+    click.echo(json.dumps(document, indent=2))
+    return document["exit_code"]
 
 
 @cli.command("pin")
@@ -805,6 +861,8 @@ def pin(
 
     Pin runs in the entry's own environment: the Python minor it recorded,
     with its wheels and requirements. --use-this-venv runs it here instead.
+    Either way the new entry carries the source entry's wheels and
+    requirements, so neither needs a Python project in the current directory.
 
     \b
     Examples:
@@ -1490,6 +1548,9 @@ def rebase(
     recorded, with its wheels and requirements, through `uv tool run`, as
     `xorq catalog run` does. --use-this-venv runs it in the current
     environment instead, which then needs every package the entry uses.
+    When uv cannot build that environment, its error is on stderr and rebase
+    exits with uv's code; with --json, the document says so (`state`
+    unreachable) and the exit code is 2.
 
     --dry-run writes nothing to the catalog (it may fetch the entry's archive,
     as any rebase does): it prints the hash a rebase would produce, says what
@@ -1663,7 +1724,11 @@ def rebase(
         raise click.UsageError(str(e)) from e
     if not use_this_venv:
         _run_in_entry_env(
-            ctx, entry, exit_2_is_usage=False, in_process_without_env=True
+            ctx,
+            entry,
+            exit_2_is_usage=False,
+            in_process_without_env=True,
+            without_document=_rebase_rerun_document if as_json else None,
         )
 
     document = None
