@@ -230,8 +230,9 @@ def refuse_ambiguous_unqualified(con, name, database=None):
     The cache key records the name and the connection, not the schema
     ``search_path`` resolved it to, so two sessions whose ``search_path`` picks
     different schemas would share one key and serve each other's data. This
-    session cannot see another's ``search_path``, so every schema counts,
-    including one on no ``search_path`` today; ``database=<schema>`` is the
+    session cannot see another's ``search_path``, so every schema but the two
+    system ones counts, including one on no ``search_path`` today;
+    ``database=<schema>`` is the
     way out. Only relations the reltuples read can key are counted: permanent
     tables, views, materialized views and foreign tables outside the system
     schemas. Indexes, sequences, temporary and unlogged tables are not.
