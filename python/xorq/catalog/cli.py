@@ -564,7 +564,8 @@ def _stage_entry_bundle(catalog_entry: CatalogEntry, build_path: Path) -> None:
     ``catalog.add`` then packages nothing from the cwd, which need not be a
     project, as rebase's ``stage_bundle`` has it. An archive lacking either
     stages neither: ``catalog.add`` then builds both from the cwd's project,
-    as it did before.
+    as it did before. No test builds such an archive, so that guard's two
+    halves are unpinned.
     """
     from xorq.catalog.zip_utils import (  # noqa: PLC0415
         bundle_members,
@@ -811,8 +812,12 @@ def _run_in_entry_env(
 def _rebase_rerun_document(catalog_entry: CatalogEntry, code: int) -> int:
     """Print rebase's --json document for a rerun that printed none; its code.
 
-    Nothing was rebased there: uv could not build the entry's environment,
-    or the entry's Xorq ended before an outcome, its error on stderr above.
+    Most often nothing was rebased there: uv could not build the entry's
+    environment, or the entry's Xorq ended before an outcome, its error on
+    stderr above. A rerun killed after adding the entry but before printing
+    reads the same, `unreachable`; the error names the rerun's exit code.
+    Any stdout the rerun printed is passed through as its document, JSON or
+    not.
     """
     from xorq.catalog.enums import RebaseFailure  # noqa: PLC0415
     from xorq.catalog.exceptions import RebaseError  # noqa: PLC0415

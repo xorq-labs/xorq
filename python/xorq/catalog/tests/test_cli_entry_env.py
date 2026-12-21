@@ -342,19 +342,29 @@ def test_rerun_exit_status(
     assert ("--use-this-venv" in result.stderr) is hinted
 
 
+@pytest.mark.parametrize(
+    "returncode",
+    (
+        pytest.param(2, id="uv-no-interpreter"),
+        pytest.param(1, id="uv-unresolvable"),
+        pytest.param(-9, id="killed"),
+    ),
+)
 def test_rebase_json_without_a_document_from_the_rerun_prints_one(
     bare_runner: CliRunner,
     catalog: Catalog,
     catalog_path: str,
     monkeypatch: pytest.MonkeyPatch,
+    returncode: int,
 ) -> None:
-    """uv's own exit 2 (it could not build the environment) is no rebase
-    outcome: the rerun printed no document, so this process prints one."""
+    """A rerun that printed no document reached no rebase outcome (uv could
+    not build the environment, or the rerun was killed): this process prints
+    one, and exits with its code, 2, whatever the rerun's was."""
     name = _add_cached_entry(catalog)
     captured: dict = {}
     monkeypatch.setattr(
         "xorq.ibis_yaml.packager.uv_tool_run",
-        _fake_uv_tool_run(captured, returncode=2),
+        _fake_uv_tool_run(captured, returncode=returncode),
     )
 
     result = bare_runner.invoke(
@@ -365,7 +375,7 @@ def test_rebase_json_without_a_document_from_the_rerun_prints_one(
     document = json.loads(result.stdout)
     assert document["exit_code"] == result.exit_code == 2, result.output
     assert document["state"] == "unreachable"
-    assert "exited 2 without a document" in document["error"]
+    assert f"exited {returncode} without a document" in document["error"]
     assert "--use-this-venv" in document["error"]
 
 
