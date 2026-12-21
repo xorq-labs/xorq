@@ -147,9 +147,9 @@ def _is_relocatable_candidate(node: Any) -> bool:
 def _bundles_database_table(backend: BaseBackend) -> bool:
     """Whether a build bundles *backend*'s tables' data rather than naming them.
 
-    Bundled: every table of a memory backend, file-backed duckdb included, and
-    every table of a session-held profile, such as an in-memory sqlite
-    database, whose tables a load could not find by name. The check reads the
+    True for a memory backend, file-backed duckdb included, and for a
+    session-held profile, such as an in-memory sqlite database, whose tables
+    a load could not find by name. The check reads the
     profile, not the table, so a file ATTACHed to an in-memory sqlite
     connection is bundled too: the loaded build reads the rows as of the
     build, not the file's current rows.
