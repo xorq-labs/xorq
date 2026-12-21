@@ -261,6 +261,79 @@ def test_pin_and_unpin_outside_a_project_keep_the_entry_bundle(
     assert _entry_bundle(catalog_path, unpinned_name) == bundle
 
 
+@pytest.mark.parametrize(
+    "command", (pytest.param("pin", id="pin"), pytest.param("unpin", id="unpin"))
+)
+def test_in_process_pin_refuses_an_entry_from_another_python_minor(
+    bare_runner: CliRunner,
+    catalog: Catalog,
+    catalog_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    command: str,
+) -> None:
+    """--use-this-venv builds the new entry here: the bundle of an entry
+    recorded on another minor would not fit it, so nothing is added."""
+    name = _add_cached_entry(catalog)
+    monkeypatch.setattr("xorq.catalog.rebase.recorded_python_minor", lambda _: (3, 1))
+    monkeypatch.setattr("xorq.ibis_yaml.packager.uv_tool_run", _must_not_call)
+    before = sorted(entry.name for entry in catalog.catalog_entries)
+
+    result = bare_runner.invoke(
+        cli,
+        [
+            "--path",
+            catalog_path,
+            command,
+            name,
+            *(("-e",) if command == "pin" else ()),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "--no-sync",
+            "--use-this-venv",
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    running = ".".join(map(str, sys.version_info[:2]))
+    assert f"was built on Python 3.1, this is {running}" in result.output
+    assert "run without --use-this-venv" in result.output
+    assert sorted(entry.name for entry in catalog.catalog_entries) == before
+
+
+def test_in_process_pin_stages_an_entry_recording_no_python_minor(
+    bare_runner: CliRunner,
+    catalog: Catalog,
+    catalog_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An entry that records no minor is staged as before, not refused."""
+    name = _add_cached_entry(catalog)
+    bundle = _entry_bundle(catalog_path, name)
+    monkeypatch.setattr("xorq.catalog.rebase.recorded_python_minor", lambda _: None)
+    monkeypatch.setattr("xorq.ibis_yaml.packager.uv_tool_run", _must_not_call)
+
+    result = bare_runner.invoke(
+        cli,
+        [
+            "--path",
+            catalog_path,
+            "pin",
+            name,
+            "-e",
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "--no-sync",
+            "--use-this-venv",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    pinned_name = result.stdout.strip().splitlines()[-1]
+    assert _entry_bundle(catalog_path, pinned_name) == bundle
+
+
 def test_pin_alias_round_trips_through_the_rerun(
     bare_runner: CliRunner,
     catalog: Catalog,

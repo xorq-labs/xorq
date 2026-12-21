@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import warnings
 import zipfile
@@ -566,7 +567,13 @@ def _stage_entry_bundle(catalog_entry: CatalogEntry, build_path: Path) -> None:
     stages neither: ``catalog.add`` then builds both from the cwd's project,
     as it did before. No test builds such an archive, so that guard's two
     halves are unpinned.
+
+    The build is this process's, so an entry recorded on another Python
+    minor is refused rather than given a bundle that would not fit it, as
+    rebase refuses one. An entry that records no minor is staged as before.
+    Neither check covers the entry's Xorq version.
     """
+    from xorq.catalog.rebase import recorded_python_minor  # noqa: PLC0415
     from xorq.catalog.zip_utils import (  # noqa: PLC0415
         bundle_members,
         harvest_entry_from_zip,
@@ -575,6 +582,16 @@ def _stage_entry_bundle(catalog_entry: CatalogEntry, build_path: Path) -> None:
     with zipfile.ZipFile(catalog_entry.catalog_path) as zf:
         wheels, requirements, _ = bundle_members(zf)
         if wheels and requirements is not None:
+            recorded = recorded_python_minor(catalog_entry)
+            running = tuple(sys.version_info[:2])
+            if recorded is not None and recorded != running:
+                raise click.ClickException(
+                    f"{catalog_entry.name} was built on Python "
+                    f"{'.'.join(map(str, recorded))}, this is "
+                    f"{'.'.join(map(str, running))}: its wheels and requirements "
+                    "would not fit a build made here; run without "
+                    "--use-this-venv to run it in its own environment"
+                )
             harvest_entry_from_zip(zf, build_path)
             (build_path / DumpFiles.requirements).write_bytes(zf.read(requirements))
 
@@ -868,6 +885,8 @@ def pin(
     with its wheels and requirements. --use-this-venv runs it here instead.
     Either way the new entry carries the source entry's wheels and
     requirements, so neither needs a Python project in the current directory.
+    With --use-this-venv an entry recorded on another Python minor is
+    refused: its wheels and requirements would not fit a build made here.
 
     \b
     Examples:
@@ -914,7 +933,8 @@ def unpin(
       ENTRY  An entry name or alias.
 
     Like pin, unpin runs in the entry's own environment unless
-    --use-this-venv says to run here.
+    --use-this-venv says to run here, and refuses there an entry recorded
+    on another Python minor.
 
     \b
     Examples:
