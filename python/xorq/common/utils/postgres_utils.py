@@ -268,6 +268,10 @@ def refuse_ambiguous_unqualified(con, name, database=None):
         )
 
 
+# Accepted limit: these reads qualify catalog relations and functions, not
+# their operators. pg_catalog has no exact ``=(oid, regclass)``, so a user
+# operator of that signature in any schema on search_path, even one after
+# pg_catalog, wins resolution and can point the read at another relation.
 def get_postgres_n_changes(dt):
     (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
     sql = """
