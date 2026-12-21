@@ -6,6 +6,7 @@ other's. The same leaf used twice, equal-content leaves and distinct names run.
 from __future__ import annotations
 
 import functools
+import hashlib
 import http.server
 import re
 import threading
@@ -21,7 +22,7 @@ import xorq.expr.datatypes as dt
 from xorq.caching import ParquetCache, ParquetSnapshotCache
 from xorq.common.exceptions import RegisteredNameCollisionError
 from xorq.common.utils.defer_utils import deferred_read_parquet
-from xorq.expr.api import _redact_location
+from xorq.common.utils.redact_utils import redact_location
 from xorq.writes import ParquetWriteThrough
 
 
@@ -626,17 +627,22 @@ def test_same_name_under_a_tee_and_outside_runs(parquet_dir):
 # --- the message ---
 
 
+def _marker(value):
+    return f"<redacted:{hashlib.sha256(value.encode()).hexdigest()[:8]}>"
+
+
 @pytest.mark.parametrize(
     ("location", "shown"),
     (
         pytest.param(
             "https://bucket.s3.amazonaws.com/a.parquet?X-Amz-Signature=SECRET",
-            "https://bucket.s3.amazonaws.com/a.parquet?<redacted>",
+            "https://bucket.s3.amazonaws.com/a.parquet"
+            f"?{_marker('X-Amz-Signature=SECRET')}",
             id="presigned-query",
         ),
         pytest.param(
             "https://user:SECRET@host:8443/a.parquet#SECRET",
-            "https://host:8443/a.parquet#<redacted>",
+            f"https://{_marker('user:SECRET')}@host:8443/a.parquet#{_marker('SECRET')}",
             id="userinfo-and-fragment",
         ),
         pytest.param("s3://bucket/key.parquet", "s3://bucket/key.parquet", id="s3"),
@@ -650,7 +656,7 @@ def test_same_name_under_a_tee_and_outside_runs(parquet_dir):
         ),
         pytest.param(
             "s3://KEY:SECRET@bucket/a.parquet",
-            "s3://bucket/a.parquet",
+            f"s3://{_marker('KEY:SECRET')}@bucket/a.parquet",
             id="s3-userinfo",
         ),
         pytest.param("/data/a.parquet", "/data/a.parquet", id="local"),
@@ -658,7 +664,50 @@ def test_same_name_under_a_tee_and_outside_runs(parquet_dir):
     ),
 )
 def test_redact_location(location, shown):
-    assert _redact_location(location) == shown
+    assert redact_location(location) == shown
+
+
+def test_collision_message_redacts_a_credential_query_outside_http(parquet_dir):
+    # local file names may hold ? and =; #2803's rule printed them verbatim
+    con = xo.connect()
+    paths = tuple(
+        parquet_dir / f"{name}.parquet?sv=1&sig=SECRET" for name in ("a", "b")
+    )
+    for name, path in zip(("a", "b"), paths):
+        path.write_bytes((parquet_dir / f"{name}.parquet").read_bytes())
+    schema = xo.schema({"id": "int64", "v": "int64"})
+    a, b = (
+        deferred_read_parquet(str(path), con, table_name="t", schema=schema)
+        for path in paths
+    )
+
+    with pytest.raises(RegisteredNameCollisionError) as excinfo:
+        _join(a, b).execute()
+
+    message = str(excinfo.value)
+    assert f"a.parquet?sv={_marker('1')}&sig={_marker('SECRET')}" in message
+    assert f"b.parquet?sv={_marker('1')}&sig={_marker('SECRET')}" in message
+    assert "SECRET" not in message
+
+
+def test_tokenizing_a_missing_source_redacts_its_location():
+    con = xo.connect()
+    schema = xo.schema({"id": "int64", "v": "int64"})
+    a, b = (
+        deferred_read_parquet(
+            f"az://container/{name}.parquet?sv=1&sig=SECRET",
+            con,
+            table_name="t",
+            schema=schema,
+        )
+        for name in ("a", "b")
+    )
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        _join(a, b).execute()
+
+    assert f"sig={_marker('SECRET')}" in str(excinfo.value)
+    assert "SECRET" not in str(excinfo.value)
 
 
 @pytest.fixture

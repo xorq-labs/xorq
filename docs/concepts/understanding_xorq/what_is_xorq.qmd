@@ -1,173 +1,123 @@
 ---
-title: "What's Xorq?"
-description: "Xorq's three parts: an IR for pipelines, a ledger of reviewed entries, and a command-line tool that runs them"
+title: "What is Xorq?"
+description: "Define a pipeline once. Build on that exact version."
 icon: "info-circle"
-headline: "Learn what Xorq is and why it exists"
+headline: "How a team reuses a calculation"
 ---
 
-Xorq is three interlinked things, plus the interfaces built on them:
+Xorq is an open source Python library and command-line tool for data and
+machine learning pipelines. You can save a calculation in Git, run it by
+name and see exactly which version each report uses.
 
-1. **An IR.** An agent-native intermediate representation for cross-engine,
-   composable, cacheable, declarative execution. A pipeline is an expression
-   that compiles to many engines, caches at any node, and composes with other
-   expressions.
-2. **A ledger.** The IR makes every pipeline a durable artifact that's cheap to
-   verify: one computation, defined before it runs, named by a hash of its
-   definition, with lineage a person can read alongside it. The ledger steers
-   agent work. An agent selects a reviewed entry instead of re-deriving it from
-   source files.
-3. **A command-line tool.** It governs execution against the ledger: build,
-   add, run, check-sources, pin, rebase, compose. Arbitrary compute enters the
-   deterministic system through UDXFs, Python functions that exchange Arrow
-   tables over Flight.
+<span id="who-xorq-is-for"></span>
 
-The interfaces on top serve different users. The command-line tool doubles as
-the headless mode for agents, and `xorq catalog tui` is the view for people.
+## Which disputes count?
 
-The screenshot shows the ten-entry ledger of an insurance pricing pipeline from
-[A Commit vs. a Ledger Entry](https://xorq.dev/blog/commit-vs-ledger-entry/),
-with the scored test set's lineage, schema, and git log.
+Two reports disagree about the same five payments. Customers disputed three
+of them. The bank upheld one dispute on an online payment, dismissed one on
+a store payment and left one on an online payment open.
 
-![](/images/ledger-tui.png){fig-alt="Xorq catalog TUI: ten entries on the left; the lineage of the scored test set down to the two source reads, its schema, and the git log with one commit per change"}
+Support counts every filing and reports **three disputes**. Finance counts
+only upheld disputes and reports **one**.
 
-## Why a ledger steers agents
+Now a teammate needs to know how many disputed payments were online. Which
+rule should they build on, and how can a reviewer tell which one they chose?
 
-[DABStep](https://huggingface.co/spaces/adyen/DABstep) is 450 data-analysis
-questions over payment transaction data. With a Xorq ledger of 33 named
-expressions, Haiku goes from 50% to 84%, ahead of the 75% Sonnet baseline
-([Orientation Over Reasoning](https://xorq.dev/blog/orientation-over-reasoning/)).
+[Try it with five payments](../../getting_started/five_minute_quickstart.qmd)
 
-![](/images/dabstep-benchmark.png){fig-alt="DABStep accuracy by model, Haiku at 50%, Sonnet at 75%, and Haiku with a semantic catalog at 84%"}
+## What a ledger records {#the-ledger}
 
-[Faithful, Reproducible, Wrong](https://xorq.dev/blog/faithful-reproducible-wrong/)
-asks one metric question 100 times per configuration. Two of its nine
-configurations run Haiku with Xorq on the same prompt. The only difference is
-whether a reviewed definition of the metric was preloaded:
+You save the rule that counts every filing in a **ledger**, a Git repository
+of runnable pipelines. Each saved pipeline is an **entry**, identified by an
+**entry hash** such as `bdb9c7f99972`. You also give it a readable name,
+`disputes`, called an **alias**.
 
-| | Re-derived from source files | Selected from a reviewed entry |
-|---|---|---|
-| Correct | 0 of 100 | 100 of 100 |
-| Median turns | 21 | 4 |
-| Cost per run | $0.09 | $0.02 |
+Your teammate runs `disputes` and sees that it counts every filing. To
+answer the question for support, they add one filter for online payments
+and save the result as a new entry: their report.
 
-## The IR
+Xorq records which version your teammate built on and which filter they
+added. Three lines picked from the commit that saved the report show both:
 
-A Xorq expression describes a computation without running it. Each method call
-adds one operation to a tree of operations, and that tree is the IR. This
-example builds one, runs it, and saves it:
-
-```python
-import xorq.api as xo
-
-penguins = xo.examples.penguins.fetch()
-expr = (
-    penguins
-    .filter(xo._.species.notnull())
-    .cache(xo.ParquetCache.from_kwargs())
-    .into_backend(xo.duckdb.connect())
-    .group_by("species")
-    .agg(avg_bill_length=xo._.bill_length_mm.mean())
-)
-
-df = expr.execute()
-batches = expr.to_pyarrow_batches()
-build_path = xo.build_expr(expr)
+```diff
++    - entry_name: bdb9c7f99972
++      alias: disputes
++          code: source.filter(source.channel == "online")
 ```
 
-`fetch` returns a read of the penguins data, bound to Xorq's embedded engine.
-`xo._` is a deferred reference to the current table, so `xo._.species` is its
-`species` column. Each call after that (`filter`, `cache`, `into_backend`,
-`group_by`, `agg`) adds a node on top of the previous one. When the assignment
-to `expr` finishes, no data has been read or computed.
+`entry_name` is the hash of the rule they built on, and `source` refers to
+that saved calculation. A reviewer can follow the hash back to the rule.
 
-`expr.execute()` compiles the tree, runs it, and returns a pandas DataFrame.
-`expr.to_pyarrow_batches()` runs the same tree but streams the result as Arrow
-record batches instead.
+## What happens when the rule changes?
 
-Because the whole pipeline exists before it runs, the tree can say where each
-part runs and what to keep:
+Suppose your team decides to count only upheld disputes. You save that
+definition as a new entry and move the `disputes` alias to it. Your
+teammate's report still refers to the earlier hash.
 
-- `.cache(xo.ParquetCache.from_kwargs())` stores the filtered rows as Parquet
-  the first time `expr` runs. The cache key comes from the operations under
-  that node and the modification time of the penguins source, so the second
-  call, `to_pyarrow_batches()`, reads the stored rows instead of filtering
-  again. A change to either gives a new key.
-- `.into_backend(xo.duckdb.connect())` hands those rows to DuckDB as Arrow
-  record batches. The `group_by` and `agg` after it run on DuckDB, while the
-  read and the filter ran on the embedded engine. The other supported engines
-  are listed in [Supported backends](/api_reference/backends/supported_backends.qmd).
+| Online report | Rule | Payment IDs | Count |
+|---|---|---|---:|
+| Existing report | All filings | 1 and 3 | 2 |
+| New report built from `disputes` | Upheld only | 3 | 1 |
 
-`xo.build_expr(expr)` saves the tree. It writes `builds/<hash>/expr.yaml`, one
-node per operation, each named by a hash of its definition. That directory is
-what `xorq catalog add` puts in the ledger.
+Payment 1 is still open, so it drops out of the second report. To move a
+report onto the new rule, build it again from `disputes`.
 
-The expression API is Ibis, vendored into Xorq. If you know pandas or SQL, it
-looks familiar.
+[Change the definition and run both reports](../../how_to/change_a_definition.qmd)
 
-## The ledger
+### Can the same report return different results?
 
-The ledger is a git repo on the filesystem. The command-line tool calls it a
-catalog, which is why its commands live under `xorq catalog`. Aliases are
-symlinks, entries are zipped builds, and metadata sidecars are plain YAML, so an
-agent that clones the repo can discover everything with file operations.
+Yes, if its data changes. This example bundles the five payments into the
+entry, and a local file is copied in when you build, so those results stay
+fixed. A report that reads a live warehouse table sees the rows available
+when it runs. If an upstream [dbt model changes](../../tutorials/core_tutorials/build_on_a_dbt_model.qmd),
+the same Xorq definition can return a different count.
+[Pin a result](../../how_to/reproduce_and_pin_results.qmd) when you need
+to preserve the rows behind a published number.
 
-An entry is a manifest plus the environment to run it. The manifest is the
-content-addressed specification of the pipeline: one node per operation, each
-referenced by hash, with schema, lineage, and inputs read straight off it. The
-wheel and `requirements.txt` next to it let the entry run in another sandbox, on
-your machine, or in production. When a build lacks them, `xorq catalog add`
-builds them from your project, which then needs a `pyproject.toml` and a
-`uv.lock` or `requirements.txt`. Identical computations get identical hashes,
-even when their environments differ, so
-an entry also works as a contract between teams: they find an existing
-computation by name and build on it.
+## How an agent uses the ledger {#why-a-ledger-steers-agents}
 
-## The command line
+An AI agent can inspect and extend the same entries as your teammates.
+In the [Claude Code example](../../claude/index.qmd), you ask the agent to
+find `disputes`, explain what it counts and build the online report.
+You can check the agent's choice against the hash in the Git diff.
 
-Commands that act on an entry take its hash or an alias such as `prod`. When
-pin, rebase, or compose produce a different pipeline, they write it as a new
-entry. Entries are never edited in place, though aliases can move. By default,
-writes push the ledger to its remote.
+Reusing a calculation can save work even when an agent already gets the
+answer right. A [DABStep experiment](https://xorq.dev/blog/orientation-over-reasoning/#reuse)
+compared Claude Haiku and Claude Sonnet on 450 questions about payments,
+with and without a prepared ledger. On the 166 questions all four setups
+answered correctly, **median agent turns fell from 11 to 4** for both
+models. The comparison excludes the work of preparing the ledger.
 
-```bash
-xorq catalog run prod -o out.parquet          # execute in the entry's own environment
-xorq catalog check-sources prod               # did a source schema drift? reports, never repairs
-xorq catalog rebase prod                      # rebuild over drifted source schemas as a new entry
-xorq catalog pin prod -e --alias prod-pinned  # materialize and freeze the caches as a new entry
-xorq catalog compose src transform -a pipeline  # source entry + unbound transform entry, as one
-```
+## How Xorq runs a pipeline {#the-ir}
 
-A UDXF is how arbitrary compute joins the system. It's a Python function from a
-pandas DataFrame to a DataFrame, served behind an Arrow Flight server, that gets
-named and cataloged like any other node. See
-[User-defined exchange functions](/api_reference/user_defined_exchange_functions.qmd).
+In Python, you describe the work with an **expression**, written with the
+[Ibis](https://ibis-project.org/) dataframe API. Xorq records operations
+like filtering payments as an expression graph
+[before it runs them](why_deferred_execution.qmd).
 
-## Who Xorq is for
+<span id="built-on-open-standards"></span>
 
-Xorq is for data scientists, data engineers, ML engineers, and the agents that
-work alongside them. It fits teams that:
+Xorq uses that graph to trace a result back to its inputs and
+[cache intermediate results](intelligent_caching_system.qmd). It can also
+[run steps on different engines](multi_engine_execution.qmd), passing data
+between them as Apache Arrow record batches.
 
-- Write SQL-heavy pipelines but need Python for ML.
-- Run the same pipeline on several engines, such as DuckDB locally and Snowflake
-  in production.
-- Need reproducibility and lineage for compliance or debugging.
-- Want to reuse reviewed computations instead of rewriting them.
+A **build** packages the expression with its metadata and Python
+dependencies. Adding a build to a ledger creates a runnable entry. The
+[entry hash](why_content_addressed_artifacts.qmd) identifies the pipeline
+definition, including bundled data. Changing a third-party package version
+alone leaves the hash unchanged, but upgrading Xorq can change it.
 
-## Built on open standards
+### A catalog is a ledger {#the-command-line}
 
-- **Apache Arrow Flight** streams Arrow data between processes.
-- **Apache DataFusion** is the embedded engine for Arrow-native execution.
-- **uv** builds the Python environment each entry records.
+The command line, the Python API and many of these docs call a ledger a
+**catalog**, so you'll see `xorq catalog` in the quickstart.
 
-Xorq is open source under Apache 2.0 and pre-1.0. Expect breaking changes; the
-changelog marks them.
+Xorq is open source under Apache 2.0 and pre-1.0. Expect breaking changes;
+the changelog marks them.
 
 ## Next steps
 
-- [Quickstart](/getting_started/quickstart.qmd) to build your first pipeline
-- [The catalog as executable memory](catalog_as_executable_memory.qmd) for more
-  on the ledger
-- [Content-addressed artifacts](why_content_addressed_artifacts.qmd) for why
-  entries are named by hash
-- [GitHub](https://github.com/xorq-labs/xorq) to star the repo and contribute
-- [Discord](https://discord.gg/8Kma9DhcJG) to join the community
+- [Try Xorq in five minutes](../../getting_started/five_minute_quickstart.qmd) to build and inspect the online report.
+- [Share a ledger](../../how_to/share_a_ledger.qmd) so a teammate can build on your work.
+- [Use your own data](../../getting_started/use_your_own_data.qmd) to replace the five payments with a file or a warehouse table.

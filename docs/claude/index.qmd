@@ -13,14 +13,57 @@ You talk to Claude in plain language. It picks the matching skill and runs the
 
 ## Install
 
+The skills run the `xorq` command, so it must be on your `PATH`. They need
+Xorq 0.5.3 or later and [uv](https://docs.astral.sh/uv/), which runs each
+build and entry in its own environment:
+
+```bash
+uv tool install 'xorq[examples]>=0.5.3'
+```
+
+If `xorq` isn't on your `PATH`, the skills offer to create a project virtual
+environment instead. Then add the plugin from inside Claude Code:
+
 ```
 /plugin marketplace add xorq-labs/claude-plugins
 /plugin install xorq@xorq-plugins
 ```
 
-A SessionStart hook loads the [essentials.md](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/_shared/essentials.md) once per session, so each skill has access to the same information in context without duplication.
+A SessionStart hook loads [essentials.md](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/_shared/essentials.md)
+once per session: the environment, how a catalog is resolved, and the build,
+add, recover, and verify idioms. Every skill relies on it rather than
+restating it. The plugin needs no MCP server; Claude runs the command-line
+tool directly.
+
+## Try it on the payments ledger
+
+Start Claude Code in the directory where you ran
+[Try Xorq in five minutes](../getting_started/five_minute_quickstart.qmd), so
+`ledger/` holds the `disputes` entry. Then ask:
+
+> Use the ledger in `./ledger`. Find the disputes entry. Show me what it
+> counts. Build an online-only report from that exact version and show me
+> which definition you used.
+
+Claude answers the first parts with the catalog-explore skill and builds the
+report with composer. Each part of its answer is something you can check
+yourself:
+
+| Claude's answer should include | Check it with |
+|--------------------------------|---------------|
+| The `disputes` entry and its entry hash | `xorq catalog -p ledger list-aliases` and `xorq catalog -p ledger list` |
+| What it counts: every payment whose status is not `none`, so payment 4 counts although its dispute was dismissed | `xorq catalog -p ledger show disputes --json`: `expr_metadata.sql_queries` holds `status <> 'none'` |
+| A new entry with only the online rows, payments 1 and 3 | `xorq catalog -p ledger run <new alias> -f csv -o -` |
+| The exact version it built on | `xorq catalog -p ledger show <new alias> --json`: `expr_metadata.composed_from` names `disputes` and its entry hash, `bdb9c7f99972` |
+
+The report reuses the saved rule rather than restating it, so if `disputes`
+changes, the [same steps as without an agent](../how_to/change_a_definition.qmd)
+show which reports are affected.
 
 ## Skills
+
+Claude picks a skill from what you ask. To call one directly, type its name
+with the plugin prefix, for example `/xorq:ledger`.
 
 <!-- vale Google.WordList = NO -->
 <!-- `ingest` is the name of a skill, not a verb choice: it has to match
@@ -30,28 +73,32 @@ A SessionStart hook loads the [essentials.md](https://github.com/xorq-labs/claud
 
 | Skill | What it does |
 |-------|--------------|
-| [**ingest**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/ingest/SKILL.md) | Bring data not yet catalogued (csv, parquet, or a DuckDB / SQLite / Postgres table) into a `source`. |
-| [**composer**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/composer/SKILL.md) | Shape catalogued data into a new `composed` entry with inline code, reusable transforms, or both. |
-| [**catalog-explore**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/catalog-explore/SKILL.md) | Read-only list, schema, row preview, and history. Also how a build is verified. |
+| [**conventions**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/conventions/SKILL.md) | Plan before building: split a task into source, conformed, metric, and answer entries, place caches and params, and name aliases. |
+| [**ingest**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/ingest/SKILL.md) | Bring data not yet catalogued into a `source`: a local or remote CSV or Parquet file, or a DuckDB / SQLite / Postgres table. |
+| [**composer**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/composer/SKILL.md) | Shape catalogued data into a new entry: inline code or reusable transforms over one entry, or a `catalog join` / `union` of several. |
+| [**catalog-explore**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/catalog-explore/SKILL.md) | Read-only: entries, aliases, schemas, lineage, source drift, row preview, and history. Also how a build is verified. |
+| [**ledger**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/ledger/SKILL.md) | Set up and share a ledger as a git repository, and keep entries current: `check-sources`, `rebase`, alias moves, and `pin`. |
 | [**ml**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/ml/SKILL.md) | Fit an sklearn pipeline over an expression, save it as an `expr_builder`, run it on new data. |
 | [**builder**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/builder/SKILL.md) | Round-trip tagged objects (semantic models, fitted pipelines, your own) through the catalog. |
-| [**diagnose**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/diagnose/SKILL.md) | Failed, slow, or stale runs, and caching. |
+| [**diagnose**](https://github.com/xorq-labs/claude-plugins/blob/main/xorq/skills/diagnose/SKILL.md) | Failed, slow, or stale runs: read run logs, confirm cache hits, and add or invalidate caches. |
 
 <!-- vale Google.WordList = YES -->
 
 ## Example
 
-A session, one line per turn—what you say, and the skill Claude reaches for.
+The same work as a session, one line per turn: what you say, and the skill
+Claude reaches for.
 
 <!-- vale Google.WordList = NO -->
 
 | You ask | Skill |
 |---------|-------|
-| "Use a catalog called `demo`." | _(setup)_ |
-| "Ingest `customers.csv` as `customers`." | ingest |
-| "Show the catalog and preview `customers`." | catalog-explore |
-| "From `customers`, keep `age > 30`, select name and age." | composer |
-| "Fit a classifier on `transactions` for `is_fraud`, save it." | ml |
+| "Use the ledger in `./ledger`." | _(setup)_ |
+| "Find the disputes entry and show me what it counts." | catalog-explore |
+| "Build an online-only report from that exact version." | composer |
+| "Which definition did you use?" | catalog-explore |
+| "Bring in `refunds.csv` as `refunds`." | ingest |
+| "The payments file changed. Are the entries still current?" | ledger |
 | "That run was slow, what happened?" | diagnose |
 
 <!-- vale Google.WordList = YES -->

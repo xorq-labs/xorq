@@ -9,6 +9,7 @@ their ``do_connect`` counted the way a login would be.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import importlib
 import os
@@ -24,6 +25,7 @@ import pytest
 from click.testing import CliRunner, Result
 
 import xorq.api as xo
+import xorq.catalog.cli as catalog_cli
 import xorq.ibis_yaml.compiler as compiler
 import xorq.ibis_yaml.packager as packager
 from xorq.backends.sqlite import Backend as SqliteBackend
@@ -33,6 +35,7 @@ from xorq.cli_options import share_sessions_option
 from xorq.common.utils.graph_utils import find_all_sources, walk_nodes
 from xorq.expr.relations import Read
 from xorq.ibis_yaml.compiler import SessionPool
+from xorq.ibis_yaml.enums import ExprKind
 from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.backends.profiles import Profile
 
@@ -645,30 +648,171 @@ def test_a_backend_used_by_a_read_gets_a_connection_of_its_own(
 
 @pytest.mark.parametrize("world", (pytest.param("sqlite", id="sqlite"),), indirect=True)
 @pytest.mark.parametrize(
-    ("env", "flags", "warned"),
+    ("env", "flags", "has_pool", "route"),
     (
-        pytest.param({}, ("--share-sessions",), True, id="share"),
-        pytest.param({}, (), False, id="default"),
-        pytest.param({"XORQ_SESSION_POOL": "1"}, (), True, id="env-on"),
-        pytest.param({"XORQ_SESSION_POOL": "0"}, (), False, id="env-off"),
+        pytest.param({}, ("--share-sessions",), True, "reinvoke", id="share"),
+        pytest.param({}, (), True, "archive", id="default"),
+        pytest.param({"XORQ_SESSION_POOL": "1"}, (), True, "reinvoke", id="env-on"),
+        pytest.param({"XORQ_SESSION_POOL": "0"}, (), True, "archive", id="env-off"),
+        pytest.param(
+            {"XORQ_SESSION_POOL": "1"},
+            ("--no-share-sessions",),
+            True,
+            "archive",
+            id="flag-overrides-env",
+        ),
+        pytest.param(
+            {}, ("--share-sessions",), False, "archive-warns", id="share-old-pin"
+        ),
+        pytest.param(
+            {"XORQ_SESSION_POOL": "1"}, (), False, "archive-warns", id="env-on-old-pin"
+        ),
     ),
 )
-def test_the_archive_path_says_it_does_not_pool(
+def test_a_pooled_single_entry_run_reinvokes_instead_of_the_archive_path(
     world: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     env: dict[str, str],
     flags: tuple[str, ...],
-    warned: bool,
+    has_pool: bool,
+    route: str,
 ) -> None:
-    """A single unmodified entry runs from its archive, outside the pool
-    (a plain ``CliRunner``: the ``runner`` fixture adds --use-this-venv)."""
-    ran = []
+    """A single unmodified entry runs from its archive, where ``xorq run``
+    has no pool; once the pool is chosen and the entry's pinned xorq has it,
+    it re-invokes in the pinned env with the choice as
+    ``XORQ_SESSION_POOL=1`` and its output options forwarded (a plain
+    ``CliRunner``: the ``runner`` fixture adds --use-this-venv).
+    Otherwise it keeps the archive path and warns with the probe's reason.
+    The pinned env is probed only when the pool is chosen. That the re-invoked
+    ``run --use-this-venv`` then connects once is
+    ``test_the_flag_and_env_var_toggle_the_pool``."""
+    ran, reinvoked, probed = [], [], []
     monkeypatch.setattr(packager.PackagedRunner, "run", lambda self: ran.append(self))
-    args = ("--path", str(world.catalog.repo_path), "run", "t0", *flags)
+
+    def fake_probe(catalog, entries):
+        probed.append(entries)
+        return None if has_pool else "REASON"
+
+    monkeypatch.setattr(catalog_cli, "_pinned_xorq_pool_absence", fake_probe)
+
+    @contextlib.contextmanager
+    def fake_reinvoke(catalog, entries, *inner_args, **uv_kwargs):
+        reinvoked.append((inner_args, uv_kwargs))
+        yield None, None
+
+    monkeypatch.setattr(catalog_cli, "_uv_reinvoke_xorq_cli", fake_reinvoke)
+    out = str(world.tmp_path / "out.csv")
+    args = (
+        *("--path", str(world.catalog.repo_path), "run", "composed", *flags),
+        *("-o", out, "-f", "csv"),
+    )
     result = CliRunner().invoke(cli, args, env=env)
     assert result.exit_code == 0, result.output
-    assert len(ran) == 1
-    assert ("--use-this-venv to pool" in result.stderr) is warned
+    match route:
+        case "reinvoke":
+            assert probed == [("composed",)]
+            assert "warning" not in result.stderr
+            assert ran == []
+            ((inner_args, uv_kwargs),) = reinvoked
+            assert uv_kwargs["env_overrides"] == (("XORQ_SESSION_POOL", "1"),)
+            assert "--share-sessions" not in inner_args
+            assert "--use-this-venv" in inner_args
+            pairs = set(zip(inner_args, inner_args[1:]))
+            assert "composed" in inner_args
+            assert pairs & {("-o", out), ("--output-path", out)}
+            assert pairs & {("-f", "csv"), ("--format", "csv")}
+        case "archive-warns":
+            assert probed == [("composed",)]
+            assert "has no effect: REASON" in result.stderr
+            assert len(ran) == 1
+            assert reinvoked == []
+        case "archive":
+            assert probed == []
+            assert "warning" not in result.stderr
+            assert len(ran) == 1
+            assert reinvoked == []
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "expected"),
+    (
+        pytest.param(0, "  --share-sessions / --no-share-sessions", "", None, id="has"),
+        pytest.param(0, "  --limit INTEGER", "", "has no session pool", id="lacks"),
+        pytest.param(
+            2,
+            "  --share-sessions",
+            "resolving\nerror: no xorq==9.9",
+            "exited 2: error: no xorq==9.9); it runs",
+            id="failed",
+        ),
+        pytest.param(1, "", "", "could not tell", id="failed-rc1-no-stderr"),
+    ),
+)
+def test_the_pinned_pool_probe_reads_the_inner_run_help(
+    monkeypatch: pytest.MonkeyPatch,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    expected: str | None,
+) -> None:
+    """The probe runs ``xorq catalog run --help`` in the entries' pinned env,
+    captured and unchecked, and finds the pool from the flag's presence; a
+    failed probe says it could not tell, with uv's last stderr line, rather
+    than reading as no pool."""
+    calls = []
+
+    @contextlib.contextmanager
+    def fake_reinvoke(catalog, entries, *inner_args, **uv_kwargs):
+        calls.append((entries, inner_args, uv_kwargs))
+        result = SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+        yield result, None
+
+    monkeypatch.setattr(catalog_cli, "_uv_reinvoke_xorq_cli", fake_reinvoke)
+    absence = catalog_cli._pinned_xorq_pool_absence(None, ("e",))
+    match expected:
+        case None:
+            assert absence is None
+        case _:
+            assert expected in absence
+            assert ("could not tell" in absence) == (returncode != 0)
+    assert calls == [
+        (
+            ("e",),
+            ("xorq", "catalog", "run", "--help"),
+            {"capture_output": True, "check": False},
+        )
+    ]
+
+
+@pytest.mark.parametrize("world", (pytest.param("sqlite", id="sqlite"),), indirect=True)
+def test_a_pooled_unbound_entry_reinvokes_without_a_probe(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unbound entry always re-invokes, so the pool choice does not probe
+    its pinned env first."""
+    probed, reinvoked = [], []
+    monkeypatch.setattr(
+        catalog_cli,
+        "_get_catalog_entry",
+        lambda catalog, entry: SimpleNamespace(kind=ExprKind.UnboundExpr),
+    )
+    monkeypatch.setattr(
+        catalog_cli,
+        "_pinned_xorq_pool_absence",
+        lambda catalog, entries: probed.append(entries),
+    )
+
+    @contextlib.contextmanager
+    def fake_reinvoke(catalog, entries, *inner_args, **uv_kwargs):
+        reinvoked.append(inner_args)
+        yield None, None
+
+    monkeypatch.setattr(catalog_cli, "_uv_reinvoke_xorq_cli", fake_reinvoke)
+    args = ("--path", str(world.catalog.repo_path), "run", "t0", "--share-sessions")
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert probed == []
+    assert len(reinvoked) == 1
 
 
 @pytest.mark.parametrize("world", (pytest.param("sqlite", id="sqlite"),), indirect=True)
