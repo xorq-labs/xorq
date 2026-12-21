@@ -244,15 +244,13 @@ def test_postgres_cache_non_default_schema(
     (schema, name) = shadowed_schema_table
     database = (pg.current_catalog, schema) if as_tuple else schema
     t = pg.table(name, database=database)
-    public_t = pg.table(name)
+    public_t = pg.table(name, database="public")
     dt = t.op()
 
     # ibis keeps the postgres schema in Namespace.database
     assert dt.namespace.database == schema
     assert get_postgres_n_reltuples(dt) == 3
     assert get_postgres_n_reltuples(public_t.op()) == 5
-    assert get_postgres_n_scans(dt) >= 0
-    assert get_postgres_n_changes(dt) >= 0
 
     cache = ParquetCache.from_kwargs(relative_path=tmp_path)
     (cached, public_cached) = (expr.cache(cache=cache) for expr in (t, public_t))
@@ -291,3 +289,94 @@ def test_postgres_cache_unqualified_follows_search_path(pg, search_path_table):
     assert get_postgres_n_reltuples(dt) == 4
     assert get_postgres_n_scans(dt) >= 0
     assert get_postgres_n_changes(dt) >= 0
+
+
+def test_postgres_cache_refuses_ambiguous_unqualified(pg, shadowed_schema_table):
+    # the cache key does not record which schema search_path resolved an
+    # unqualified name to, so a name two schemas hold is refused
+    (_, name) = shadowed_schema_table
+    with pytest.raises(ValueError, match="cache key cannot tell them apart"):
+        get_postgres_n_reltuples(pg.table(name).op())
+
+
+@pytest.fixture
+def schema_only_table(pg):
+    """A table only in a non-default schema, with no same-named table in
+    public: a lookup that drops the schema finds nothing."""
+    (schema, name) = (ibis.util.gen_name("schema"), ibis.util.gen_name("t"))
+    pg.raw_sql(f'CREATE SCHEMA "{schema}"').close()
+    pg.raw_sql(
+        f'CREATE TABLE "{schema}"."{name}" AS SELECT generate_series(1, 2) AS x'
+    ).close()
+    pg.con.commit()
+    yield (schema, name)
+    pg.raw_sql("SET search_path TO DEFAULT").close()
+    pg.raw_sql(f'DROP SCHEMA "{schema}" CASCADE').close()
+    pg.con.commit()
+
+
+@pytest.mark.parametrize(
+    "helper",
+    (get_postgres_n_reltuples, get_postgres_n_scans, get_postgres_n_changes),
+)
+def test_postgres_stats_helpers_use_schema(pg, schema_only_table, helper):
+    (schema, name) = schema_only_table
+    assert helper(pg.table(name, database=schema).op()) >= 0
+
+
+def test_postgres_cache_unqualified_session_search_path(
+    pg, schema_only_table, tmp_path
+):
+    # a table reachable only through this session's SET search_path: the
+    # stats read must resolve it on the session ANALYZE ran on
+    (schema, name) = schema_only_table
+    pg.raw_sql(f'SET search_path TO "{schema}", public').close()
+    t = pg.table(name)
+    assert get_postgres_n_reltuples(t.op()) == 2
+    cached = t.cache(cache=ParquetCache.from_kwargs(relative_path=tmp_path))
+    assert sorted(cached.execute()["x"]) == [1, 2]
+
+
+@pytest.fixture(params=("index", "other_session_temp"))
+def same_name_decoy(request, pg, schema_only_table):
+    """A relation named like ``schema_only_table`` that an unqualified read
+    cannot bind: an index in public, or another session's temp table."""
+    (_, name) = schema_only_table
+    match request.param:
+        case "index":
+            holder = ibis.util.gen_name("t")
+            pg.raw_sql(f'CREATE TABLE public."{holder}" (x int)').close()
+            pg.raw_sql(f'CREATE INDEX "{name}" ON public."{holder}" (x)').close()
+            pg.con.commit()
+            yield
+            pg.raw_sql(f'DROP TABLE public."{holder}"').close()
+            pg.con.commit()
+        case "other_session_temp":
+            other = xo.postgres.connect_env()
+            other.raw_sql(f'CREATE TEMP TABLE "{name}" (x int)').close()
+            other.con.commit()
+            yield
+            other.disconnect()
+
+
+def test_postgres_cache_ambiguity_ignores_decoys(
+    pg, schema_only_table, same_name_decoy
+):
+    (schema, name) = schema_only_table
+    pg.raw_sql(f'SET search_path TO "{schema}", public').close()
+    assert get_postgres_n_reltuples(pg.table(name).op()) == 2
+
+
+def test_postgres_cache_refuses_unlogged_twin(pg, schema_only_table):
+    # an unlogged table is a table an unqualified name can bind, so a same-named
+    # unlogged one in public makes the name ambiguous
+    (schema, name) = schema_only_table
+    pg.raw_sql(f'CREATE UNLOGGED TABLE public."{name}" (x int)').close()
+    pg.con.commit()
+    try:
+        pg.raw_sql(f'SET search_path TO "{schema}", public').close()
+        with pytest.raises(ValueError, match="cache key cannot tell them apart"):
+            get_postgres_n_reltuples(pg.table(name).op())
+    finally:
+        pg.raw_sql(f'DROP TABLE public."{name}"').close()
+        pg.con.commit()

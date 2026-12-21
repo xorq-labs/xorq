@@ -184,8 +184,9 @@ def get_postgres_schema(dt):
     ``con.table(name, database=("db", "analytics"))`` both put ``"analytics"``
     there (the catalog is the postgres database, which a statement cannot
     cross). An unqualified table gives ``None`` and stays unqualified, so
-    ``ANALYZE`` and ``to_regclass`` resolve it through ``search_path`` exactly
-    as the compiled query does, not only against ``current_schema()``.
+    ``ANALYZE`` and the stats reads below resolve it through the ``search_path``
+    of ``con``'s own session, the one ``raw_sql`` uses, not only against
+    ``current_schema()``.
     """
     return dt.namespace.database
 
@@ -194,55 +195,94 @@ def qualified_table_sql(name, database=None):
     return sg.table(name, db=database, quoted=True).sql(dialect="postgres")
 
 
-def regclass_oid_sql(name, database):
-    # to_regclass parses its argument as an identifier, so it takes the quoted,
-    # qualified name as a string literal; sqlglot escapes the literal.
-    literal = sge.convert(qualified_table_sql(name, database))
-    return sg.func("to_regclass", literal).sql(dialect="postgres")
-
-
 def do_analyze(con, name, database=None):
     con.raw_sql(f"ANALYZE {qualified_table_sql(name, database)}").close()
 
 
+def read_relation_value(con, sql, name, database=None):
+    """The single value ``sql`` returns for the relation ``name``.
+
+    ``sql`` takes the relation's quoted, qualified name as its one ``%s``
+    parameter and finds the relation with ``to_regclass(%s)``. It runs on the
+    session ``ANALYZE`` ran on (``con.con``), not on the fresh connection
+    ``con.sql(...).execute()`` opens, whose ``search_path`` is the default: an
+    unqualified name then resolves the same way for both.
+    """
+    qualified = qualified_table_sql(name, database)
+    with con.begin() as cur:
+        cur.execute(sql, (qualified,))
+        rows = cur.fetchall()
+    match rows:
+        case [(value,)]:
+            return value
+        case _:
+            raise ValueError(
+                f"expected one row for postgres relation {qualified}, got {len(rows)}"
+            )
+
+
+def refuse_ambiguous_unqualified(con, name, database=None):
+    """Refuse an unqualified ``name`` that more than one schema holds.
+
+    The cache key records the name and the connection, not the schema
+    ``search_path`` resolved it to, so two sessions whose ``search_path`` picks
+    different schemas would share one key and serve each other's data.
+    Indexes and other sessions' temporary tables share the name space of
+    ``pg_class`` but are not candidates, so they are not counted.
+    """
+    if database is not None:
+        return
+    with con.begin() as cur:
+        cur.execute(
+            "SELECT n.nspname FROM pg_class c"
+            " JOIN pg_namespace n ON n.oid = c.relnamespace"
+            " WHERE c.relname = %s AND c.relpersistence <> 't'"
+            " AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
+            " ORDER BY 1",
+            (name,),
+        )
+        schemas = tuple(schema for (schema,) in cur.fetchall())
+    if len(schemas) > 1:
+        raise ValueError(
+            f"postgres table {name!r} is unqualified and exists in schemas"
+            f" {schemas}; its cache key cannot tell them apart, so pass"
+            " database=<schema> to con.table"
+        )
+
+
 def get_postgres_n_changes(dt):
     (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
-    sql = f"""
+    sql = """
         SELECT n_tup_upd + n_tup_ins + n_tup_del AS n_changes FROM pg_stat_user_tables
-        WHERE relid = {regclass_oid_sql(name, schema)};
+        WHERE relid = to_regclass(%s)
     """
     do_checkpoint(con)
     do_analyze(con, name, schema)
-    ((n_changes,),) = con.sql(sql).execute().values
-    return n_changes
+    return read_relation_value(con, sql, name, schema)
 
 
 def get_postgres_n_reltuples(dt):
     # FIXME: determine how to track "temporary" tables
     (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
-    which = "reltuples"
-    sql = f"""
-        SELECT {which}
+    sql = """
+        SELECT reltuples
         FROM pg_class
-        WHERE oid = {regclass_oid_sql(name, schema)}
+        WHERE oid = to_regclass(%s)
         AND relpersistence = 'p'
     """
+    refuse_ambiguous_unqualified(con, name, schema)
     do_checkpoint(con)
     do_analyze(con, name, schema)
-    (n_reltuples, *rest) = con.sql(sql).execute()[which]
-    if rest:
-        raise ValueError(str((n_reltuples, rest)))
-    return n_reltuples
+    return read_relation_value(con, sql, name, schema)
 
 
 def get_postgres_n_scans(dt):
     (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
-    sql = f"""
+    sql = """
         SELECT seq_scan FROM pg_stat_user_tables
-        WHERE relid = {regclass_oid_sql(name, schema)};
+        WHERE relid = to_regclass(%s)
     """
-    ((n_scans,),) = con.sql(sql).execute().values
-    return n_scans
+    return read_relation_value(con, sql, name, schema)
 
 
 def make_table_temporary(con, name):
