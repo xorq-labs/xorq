@@ -422,6 +422,8 @@ class TranslationContext:
         loaded build, whose tables carry these names, names them alike again.
         """
         seen = self.remote_tables_by_token.setdefault(token, [])
+        # translate_to_yaml caches per (op, context), so an op reaches here
+        # once; the check is for the uncached fallback, which no test drives
         if op not in seen:
             seen.append(op)
         match seen.index(op):

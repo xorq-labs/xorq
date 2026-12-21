@@ -1789,9 +1789,10 @@ def test_relocate_reads_build_is_load_rebuild_hash_stable(
 
 
 def _remote_join(right: Callable[[ir.Table], ir.Table] = identity) -> ir.Table:
-    # into_backend twice: two RemoteTables that differ only in their generated
-    # names, so they share a token. ``right`` changes what the right side
-    # moves: a table of the same name elsewhere, or a filter of this one.
+    # into_backend twice: two twin RemoteTables, which differ only in their
+    # generated names, so they share a token. ``right`` changes what the
+    # right side moves: a table of the same name elsewhere, or a filter of
+    # this one.
     source, into = xo.connect(), xo.connect()
     table = source.create_table("t", pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]}))
     left = table.into_backend(into)
@@ -1799,7 +1800,7 @@ def _remote_join(right: Callable[[ir.Table], ir.Table] = identity) -> ir.Table:
     return left.join(other, left.b == other.a)
 
 
-def test_a_self_join_of_one_remote_table_is_load_rebuild_hash_stable(
+def test_a_join_of_twin_remote_tables_is_load_rebuild_hash_stable(
     builds_dir: pathlib.Path,
 ) -> None:
     """expr.yaml names the two RemoteTables apart, so the loaded join has the
@@ -1810,7 +1811,7 @@ def test_a_self_join_of_one_remote_table_is_load_rebuild_hash_stable(
     assert fresh.name == rebuilt.name == get_expr_hash(loaded)
 
 
-def test_a_cached_self_join_keeps_its_cache_key_through_a_build(
+def test_a_cached_join_of_twin_remote_tables_keeps_its_cache_key(
     tmp_path: pathlib.Path,
 ) -> None:
     """A loaded build finds what a live run cached: the loaded join keeps both
@@ -1845,7 +1846,7 @@ def test_a_cached_self_join_keeps_its_cache_key_through_a_build(
         pytest.param(lambda table: table.filter(table.a > 1), id="other-remote-expr"),
     ],
 )
-def test_a_join_of_two_remote_tables_hashes_apart_from_a_self_join(
+def test_a_join_of_two_remote_tables_hashes_apart_from_a_twin_join(
     right: Callable[[ir.Table], ir.Table],
 ) -> None:
     # a control: the structural SQL of the two joins can match, and only the
