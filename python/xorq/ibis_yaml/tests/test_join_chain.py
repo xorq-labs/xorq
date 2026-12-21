@@ -90,12 +90,17 @@ def test_asof_join_roundtrip(compiler, con, build):
     )
 
 
-def _rows(expr) -> tuple[tuple, ...]:
-    # nulls compare unequal to themselves: spell them so a left join compares
-    return tuple(
+def _rows(expr: xo.Table) -> tuple[tuple[str, ...], tuple[tuple, ...]]:
+    # the column names, then the rows; nulls compare unequal to themselves, so
+    # spell them, and sort by repr so a spelled null sorts beside numbers
+    df = expr.execute()
+    return tuple(df.columns), tuple(
         sorted(
-            tuple("null" if pd.isna(value) else value for value in row)
-            for row in expr.execute().to_numpy().tolist()
+            (
+                tuple("null" if pd.isna(value) else value for value in row)
+                for row in df.to_numpy().tolist()
+            ),
+            key=repr,
         )
     )
 
@@ -127,6 +132,15 @@ def _a_view(tmp_path) -> tuple[xo.Table, xo.Table]:
     return remote, remote.view()
 
 
+def _filter_then_join_back(left: xo.Table, right: xo.Table) -> xo.Table:
+    # a join back onto a node already inside a filtered join: the replayed
+    # chain's default rname collided with the left's own `_right` columns
+    joined = left.join(right, [("a", "b")])
+    return joined.filter(joined.a > 1).join(
+        right, [("b_right", "a")], rname="{name}_r3"
+    )
+
+
 def _cross_then_filter(left, right):
     joined = left.cross_join(right)
     return joined.filter(joined.a < joined.a_right).select("a", "a_right")
@@ -144,6 +158,13 @@ def _cross_then_filter(left, right):
     "join",
     (
         pytest.param(lambda left, right: left.join(right, "a"), id="inner"),
+        # a key on two different columns: each right row is not its left row,
+        # so a right column read from the left table changes the rows
+        pytest.param(
+            lambda left, right: left.join(right, [("a", "b")]),
+            id="inner-on-a-and-b",
+        ),
+        pytest.param(_filter_then_join_back, id="filter-then-join-back"),
         pytest.param(lambda left, right: left.left_join(right, "a"), id="left"),
         pytest.param(lambda left, right: left.semi_join(right, "a"), id="semi"),
         pytest.param(lambda left, right: left.asof_join(right, "a"), id="asof"),

@@ -1234,27 +1234,26 @@ def _drop_columns_to_yaml(op: ops.DropColumns, context: TranslationContext) -> d
 
 @register_from_yaml_handler("JoinChain")
 def _join_chain_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
-    # start the chain on the stored reference itself: Join() would wrap it in
-    # a second one, and the predicates' fields name this one
+    # rebuild the chain op as stored rather than replaying it through .join():
+    # a replay renames the right side's fields with the default rname, which can
+    # collide with the left's own `_right` columns, and the stored values then
+    # dereference to the wrong side
     first = context.translate_from_yaml(yaml_dict["first"]).op()
-    result = ir.Join(ops.JoinChain(first, rest=(), values=first.fields))
-
-    for join in yaml_dict["rest"]:
-        table = context.translate_from_yaml(join["table"])
-        predicates = [context.translate_from_yaml(pred) for pred in join["predicates"]]
-        match join["how"], predicates:
-            # asof_join stores its `on` predicate first
-            case "asof", [on, *rest]:
-                result = result.asof_join(table, on, rest)
-            case how, _:
-                result = result.join(table, predicates, how=how)
-
+    rest = tuple(
+        ops.JoinLink(
+            join["how"],
+            table=context.translate_from_yaml(join["table"]).op(),
+            predicates=tuple(
+                context.translate_from_yaml(pred).op() for pred in join["predicates"]
+            ),
+        )
+        for join in yaml_dict["rest"]
+    )
     values = {
-        name: context.translate_from_yaml(val)
+        name: context.translate_from_yaml(val).op()
         for name, val in yaml_dict["values"].items()
     }
-    result = result.select(values)
-    return result
+    return ops.JoinChain(first, rest=rest, values=values).to_expr()
 
 
 @translate_to_yaml.register(ops.InSubquery)
