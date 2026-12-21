@@ -251,3 +251,14 @@ def test_time_values_execute(sqlite_con):
     assert sqlite_con.execute(xo.literal(datetime.time(12, 30))) == datetime.time(
         12, 30
     )
+
+
+def test_snapshot_cache_keeps_in_memory_sessions_apart(tmp_path):
+    first, second = xo.sqlite.connect(), xo.sqlite.connect()
+    a = first.create_table("t", pd.DataFrame({"x": [1, 2]}))
+    b = second.create_table("t", pd.DataFrame({"x": [100, 200]}))
+    cache = ParquetSnapshotCache.from_kwargs(
+        source=xo.connect(), relative_path=tmp_path
+    )
+    assert sorted(a.cache(cache=cache).execute().x) == [1, 2]
+    assert sorted(b.cache(cache=cache).execute().x) == [100, 200]
