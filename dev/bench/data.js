@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797875887178,
+  "lastUpdate": 1797876378597,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -117296,6 +117296,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.2861384060766373",
             "extra": "mean: 1.7266745957999774 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a0fa8b749a1737c2ba634b1f63c34767a5982b5e",
+          "message": "fix(catalog): run pin, unpin and rebase in the entry's environment (#2816)\n\n`xorq catalog run`, `run-cached` and `compose` run an entry in its own\nenvironment: its recorded Python minor, wheels and requirements, through\n`uv tool run`. `pin`, `unpin` and `rebase` ran in the caller's\nenvironment instead, which broke on real entries:\n\n- `rebase` refused an entry built on another Python minor (`built on\nPython 3.13, this is 3.12`).\n- `pin -e` failed with `No module named adbc_driver_manager` when the\ncaller lacked the entry's backend extras (the Postgres entry in the dbt\ntutorial).\n- `pin` and `unpin` from a directory with no `pyproject.toml` failed\nwith `cannot locate a pyproject.toml to build wheel artifacts from`:\nre-adding the new entry packaged the wheel and requirements from the\ncwd's project. Inside a project, the new entry got that project's wheel\nand requirements, not the source entry's.\n\n## Change\n\n- **Default path.** `pin`, `unpin` and `rebase` now rerun themselves in\nthe entry's environment by default, the same way `run` does.\n`--use-this-venv` (or `XORQ_USE_THIS_VENV=1`) keeps the in-process path.\n- **The source entry's bundle.** `pin` and `unpin` copy the source\nentry's own wheels and `requirements.txt` into the new build before\nadding it, as `rebase` already did, so neither reads the cwd's project.\nAn entry that lacks either still gets them built from the cwd's project,\nas before (only reachable with `--use-this-venv`: the rerun refuses such\nan entry). The build is this process's, so with `--use-this-venv` an\nentry recorded on another Python minor is refused rather than given a\nbundle that would not fit it, as `rebase` refuses one; an entry that\nrecords no minor is staged as before. Neither covers the entry's Xorq\nversion.\n- **Rerun marker.** The rerun is marked with `XORQ_USE_THIS_VENV=1`\nrather than by forwarding the flag, so an entry built by an older Xorq,\nwhose `pin`/`unpin`/`rebase` lack the option, ignores the variable and\nruns the command in-process there. The command then behaves as that\nentry's Xorq does, refusals and catalog writes included.\n- **Exit code and output.** The rerun's exit code passes through (e.g.\nrebase's 2/3/4), and its stderr goes straight to the terminal; so does\nits stdout, except under `rebase --json`. uv's own install output goes\nto stderr, under `--json` too.\n- **`rebase --json` when the rerun prints no document.** The rerun's\nstdout is captured and printed once it ends. A rerun that fails without\nprinting a document (uv could not build the environment, or the entry's\nXorq ended before printing) gets one from this process: `state`\n`unreachable`, exit 2, an `error` naming the rerun's exit code and\n`--use-this-venv`. A rerun killed after adding the entry but before\nprinting reads the same, and any stdout the rerun printed passes through\nas its document, JSON or not. Without `--json` there is no document to\ntell the two apart, so uv's error and exit code pass through; the rebase\nhelp says so.\n- **Rebase option checks.** `rebase` validates its option combinations\nbefore building any environment, so usage errors stay fast.\n- **Multi-value options.** `_forward_ctx_params` forwards multi-value\noptions whole (`--rename SOURCE OLD NEW`, `--swap OLD NEW`); before, a\ntuple was stringified. `--alias` (a multiple option its callback\ncollapses to one string) is forwarded as one value, not one `--alias`\nper character.\n- **Unknown entries.** The entry is resolved before its environment is\nbuilt, so an unknown name gets the plain error.\n- **No wheel or requirements.**\n- `pin`/`unpin` on such an entry refuse with the reason and `pass\n--use-this-venv to run in this environment`.\n- `rebase` on such an entry runs in-process, where it reports the entry\nas unreadable with its own exit 2 and, under `--json`, its document.\n- **Exit 2 from `pin`/`unpin`'s rerun.** A hint says the entry's Xorq\nmay predate the command or an option, if the error above it is a usage\nerror (uv also exits 2 when it cannot build the environment, e.g. finds\nno interpreter for the recorded minor; an unresolvable requirement exits\n1). Rebase's exit 2 is its own outcome (a source unreachable) and passes\nthrough unhinted.\n- **Signals.** A rerun killed by signal N exits 128 + N; under `rebase\n--json` it exits 2 with the `unreachable` document, like any rerun that\nprinted none.\n- **Not forwarded.** Top-level options (`--pdb`) are not forwarded to\nthe rerun.\n\n## Tests\n\nNew `test_cli_entry_env.py`, whose tests all stub `uv_tool_run` except\nthe last:\n\n- each command reruns through `uv tool run` with the right inner args,\nPython minor, wheels, requirements and marker;\n- the exit code passes through;\n- `--rename` and `--swap` are forwarded whole;\n- a rebase usage error does not rerun;\n- the flag and the env var each run in-process;\n- the forwarded command for `pin --alias pinned`, fed back through the\nCLI, lands the alias on the new entry;\n- an unknown entry is refused before any rerun;\n- exit status: the hint follows pin's and unpin's exit 2 and not\nrebase's; a killed rerun exits 137;\n- with no environment to run in, pin refuses with the `--use-this-venv`\nhint and rebase prints its `--json` document;\n- `pin` then `unpin`, in-process from a directory with no\n`pyproject.toml` and with the real `_ensure_wheel_artifacts` (the\ncatalog tests' autouse fixture otherwise stands a copier in for it),\neach yield an entry carrying the source's wheel and `requirements.txt`\nbyte for byte;\n- in-process `pin` and `unpin` refuse an entry recorded on another\nPython minor and add nothing; an entry recording none is staged as\nbefore;\n- `rebase --json` whose rerun printed nothing prints the `unreachable`\ndocument with exit 2, for a rerun exiting 2, 1 or killed (-9); a\ndocument the rerun printed passes through with its exit code (0, 2, 4);\nwithout `--json` stdout is not captured;\n- `test_rebase_reruns_through_uv_end_to_end` (slow, level 1, runs in\n`ci-test-slow`) runs the real `uv tool run` rerun of `rebase --dry-run\n--json` from a directory with no `pyproject.toml`.\n\n`test_uv_tool_run_capture_stdout_captures_stdout_alone` (in\n`test_packager.py`) runs a real child through `uv_tool_run`'s\n`capture_stdout` arm: its stdout comes back as text, its stderr is not\ncaptured.\n\n`_AutoVenvCliRunner` in conftest now injects `--use-this-venv` for pin,\nunpin and rebase too, and also when invoked as `xorq catalog ...`\nthrough the top-level CLI.\n\nRevert probes (fix reverted alone, test kept, on this branch's tree):\n\n| Fix | Reverted to | Test | Result |\n|---|---|---|---|\n| rebase's exit 2 unhinted | `if code == 2 and exit_2_is_usage:` → `if\ncode == 2:` | `pytest python/xorq/catalog/tests/test_cli_entry_env.py -k\nrerun_exit_status` | caught:\n`test_rerun_exit_status[git-rebase-unreachable]` (and annex, pointer)\nFAILED |\n| rebase in-process with no environment | deleted `if\nin_process_without_env: return` | `-k without_environment` | caught:\n`test_rebase_without_environment_runs_in_process[git]` (and annex,\npointer) FAILED |\n| pin's no-environment hint (test only) | dropped `; pass\n--use-this-venv to run in this environment` | `-k without_environment` |\ncaught: `test_pin_without_environment_suggests_this_venv[git]` (and\nannex, pointer) FAILED |\n| pin/unpin stage the source bundle |\n`_stage_entry_bundle(catalog_entry, build)` → `pass` | `pytest\npython/xorq/catalog/tests/test_cli_entry_env.py` | caught:\n`test_pin_and_unpin_outside_a_project_keep_the_entry_bundle[git]` (and\nannex, pointer) FAILED, `cannot locate a pyproject.toml` |\n| rebase --json document for a silent rerun | `elif code != 0:` → `elif\nFalse:` | same | caught:\n`test_rebase_json_without_a_document_from_the_rerun_prints_one[git]`\n(and annex, pointer) FAILED |\n| captured stdout echoed | `if result.stdout:` → `if False:` | same |\ncaught: `10 failed, 69 passed`, all 9\n`test_rebase_json_document_from_the_rerun_passes_through` cases and\n`test_rebase_reruns_through_uv_end_to_end[git]` (second review's run) |\n| fallback's exit code used | `code = without_document(catalog_entry,\ncode)` → `without_document(catalog_entry, code)` | `-k\nwithout_a_document` | caught: `6 failed, 3 passed`,\n`test_rebase_json_without_a_document_from_the_rerun_prints_one[git-uv-unresolvable]`,\n`[git-killed]` (and annex, pointer) |\n| fallback returns the document's code | `return document[\"exit_code\"]`\n→ `return code` | `-k without_a_document` | caught: `6 failed, 3\npassed`, the same six |\n| `uv_tool_run` captures stdout | `kwargs = {\"stdout\": subprocess.PIPE,\n\"text\": True}` → `kwargs = {}` | `pytest\npython/xorq/ibis_yaml/tests/test_packager.py -k capture_stdout` |\ncaught: `test_uv_tool_run_capture_stdout_captures_stdout_alone` FAILED |\n| ... as text | → `kwargs = {\"stdout\": subprocess.PIPE}` | same |\ncaught: the same test FAILED |\n| minor guard refuses | `if recorded is not None and recorded !=\nrunning:` → `if False:` | `pytest\npython/xorq/catalog/tests/test_cli_entry_env.py -k \"python_minor or\nkeep_the_entry_bundle\"` | caught: `6 failed, 6 passed`,\n`test_in_process_pin_refuses_an_entry_from_another_python_minor[git-pin]`\n(and unpin; annex, pointer) |\n| minor guard passes a matching minor | → `if True:` | same | caught: `6\nfailed, 6 passed`,\n`test_pin_and_unpin_outside_a_project_keep_the_entry_bundle[git]` and\n`test_in_process_pin_stages_an_entry_recording_no_python_minor[git]`\n(and annex, pointer) |\n| no recorded minor is staged | → `if recorded != running:` | same |\ncaught: `3 failed, 9 passed`,\n`test_in_process_pin_stages_an_entry_recording_no_python_minor[git]`\n(and annex, pointer) |\n| real rerun (test only) | dropped `\"--path\", str(catalog.repo_path)`\nfrom the rerun's argv | `-k end_to_end -m slow` | caught:\n`json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char\n0)` |\n\nCatalog suite, `XORQ_DEFAULT_CATALOG=default pytest python/xorq/catalog\n-n 8` on this branch before its last merge of main, which brought only\n#2815's postgres change (slow tests included): `2528 passed, 48 skipped,\n4952 warnings in 293.11s (0:04:53)`. `test_cli_entry_env.py` alone: `94\npassed`.\n\n## Checked by hand\n\nReal `uv tool run`, from a directory with no `pyproject.toml` in it or\nany parent, host Python 3.12.11, against entries built on Python 3.13.5\nby this branch's Xorq. Not independently re-run.\n\n| Command | Result |\n|---|---|\n| `pin <cached entry> -e --alias pinned` | exit 0, new entry; the rerun\nran under python3.13 |\n| `unpin pinned --alias unpinned` | exit 0, back to the source's hash |\n| `rebase <entry over a widened sqlite table> --json --use-this-venv`\n(control) | exit 1, `was built on Python 3.13, this is 3.12` |\n| `rebase <same> --json --move-aliases` | exit 0, `state` `rebased`, a\nnew entry |\n| `rebase <same> --json` with uv's managed interpreters hidden and\ndownloads off | exit 2, `state` `unreachable`; uv's `No interpreter\nfound for Python ==3.13.*` on stderr |\n| the same without `--json` | exit 2, uv's error on stderr, nothing on\nstdout |\n\nPR CI on this head: 45 passed, 1 skipped, 0 failing.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-21T13:00:39-05:00",
+          "tree_id": "7ea5230ee654d8dea17c363d4e03c9fc10faa9b4",
+          "url": "https://github.com/xorq-labs/xorq/commit/a0fa8b749a1737c2ba634b1f63c34767a5982b5e"
+        },
+        "date": 1797876373101,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 10.165836128529682,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004887866138347319",
+            "extra": "mean: 98.36869169999432 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.059873475100794,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03592406614751799",
+            "extra": "mean: 326.81089860000156 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.09348897686851,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13987014517170746",
+            "extra": "mean: 914.5039604000033 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.6841387519245896,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01436894220038115",
+            "extra": "mean: 271.4338594000026 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.9639984830374906,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05266775652871749",
+            "extra": "mean: 337.38208899999336 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.513970416282159,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04634230673385682",
+            "extra": "mean: 284.57837760000757 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 243.03550945302695,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005099220111488444",
+            "extra": "mean: 4.114625069606451 msec\nrounds: 431"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 8.536734463044498,
+            "unit": "iter/sec",
+            "range": "stddev: 0.017908229257292952",
+            "extra": "mean: 117.14081119999662 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 28.457066778501016,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010765498364651196",
+            "extra": "mean: 35.140656195651495 msec\nrounds: 46"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 18.43175016715237,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003875895940411888",
+            "extra": "mean: 54.25420759999895 msec\nrounds: 20"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 26.165094058824586,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06372782797994091",
+            "extra": "mean: 38.218857449997756 msec\nrounds: 40"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 13.629379694400193,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007237502360738385",
+            "extra": "mean: 73.37091066667274 msec\nrounds: 18"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.09456849902364,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011196318223368617",
+            "extra": "mean: 99.06317442857723 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.423401306984171,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01910643377485107",
+            "extra": "mean: 134.709139200001 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 5.469805236535679,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03215404488406687",
+            "extra": "mean: 182.8218659999956 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 5.8491869550331534,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005081919089716738",
+            "extra": "mean: 170.96393185714678 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.358838462712614,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04848486152240451",
+            "extra": "mean: 297.7219688000105 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.3244287688733722,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03764399647281194",
+            "extra": "mean: 300.8035573999962 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.090938171296979,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08042380639196127",
+            "extra": "mean: 478.2542180000064 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.4568227829726146,
+            "unit": "iter/sec",
+            "range": "stddev: 0.035316159136678495",
+            "extra": "mean: 407.0297650000043 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.8869604129567146,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06166881786542662",
+            "extra": "mean: 529.9528241999951 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.9456449936624576,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07729732151466585",
+            "extra": "mean: 513.9683772000012 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.6526730225381443,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08942870746164562",
+            "extra": "mean: 605.08036760001 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.4865396937598097,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10895963592765417",
+            "extra": "mean: 672.7031939999961 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.2426646296006798,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11491713281953976",
+            "extra": "mean: 804.7223491999944 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.7366878462246675,
+            "unit": "iter/sec",
+            "range": "stddev: 0.17031224984062682",
+            "extra": "mean: 1.3574270366000178 sec\nrounds: 5"
           }
         ]
       }
