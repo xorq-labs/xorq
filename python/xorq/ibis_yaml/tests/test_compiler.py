@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,7 @@ import xorq.expr.datatypes as dt
 import xorq.expr.relations
 import xorq.vendor.ibis as ibis
 import xorq.vendor.ibis.expr.operations.relations as rel
+import xorq.vendor.ibis.expr.types as ir
 from xorq import udf
 from xorq.caching import (
     ParquetCache,
@@ -50,6 +52,7 @@ from xorq.common.utils.defer_utils import (
 from xorq.common.utils.file_utils import normalize_read_path_md5sum
 from xorq.common.utils.graph_utils import find_all_sources, walk_nodes
 from xorq.common.utils.name_utils import get_uid_prefix
+from xorq.common.utils.provenance_utils import get_expr_hash
 from xorq.conftest import array_types_df
 from xorq.expr.ml.pipeline_lib import get_outermost_pipeline
 from xorq.expr.operations import _MISSING
@@ -1170,13 +1173,14 @@ def test_build_lineage_of_a_bundled_memtable_names_no_original_location(
     assert read["table_name"] == "people"
 
 
-def test_build_lineage_collapses_twin_tables_as_expr_yaml_does(
+def test_build_lineage_shows_twin_tables_once_by_node_hash(
     tmp_path: Path,
 ) -> None:
     # Two in-memory tables with the same name and contents, on two
     # connections, bundle to one parquet, and expr.yaml stores them as one
-    # Read. Lineage is that stored graph, so it shows one leaf and one
-    # RemoteTable where the expression has two of each.
+    # Read. The two RemoteTables stay two definitions, so they load as two
+    # tables, but the ordinal that names the second apart is no part of its
+    # node_hash: both share one, and lineage, keyed by node_hash, shows one.
     con = xo.connect()
     left = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
     right = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
@@ -1185,7 +1189,13 @@ def test_build_lineage_collapses_twin_tables_as_expr_yaml_does(
 
     build_dir = build_expr(expr, builds_dir=tmp_path)
 
+    stored = yaml12.parse_yaml((build_dir / DumpFiles.expr).read_text())["definitions"][
+        "nodes"
+    ].values()
+    remote_hashes = [n["node_hash"] for n in stored if n["op"] == "RemoteTable"]
     types = [n["type"] for n in _lineage_nodes(build_dir)]
+    assert len(remote_hashes) == 2
+    assert len(set(remote_hashes)) == 1
     assert types.count("Read") == 1
     assert types.count("RemoteTable") == 1
 
@@ -1777,6 +1787,72 @@ def test_relocate_reads_build_is_load_rebuild_hash_stable(
         load_expr(fresh), builds_dir=builds_dir / "rebuilt", relocate_reads=True
     )
     assert fresh.name == rebuilt.name
+
+
+def _remote_join(right: Callable[[ir.Table], ir.Table] = identity) -> ir.Table:
+    # into_backend twice: two twin RemoteTables, which differ only in their
+    # generated names, so they share a token. ``right`` changes what the
+    # right side moves: a table of the same name elsewhere, or a filter of
+    # this one.
+    source, into = xo.connect(), xo.connect()
+    table = source.create_table("t", pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]}))
+    left = table.into_backend(into)
+    other = right(table).into_backend(into).view()
+    return left.join(other, left.b == other.a)
+
+
+def test_a_join_of_twin_remote_tables_is_load_rebuild_hash_stable(
+    builds_dir: pathlib.Path,
+) -> None:
+    """expr.yaml names the two RemoteTables apart, so the loaded join has the
+    two leaves the built one had, and hashes as it did."""
+    fresh = build_expr(_remote_join(), builds_dir=builds_dir / "fresh")
+    loaded = load_expr(fresh)
+    rebuilt = build_expr(loaded, builds_dir=builds_dir / "rebuilt")
+    assert fresh.name == rebuilt.name == get_expr_hash(loaded)
+
+
+def test_a_cached_join_of_twin_remote_tables_keeps_its_cache_key(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A loaded build finds what a live run cached: the loaded join keeps both
+    RemoteTables, so its cache key is the live one."""
+    database = str(tmp_path / "t.db")
+    xo.sqlite.connect(database=database).create_table(
+        "t", pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]})
+    )
+    table = xo.sqlite.connect(database=database).table("t")
+    into = xo.connect()
+    left, right = table.into_backend(into), table.into_backend(into).view()
+    expr = left.join(right, left.b == right.a).cache(
+        ParquetCache.from_kwargs(base_path=tmp_path / "cache")
+    )
+    loaded = load_expr(build_expr(expr, builds_dir=tmp_path / "builds"))
+    live_key, loaded_key = (
+        tuple(node.cache.calc_key(node.parent) for node in walk_nodes(CachedNode, e))
+        for e in (expr, loaded)
+    )
+    assert live_key == loaded_key
+
+
+@pytest.mark.parametrize(
+    "right",
+    [
+        pytest.param(
+            lambda table: xo.connect().create_table(
+                "t", pd.DataFrame({"a": [1, 2, 3], "b": [3, 1, 2]})
+            ),
+            id="other-table",
+        ),
+        pytest.param(lambda table: table.filter(table.a > 1), id="other-remote-expr"),
+    ],
+)
+def test_a_join_of_two_remote_tables_hashes_apart_from_a_twin_join(
+    right: Callable[[ir.Table], ir.Table],
+) -> None:
+    # a control: the structural SQL of the two joins can match, and only the
+    # leaves tell them apart
+    assert get_expr_hash(_remote_join(right)) != get_expr_hash(_remote_join())
 
 
 def test_relocatable_api_and_flag_produce_same_hash(

@@ -30,6 +30,7 @@ from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RefEnum, RegistryEnum
 from xorq.ibis_yaml.utils import (
     GeneratedName,
     LocalCounter,
+    OrdinalName,
     Pickled,
     ProfileName,
     freeze,
@@ -80,6 +81,9 @@ def tuplify(obj, snapshot=False):
         case LocalCounter():
             # a node_hash drops the process-wide count; the ref keeps it
             return None if snapshot else int(obj)
+        case OrdinalName():
+            # a node_hash drops the expression-wide ordinal; the ref keeps it
+            return obj.token if snapshot else str(obj)
         case GeneratedName():
             # the hashed view drops the process-local uid; None is no name
             # a user can give
@@ -266,9 +270,9 @@ class Registry:
             node_dict = freeze(node_dict | {NodeKey.read_kwargs: modified_read_kwargs})
         # the serialized form is the identity, as for dtypes and schemas:
         # child relations are already refs named by their hashes. Hashed
-        # without the process-local values a handler marks (see tuplify): a
-        # profile's idx, a generated name, a view's counter. One written
-        # unmarked stays in.
+        # without the values a handler marks (see tuplify): a profile's idx,
+        # a generated name, a view's counter, a twin RemoteTable's ordinal.
+        # One written unmarked stays in.
         # The ref sees every node, so a tagged relation and its untagged
         # twin are two definitions. node_hash follows SnapshotStrategy's tag
         # rule: a node's own args count, a plain Tag below it does not. It is
@@ -392,6 +396,10 @@ class TranslationContext:
     remote_table_stack: list[str] = field(
         validator=instance_of(list), factory=list, eq=False
     )
+    # the RemoteTables translated so far, by token, in translation order
+    remote_tables_by_token: dict[str, list[RemoteTable]] = field(
+        validator=instance_of(dict), factory=dict, eq=False
+    )
 
     @property
     def definitions(self):
@@ -404,6 +412,31 @@ class TranslationContext:
             yield
         finally:
             self.remote_table_stack.pop()
+
+    def remote_table_name(self, op: RemoteTable, token: str) -> str | OrdinalName:
+        """The expr.yaml name of *op*, a RemoteTable whose token is *token*.
+
+        The token leaves out the generated name, so two RemoteTables of one
+        remote expression on one backend (two ``into_backend`` calls) share
+        it. Named by the token alone they would load as one node, and a
+        correlated subquery between them would compare a row with itself.
+        The first keeps the bare token, so a build with no such pair is
+        unchanged; each later one adds its ordinal. A self-join reuses one op,
+        so it stays one table. Translation order is fixed by the graph, so a
+        loaded build, whose tables carry these names, names them alike again.
+        The ordinal depends on the rest of the expression, so it is an
+        ``OrdinalName``: the ref keeps it and a ``node_hash`` does not.
+        """
+        seen = self.remote_tables_by_token.setdefault(token, [])
+        # translate_to_yaml caches per (op, context), so an op reaches here
+        # once; the check is for the uncached fallback, which no test drives
+        if op not in seen:
+            seen.append(op)
+        match seen.index(op):
+            case 0:
+                return token
+            case ordinal:
+                return OrdinalName(token, ordinal)
 
     @property
     def current_remote_table(self) -> str | None:
