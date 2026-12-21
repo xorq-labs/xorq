@@ -28,6 +28,7 @@ from xorq.common.utils.graph_utils import (
     walk_nodes,
 )
 from xorq.common.utils.name_utils import is_generated_name
+from xorq.common.utils.redact_utils import SECRET_HINTS
 from xorq.common.utils.session_utils import is_in_memory_sqlite
 from xorq.ibis_yaml.common import TranslationContext, tuplify
 from xorq.ibis_yaml.utils import to_profile_name
@@ -166,9 +167,6 @@ def _schema_dict(schema: Any) -> dict[str, str] | None:
     return {k: str(v) for k, v in schema.items()}
 
 
-_SECRET_HINTS = ("password", "passwd", "secret", "token", "credential", "api_key")
-
-
 def _redact(key: str, value: Any) -> Any:
     """Drop credential-looking read kwargs; strip userinfo from URI values.
 
@@ -176,7 +174,7 @@ def _redact(key: str, value: Any) -> Any:
     next to the build -- a ``postgres://user:pw@host/db`` uri must not travel
     with it.
     """
-    if any(hint in key.lower() for hint in _SECRET_HINTS):
+    if any(hint in key.lower() for hint in SECRET_HINTS):
         return "***"
     if isinstance(value, str) and "://" in value:
         scheme, _, rest = value.partition("://")

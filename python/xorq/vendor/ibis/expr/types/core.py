@@ -237,7 +237,7 @@ class Expr(Immutable, Coercible):
         label_edges
             Show operation input names as edge labels
         verbose
-            Print the graphviz DOT code to stderr if [](`True`)
+            Print the graphviz DOT code to stderr if `True`
         node_attr
             Mapping of `(attribute, value)` pairs set for all nodes.
             Options are specified by the `graphviz` Python library.
@@ -371,10 +371,10 @@ class Expr(Immutable, Coercible):
         Parameters
         ----------
         use_default
-            If [](`True`) and the default backend isn't set, initialize the
+            If `True` and the default backend isn't set, initialize the
             default backend and use that. This should only be set to `True` for
             `.execute()`. For other contexts such as compilation, this option
-            doesn't make sense so the default value is [](`False`).
+            doesn't make sense so the default value is `False`.
 
         Returns
         -------
