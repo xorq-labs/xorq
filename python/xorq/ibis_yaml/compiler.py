@@ -144,6 +144,18 @@ def _is_relocatable_candidate(node: Any) -> bool:
     return not str(hash_path).startswith(REMOTE_SCHEMES)
 
 
+def _bundles_database_table(backend: BaseBackend) -> bool:
+    """Whether a build bundles *backend*'s tables' data rather than naming them.
+
+    A memory backend's tables, and any whose session holds them (an in-memory
+    sqlite database), exist only in the building process, so a load could not
+    find them by name.
+    """
+    return backend.name in memory_backends or is_session_held(
+        backend._profile  # xorq-style: disable=protected-access
+    )
+
+
 def _is_relocatable_read(node: Any) -> bool:
     """Return True if *node* is a Read already marked ``relocatable``."""
     if not isinstance(node, Read):
@@ -1298,9 +1310,8 @@ class ExprDumper:
                 plans.append(plan)
                 replacements[node] = node.__recreate__(args)
                 continue
-            elif (
-                isinstance(node, table_like_ops)
-                or node.source.name not in memory_backends
+            elif isinstance(node, table_like_ops) or not _bundles_database_table(
+                node.source
             ):
                 continue
             else:

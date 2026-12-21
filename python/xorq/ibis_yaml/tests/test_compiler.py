@@ -591,6 +591,37 @@ def test_roundtrip_database_table_behind_cache(
     assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
 
 
+@pytest.mark.parametrize(
+    "connect",
+    (
+        pytest.param(xo.sqlite.connect, id="sqlite-memory"),
+        pytest.param(xo.duckdb.connect, id="duckdb-memory"),
+    ),
+)
+def test_roundtrip_session_held_table(builds_dir, users_df, connect):
+    con = connect()
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
+def test_file_sqlite_table_is_not_bundled(builds_dir, tmp_path, users_df):
+    con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    con.insert("users", pd.DataFrame({"user_id": [6], "age": [50], "name": ["Finn"]}))
+
+    loaded = load_expr(build_path).execute()
+    assert sorted(loaded.user_id) == [2, 4, 5, 6]
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
 def test_build_pandas_backend(builds_dir, users_df):
     xo_con = xo.connect()
     pandas_con = xo.pandas.connect()
