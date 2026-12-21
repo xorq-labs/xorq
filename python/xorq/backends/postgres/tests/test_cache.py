@@ -337,10 +337,11 @@ def test_postgres_cache_unqualified_session_search_path(
     assert sorted(cached.execute()["x"]) == [1, 2]
 
 
-@pytest.fixture(params=("index", "other_session_temp"))
+@pytest.fixture(params=("index", "other_session_temp", "unlogged"))
 def same_name_decoy(request, pg, schema_only_table):
-    """A relation named like ``schema_only_table`` that an unqualified read
-    cannot bind: an index in public, or another session's temp table."""
+    """A relation named like ``schema_only_table`` that cannot share its cache
+    key: an index in public, another session's temp table, or an unlogged
+    table in public (the reltuples read keys only permanent relations)."""
     (_, name) = schema_only_table
     match request.param:
         case "index":
@@ -357,6 +358,12 @@ def same_name_decoy(request, pg, schema_only_table):
             other.con.commit()
             yield
             other.disconnect()
+        case "unlogged":
+            pg.raw_sql(f'CREATE UNLOGGED TABLE public."{name}" (x int)').close()
+            pg.con.commit()
+            yield
+            pg.raw_sql(f'DROP TABLE public."{name}"').close()
+            pg.con.commit()
 
 
 def test_postgres_cache_ambiguity_ignores_decoys(
@@ -367,16 +374,57 @@ def test_postgres_cache_ambiguity_ignores_decoys(
     assert get_postgres_n_reltuples(pg.table(name).op()) == 2
 
 
-def test_postgres_cache_refuses_unlogged_twin(pg, schema_only_table):
-    # an unlogged table is a table an unqualified name can bind, so a same-named
-    # unlogged one in public makes the name ambiguous
+TWIN_DDL = {
+    "view": 'CREATE VIEW public."{name}" AS SELECT 1 AS x',
+    "materialized_view": 'CREATE MATERIALIZED VIEW public."{name}" AS SELECT 1 AS x',
+    "partitioned": 'CREATE TABLE public."{name}" (x int) PARTITION BY RANGE (x)',
+    "foreign": 'CREATE FOREIGN TABLE public."{name}" (x int) SERVER "{server}"',
+}
+TWIN_DROP = {
+    "view": 'DROP VIEW public."{name}"',
+    "materialized_view": 'DROP MATERIALIZED VIEW public."{name}"',
+    "partitioned": 'DROP TABLE public."{name}"',
+    "foreign": 'DROP FOREIGN DATA WRAPPER "{server}" CASCADE',
+}
+
+
+@pytest.mark.parametrize("kind", tuple(TWIN_DDL))
+def test_postgres_cache_refuses_twin_of_each_kind(pg, schema_only_table, kind):
+    # each relation kind the reltuples read can key makes a same-named
+    # unqualified name ambiguous
     (schema, name) = schema_only_table
-    pg.raw_sql(f'CREATE UNLOGGED TABLE public."{name}" (x int)').close()
+    server = ibis.util.gen_name("srv")
+    if kind == "foreign":
+        pg.raw_sql(f'CREATE FOREIGN DATA WRAPPER "{server}"').close()
+        pg.raw_sql(f'CREATE SERVER "{server}" FOREIGN DATA WRAPPER "{server}"').close()
+    pg.raw_sql(TWIN_DDL[kind].format(name=name, server=server)).close()
     pg.con.commit()
     try:
         pg.raw_sql(f'SET search_path TO "{schema}", public').close()
         with pytest.raises(ValueError, match="cache key cannot tell them apart"):
             get_postgres_n_reltuples(pg.table(name).op())
     finally:
-        pg.raw_sql(f'DROP TABLE public."{name}"').close()
+        pg.raw_sql(TWIN_DROP[kind].format(name=name, server=server)).close()
         pg.con.commit()
+
+
+def test_postgres_cache_ambiguity_ignores_system_schemas(pg, schema_only_table):
+    # information_schema has a view named "tables"; a user table of that name
+    # is not ambiguous
+    (schema, _) = schema_only_table
+    pg.raw_sql(
+        f'CREATE TABLE "{schema}"."tables" AS SELECT generate_series(1, 3) AS x'
+    ).close()
+    pg.con.commit()
+    pg.raw_sql(f'SET search_path TO "{schema}", public').close()
+    assert get_postgres_n_reltuples(pg.table("tables").op()) == 3
+
+
+def test_postgres_n_reltuples_refuses_temporary_table(pg):
+    # the reltuples read keys only permanent relations; a temp table finds no
+    # row and says why
+    name = ibis.util.gen_name("t")
+    pg.raw_sql(f'CREATE TEMP TABLE "{name}" AS SELECT 1 AS x').close()
+    pg.con.commit()
+    with pytest.raises(ValueError, match="got 0: .* not temporary or unlogged"):
+        get_postgres_n_reltuples(pg.table(name).op())

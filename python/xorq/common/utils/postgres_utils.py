@@ -217,7 +217,10 @@ def read_relation_value(con, sql, name, database=None):
             return value
         case _:
             raise ValueError(
-                f"expected one row for postgres relation {qualified}, got {len(rows)}"
+                f"expected one row for postgres relation {qualified}, got"
+                f" {len(rows)}: it is not on this session's search_path, or the"
+                " query excludes it (the reltuples read keys only permanent"
+                " relations, not temporary or unlogged ones)"
             )
 
 
@@ -226,9 +229,17 @@ def refuse_ambiguous_unqualified(con, name, database=None):
 
     The cache key records the name and the connection, not the schema
     ``search_path`` resolved it to, so two sessions whose ``search_path`` picks
-    different schemas would share one key and serve each other's data.
-    Indexes and other sessions' temporary tables share the name space of
-    ``pg_class`` but are not candidates, so they are not counted.
+    different schemas would share one key and serve each other's data. This
+    session cannot see another's ``search_path``, so every schema counts,
+    including one on no ``search_path`` today; ``database=<schema>`` is the
+    way out. Only relations the reltuples read can key are counted: permanent
+    tables, views, materialized views and foreign tables outside the system
+    schemas. Indexes, sequences, temporary and unlogged tables are not.
+
+    Accepted limit: inside a hand-opened transaction that has already failed,
+    this read raises ``InFailedSqlTransaction`` and leaves the session in the
+    failed state, where a qualified read (which skips it) is rolled back by
+    ``raw_sql``.
     """
     if database is not None:
         return
@@ -236,8 +247,9 @@ def refuse_ambiguous_unqualified(con, name, database=None):
         cur.execute(
             "SELECT n.nspname FROM pg_class c"
             " JOIN pg_namespace n ON n.oid = c.relnamespace"
-            " WHERE c.relname = %s AND c.relpersistence <> 't'"
+            " WHERE c.relname = %s AND c.relpersistence = 'p'"
             " AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
+            " AND n.nspname NOT IN ('pg_catalog', 'information_schema')"
             " ORDER BY 1",
             (name,),
         )
