@@ -429,6 +429,18 @@ def test_postgres_cache_ambiguity_ignores_system_schemas(
     assert get_postgres_n_reltuples(pg.table(system_name).op()) == 3
 
 
+def test_postgres_cache_ambiguity_reads_catalog_pg_namespace(pg, schema_only_table):
+    # the refusal joins pg_catalog.pg_namespace, not a user table of that name
+    # searched first; the table is bound before the decoy exists, since
+    # binding itself reads pg_namespace unqualified
+    (schema, name) = schema_only_table
+    pg.raw_sql(f'SET search_path TO "{schema}", pg_catalog').close()
+    op = pg.table(name).op()
+    pg.raw_sql(f'CREATE TABLE "{schema}".pg_namespace AS SELECT 1 AS x').close()
+    pg.con.commit()
+    assert get_postgres_n_reltuples(op) == 2
+
+
 def test_postgres_n_reltuples_refuses_temporary_table(pg):
     # the reltuples read keys only permanent relations; a temp table finds no
     # row and says why
