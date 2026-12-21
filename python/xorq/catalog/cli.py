@@ -657,6 +657,8 @@ one_alias_option = partial(
 # Set on the command `_run_in_entry_env` starts, in place of --use-this-venv:
 # a Xorq too old to know that option on pin/unpin/rebase ignores the variable
 # and runs the command in-process, which in the entry's environment is right.
+# Only pin, unpin and rebase read it; run, run-cached and compose take the
+# flag alone.
 USE_THIS_VENV_ENVVAR = "XORQ_USE_THIS_VENV"
 
 
@@ -726,6 +728,8 @@ def _run_in_entry_env(
         # Resolve ENTRY first, so an unknown name is refused as such; past
         # this, an error means the entry carries no environment to run in.
         _get_catalog_entry(catalog, entry)
+        # Top-level options (--pdb) are not forwarded, and uv's own install
+        # output goes to stderr, under --json too: stdout stays the child's.
         inner_cmd = (
             "xorq",
             "catalog",
