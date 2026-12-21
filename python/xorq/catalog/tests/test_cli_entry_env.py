@@ -9,20 +9,24 @@ runs the command in-process there.
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import click
 import pytest
 from click.testing import CliRunner
 
 import xorq.api as xo
 from xorq.caching import ParquetCache
+from xorq.catalog import cli as cli_mod
 from xorq.catalog.catalog import Catalog
 from xorq.catalog.cli import USE_THIS_VENV_ENVVAR, cli
-from xorq.catalog.tests.conftest import alias_target_hash
+from xorq.catalog.tests.conftest import alias_target_hash, git_storage_only
 
 
 COMMANDS = ("pin", "unpin", "rebase")
@@ -254,13 +258,18 @@ def test_unknown_entry_is_refused_before_the_rerun(
 
 
 @pytest.mark.parametrize(
-    "returncode, exit_code, hinted",
+    "command, returncode, exit_code, hinted",
     (
-        pytest.param(2, 2, True, id="usage-error"),
-        pytest.param(-9, 137, False, id="killed"),
+        pytest.param("pin", 2, 2, True, id="pin-usage-error"),
+        pytest.param("unpin", 2, 2, True, id="unpin-usage-error"),
+        # Rebase's own exit 2 (a source unreachable) is an outcome, no usage
+        # error: it passes through unhinted.
+        pytest.param("rebase", 2, 2, False, id="rebase-unreachable"),
+        pytest.param("pin", -9, 137, False, id="killed"),
     ),
 )
 def test_rerun_exit_status(
+    command: str,
     returncode: int,
     exit_code: int,
     hinted: bool,
@@ -275,7 +284,84 @@ def test_rerun_exit_status(
         _fake_uv_tool_run({}, returncode=returncode),
     )
 
-    result = bare_runner.invoke(cli, ["--path", catalog_path, "pin", name])
+    result = bare_runner.invoke(cli, ["--path", catalog_path, command, name])
 
     assert result.exit_code == exit_code
     assert ("--use-this-venv" in result.stderr) is hinted
+
+
+def _no_environment(catalog: Catalog, entries: tuple[str, ...]) -> None:
+    raise click.ClickException(f"entry {entries[0]!r} has no requirements.txt")
+
+
+def test_pin_without_environment_suggests_this_venv(
+    bare_runner: CliRunner,
+    catalog: Catalog,
+    catalog_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = _add_cached_entry(catalog)
+    monkeypatch.setattr("xorq.ibis_yaml.packager.uv_tool_run", _must_not_call)
+    monkeypatch.setattr(cli_mod, "_entry_run_bundle", _no_environment)
+
+    result = bare_runner.invoke(cli, ["--path", catalog_path, "pin", name])
+
+    assert result.exit_code == 1, result.output
+    assert "has no requirements.txt; pass --use-this-venv" in result.output
+
+
+def test_rebase_without_environment_runs_in_process(
+    bare_runner: CliRunner,
+    catalog: Catalog,
+    catalog_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rebase reports an entry it cannot rerun itself, with its --json document."""
+    name = _add_cached_entry(catalog)
+    monkeypatch.setattr("xorq.ibis_yaml.packager.uv_tool_run", _must_not_call)
+    monkeypatch.setattr(cli_mod, "_entry_run_bundle", _no_environment)
+
+    result = bare_runner.invoke(
+        cli, ["--path", catalog_path, "rebase", name, "--no-sync", "--json"]
+    )
+
+    document = json.loads(result.stdout)
+    assert document["exit_code"] == result.exit_code, result.output
+    assert "--use-this-venv" not in result.output
+
+
+@pytest.mark.slow(level=1)
+@pytest.mark.installs_entry_wheel
+@git_storage_only
+def test_rebase_reruns_through_uv_end_to_end(
+    catalog_with_source_and_transform: tuple[str, str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real rerun: `uv tool run` builds the entry's environment and rebase
+    runs there, from a directory with no pyproject.toml. Slow because uv
+    resolves and installs the entry's pinned env."""
+    catalog_path, source, _ = catalog_with_source_and_transform
+    cwd = tmp_path / "no-project"
+    cwd.mkdir()
+    monkeypatch.delenv(USE_THIS_VENV_ENVVAR, raising=False)
+
+    result = subprocess.run(
+        [
+            "xorq",
+            "catalog",
+            "--path",
+            catalog_path,
+            "rebase",
+            source,
+            "--no-sync",
+            "--dry-run",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+    )
+
+    document = json.loads(result.stdout)
+    assert document["exit_code"] == result.returncode == 0, result.stderr

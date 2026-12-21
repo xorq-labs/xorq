@@ -697,12 +697,27 @@ def _catalog_pin_shared_options(fn: _F) -> _F:
     )
 
 
-def _run_in_entry_env(ctx: click.Context, entry: str) -> None:
+def _run_in_entry_env(
+    ctx: click.Context,
+    entry: str,
+    *,
+    exit_2_is_usage: bool = True,
+    in_process_without_env: bool = False,
+) -> None:
     """Rerun this command in ENTRY's own environment and exit with its code.
 
     The environment is the one `catalog run` uses: the Python minor the entry
     recorded, with its wheels and requirements, through `uv tool run`. Its
     output, stdout included, and its exit code pass through unchanged.
+
+    ``exit_2_is_usage`` says the command has no exit 2 of its own, so one
+    from the rerun is hinted as a usage error; rebase's exit 2 is an outcome.
+    ``in_process_without_env`` returns, for the caller to run in-process, when
+    the entry carries no environment to run in, rather than refusing: rebase
+    reports that itself, with its own exit code and --json document.
+
+    The rerun is the entry's Xorq, which may be older than this one: what the
+    command does there, its refusals and writes included, is that version's.
     """
     from xorq.ibis_yaml.packager import uv_tool_run  # noqa: PLC0415
 
@@ -734,16 +749,19 @@ def _run_in_entry_env(ctx: click.Context, entry: str) -> None:
         except click.ClickException as e:
             # The entry carries no environment to run in (no wheel or no
             # requirements): only this one is left.
+            if in_process_without_env:
+                return
             raise click.ClickException(
                 f"{e.message}; pass --use-this-venv to run in this environment"
             ) from e
     code = result.returncode
-    if code == 2:
+    if code == 2 and exit_2_is_usage:
         # This process accepted the arguments, so a usage error there most
-        # likely means the entry's Xorq predates this command or an option.
+        # likely means the entry's Xorq predates this command or an option;
+        # uv exits 2 too when it cannot build the environment.
         click.echo(
-            "hint: the entry's environment refused these arguments; its Xorq "
-            "may predate this command or one of its options. Pass "
+            "hint: if the error above is a usage error, the entry's Xorq may "
+            "predate this command or one of its options. Pass "
             "--use-this-venv to run in this environment.",
             err=True,
         )
@@ -1553,9 +1571,8 @@ def rebase(
          not open, the entry is pinned, some but not all of its sources
          cannot be probed, with --use-this-venv the entry was built on
          another Python minor or records none (--ignore-venv-mismatch
-         overrides it, with a warning), the entry carries no wheel or
-         requirements to run in, --only-alias names an alias on neither the old entry
-         nor the new one (an unregistered one before the probe), --alias
+         overrides it, with a warning), --only-alias names an alias on
+         neither the old entry nor the new one (an unregistered one before the probe), --alias
          names an alias on another entry than the old or new one (once
          there is a new entry), ENTRY is an alias the pull moved or
          removed, a --rename or --swap is refused (see above), a probed
@@ -1641,7 +1658,9 @@ def rebase(
     except RebaseOptionsError as e:
         raise click.UsageError(str(e)) from e
     if not use_this_venv:
-        _run_in_entry_env(ctx, entry)
+        _run_in_entry_env(
+            ctx, entry, exit_2_is_usage=False, in_process_without_env=True
+        )
 
     document = None
     # One scope from resolving the entry to printing the document: under --json
