@@ -18,7 +18,8 @@ from xorq.ibis_yaml.enums import DumpFiles
 # either. 1 is the node_hash format. Builds written before this field carry
 # "0.0.0" or no field, and read as 0 whichever hash scheme they used: the
 # node_hash format predates the field.
-BUILD_FORMAT_VERSION = 1
+# Version 2 records the window frame kind and typed, directed bounds.
+BUILD_FORMAT_VERSION = 2
 LEGACY_BUILD_FORMAT_VERSION = "0.0.0"
 
 
