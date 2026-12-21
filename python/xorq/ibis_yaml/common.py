@@ -270,9 +270,9 @@ class Registry:
             node_dict = freeze(node_dict | {NodeKey.read_kwargs: modified_read_kwargs})
         # the serialized form is the identity, as for dtypes and schemas:
         # child relations are already refs named by their hashes. Hashed
-        # without the process-local values a handler marks (see tuplify): a
-        # profile's idx, a generated name, a view's counter. One written
-        # unmarked stays in.
+        # without the values a handler marks (see tuplify): a profile's idx,
+        # a generated name, a view's counter, a twin RemoteTable's ordinal.
+        # One written unmarked stays in.
         # The ref sees every node, so a tagged relation and its untagged
         # twin are two definitions. node_hash follows SnapshotStrategy's tag
         # rule: a node's own args count, a plain Tag below it does not. It is

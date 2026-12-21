@@ -75,7 +75,12 @@ class OrdinalName(str):
     expression, so it is no property of the node. expr.yaml keeps it, and so
     does the ref: a loaded build needs the two tables to stay two.
     ``node_hash`` reads ``token`` instead, so a node hashes as it does on its
-    own and a hash copied from a build still finds the node.
+    own and a hash copied from a build still finds the node, unless it has a
+    twin: the twins, and equal nodes above each, share one ``node_hash``, so
+    a lookup of one raises (``find_by_expr_hash``). A twin expression also
+    shares its ``node_hash`` with its one-table form (``l.union(r)`` with
+    ``l.union(l)``) though their rows can differ; build names, and so cache
+    keys, still differ.
     """
 
     def __new__(cls, token: str, ordinal: int) -> OrdinalName:

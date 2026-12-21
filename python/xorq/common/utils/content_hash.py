@@ -7,9 +7,9 @@ names a node by tokenizing that dict as ``tuplify`` orders it, the scheme it
 already uses for dtypes and schemas, nested values children-first so an
 inline value expression of any depth costs no stack. Hashing every node of an
 expression costs what serializing it costs: one translation, children first.
-The hashed view leaves out the process-local values a handler marks (a
-profile's ``idx``, a generated memtable or Flight name, a view's counter);
-expr.yaml still stores them. A value a handler writes unmarked stays in, e.g.
+The hashed view leaves out the values a handler marks (a profile's ``idx``,
+a generated memtable or Flight name, a view's counter, a twin RemoteTable's
+ordinal); expr.yaml still stores them. A value a handler writes unmarked stays in, e.g.
 the generated name of a backend table read without ``table_name``.
 :func:`content_hash` translates a node and reads that hash back, so
 ``ibis_yaml`` (expr.yaml node labels / ``node_hash``) and lineage
