@@ -592,14 +592,14 @@ def test_roundtrip_database_table_behind_cache(
 
 
 @pytest.mark.parametrize(
-    "connect",
+    "backend",
     (
-        pytest.param(xo.sqlite.connect, id="sqlite-memory"),
-        pytest.param(xo.duckdb.connect, id="duckdb-memory"),
+        pytest.param("sqlite", id="sqlite-memory"),
+        pytest.param("duckdb", id="duckdb-memory"),
     ),
 )
-def test_roundtrip_session_held_table(builds_dir, users_df, connect):
-    con = connect()
+def test_roundtrip_session_held_table(builds_dir, users_df, backend):
+    con = getattr(xo, backend).connect()
     t = con.create_table("users", users_df)
     expr = t.filter(t.age > 30).select(t.user_id, t.name)
 
