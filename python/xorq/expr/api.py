@@ -7,7 +7,6 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
-from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 import pyarrow as pa
 import toolz
@@ -31,6 +30,7 @@ from xorq.common.utils.io_utils import (
 )
 from xorq.common.utils.otel_utils import get_current_span, tracer
 from xorq.common.utils.rbr_utils import otel_instrument_reader
+from xorq.common.utils.redact_utils import redact_location
 from xorq.expr.enums import Traversal
 from xorq.expr.ml import (
     calc_split_column,
@@ -569,32 +569,6 @@ def _refuse_before_transform(units: tuple[ir.Expr, ...]) -> None:
             source.refuse_before_execute(unit)
 
 
-def _redact_location(location: Any) -> str:
-    """``location`` without what may carry a credential: a URL's userinfo,
-    and an http(s) URL's query string (a presigned ``X-Amz-Signature``) and
-    fragment, each replaced by a marker. Other schemes (``s3://``, ``gs://``)
-    keep ``?`` and ``#`` as the object-key characters they are there."""
-    text = str(location)
-    parts = urlsplit(text)
-    match parts:
-        case SplitResult(scheme="http" | "https" as scheme, netloc=netloc):
-            return urlunsplit(
-                (
-                    scheme,
-                    netloc.rpartition("@")[2],
-                    parts.path,
-                    "<redacted>" if parts.query else "",
-                    "<redacted>" if parts.fragment else "",
-                )
-            )
-        case SplitResult(scheme=scheme, netloc=netloc) if (
-            len(scheme) > 1 and "@" in netloc
-        ):
-            return text.replace(netloc, netloc.rpartition("@")[2], 1)
-        case _:
-            return text
-
-
 # read kwargs that locate or name the read; shown (redacted) or implied elsewhere
 _READ_IDENTITY_KEYS = frozenset(("hash_path", "source", "source_list", "table_name"))
 
@@ -625,7 +599,7 @@ def _describe_registered_leaf(
             locations = (
                 tuple(location) if isinstance(location, (tuple, list)) else (location,)
             )
-            shown = ", ".join(repr(_redact_location(loc)) for loc in locations)
+            shown = ", ".join(repr(redact_location(loc)) for loc in locations)
             schema = ", ".join(
                 f"{name}: {dtype}" for name, dtype in node.schema.items()
             )

@@ -29,7 +29,7 @@ class MapValue(Value):
 
     Keys are unique within a given map value.
 
-    Maps can be constructed with [`ibis.map()`](#ibis.expr.types.map).
+    Maps can be constructed with `ibis.map()`.
 
     Examples
     --------
