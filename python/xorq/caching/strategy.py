@@ -10,6 +10,7 @@ from attr import field, frozen
 from attr.validators import instance_of
 
 from xorq.common.constants import NAME_ONLY_BACKEND_NAMES
+from xorq.common.enums import BackendName
 from xorq.common.utils.dasher._relations import read_identity_kwargs
 
 
@@ -184,9 +185,14 @@ class SnapshotStrategy(CacheStrategy):
         # In-memory backends identified by name alone; remote backends
         # delegate to HASHER.normalize which raises if unregistered. The name
         # set is canonical (constants.NAME_ONLY_BACKEND_NAMES), never respelled
-        # here — see test_backend_names.py (gh-1842).
+        # here — see test_backend_names.py (gh-1842). An in-memory sqlite
+        # connection is keyed by name too: the dasher rule keys it on
+        # id(con.con), an address that differs in every process, so the build
+        # id would never repeat.
         name = con.name
-        if name in NAME_ONLY_BACKEND_NAMES:
+        if name in NAME_ONLY_BACKEND_NAMES or (
+            name == BackendName.SQLITE and con.is_in_memory()
+        ):
             return (name, None)
         return HASHER.normalize(con)
 
