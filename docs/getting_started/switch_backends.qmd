@@ -8,6 +8,19 @@ This tutorial shows you how to run the same expression on different execution en
 
 After completing this tutorial, you'll know how to pick the right backend for your workload.
 
+:::{.callout-note}
+### Prerequisites
+This tutorial loads its data from Xorq's example datasets, which need the
+`examples` extra:
+
+```bash
+python -m pip install "xorq[examples]"
+```
+
+Without it, `xo.examples` fails with `ModuleNotFoundError: No module named
+'pins'`. See [Install Xorq](../how_to/install_xorq.qmd) for other options.
+:::
+
 ## Why switch backends?
 
 Different backends excel at different tasks. DuckDB handles analytical queries efficiently, Pandas works great for small datasets and prototyping, and DataFusion gives you custom UDF capabilities.

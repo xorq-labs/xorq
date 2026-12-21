@@ -97,7 +97,7 @@ class StructValue(Value):
     For example, a Struct might have a field `a` of type `int64` and a field `b`
     of type `string`.
 
-    Structs can be constructed with [`ibis.struct()`](#ibis.expr.types.struct).
+    Structs can be constructed with `ibis.struct()`.
 
     Examples
     --------

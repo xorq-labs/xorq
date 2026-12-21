@@ -103,6 +103,20 @@ body {
   color:$xq-ink-2;
   text-wrap:pretty;
 }
+// Table cells keep the prose line height and colour but not its size: the
+// table rule below sets 14px, and 1rem here would override it.
+.content td {
+  font-size:inherit;
+}
+// A long unbroken string (a bare URL in a docstring, a long inline call)
+// wraps instead of widening the page on a phone. Quarto sets inline code
+// to white-space:pre, which would keep it on one line.
+main.content {
+  overflow-wrap:break-word;
+}
+main.content code:not(pre code) {
+  white-space:pre-wrap;
+}
 .content strong {
   color:$xq-ink;
 }
@@ -147,11 +161,15 @@ h1.title {
     font-stretch:120%;
   }
 }
+// One rule above each section, none below: Quarto's default h2
+// border-bottom would box every heading in (the site sets it to none too).
 h2 {
   font-size:clamp(24px,2.6vw,32px);
   margin-top:3rem;
   padding-top:2rem;
+  padding-bottom:0;
   border-top:1px solid $xq-rule;
+  border-bottom:0;
 }
 h3 {
   font-size:1.3rem;
@@ -291,40 +309,166 @@ h4 {
   background:$xq-sky;
   color:$xq-ink;
 }
+// Phone header, as xorq.dev's (xorq-website home/_chrome-style.html, .xc-burger
+// and the max-width: 1019px block): the mark on the left; search, a "Book a
+// demo" button (theme/header.html copies it into the bar) and a 44px menu
+// button on the right; the menu drops over the page under the bar.
 .navbar-toggler {
   border:1.5px solid $xq-ink;
+  border-radius:0;
   color:$xq-ink;
   width:44px;
   height:44px;
   padding:0;
+  display:none;
+  align-items:center;
+  justify-content:center;
+  box-shadow:none !important;
+}
+.navbar-toggler .navbar-toggler-icon {
+  width:20px;
+  height:20px;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M3 6h14M3 10h14M3 14h14' fill='none' stroke='%2305181a' stroke-width='1.8'/%3E%3C/svg%3E");
+}
+.xq-bar-demo {
+  display:none;
 }
 @media (max-width: 991.98px) {
+  #quarto-header > .navbar {
+    position:relative;
+  }
+  .navbar > .container-fluid,
+  .navbar > .container {
+    flex-wrap:nowrap;
+    gap:8px;
+  }
+  .navbar .navbar-brand-container {
+    order:0;
+  }
+  #quarto-header .navbar #quarto-search {
+    order:1;
+    margin-left:auto;
+  }
+  .navbar .xq-bar-demo {
+    order:2;
+    flex:none;
+  }
+  .navbar .navbar-toggler {
+    order:3;
+    display:inline-flex;
+    flex:none;
+  }
+  .navbar .xq-bar-demo {
+    display:inline-flex;
+    align-items:center;
+    min-height:44px;
+    padding:0 14px;
+    background:$xq-ink;
+    color:$xq-paper;
+    border:1.5px solid $xq-ink;
+    font-size:13px;
+    font-weight:650;
+    font-stretch:80%;
+    letter-spacing:.08em;
+    text-transform:uppercase;
+    white-space:nowrap;
+    text-decoration:none;
+  }
+  .navbar .xq-bar-demo:hover {
+    background:$xq-sky;
+    color:$xq-ink;
+  }
   .navbar .navbar-collapse {
+    position:absolute;
+    top:100%;
+    left:0;
+    right:0;
+    z-index:30;
+    max-height:calc(100vh - 64px);
+    max-height:calc(100dvh - 64px);
+    overflow:auto;
+    padding:8px calc(clamp(24px,3.4vw,52px) + 8px) 28px;
     background:$xq-paper;
-    padding:8px 0 20px;
+    border-bottom:1px solid $xq-rule;
+    box-shadow:0 30px 60px -30px rgba(7,72,95,.35);
   }
   .navbar .navbar-nav {
     align-items:stretch;
     gap:0;
+    max-height:none;
+    overflow:visible;
   }
   .navbar .navbar-nav.me-auto {
     margin-left:0 !important;
   }
-  .navbar .nav-item {
+  .navbar .navbar-nav.me-auto .nav-item {
     border-bottom:1px solid $xq-rule-2;
   }
   .navbar .nav-link {
+    justify-content:space-between;
     font-size:18px;
     font-weight:640;
+    color:$xq-ink-2;
     min-height:56px;
     padding:0 !important;
     background:none;
   }
-  .navbar .nav-link[href="https://xorq.dev/demo/"] {
-    justify-content:center;
-    margin:14px 0 0;
-    padding:0 14px !important;
-    background:$xq-ink;
+  .navbar .navbar-nav.me-auto .nav-link::after {
+    content:"\2192";
+    font-weight:400;
+  }
+  // The GitHub icon item, as the site's quieter links under its menu.
+  .navbar .nav-link:has(i.bi) {
+    justify-content:flex-start;
+    gap:10px;
+    min-height:0;
+    padding:16px 0 8px !important;
+    font-size:16px;
+    font-weight:560;
+  }
+  .navbar .nav-link:has(i.bi) i.bi {
+    margin:0;
+  }
+  .navbar .nav-link:has(i.bi)::after {
+    content:"GitHub";
+  }
+  // The bar holds Book a demo on a phone, so the menu does not repeat it.
+  .navbar .navbar-nav .nav-link[href="https://xorq.dev/demo/"] {
+    display:none;
+  }
+}
+
+// Narrow phones, as xorq.dev's max-width: 420px rules: a smaller mark and word
+// mark and a tighter button, so the bar keeps all four items on one line.
+@media (max-width: 420px) {
+  .navbar > .container-fluid,
+  .navbar > .container {
+    gap:6px;
+  }
+  .navbar .navbar-brand {
+    gap:7px;
+  }
+  .navbar .navbar-brand img,
+  .navbar .navbar-brand img.navbar-logo,
+  .navbar .navbar-logo {
+    height:20px;
+    max-height:20px;
+  }
+  .navbar .navbar-brand::after {
+    width:54px;
+    height:14px;
+  }
+  .navbar .xq-bar-demo {
+    padding:0 10px;
+    letter-spacing:.06em;
+  }
+  #quarto-header #quarto-search .aa-DetachedSearchButton {
+    width:36px;
+  }
+}
+@media (max-width: 349px) {
+  .navbar .navbar-brand::after {
+    display:none;
   }
 }
 
@@ -410,6 +554,8 @@ h4 {
   color:$xq-ink;
   font-weight:640;
   border-left:2px solid $xq-pen;
+  // One less pixel of padding for the wider rule, so the text stays in line.
+  padding-left:11px;
 }
 // Section headers only: the collapsible <li class="sidebar-item-section">.
 // The links inside a section sit in its <ul class="sidebar-section"> and keep
@@ -590,6 +736,15 @@ tbody td {
   border-top:1px solid $xq-rule-2;
   color:$xq-ink-2;
 }
+// On a phone a wide table (the API parameter tables, the backend matrix)
+// scrolls on its own instead of making the whole page scroll sideways.
+@media (max-width: 767.98px) {
+  main.content table {
+    display:block;
+    max-width:100%;
+    overflow-x:auto;
+  }
+}
 
 // ---------- callouts ----------
 // One surface; the type shows only on the left rule, in shades that read on
@@ -608,6 +763,14 @@ div.callout.callout-titled .callout-header {
   letter-spacing:.08em;
   text-transform:uppercase;
   color:$xq-muted;
+}
+// Inline code in a caps label (callout titles, table headers) stays as
+// typed, at the label's size: uppercasing `xorq uv build` changes it.
+div.callout .callout-header code,
+thead th code {
+  font-size:1em;
+  letter-spacing:normal;
+  text-transform:none;
 }
 div.callout .callout-icon-container {
   display:none;
@@ -640,6 +803,13 @@ figcaption, caption {
   padding:14px 18px;
   text-decoration:none;
 }
+// Long page names (SourceSnapshotCache) wrap inside the button on a phone.
+.page-navigation .nav-page {
+  min-width:0;
+}
+.page-navigation .nav-page a {
+  overflow-wrap:anywhere;
+}
 .page-navigation .nav-page a:hover {
   border-color:$xq-ink;
 }
@@ -669,12 +839,20 @@ figcaption, caption {
   // below everything, clear of the sticky sidebars too.
   grid-row:page-bottom/span 1;
   margin-top:4rem;
+  // The left nav and right TOC are `position: sticky; z-index: 1` and stay
+  // pinned to the viewport past the end of their grid area (the browser bounds
+  // a sticky element by its containing block, #quarto-content, which also
+  // holds this footer). Stack the footer above them so it covers them as it
+  // scrolls in; its background is opaque. The phone drawer (fixed, z-index
+  // 1055) still opens above it.
+  position:relative;
+  z-index:2;
 }
 
-// Short-page fix: the left nav sidebar and right TOC are sticky with
-// `grid-row: content-top / page-bottom`, so on pages whose article is shorter
-// than the sidebar the sidebar runs into the footer band. End them at
-// content-bottom instead.
+// End the sticky sidebars' grid area at content-bottom rather than
+// page-bottom. On its own this doesn't keep them off the footer, because a
+// sticky element is bounded by its containing block, not its grid area; the
+// footer's z-index above does that.
 body.floating {
   #quarto-sidebar,
   .sidebar-navigation.floating,
@@ -693,6 +871,15 @@ body.floating {
 .quarto-page-breadcrumbs {
   font-family:$font-family-monospace;
   font-size:12px;
+}
+// The prose rule (.content li, 1rem) also matches the breadcrumb's list
+// items, which overrode the 12px above and made the trail compete with
+// the title.
+.quarto-page-breadcrumbs :is(.breadcrumb, .breadcrumb-item, a) {
+  font-size:inherit;
+}
+#title-block-header .quarto-page-breadcrumbs {
+  margin-bottom:.75rem;
 }
 .quarto-secondary-nav {
   background:$xq-paper;

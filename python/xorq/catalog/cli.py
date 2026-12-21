@@ -2754,6 +2754,41 @@ def _uv_reinvoke_xorq_cli(catalog, entries, *inner_args, **uv_kwargs):
         yield result, bundle
 
 
+def _pinned_xorq_pool_absence(
+    catalog: "Catalog", entries: tuple[str, ...]
+) -> str | None:
+    """Why the entries' pinned xorq cannot pool, or ``None`` when it can.
+
+    One ``xorq catalog run --help`` call in that env, as the packager probes
+    the inner ``xorq build``: the pool is there when the help lists
+    ``--share-sessions``. A probe that fails says so rather than reading as
+    no pool. The version string cannot decide this: unreleased builds carry
+    the last release's."""
+    with _uv_reinvoke_xorq_cli(
+        catalog,
+        entries,
+        *("xorq", "catalog", "run", "--help"),
+        capture_output=True,
+        check=False,
+    ) as (result, _):
+        match result.returncode:
+            case 0 if "--share-sessions" in result.stdout:
+                return None
+            case 0:
+                return (
+                    "the entry's pinned xorq has no session pool; rebuild the "
+                    "entry on a xorq that has it, or pass --use-this-venv"
+                )
+            case rc:
+                detail = (result.stderr or "").strip().splitlines()[-1:]
+                return (
+                    "could not tell whether the entry's pinned xorq has a "
+                    f"session pool (its `xorq catalog run --help` exited {rc}"
+                    + "".join(f": {line}" for line in detail)
+                    + "); it runs from its archive without the pool"
+                )
+
+
 def _forward_ctx_params(ctx, *, exclude=frozenset()):
     """Serialize non-default Click params back to CLI args.
 
@@ -3223,6 +3258,8 @@ def _reinvoke_and_log(ctx, catalog, entries, span, rl):
     """Reinvoke the current Click command in the entries' pinned env and log metrics."""
     from xorq.common.utils.profile_utils import timed  # noqa: PLC0415
 
+    # The outer span sets no ``kind`` on this path; the re-invoked process's
+    # span carries it for a single entry.
     span.set_attribute("path", "uv-reinvoke")
     forwarded = _forward_ctx_params(ctx, exclude={"use_this_venv", "share_sessions"})
     inner_cmd = (
@@ -3426,7 +3463,12 @@ def run(
 
                 catalog = ctx.obj.make_catalog(init=False)
 
-                # Fast path: single unmodified entry run from archive.
+                # Fast path: single unmodified entry run from archive. Not
+                # when the pool is chosen and the pinned xorq has it:
+                # ``xorq run <build dir>`` has no pool, so that run re-invokes
+                # in the pinned env below. Otherwise the archive path runs the
+                # built expression unfused, and warns why it did not pool. An
+                # unbound entry always re-invokes, so it is not probed.
                 if (
                     not use_this_venv
                     and len(entries) == 1
@@ -3440,7 +3482,13 @@ def run(
                     )
 
                     catalog_entry = _get_catalog_entry(catalog, entries[0])
-                    if catalog_entry.kind is not ExprKind.UnboundExpr:
+                    is_bound = catalog_entry.kind is not ExprKind.UnboundExpr
+                    pool_absence = (
+                        _pinned_xorq_pool_absence(catalog, entries)
+                        if is_bound and share_sessions
+                        else None
+                    )
+                    if is_bound and not (share_sessions and pool_absence is None):
                         if not catalog_entry.is_content_local:
                             catalog_entry.fetch()
                         span.set_attribute("kind", str(catalog_entry.kind))
@@ -3448,8 +3496,7 @@ def run(
                         if share_sessions:
                             click.echo(
                                 "warning: --share-sessions / XORQ_SESSION_POOL "
-                                "has no effect on a single unmodified entry run "
-                                "from its archive; pass --use-this-venv to pool",
+                                f"has no effect: {pool_absence}",
                                 err=True,
                             )
                         with (
@@ -3689,7 +3736,8 @@ def serve_unbound(
             if not catalog_entry.is_content_local:
                 catalog_entry.fetch()
 
-            expr = catalog_entry.load_expr(cache_dir=cache_dir)
+            loaded = catalog_entry.load_build(cache_dir=cache_dir)
+            expr = loaded.expr
 
             if code is not None:
                 from xorq.catalog.bind import _eval_code  # noqa: PLC0415
@@ -3724,6 +3772,7 @@ def serve_unbound(
                 tag=to_unbind_tag,
                 typs=typ,
                 strategy=SnapshotStrategy(),
+                as_stored=loaded.stored_nodes,
             )
             flight_url = xorq.flight.FlightUrl(host=host, port=port)
             make_server = partial(xorq.flight.FlightServer, flight_url=flight_url)

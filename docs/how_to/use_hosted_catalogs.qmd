@@ -5,7 +5,7 @@ execute:
   eval: false
 ---
 
-A hosted catalog keeps its reviewable manifest and content pointers in Git while the Xorq catalog service manages the referenced blobs. The Git repository contains the stable service identity; credentials stay in the runtime environment.
+A hosted catalog is a ledger that keeps its reviewable manifest and content pointers in Git while the Xorq catalog service manages the referenced blobs. The Git repository contains the stable service identity; credentials stay in the runtime environment.
 
 ## Initialize a hosted catalog
 

@@ -299,7 +299,8 @@ def test_lineage_text_renders_compact_boundary_tree(entry_a):
     lines = row.lineage_text.splitlines()
 
     assert "→" not in lines[0], "root should not be a flattened arrow chain"
-    assert any("InMemoryTable" in line for line in lines), row.lineage_text
+    # the in-memory table, stored as a Read of its parquet
+    assert any("Read[" in line for line in lines), row.lineage_text
 
 
 def test_lineage_text_shows_cache_boundary(entry_cached: CatalogEntry) -> None:
@@ -315,7 +316,7 @@ def test_lineage_rich_styles_each_boundary_kind(entry_udxf: CatalogEntry) -> Non
 
     assert row.lineage_text == rich.plain
     assert BOUNDARY_STYLES["flight_udxf"].icon in rich.plain
-    assert BOUNDARY_STYLES["table"].icon in rich.plain
+    assert BOUNDARY_STYLES["ingestion"].icon in rich.plain
 
     styles = {str(span.style) for span in rich.spans}
     assert any(BOUNDARY_STYLES["flight_udxf"].color in s for s in styles), styles
@@ -3225,7 +3226,7 @@ def test_lineage_upstream_key_opens_one_entry_level(composed_catalog) -> None:
                 for n in nodes
                 if n.get("tag_metadata", {}).get("tag") == "catalog-source"
             } == {"accounts", "event-totals", "customers"}
-            assert "InMemoryTable" not in {n["type"] for n in nodes}
+            assert "Read" not in {n["type"] for n in nodes}
 
             await _press_upstream_on(pilot, _source_row_id(screen, "event-totals"))
 
@@ -3242,7 +3243,7 @@ def test_lineage_upstream_key_opens_one_entry_level(composed_catalog) -> None:
             assert any(
                 i.startswith(events) for i in (n["id"] for n in _row_nodes(screen))
             )
-            assert "InMemoryTable" in _lineage_body(screen)
+            assert "Read[" in _lineage_body(screen)
 
             # `u` again on event-totals closes it, and with it what was under it
             await _press_upstream_on(pilot, _source_row_id(screen, "event-totals"))
@@ -3369,7 +3370,7 @@ def test_lineage_cursor_reads_no_upstream_until_u(composed_catalog) -> None:
             screen._close_upstreams()
             await settle(pilot)
             assert screen._lineage_upstreams == {}
-            assert "InMemoryTable" not in _lineage_body(screen)
+            assert "Read[" not in _lineage_body(screen)
             assert read == [composed.entry_name("customers")]
 
     with patch.object(CatalogRowData, "upstream_lineage", recording):
@@ -3436,8 +3437,9 @@ def test_lineage_refresh_closes_upstreams_when_entries_change(
 
 @pytest.fixture
 def version_3_catalog(tmp_path, monkeypatch) -> Catalog:
-    """`old` is a version 3 entry over `base`, uncut as xorq 0.5.2 wrote it;
-    `top` (version 4) reads `old`."""
+    """`old` is a version 3 entry over `base`, uncut as xorq 0.5.2 wrote it,
+    though by today's writer, so its leaves are today's (a bundled table is a
+    ``Read``); `top` (the current version) reads `old`."""
     catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
     catalog.add(xo.memtable({"k": [1, 2]}, name="base_data"), aliases=("base",))
     with monkeypatch.context() as patched:
@@ -3465,7 +3467,7 @@ def test_lineage_upstream_key_on_version_3(version_3_catalog) -> None:
             screen = await _select_lineage_entry(pilot, catalog, old, top)
             await _focus_lineage_panel(pilot)
             before = screen._lineage_rows
-            assert "InMemoryTable" in _lineage_body(screen)
+            assert "Read[" in _lineage_body(screen)
             await _press_upstream_on(pilot, _source_row_id(screen, "base"))
             assert screen._lineage_rows == before
             assert old.name not in screen._lineage_upstreams
@@ -3473,10 +3475,10 @@ def test_lineage_upstream_key_on_version_3(version_3_catalog) -> None:
             # a version 3 upstream of a version 4 entry opens as written
             screen = await _select_lineage_entry(pilot, catalog, top, old)
             await _focus_lineage_panel(pilot)
-            assert "InMemoryTable" not in _lineage_body(screen)
+            assert "Read[" not in _lineage_body(screen)
             await _press_upstream_on(pilot, _source_row_id(screen, "old"))
             opened = screen._lineage_rows
-            assert _lineage_body(screen).count("InMemoryTable") == 1
+            assert _lineage_body(screen).count("Read[") == 1
             assert "upstream" not in _lineage_body(screen)
             # and its own source, already inline, does not open a second time
             await _press_upstream_on(pilot, _source_row_id(screen, "base"))

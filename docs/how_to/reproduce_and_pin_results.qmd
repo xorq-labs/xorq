@@ -1,0 +1,77 @@
+---
+title: "Reproduce and pin results"
+description: "Know what a rerun reproduces, and freeze a result in the ledger when you need the same rows later"
+---
+
+An entry's hash identifies its pipeline definition. What a rerun returns also
+depends on where the rows come from:
+
+| Source | What a rerun reads |
+|---|---|
+| Rows defined in code, such as `xo.memtable` | The same rows, bundled in the build |
+| A local file read with `deferred_read_csv` or `deferred_read_parquet` | The file as it was at build time, bundled in the build |
+| A table in DuckDB or in Xorq's embedded engine | The table as it was at build time, bundled in the build |
+| A table on a database server, such as PostgreSQL or Snowflake | The table as it is when the entry runs |
+
+The hash covers the definition, not the environment: the same pipeline pinned
+to two Xorq releases gets the same hash.
+[Content-addressed artifacts](../concepts/understanding_xorq/why_content_addressed_artifacts.qmd)
+explains what moves it.
+
+To keep the rows a live query returned for a report, cache the step you want
+to freeze and **pin** it. Pinning saves the cached data as Parquet inside a
+new entry, so it's committed to the ledger's Git history. The original entry
+stays available.
+
+## Prerequisites
+
+Finish [Try Xorq in five minutes](../getting_started/five_minute_quickstart.qmd).
+Start in its `report` clone.
+
+## Steps
+
+### 1. Compose a cached version of the report
+
+```bash
+xorq catalog -p . compose online-disputes --no-sync \
+  -c 'source.cache()' -a cached-report
+```
+
+### 2. Pin it from a Python project
+
+`pin` packages the current Python project into the new entry, so it must run
+inside one. The `uv init` line creates a minimal installable project beside
+the clone. `--python 3.11` sets the project's minimum Python version, so the
+entry isn't tied to your interpreter. On `uv add`, `--no-sync` skips updating
+the project's environment.
+
+```bash
+cd ..
+uv init --lib --build-backend hatch --vcs none --python 3.11 snapshot
+cd snapshot
+uv add --no-sync xorq
+xorq catalog -p ../report pin cached-report -e --no-sync -a frozen-report
+xorq catalog -p ../report run frozen-report -f csv -o -
+```
+
+`-e` runs the pipeline to fill the cache first, which is needed here because
+`cached-report` hasn't run yet. `pin` may print a `LocalReadPathWarning` about
+the cache's local path; the cached rows travel inside the entry, so a fresh
+clone still runs `frozen-report`.
+
+```csv
+"id","channel","status"
+1,"online","open"
+3,"online","upheld"
+```
+
+`frozen-report` returns the same payments as `online-disputes` because this
+example bundles its rows. Against a live table, `frozen-report` keeps
+returning the rows cached when you pinned it, while `online-disputes` reads
+the table each time it runs. Both entries remain in the ledger.
+
+## See also
+
+- [`xorq catalog pin`](../api_reference/cli/catalog/pin.qmd) reference
+- [Check catalog entries for source drift](check_source_drift.qmd)
+- [Cache results by backend](cache_by_backend.qmd)

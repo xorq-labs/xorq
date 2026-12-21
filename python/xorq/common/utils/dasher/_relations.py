@@ -44,6 +44,7 @@ from xorq.common.utils.dasher._paths import (
     _normalize_path_stat,
     _stat_or_canonical,
 )
+from xorq.common.utils.redact_utils import redact_location
 from xorq.common.utils.redshift_utils import normalize_redshift_databasetable
 from xorq.vendor.ibis.expr.schema import Schema
 
@@ -116,7 +117,7 @@ def _normalize_single_path(path, read_kwargs, read):
     elif (p := pathlib.Path(path)).exists():
         return read.normalize_method(p)
     else:
-        raise FileNotFoundError(f"local path does not exist: {path!r}")
+        raise FileNotFoundError(f"local path does not exist: {redact_location(path)!r}")
 
 
 def _declarative(value):

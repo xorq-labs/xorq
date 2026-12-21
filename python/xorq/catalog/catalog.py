@@ -67,7 +67,7 @@ from xorq.catalog.exceptions import CatalogConfigurationError, CatalogPushError
 from xorq.catalog.expr_utils import (
     build_expr_context,
     build_expr_context_zip,
-    load_expr_from_zip,
+    load_build_from_zip,
 )
 from xorq.catalog.git_utils import (
     add_as_submodule,
@@ -1659,9 +1659,25 @@ class CatalogEntry:
         cache_dir=None,
         con_cache=None,
     ):
+        return self.load_build(
+            lazy=lazy,
+            read_only_parquet_metadata=read_only_parquet_metadata,
+            cache_dir=cache_dir,
+            con_cache=con_cache,
+        ).expr
+
+    def load_build(
+        self,
+        lazy=False,
+        read_only_parquet_metadata=False,
+        cache_dir=None,
+        con_cache=None,
+    ):
+        """:meth:`load_expr`, returning the ``LoadedBuild`` (for a lookup by a
+        ``node_hash`` the entry's expr.yaml or lineage records)."""
         if not self.is_content_local:
             self.fetch()
-        return load_expr_from_zip(
+        return load_build_from_zip(
             self.catalog_path,
             lazy=lazy,
             read_only_parquet_metadata=read_only_parquet_metadata,

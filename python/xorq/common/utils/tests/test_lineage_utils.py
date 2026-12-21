@@ -14,7 +14,9 @@ from attrs import evolve as attr_evolve
 import xorq.api as xo
 import xorq.common.utils.session_utils as session_utils
 import xorq.expr.datatypes as dt
+import xorq.expr.relations as xrel
 import xorq.vendor.ibis.expr.operations as ops
+import xorq.vendor.ibis.util as ibis_util
 from xorq.caching import ParquetCache, SourceCache
 from xorq.caching.strategy import SnapshotStrategy
 from xorq.common.utils.graph_utils import gen_children_of, opaque_ops, to_node
@@ -42,6 +44,7 @@ from xorq.common.utils.lineage_utils import (
     node_columns,
     schema_diff,
 )
+from xorq.common.utils.name_utils import is_generated_name
 from xorq.common.utils.session_utils import is_in_memory_sqlite
 from xorq.expr.udf import make_pandas_expr_udf
 from xorq.flight.exchanger import UnboundExprExchanger
@@ -776,7 +779,7 @@ def test_lineage_round_trip_preserves_nested_scopes(udxf_expression):
     restored = LineageDAG.from_dict(dag.to_dict())
 
     assert restored.to_dict() == dag.to_dict()
-    assert restored.version == LINEAGE_VERSION == 4
+    assert restored.version == LINEAGE_VERSION == 5
     [udxf] = restored.boundaries(kind="flight_udxf")
     assert restored.scope(udxf["id"])["nodes"]
     assert format_compact_lineage(restored) == format_compact_lineage(dag)
@@ -1781,3 +1784,52 @@ def test_a_sidecar_written_before_node_hash_resolves_by_its_old_key() -> None:
     old = LineageDAG.from_dict(raw | {"nodes": old_nodes, "version": 2})
     handle = old_nodes[0]["snapshot_hash"]
     assert [n["id"] for n in old.resolve(handle)] == [old_nodes[0]["id"]]
+
+
+# ── generated table names: left out of an ingestion leaf's label ─────────────
+
+
+@pytest.mark.parametrize(
+    ("name", "generated"),
+    [
+        # ibis' gen_name: ibis_<namespace>_<26-char base32 uid>
+        # (fresh per process, so the id is fixed: xdist workers must collect the
+        # same test ids)
+        pytest.param(ibis_util.gen_name("pandas_memtable"), True, id="ibis-gen-name"),
+        # xorq's rbr placeholder name, truncated to a 14-char uid
+        pytest.param(xrel.gen_name(), True, id="rbr-placeholder-gen-name"),
+        # as a build stores one: the uid swapped for a 32-hex content token
+        ("ibis_pandas_memtable_4f36471d3ca47215d5d127d922268234", True),
+        # names a user gave, even under the ibis_ prefix
+        ("ibis_orders", False),
+        ("ibis_orders_2024", False),
+        ("ibis_raw_customer_orders_2024", False),
+        ("ibis_x_customer_transactions", False),
+        # 35 characters and a lowercase tail, like a truncated placeholder
+        pytest.param(
+            "ibis_customer_transactions_by_month", False, id="user-name-35-chars"
+        ),
+        ("people", False),
+        (None, False),
+    ],
+)
+def test_is_generated_name(name, generated) -> None:
+    assert is_generated_name(name) is generated
+
+
+@pytest.mark.parametrize(
+    ("table_name", "label"),
+    [
+        ("ibis_orders", "Read[duckdb] ibis_orders"),
+        ("raw_customers", "Read[duckdb] raw_customers"),
+        (
+            "ibis_pandas_memtable_4f36471d3ca47215d5d127d922268234",
+            "Read[duckdb]",
+        ),
+    ],
+)
+def test_ingestion_label_keeps_a_given_name_and_drops_a_generated_one(
+    table_name, label
+) -> None:
+    node = {"boundary_kind": "ingestion", "backend": "duckdb", "table_name": table_name}
+    assert compact_node_label(node) == label
