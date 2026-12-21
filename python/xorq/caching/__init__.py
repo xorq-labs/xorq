@@ -38,8 +38,9 @@ class Cache:
 
     strategy_typ = None
     storage_typ = None
-    # a cache that only projects a key (for a build's metadata) serves no rows,
-    # so a key that cannot tell two tables apart serves none of the wrong ones
+    # a cache a build uses only to project a key for its metadata, so it is
+    # not refused. The exemption is the class's: used as a real .cache(), such
+    # a cache serves rows and is still not refused.
     projects_keys_only = False
 
     def __attrs_post_init__(self):

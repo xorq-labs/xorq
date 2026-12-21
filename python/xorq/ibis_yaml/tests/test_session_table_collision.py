@@ -191,6 +191,66 @@ def test_a_default_cache_key_of_two_sessions_tables(
     assert ParquetCache.from_kwargs().calc_key(expr)
 
 
+def test_a_snapshot_key_of_two_sessions_differently_named_tables() -> None:
+    # distinct names key apart: the remedy the refusal's message gives
+    first, second, into = xo.connect(), xo.connect(), xo.connect()
+    df = pd.DataFrame({"a": [1, 2]})
+    expr = (
+        first.create_table("t", df)
+        .into_backend(into)
+        .union(second.create_table("u", df).into_backend(into))
+    )
+    assert ParquetSnapshotCache.from_kwargs().calc_key(expr)
+
+
+def test_a_snapshot_key_of_two_sessions_tables_of_two_schemas() -> None:
+    # a table's schema enters its snapshot key, so these key apart
+    first, second, into = xo.connect(), xo.connect(), xo.connect()
+    left = first.create_table("t", pd.DataFrame({"a": [1, 2]})).into_backend(into)
+    right = second.create_table("t", pd.DataFrame({"a": [1.5]})).into_backend(into)
+    expr = left.cross_join(right.rename(b="a"))
+    assert ParquetSnapshotCache.from_kwargs().calc_key(expr)
+
+
+def test_a_snapshot_key_of_two_sessions_deferred_reads_of_one_name(
+    tmp_path: Path,
+) -> None:
+    # a deferred read keys on how it reads its data, not on its name
+    paths = (tmp_path / "first.parquet", tmp_path / "second.parquet")
+    pd.DataFrame({"a": [1, 2]}).to_parquet(paths[0])
+    pd.DataFrame({"a": [10, 20]}).to_parquet(paths[1])
+    into = xo.connect()
+    left, right = (
+        xo.deferred_read_parquet(path, xo.connect(), table_name="t").into_backend(into)
+        for path in paths
+    )
+    assert ParquetSnapshotCache.from_kwargs().calc_key(left.union(right))
+
+
+@pytest.mark.duckdb
+def test_a_snapshot_key_of_two_sessions_tables_of_two_namespaces() -> None:
+    # a duckdb table's namespace enters its snapshot key, so these key apart
+    first, second, into = xo.duckdb.connect(), xo.duckdb.connect(), xo.connect()
+    first.raw_sql("CREATE SCHEMA s1")
+    second.raw_sql("CREATE SCHEMA s2")
+    df = pd.DataFrame({"a": [1, 2]})
+    left = first.create_table("t", df, database="s1").into_backend(into)
+    right = second.create_table("t", df, database="s2").into_backend(into)
+    assert ParquetSnapshotCache.from_kwargs().calc_key(left.union(right))
+
+
+@pytest.mark.datafusion
+@pytest.mark.pandas
+def test_a_snapshot_key_of_two_backends_tables_of_one_name() -> None:
+    # a backend's name enters its snapshot key, so these key apart; both
+    # backends give "t" one schema and one namespace
+    into = xo.connect()
+    df = pd.DataFrame({"a": [1, 2]})
+    left = xo.datafusion.connect().create_table("t", df).into_backend(into)
+    right = xo.pandas.connect().create_table("t", df).into_backend(into)
+    assert ParquetSnapshotCache.from_kwargs().calc_key(left.union(right))
+
+
 @pytest.mark.duckdb
 def test_two_connections_to_one_named_memory_duckdb_serialize(
     tmp_path: Path,
