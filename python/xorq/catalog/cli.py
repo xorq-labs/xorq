@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import warnings
 import zipfile
@@ -558,6 +559,43 @@ def add_alias(ctx, name, alias, sync):
         click.echo(f"Added alias {catalog_alias.alias!r} -> {name}")
 
 
+def _stage_entry_bundle(catalog_entry: CatalogEntry, build_path: Path) -> None:
+    """Copy the entry's own wheels and requirements into ``build_path``.
+
+    ``catalog.add`` then packages nothing from the cwd, which need not be a
+    project, as rebase's ``stage_bundle`` has it. An archive lacking either
+    stages neither: ``catalog.add`` then builds both from the cwd's project,
+    as it did before. No test builds such an archive, so that guard's two
+    halves are unpinned.
+
+    The build is this process's, so an entry recorded on another Python
+    minor is refused rather than given a bundle that would not fit it, as
+    rebase refuses one. An entry that records no minor is staged as before.
+    Neither check covers the entry's Xorq version.
+    """
+    from xorq.catalog.rebase import recorded_python_minor  # noqa: PLC0415
+    from xorq.catalog.zip_utils import (  # noqa: PLC0415
+        bundle_members,
+        harvest_entry_from_zip,
+    )
+
+    with zipfile.ZipFile(catalog_entry.catalog_path) as zf:
+        wheels, requirements, _ = bundle_members(zf)
+        if wheels and requirements is not None:
+            recorded = recorded_python_minor(catalog_entry)
+            running = tuple(sys.version_info[:2])
+            if recorded is not None and recorded != running:
+                raise click.ClickException(
+                    f"{catalog_entry.name} was built on Python "
+                    f"{'.'.join(map(str, recorded))}, this is "
+                    f"{'.'.join(map(str, running))}: its wheels and requirements "
+                    "would not fit a build made here; run without "
+                    "--use-this-venv to run it in its own environment"
+                )
+            harvest_entry_from_zip(zf, build_path)
+            (build_path / DumpFiles.requirements).write_bytes(zf.read(requirements))
+
+
 @_lazy_span("catalog.pin_command")
 def _catalog_pin_command(
     ctx: click.Context,
@@ -618,6 +656,7 @@ def _catalog_pin_command(
                     relocate_reads=relocate_reads,
                     internal_dirs=(cache_dir, *_live_extract_dirs),
                 )
+            _stage_entry_bundle(catalog_entry, build)
             plan = AliasPlan.read(
                 catalog_entry,
                 new=build.name,
@@ -654,6 +693,14 @@ one_alias_option = partial(
 )
 
 
+# Set on the command `_run_in_entry_env` starts, in place of --use-this-venv:
+# a Xorq too old to know that option on pin/unpin/rebase ignores the variable
+# and runs the command in-process, which in the entry's environment is right.
+# Only pin, unpin and rebase read it; run, run-cached and compose take the
+# flag alone.
+USE_THIS_VENV_ENVVAR = "XORQ_USE_THIS_VENV"
+
+
 def _catalog_pin_shared_options(fn: _F) -> _F:
     """Options common to `catalog pin`, `catalog unpin` and `catalog rebase`.
 
@@ -676,7 +723,132 @@ def _catalog_pin_shared_options(fn: _F) -> _F:
             is_flag=True,
             help="Move all of the source entry's aliases onto the new entry.",
         ),
+        click.option(
+            "--use-this-venv",
+            is_flag=True,
+            default=False,
+            envvar=USE_THIS_VENV_ENVVAR,
+            help=(
+                "Run in the current Python environment instead of the entry's "
+                "own (its recorded Python, wheels and requirements, through "
+                "`uv tool run`). The current environment then needs every "
+                "package the entry uses, its backends' extras included."
+            ),
+        ),
     )
+
+
+def _run_in_entry_env(
+    ctx: click.Context,
+    entry: str,
+    *,
+    exit_2_is_usage: bool = True,
+    in_process_without_env: bool = False,
+    without_document: Callable[[CatalogEntry, int], int] | None = None,
+) -> None:
+    """Rerun this command in ENTRY's own environment and exit with its code.
+
+    The environment is the one `catalog run` uses: the Python minor the entry
+    recorded, with its wheels and requirements, through `uv tool run`. Its
+    output, stdout included, and its exit code pass through (a rerun killed
+    by signal N exits 128 + N), but as ``without_document`` says.
+
+    ``exit_2_is_usage`` says the command has no exit 2 of its own, so one
+    from the rerun is hinted as a usage error; rebase's exit 2 is an outcome.
+    ``in_process_without_env`` returns, for the caller to run in-process, when
+    the entry carries no environment to run in, rather than refusing: rebase
+    reports that itself, with its own exit code and --json document.
+    ``without_document``, given for a --json the command answers with one
+    document for every outcome, captures the rerun's stdout: a rerun that
+    failed without printing one (uv could not build the environment, or the
+    entry's Xorq ended before printing) is handed to it, and the process
+    exits with the code it returns.
+
+    The rerun is the entry's Xorq, which may be older than this one: what the
+    command does there, its refusals and writes included, is that version's.
+    """
+    from xorq.ibis_yaml.packager import uv_tool_run  # noqa: PLC0415
+
+    with click_context_catalog(ctx):
+        catalog = ctx.obj.make_catalog(init=False)
+        # Resolve ENTRY first, so an unknown name is refused as such; past
+        # this, an error means the entry carries no environment to run in.
+        catalog_entry = _get_catalog_entry(catalog, entry)
+        # Top-level options (--pdb) are not forwarded, and uv's own install
+        # output goes to stderr, under --json too: stdout stays the child's.
+        inner_cmd = (
+            "xorq",
+            "catalog",
+            "--path",
+            str(catalog.repo_path),
+            ctx.info_name,
+            entry,
+            *_forward_ctx_params(ctx, exclude={"use_this_venv"}),
+        )
+        try:
+            with _entry_run_bundle(catalog, (entry,)) as bundle:
+                result = uv_tool_run(
+                    *inner_cmd,
+                    python_version=bundle.python_version,
+                    with_=bundle.wheel_paths,
+                    with_requirements=bundle.requirements_path,
+                    check=False,
+                    capture_output=False,
+                    env_overrides=((USE_THIS_VENV_ENVVAR, "1"),),
+                    capture_stdout=without_document is not None,
+                )
+        except click.ClickException as e:
+            # The entry carries no environment to run in (no wheel or no
+            # requirements): only this one is left.
+            if in_process_without_env:
+                return
+            raise click.ClickException(
+                f"{e.message}; pass --use-this-venv to run in this environment"
+            ) from e
+    code = result.returncode
+    if without_document is not None:
+        if result.stdout:
+            click.echo(result.stdout, nl=False)
+        elif code != 0:
+            code = without_document(catalog_entry, code)
+    if code == 2 and exit_2_is_usage:
+        # This process accepted the arguments, so a usage error there most
+        # likely means the entry's Xorq predates this command or an option;
+        # uv exits 2 too when it cannot build the environment (no interpreter
+        # for the recorded minor, say; an unresolvable requirement exits 1).
+        click.echo(
+            "hint: if the error above is a usage error, the entry's Xorq may "
+            "predate this command or one of its options. Pass "
+            "--use-this-venv to run in this environment.",
+            err=True,
+        )
+    # A child killed by signal N reports -N; exit as a shell would, 128 + N.
+    ctx.exit(code if code >= 0 else 128 - code)
+
+
+def _rebase_rerun_document(catalog_entry: CatalogEntry, code: int) -> int:
+    """Print rebase's --json document for a rerun that printed none; its code.
+
+    Most often nothing was rebased there: uv could not build the entry's
+    environment, or the entry's Xorq ended before an outcome, its error on
+    stderr above. A rerun killed after adding the entry but before printing
+    reads the same, `unreachable`; the error names the rerun's exit code.
+    Any stdout the rerun printed is passed through as its document, JSON or
+    not.
+    """
+    from xorq.catalog.enums import RebaseFailure  # noqa: PLC0415
+    from xorq.catalog.exceptions import RebaseError  # noqa: PLC0415
+    from xorq.catalog.rebase import rebase_document  # noqa: PLC0415
+
+    error = RebaseError(
+        f"{catalog_entry.name}: the rerun in its environment exited {code} "
+        "without a document (its error is on stderr); pass --use-this-venv "
+        "to rebase in this environment",
+        RebaseFailure.UNREACHABLE,
+    )
+    document = rebase_document(catalog_entry, error)
+    click.echo(json.dumps(document, indent=2))
+    return document["exit_code"]
 
 
 @cli.command("pin")
@@ -691,6 +863,7 @@ def pin(
     cache_dir: str | None,
     alias: str | None,
     move_aliases: bool,
+    use_this_venv: bool,
     ensure_materialized: bool,
     relocate_reads: bool,
 ) -> None:
@@ -708,11 +881,20 @@ def pin(
       ENTRY  An entry name or alias. An alias the sync's pull moves off the
              source is refused: rerun with the entry's name.
 
+    Pin runs in the entry's own environment: the Python minor it recorded,
+    with its wheels and requirements. --use-this-venv runs it here instead.
+    Either way the new entry carries the source entry's wheels and
+    requirements, so neither needs a Python project in the current directory.
+    With --use-this-venv an entry recorded on another Python minor is
+    refused: its wheels and requirements would not fit a build made here.
+
     \b
     Examples:
       xorq catalog pin penguins-prod --alias penguins-pinned
       xorq catalog pin penguins-prod --move-aliases
     """
+    if not use_this_venv:
+        _run_in_entry_env(ctx, entry)
     _catalog_pin_command(
         ctx,
         entry,
@@ -737,6 +919,7 @@ def unpin(
     cache_dir: str | None,
     alias: str | None,
     move_aliases: bool,
+    use_this_venv: bool,
     relocate_reads: bool,
 ) -> None:
     """Thaw a pinned catalog entry and persist the result as a new entry.
@@ -749,10 +932,16 @@ def unpin(
     Arguments:
       ENTRY  An entry name or alias.
 
+    Like pin, unpin runs in the entry's own environment unless
+    --use-this-venv says to run here, and refuses there an entry recorded
+    on another Python minor.
+
     \b
     Examples:
       xorq catalog unpin penguins-pinned --move-aliases
     """
+    if not use_this_venv:
+        _run_in_entry_env(ctx, entry)
     _catalog_pin_command(
         ctx,
         entry,
@@ -1359,6 +1548,7 @@ def rebase(
     cache_dir: str | None,
     alias: str | None,
     move_aliases: bool,
+    use_this_venv: bool,
     only_aliases: tuple[str, ...],
     ignore_venv_mismatch: bool,
     dry_run: bool,
@@ -1378,6 +1568,14 @@ def rebase(
     --swap. A rebuild already cataloged adds nothing (--json: `created` is
     false). Only a lost column an op reads conflicts, yet the output schema
     can change: check stderr's `Output:` line before moving aliases.
+
+    Rebase runs in the entry's own environment: the Python minor it
+    recorded, with its wheels and requirements, through `uv tool run`, as
+    `xorq catalog run` does. --use-this-venv runs it in the current
+    environment instead, which then needs every package the entry uses.
+    When uv cannot build that environment, its error is on stderr and rebase
+    exits with uv's code; with --json, the document says so (`state`
+    unreachable) and the exit code is 2.
 
     --dry-run writes nothing to the catalog (it may fetch the entry's archive,
     as any rebase does): it prints the hash a rebase would produce, says what
@@ -1461,10 +1659,10 @@ def rebase(
          the rebase succeeded
       1  refused, or failed: the name does not resolve, the catalog does
          not open, the entry is pinned, some but not all of its sources
-         cannot be probed, the entry was built on another Python minor or
-         records none (--ignore-venv-mismatch overrides it, with a
-         warning), --only-alias names an alias on neither the old entry
-         nor the new one (an unregistered one before the probe), --alias
+         cannot be probed, with --use-this-venv the entry was built on
+         another Python minor or records none (--ignore-venv-mismatch
+         overrides it, with a warning), --only-alias names an alias on
+         neither the old entry nor the new one (an unregistered one before the probe), --alias
          names an alias on another entry than the old or new one (once
          there is a new entry), ENTRY is an alias the pull moved or
          removed, a --rename or --swap is refused (see above), a probed
@@ -1549,6 +1747,14 @@ def rebase(
         )
     except RebaseOptionsError as e:
         raise click.UsageError(str(e)) from e
+    if not use_this_venv:
+        _run_in_entry_env(
+            ctx,
+            entry,
+            exit_2_is_usage=False,
+            in_process_without_env=True,
+            without_document=_rebase_rerun_document if as_json else None,
+        )
 
     document = None
     # One scope from resolving the entry to printing the document: under --json
@@ -2728,9 +2934,12 @@ def _forward_ctx_params(ctx, *, exclude=frozenset()):
         if value == param.default:
             return
         opt = next((o for o in param.opts if o.startswith("--")), param.opts[0])
-        for v in value if param.multiple else (value,):
+        # A multiple option whose callback collapses it to one value (such as
+        # --alias, which takes one) is forwarded as that one value.
+        many = param.multiple and isinstance(value, (tuple, list))
+        for v in value if many else (value,):
             yield opt
-            yield str(v)
+            yield from (map(str, v) if param.nargs > 1 else (str(v),))
 
     return tuple(
         itertools.chain.from_iterable(_param_to_args(p) for p in ctx.command.params)

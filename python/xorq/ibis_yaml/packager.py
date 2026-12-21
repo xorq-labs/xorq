@@ -919,11 +919,13 @@ def uv_tool_run(
     check=True,
     capture_output=True,
     env_overrides: tuple[tuple[str, str], ...] = (),
+    capture_stdout=False,
 ):
     """Run ``uv tool run ...``.
 
     ``env_overrides`` are set in the child's environment, built from this
-    process's (``os.environ`` itself is left alone).
+    process's (``os.environ`` itself is left alone). ``capture_stdout``
+    captures stdout alone, as text, leaving stderr to this process's.
     """
     from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
 
@@ -955,7 +957,13 @@ def uv_tool_run(
         span.set_attribute("args", " ".join(run_args))
         span.set_attribute("python_version", python_version or "")
         span.set_attribute("isolated", isolated)
-        kwargs = {"capture_output": True, "text": True} if capture_output else {}
+        match (capture_output, capture_stdout):
+            case (True, _):
+                kwargs = {"capture_output": True, "text": True}
+            case (False, True):
+                kwargs = {"stdout": subprocess.PIPE, "text": True}
+            case _:
+                kwargs = {}
         match (_nix_env(), env_overrides):
             case (None, ()):
                 pass
