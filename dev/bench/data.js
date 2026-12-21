@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797870345833,
+  "lastUpdate": 1797873702892,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -116884,6 +116884,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.1967371917183023",
             "extra": "mean: 1.7150073349999957 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b614c82b9468fb33f97eac3f49daae6f7c94cda4",
+          "message": "fix(postgres): qualify the cache-key table lookup with its schema (#2815)\n\n## Repro\n\n```python\nimport xorq.api as xo\ncon = xo.postgres.connect_env()\nt = con.table(\"disputes\", database=\"analytics\")   # table analytics.disputes\nt.execute()            # works\nt.cache().execute()    # psycopg.errors.UndefinedTable: relation \"disputes\" does not exist\n```\n\nThe same failure blocks `xorq catalog pin` on such a table (not re-run\nhere). When `public` also has a table with that name, the call fails\nwith `ValueError` instead, because two `pg_class` rows match.\n\n## Root cause\n\nComputing the cache key tokenizes the `DatabaseTable` through\n`xorq_dasher`'s `normalize_postgres_databasetable`, which calls\n`get_postgres_n_reltuples`. That helper:\n\n- ran `ANALYZE \"{name}\"` without a schema, so it resolved against\n`search_path`. The result is `UndefinedTable`, or a silent ANALYZE of\nthe wrong table when `public` has a table with the same name.\n- read `pg_class` by `relname` only, so it raised `ValueError` whenever\na second `pg_class` row of persistence `p` had the name, in any schema:\na table, a view, an index or a sequence.\n\nIts siblings `get_postgres_n_changes` and `get_postgres_n_scans` read\nthe schema from `Namespace.catalog`, but ibis keeps the postgres schema\nin `Namespace.database`. For `con.table(name, database=\"analytics\")` the\ncatalog is `None`, so they fell back to `'public'`; for `con.table(name,\ndatabase=(\"ibis_testing\", \"analytics\"))` it is the database name, so\nthey matched `schemaname = 'ibis_testing'` and found no row.\n\n## Fix\n\nIn `python/xorq/common/utils/postgres_utils.py`:\n\n- `get_postgres_schema(dt)` returns `dt.namespace.database`. An\nunqualified table gives `None` and stays unqualified, so `ANALYZE` and\nthe stats reads resolve it through the `search_path` of the backend's\nown psycopg session.\n- `do_analyze(con, name, database=None)` runs `ANALYZE` on a quoted,\nschema-qualified identifier built with sqlglot. Existing two-argument\ncallers still emit `ANALYZE \"name\"`.\n- `n_reltuples`, `n_changes` and `n_scans` find the relation by oid with\n`pg_catalog.to_regclass(%s)`, the quoted qualified name bound as a\nparameter, and read it on the psycopg session `ANALYZE` ran on\n(`read_relation_value`). They used to read through\n`con.sql(...).execute()`, which opens a fresh ADBC connection: it\ncarries the connect-time `schema` but not a session `SET search_path`,\nso a table reachable only through a session `SET search_path` resolved\nfor `ANALYZE` and not for the read. Catalog relation and function names\nare `pg_catalog`-qualified, so a user schema ahead of `pg_catalog` on\n`search_path` cannot shadow them; operators are not (accepted limit\nbelow). A read that finds no row raises `expected one row for postgres\nrelation ..., got 0` and says the relation is off this session's\n`search_path` or excluded (the reltuples read keys only permanent\nrelations). An own-session temporary table now raises this way; `main`\nreturned the `reltuples` of the permanent table it shadowed when one\nexisted, and otherwise failed unpacking an empty result.\n- `n_reltuples` refuses an unqualified name that another schema also\nholds (`refuse_ambiguous_unqualified`), asking for `database=<schema>`.\nThe cache key records the table name, the connection's host, port and\ndatabase and the namespace, not the schema `search_path` resolved an\nunqualified name to, so without the refusal two connections with\ndifferent `search_path`s shared one key and the second was served the\nfirst's rows. It counts what the reltuples read can key: permanent\ntables, partitioned tables, views, materialized views and foreign\ntables, outside `pg_catalog` and `information_schema`. Schemas on no\n`search_path` count, since one session cannot see another's\n`search_path`. Compared with `main`'s accidental `ValueError`: an index\ntwin (tested) or a sequence twin (by the relkind list; not tested) is no\nlonger refused, a twin in a system schema is no longer refused, and an\nunlogged twin is still not refused. Following the advice changes the\nkey: `database=\"public\"` keys differently from the unqualified name, so\nthat cache starts cold. Keying on the resolved schema would change every\nunqualified postgres key and is not done here.\n\nAccepted limits, named in the docstring: a session that caches a system\nrelation unqualified shares a key with one that binds a same-named user\ntable if their `reltuples` agree; and inside a hand-opened transaction\nthat has already failed, the refusal's read leaves the session in the\nfailed state. Named in a comment above the reads: they qualify catalog\nnames but not operators, and `pg_catalog` has no exact `=(oid,\nregclass)`, so a user operator of that signature in any schema on\n`search_path`, even one after `pg_catalog`, wins resolution and can\npoint the read at another relation (a reviewer's probe on PostgreSQL\n17.9 read `reltuples` 7.0 for a 3-row table this way).\n\nCallers: `get_postgres_n_reltuples` is called by the postgres rule of\nthe separate `xorq_dasher` package (`xorq_dasher/rules/expr.py`), and\n`python/xorq` holds no other call; `do_analyze`, `get_postgres_n_scans`\nand `get_postgres_n_changes` are called only from the postgres cache\ntests, and nothing else in `python/xorq` issues `ANALYZE`.\n`is_session_local` in `python/xorq/backends/postgres/__init__.py` also\nreads `pg_class` through `to_regclass`, for a different question\n(whether an unqualified name is a temp table). Its `pg_class` and\n`to_regclass` are not `pg_catalog`-qualified, so a user relation or\nfunction of that name ahead of `pg_catalog` on `search_path` can shadow\nthem; this PR leaves it unchanged. Snapshot strategies do not read these\nstats, and Redshift has its own rule.\n\n**Default-schema cache keys.** The tokenized value is the `reltuples` of\nthe same `pg_class` row. A reviewer computed `ParquetCache` keys for\n`batting` and `functional_alltypes` with this PR's `postgres_utils.py`\nas it stood after the session-read change and the first form of the\nrefusal (not re-run after the later refusal changes and the catalog\nqualification) and with `main`'s, against one local database, and they\nwere identical. The key includes the connection's host, so the hashes\nthemselves depend on the environment.\n\n## Tests\n\nThe evidence below was taken at three heads, named by what each lacked.\nAt this PR's head only the last group ran (one probe and a\n`test_cache.py` run on a stub database); the pass counts and the earlier\nprobes were not re-run at this head.\n\nIn `python/xorq/backends/postgres/tests/test_cache.py`:\n\n- `test_postgres_cache_non_default_schema[False|True]`: `<schema>.<t>`\nwith 3 rows and `public.<t>` with 5, read with a string and a tuple\n`database`; checks the namespace, each table's `reltuples`, that\n`.cache(...).execute()` returns each table's own rows, and that the two\nkeys differ.\n- `test_postgres_cache_unqualified_follows_search_path`: a table only in\n`public`, read unqualified while `search_path` starts at another schema.\n- `test_postgres_cache_refuses_ambiguous_unqualified`: the unqualified\nname of the shadowed pair is refused.\n-\n`test_postgres_cache_refuses_twin_of_each_kind[view|materialized_view|partitioned|foreign]`:\na twin of each other counted kind is refused.\n-\n`test_postgres_cache_ambiguity_ignores_decoys[index|other_session_temp|unlogged]`:\ntwins the read cannot key are not counted.\n-\n`test_postgres_cache_ambiguity_ignores_system_schemas[information_schema|pg_catalog]`:\na user table named `tables` or `pg_class` is not refused, and resolves\nahead of `pg_catalog` when `search_path` names it later.\n- `test_postgres_cache_ambiguity_reads_catalog_pg_namespace`: a user\n`pg_namespace` ahead of `pg_catalog` does not break the refusal. The\ntable is bound before the decoy exists, because binding (the vendored\nibis `_session_temp_db`) reads `pg_namespace` unqualified itself.\n-\n`test_postgres_stats_helpers_use_schema[get_postgres_n_reltuples|get_postgres_n_scans|get_postgres_n_changes]`:\na table only in a non-default schema, read qualified.\n- `test_postgres_cache_unqualified_session_search_path`: a table only in\na schema reached through `SET search_path`; `reltuples` and\n`.cache().execute()` work.\n- `test_postgres_n_reltuples_refuses_temporary_table`: an own-session\ntemp table raises with the excluded-relation message.\n\nRun locally against a throwaway PostgreSQL 17.9 (CI uses the repo's\npostgis 15 image), with `batting` loaded from\n`ci/ibis-testing-data/parquet/batting.parquet` and the other\n`ibis_testing` tables as one-column stubs, at the head before the\n`pg_namespace` test and the operator-limit comment:\n\n- `pytest python/xorq/backends/postgres/tests/test_cache.py\npython/xorq/common/utils/tests/test_postgres_utils.py`: `28 passed in\n6.88s`, then `28 passed in 6.59s`.\n- `pytest python/xorq/backends/postgres/tests -m \"postgres and not\nslow\"`: `123 passed, 2 xfailed in 16.43s`.\n\nProbes: each changed only `postgres_utils.py`, ran `pytest\npython/xorq/backends/postgres/tests/test_cache.py`, and restored the\nfile. Results at the head before the catalog qualification (the failing\nlists are complete for that run):\n\n- delete the `refuse_ambiguous_unqualified(con, name, schema)` call:\ncaught, `refuses_ambiguous_unqualified` and\n`refuses_twin_of_each_kind[view|materialized_view|partitioned|foreign]`\nfailed.\n- delete `if database is not None: return`: caught,\n`non_default_schema[False|True]` failed.\n- `if len(schemas) > 1:` to `if True:`: caught, `cache_invalidation`,\n`unqualified_follows_search_path`, `unqualified_session_search_path`,\n`ambiguity_ignores_decoys[index|other_session_temp|unlogged]`,\n`ambiguity_ignores_system_schemas`,\n`n_reltuples_refuses_temporary_table` failed.\n- `if len(schemas) > 1:` to `if False:`, or to `> 2`: caught,\n`refuses_ambiguous_unqualified` and `refuses_twin_of_each_kind[*]`\nfailed.\n- refusal `relpersistence = 'p'` to `<> 't'`: caught,\n`ambiguity_ignores_decoys[unlogged]` failed.\n- delete the refusal's `relpersistence` clause: caught,\n`ambiguity_ignores_decoys[other_session_temp|unlogged]` failed.\n- relkind list to `('r')`: caught, `refuses_twin_of_each_kind[*]`\nfailed; dropping `'v'`, `'p'`, `'m'` or `'f'` alone: caught, the\nmatching `refuses_twin_of_each_kind[...]` failed.\n- delete the relkind clause: caught, `ambiguity_ignores_decoys[index]`\nfailed.\n- delete the system-schema clause: caught,\n`ambiguity_ignores_system_schemas` failed.\n- delete `AND relpersistence = 'p'` from the reltuples read; return\n`None` on zero rows; drop the reason from the zero-row message: each\ncaught, `n_reltuples_refuses_temporary_table` failed.\n- read through `con.sql(...).execute()` instead of the session cursor:\ncaught, `unqualified_session_search_path` and\n`ambiguity_ignores_decoys[*]`, `ambiguity_ignores_system_schemas`\nfailed.\n- `n_reltuples` passes `None` for the schema: caught,\n`non_default_schema[False|True]` and\n`stats_helpers_use_schema[get_postgres_n_reltuples]` failed; `n_scans`\nor `n_changes` likewise: caught, `stats_helpers_use_schema[<that\nhelper>]` failed.\n\nAt that head:\n\n- unqualify `pg_catalog.pg_class` in the refusal, or in the reltuples\nread: each caught, `ambiguity_ignores_system_schemas[pg_catalog]`\nfailed.\n- drop `'pg_catalog'` from the system-schema list: caught,\n`ambiguity_ignores_system_schemas[pg_catalog]` failed; drop\n`'information_schema'`: caught, `[information_schema]` failed.\n\nAt this head, on a scratch database with every `ibis_testing` table a\none-column stub:\n\n- unqualify `pg_catalog.pg_namespace` in the refusal: caught,\n`ambiguity_reads_catalog_pg_namespace` failed (`column n.oid does not\nexist`); restored, it passed.\n- `pytest python/xorq/backends/postgres/tests/test_cache.py`: `3 failed,\n21 passed`; the three (`cache_invalidation`, `snapshot`,\n`parquet_snapshot`) need real table data; a reviewer's run at the\nprevious head on that database failed them too.\n\nNot pinned: the `pg_catalog.` qualifier on `to_regclass` (shadowing it\nneeds a user-defined function of that name ahead of `pg_catalog`) and on\n`pg_stat_user_tables` (its readers have no caller outside the tests);\nthe multi-row arm of `read_relation_value`, which `oid =\nto_regclass(...)` cannot reach.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-21T12:16:20-05:00",
+          "tree_id": "475356d2f7b480c38131eeaa4a868c0a36e9c1c8",
+          "url": "https://github.com/xorq-labs/xorq/commit/b614c82b9468fb33f97eac3f49daae6f7c94cda4"
+        },
+        "date": 1797873696641,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 8.392541806586818,
+            "unit": "iter/sec",
+            "range": "stddev: 0.026316913430802266",
+            "extra": "mean: 119.15341299999938 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.816556957777701,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010186059734142027",
+            "extra": "mean: 262.0162652000033 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.1368068161086902,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10713697062820442",
+            "extra": "mean: 879.6569353999985 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.915424147729749,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008801104640441869",
+            "extra": "mean: 255.40017179998813 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.0521823255320943,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03820601932917348",
+            "extra": "mean: 327.6344246000008 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.9800405234354965,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005639659131019978",
+            "extra": "mean: 251.25372319998863 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 265.23198811290337,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003968162468047494",
+            "extra": "mean: 3.770284297587523 msec\nrounds: 373"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 8.701287024212546,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05034290970678104",
+            "extra": "mean: 114.92552736363719 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 35.74794542732663,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02835972841500794",
+            "extra": "mean: 27.97363563265303 msec\nrounds: 49"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 12.745490969850435,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0589285944698924",
+            "extra": "mean: 78.459119571424 msec\nrounds: 21"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 26.640906703706882,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013665086670092731",
+            "extra": "mean: 37.53625997499768 msec\nrounds: 40"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 17.647596720091858,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0028361258036954376",
+            "extra": "mean: 56.664939473684605 msec\nrounds: 19"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 13.859288618072032,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003627571322064187",
+            "extra": "mean: 72.15377553332966 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 9.54124778978827,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0062537753251288635",
+            "extra": "mean: 104.80809449999526 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 6.406905407069158,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011386106678218325",
+            "extra": "mean: 156.08159266666158 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 6.289939956205914,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008304098147394802",
+            "extra": "mean: 158.98402957143634 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.021969367356671,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04282153496664405",
+            "extra": "mean: 330.91003859999546 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 4.113033440663864,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03941779854190666",
+            "extra": "mean: 243.12955739999893 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.263852745637166,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05366586868000266",
+            "extra": "mean: 441.7248435999966 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.332272554048262,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06694926500546466",
+            "extra": "mean: 428.76635420000184 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.9132918020413905,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0821411007134683",
+            "extra": "mean: 522.6594285999909 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.9630001706424145,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08355973222131517",
+            "extra": "mean: 509.42430620000323 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.6736424127058436,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0905823478358508",
+            "extra": "mean: 597.4991984000098 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.540718551764095,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10937016119835793",
+            "extra": "mean: 649.0478088000032 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.3348839234637742,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07925889209560275",
+            "extra": "mean: 749.1288062000081 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.8397299774159819,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11511411907788557",
+            "extra": "mean: 1.1908589986000038 sec\nrounds: 5"
           }
         ]
       }
