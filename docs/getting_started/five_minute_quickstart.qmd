@@ -94,7 +94,7 @@ lineage shows a filter over the bundled table:
 
 ```text
 Filter (3 cols)
-└── InMemoryTable (3 cols)
+└── Read[xorq_datafusion] (3 cols)
 ```
 
 An agent can also read `xorq catalog -p . show disputes --json`. Under
