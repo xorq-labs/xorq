@@ -203,10 +203,12 @@ def read_relation_value(con, sql, name, database=None):
     """The single value ``sql`` returns for the relation ``name``.
 
     ``sql`` takes the relation's quoted, qualified name as its one ``%s``
-    parameter and finds the relation with ``to_regclass(%s)``. It runs on the
-    session ``ANALYZE`` ran on (``con.con``), not on the fresh connection
-    ``con.sql(...).execute()`` opens, whose ``search_path`` is the default: an
-    unqualified name then resolves the same way for both.
+    parameter and finds the relation with ``pg_catalog.to_regclass(%s)``.
+    Catalog names are qualified because a user schema can precede
+    ``pg_catalog`` on ``search_path``. It runs on the session ``ANALYZE`` ran
+    on (``con.con``), not on the fresh connection ``con.sql(...).execute()``
+    opens, whose ``search_path`` is the default: an unqualified name then
+    resolves the same way for both.
     """
     qualified = qualified_table_sql(name, database)
     with con.begin() as cur:
@@ -232,10 +234,13 @@ def refuse_ambiguous_unqualified(con, name, database=None):
     different schemas would share one key and serve each other's data. This
     session cannot see another's ``search_path``, so every schema but the two
     system ones counts, including one on no ``search_path`` today;
-    ``database=<schema>`` is the
-    way out. Only relations the reltuples read can key are counted: permanent
-    tables, views, materialized views and foreign tables outside the system
-    schemas. Indexes, sequences, temporary and unlogged tables are not.
+    ``database=<schema>`` is the way out. Only relations the reltuples read
+    can key are counted: permanent tables, partitioned tables, views,
+    materialized views and foreign tables. Indexes, sequences, temporary and
+    unlogged tables are not, nor are relations in ``pg_catalog`` and
+    ``information_schema``: a session that caches such a system relation
+    unqualified shares a key with one that binds a same-named user table only
+    if their ``reltuples`` agree, an accepted limit.
 
     Accepted limit: inside a hand-opened transaction that has already failed,
     this read raises ``InFailedSqlTransaction`` and leaves the session in the
@@ -246,8 +251,8 @@ def refuse_ambiguous_unqualified(con, name, database=None):
         return
     with con.begin() as cur:
         cur.execute(
-            "SELECT n.nspname FROM pg_class c"
-            " JOIN pg_namespace n ON n.oid = c.relnamespace"
+            "SELECT n.nspname FROM pg_catalog.pg_class c"
+            " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
             " WHERE c.relname = %s AND c.relpersistence = 'p'"
             " AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
             " AND n.nspname NOT IN ('pg_catalog', 'information_schema')"
@@ -266,8 +271,9 @@ def refuse_ambiguous_unqualified(con, name, database=None):
 def get_postgres_n_changes(dt):
     (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
     sql = """
-        SELECT n_tup_upd + n_tup_ins + n_tup_del AS n_changes FROM pg_stat_user_tables
-        WHERE relid = to_regclass(%s)
+        SELECT n_tup_upd + n_tup_ins + n_tup_del AS n_changes
+        FROM pg_catalog.pg_stat_user_tables
+        WHERE relid = pg_catalog.to_regclass(%s)
     """
     do_checkpoint(con)
     do_analyze(con, name, schema)
@@ -279,8 +285,8 @@ def get_postgres_n_reltuples(dt):
     (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
     sql = """
         SELECT reltuples
-        FROM pg_class
-        WHERE oid = to_regclass(%s)
+        FROM pg_catalog.pg_class
+        WHERE oid = pg_catalog.to_regclass(%s)
         AND relpersistence = 'p'
     """
     refuse_ambiguous_unqualified(con, name, schema)
@@ -292,8 +298,8 @@ def get_postgres_n_reltuples(dt):
 def get_postgres_n_scans(dt):
     (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
     sql = """
-        SELECT seq_scan FROM pg_stat_user_tables
-        WHERE relid = to_regclass(%s)
+        SELECT seq_scan FROM pg_catalog.pg_stat_user_tables
+        WHERE relid = pg_catalog.to_regclass(%s)
     """
     return read_relation_value(con, sql, name, schema)
 

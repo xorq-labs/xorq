@@ -408,16 +408,25 @@ def test_postgres_cache_refuses_twin_of_each_kind(pg, schema_only_table, kind):
         pg.con.commit()
 
 
-def test_postgres_cache_ambiguity_ignores_system_schemas(pg, schema_only_table):
-    # information_schema has a view named "tables"; a user table of that name
-    # is not ambiguous
+@pytest.mark.parametrize(
+    ("system_name", "search_path_tail"),
+    (
+        pytest.param("tables", "public", id="information_schema"),
+        # pg_catalog is searched first unless search_path names it later
+        pytest.param("pg_class", "pg_catalog", id="pg_catalog"),
+    ),
+)
+def test_postgres_cache_ambiguity_ignores_system_schemas(
+    pg, schema_only_table, system_name, search_path_tail
+):
+    # a user table named like a system relation is not ambiguous
     (schema, _) = schema_only_table
     pg.raw_sql(
-        f'CREATE TABLE "{schema}"."tables" AS SELECT generate_series(1, 3) AS x'
+        f'CREATE TABLE "{schema}"."{system_name}" AS SELECT generate_series(1, 3) AS x'
     ).close()
     pg.con.commit()
-    pg.raw_sql(f'SET search_path TO "{schema}", public').close()
-    assert get_postgres_n_reltuples(pg.table("tables").op()) == 3
+    pg.raw_sql(f'SET search_path TO "{schema}", {search_path_tail}').close()
+    assert get_postgres_n_reltuples(pg.table(system_name).op()) == 3
 
 
 def test_postgres_n_reltuples_refuses_temporary_table(pg):
