@@ -127,7 +127,8 @@ SESSION_HELD_IN_SNAPSHOT_KEYS = [
 def test_a_snapshot_cache_refuses_same_named_tables_of_two_sessions(
     connect: Callable[[], Any], tmp_path: Path
 ) -> None:
-    # both tables key by name alone, so the key cannot tell them apart
+    # both tables key by backend, name, schema and namespace, never by session,
+    # so the key cannot tell them apart
     expr, _ = _union_of_two_sessions(connect)
     cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "cache")
     with pytest.raises(SessionTableCollisionError):
@@ -186,7 +187,8 @@ def test_a_snapshot_key_of_two_connections_to_one_duckdb_file(
 def test_a_default_cache_key_of_two_sessions_tables(
     connect: Callable[[], Any],
 ) -> None:
-    # the default key reads each table's data, so it is not refused
+    # the refusal is SnapshotStrategy's alone, so the default key is not
+    # refused; an in-memory duckdb's default key is shared by two sessions too
     expr, _ = _union_of_two_sessions(connect)
     assert ParquetCache.from_kwargs().calc_key(expr)
 

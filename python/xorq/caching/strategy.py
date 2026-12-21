@@ -122,7 +122,8 @@ def refuse_session_table_collision(expr: Expr) -> None:
             raise SessionTableCollisionError(
                 f"table {table!r} is held by {len(sources)} {backend_name}"
                 " sessions in one expression, and a snapshot key names it by"
-                " its name alone, so a snapshot cache cannot keep them apart;"
+                " name, schema and namespace, never by session, so a snapshot"
+                " cache cannot keep them apart;"
                 " give the tables distinct names or create them on one"
                 " connection."
             )
