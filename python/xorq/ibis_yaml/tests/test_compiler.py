@@ -1173,13 +1173,14 @@ def test_build_lineage_of_a_bundled_memtable_names_no_original_location(
     assert read["table_name"] == "people"
 
 
-def test_build_lineage_counts_twin_tables_as_expr_yaml_does(
+def test_build_lineage_shows_twin_tables_once_by_node_hash(
     tmp_path: Path,
 ) -> None:
     # Two in-memory tables with the same name and contents, on two
     # connections, bundle to one parquet, and expr.yaml stores them as one
-    # Read. The two RemoteTables stay two, as in the expression: one name
-    # would load them as one table. Lineage is that stored graph.
+    # Read. The two RemoteTables stay two definitions, so they load as two
+    # tables, but the ordinal that names the second apart is no part of its
+    # node_hash: both share one, and lineage, keyed by node_hash, shows one.
     con = xo.connect()
     left = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
     right = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
@@ -1188,15 +1189,15 @@ def test_build_lineage_counts_twin_tables_as_expr_yaml_does(
 
     build_dir = build_expr(expr, builds_dir=tmp_path)
 
-    stored = [
-        node["op"]
-        for node in yaml12.parse_yaml((build_dir / DumpFiles.expr).read_text())[
-            "definitions"
-        ]["nodes"].values()
-    ]
+    stored = yaml12.parse_yaml((build_dir / DumpFiles.expr).read_text())["definitions"][
+        "nodes"
+    ].values()
+    remote_hashes = [n["node_hash"] for n in stored if n["op"] == "RemoteTable"]
     types = [n["type"] for n in _lineage_nodes(build_dir)]
-    assert stored.count("Read") == types.count("Read") == 1
-    assert stored.count("RemoteTable") == types.count("RemoteTable") == 2
+    assert len(remote_hashes) == 2
+    assert len(set(remote_hashes)) == 1
+    assert types.count("Read") == 1
+    assert types.count("RemoteTable") == 1
 
 
 def test_build_expr_kind_partial(tmp_path):

@@ -30,6 +30,7 @@ from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RefEnum, RegistryEnum
 from xorq.ibis_yaml.utils import (
     GeneratedName,
     LocalCounter,
+    OrdinalName,
     Pickled,
     ProfileName,
     freeze,
@@ -80,6 +81,9 @@ def tuplify(obj, snapshot=False):
         case LocalCounter():
             # a node_hash drops the process-wide count; the ref keeps it
             return None if snapshot else int(obj)
+        case OrdinalName():
+            # a node_hash drops the expression-wide ordinal; the ref keeps it
+            return obj.token if snapshot else str(obj)
         case GeneratedName():
             # the hashed view drops the process-local uid; None is no name
             # a user can give
@@ -409,7 +413,7 @@ class TranslationContext:
         finally:
             self.remote_table_stack.pop()
 
-    def remote_table_name(self, op: RemoteTable, token: str) -> str:
+    def remote_table_name(self, op: RemoteTable, token: str) -> str | OrdinalName:
         """The expr.yaml name of *op*, a RemoteTable whose token is *token*.
 
         The token leaves out the generated name, so two RemoteTables of one
@@ -420,6 +424,8 @@ class TranslationContext:
         unchanged; each later one adds its ordinal. A self-join reuses one op,
         so it stays one table. Translation order is fixed by the graph, so a
         loaded build, whose tables carry these names, names them alike again.
+        The ordinal depends on the rest of the expression, so it is an
+        ``OrdinalName``: the ref keeps it and a ``node_hash`` does not.
         """
         seen = self.remote_tables_by_token.setdefault(token, [])
         # translate_to_yaml caches per (op, context), so an op reaches here
@@ -430,7 +436,7 @@ class TranslationContext:
             case 0:
                 return token
             case ordinal:
-                return f"{token}_{ordinal}"
+                return OrdinalName(token, ordinal)
 
     @property
     def current_remote_table(self) -> str | None:

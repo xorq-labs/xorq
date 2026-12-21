@@ -116,6 +116,11 @@ def _db_table() -> ibis.Expr:
     return xo.connect().create_table("db", _df())
 
 
+def _remote_twins() -> ibis.Expr:
+    table, into = _db_table(), xo.connect()
+    return table.into_backend(into).union(table.into_backend(into))
+
+
 def _tt() -> ibis.Expr:
     return ibis.table({"tm": "time"}, name="tt")
 
@@ -317,6 +322,10 @@ CORPUS: tuple[tuple[str, type, Callable[[], ibis.Expr]], ...] = (
         RemoteTable,
         lambda: _db_table().into_backend(xo.connect(), "moved"),
     ),
+    # two into_backend calls of one table on one backend share a token: the
+    # second is named apart by an OrdinalName, which the node_hash of the
+    # node above both leaves out (each RemoteTable alone never meets one)
+    ("RemoteTable-twins", ops.Union, _remote_twins),
     (
         "FlightExpr",
         FlightExpr,

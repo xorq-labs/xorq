@@ -8,6 +8,9 @@ import pytest
 import yaml12
 
 import xorq.api as xo
+import xorq.vendor.ibis.expr.operations as ops
+from xorq.caching.strategy import SnapshotStrategy
+from xorq.common.utils.node_utils import find_by_expr_hash
 from xorq.common.utils.provenance_utils import get_expr_hash
 from xorq.ibis_yaml.compiler import build_expr, load_expr
 from xorq.ibis_yaml.enums import DumpFiles
@@ -100,6 +103,37 @@ def test_two_remote_tables_of_one_token_rebuild_alike(
     assert ordinal == f"{token}_1"
     assert (second / DumpFiles.expr).read_text() == (first / DumpFiles.expr).read_text()
     assert get_expr_hash(expr) == first.name == second.name
+
+
+@pytest.mark.parametrize(
+    "searched",
+    (
+        pytest.param(lambda expr, build_path: expr, id="live"),
+        pytest.param(lambda expr, build_path: load_expr(build_path), id="loaded"),
+    ),
+)
+def test_a_hash_from_expr_yaml_finds_a_node_over_the_second_remote_table(
+    searched: Callable[[xo.Expr, Path], xo.Expr], database: str, tmp_path: Path
+) -> None:
+    # the ordinal counts the whole expression, and a node hashed on its own
+    # has no first twin: a node_hash holding the ordinal found nothing
+    left, right = _on_one_connection(database)
+    over_second = right.filter(right.b > 1)
+    expr = left.join(over_second, left.a == over_second.b)
+    build_path = build_expr(expr, builds_dir=tmp_path / "b")
+    nodes = yaml12.parse_yaml((build_path / DumpFiles.expr).read_text())["definitions"][
+        "nodes"
+    ]
+    (node_hash,) = (
+        node["node_hash"] for node in nodes.values() if node["op"] == "Filter"
+    )
+    found = find_by_expr_hash(
+        searched(expr, build_path),
+        node_hash,
+        typs=(ops.Filter,),
+        strategy=SnapshotStrategy(),
+    )
+    assert isinstance(found, ops.Filter)
 
 
 def test_a_self_join_of_one_remote_table_keeps_one_name(
