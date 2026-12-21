@@ -733,8 +733,8 @@ def _run_in_entry_env(
 
     The environment is the one `catalog run` uses: the Python minor the entry
     recorded, with its wheels and requirements, through `uv tool run`. Its
-    output, stdout included, and its exit code pass through unchanged, but
-    as ``without_document`` says.
+    output, stdout included, and its exit code pass through (a rerun killed
+    by signal N exits 128 + N), but as ``without_document`` says.
 
     ``exit_2_is_usage`` says the command has no exit 2 of its own, so one
     from the rerun is hinted as a usage error; rebase's exit 2 is an outcome.
@@ -744,7 +744,7 @@ def _run_in_entry_env(
     ``without_document``, given for a --json the command answers with one
     document for every outcome, captures the rerun's stdout: a rerun that
     failed without printing one (uv could not build the environment, or the
-    entry's Xorq never reached an outcome) is handed to it, and the process
+    entry's Xorq ended before printing) is handed to it, and the process
     exits with the code it returns.
 
     The rerun is the entry's Xorq, which may be older than this one: what the
