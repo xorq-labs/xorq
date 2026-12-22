@@ -958,10 +958,17 @@ def test_roundtrip_parquet_snapshot_cache(builds_dir, tmp_path, users_df):
 
     cache = ParquetSnapshotCache.from_kwargs(source=ddb, relative_path=tmp_path)
 
-    t = original.register(users_df, table_name="users")
+    # a name of its own: a loaded build's session outlives the test (it is
+    # pinned by translate_from_yaml's cache), and these keys are otherwise one
+    t = original.register(users_df, table_name="users_parquet")
     expr = t.filter(t.age > 30).select(t.user_id, t.name, t.age * 2).cache(cache=cache)
+    expected = xo.execute(expr)
     roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
-    assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
+    # the loaded build rehydrates the table into a session of its own, and a
+    # snapshot key names it by name, not session: one process may hold only
+    # one live session's table under that key
+    del original, t, expr
+    assert_frame_equal(expected, roundtrip_expr.execute())
 
 
 def test_roundtrip_parquet_ttl_snapshot_cache(builds_dir, tmp_path, users_df):
@@ -972,10 +979,17 @@ def test_roundtrip_parquet_ttl_snapshot_cache(builds_dir, tmp_path, users_df):
         source=ddb, relative_path=tmp_path, ttl=datetime.timedelta(hours=2)
     )
 
-    t = original.register(users_df, table_name="users")
+    # a name of its own: a loaded build's session outlives the test (it is
+    # pinned by translate_from_yaml's cache), and these keys are otherwise one
+    t = original.register(users_df, table_name="users_ttl")
     expr = t.filter(t.age > 30).select(t.user_id, t.name, t.age * 2).cache(cache=cache)
+    expected = xo.execute(expr)
     roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
-    assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
+    # the loaded build rehydrates the table into a session of its own, and a
+    # snapshot key names it by name, not session: one process may hold only
+    # one live session's table under that key
+    del original, t, expr
+    assert_frame_equal(expected, roundtrip_expr.execute())
 
 
 def test_roundtrip_source_snapshot_cache(builds_dir, users_df):
@@ -983,10 +997,17 @@ def test_roundtrip_source_snapshot_cache(builds_dir, users_df):
 
     cache = SourceSnapshotCache.from_kwargs(source=xo.connect())
 
-    t = original.register(users_df, table_name="users")
+    # a name of its own: a loaded build's session outlives the test (it is
+    # pinned by translate_from_yaml's cache), and these keys are otherwise one
+    t = original.register(users_df, table_name="users_source")
     expr = t.filter(t.age > 30).select(t.user_id, t.name, t.age * 2).cache(cache=cache)
+    expected = xo.execute(expr)
     roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
-    assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
+    # the loaded build rehydrates the table into a session of its own, and a
+    # snapshot key names it by name, not session: one process may hold only
+    # one live session's table under that key
+    del original, t, expr
+    assert_frame_equal(expected, roundtrip_expr.execute())
 
 
 def test_generated_name_sanitization_parquet(

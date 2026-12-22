@@ -24,7 +24,12 @@ For the conceptual treatment of those two axes, see
 - `ModificationTimeStrategy` folds backend-specific change metadata into the key,
   so the cache invalidates when the source data changes.
 - `SnapshotStrategy` keys on expression structure only (table name, path,
-  schema), so the first cached result is served until you delete it.
+  schema), so the first cached result is served until you delete it. A table
+  held in an in-memory session is keyed by its name, not its session: when two
+  sessions alive in one process hold a table of the same name, the second
+  to compute that key raises `SessionTableCollisionError`. Give the tables
+  distinct names, use `ParquetCache`, or write the data to a file and read it
+  with a deferred read.
 
 ## Building a cache
 

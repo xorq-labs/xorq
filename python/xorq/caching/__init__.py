@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from typing import TYPE_CHECKING
 
 from attr import field, frozen
 from attr.validators import instance_of
@@ -18,6 +19,10 @@ from xorq.caching.strategy import (
     SnapshotStrategy,
 )
 from xorq.common.exceptions import XorqError
+
+
+if TYPE_CHECKING:
+    from xorq.vendor.ibis import Expr
 
 
 __all__ = [
@@ -55,7 +60,7 @@ class Cache:
                 f"got {type(self.storage).__name__}"
             )
 
-    def calc_key(self, expr):
+    def _keyed(self, expr: Expr) -> tuple[Expr, str]:
         # the order here matters: must check is_cached before calling maybe_prevent_cross_source_caching
         # every level of a same-cache stack keys as its innermost node: they
         # hold the same rows, so they share one artifact
@@ -64,7 +69,24 @@ class Cache:
         expr = maybe_prevent_cross_source_caching(expr, self)
         if not self.projects_keys_only:
             self.strategy.refuse_unkeyable(expr)
-        return self.strategy.calc_key(expr)
+        return expr, self.strategy.calc_key(expr)
+
+    def project_key(self, expr: Expr) -> str:
+        """The key :meth:`calc_key` gives *expr*, without claiming it.
+
+        A build projects its root's key for its metadata from a copy of the
+        expression whose session tables it has moved into sessions of its
+        own, so claiming that key would refuse the build against the very
+        session it copied.
+        """
+        _, key = self._keyed(expr)
+        return key
+
+    def calc_key(self, expr: Expr) -> str:
+        expr, key = self._keyed(expr)
+        if not self.projects_keys_only:
+            self.strategy.claim_key(key, expr)
+        return key
 
     def key_exists(self, key):
         return self.storage.exists(key)

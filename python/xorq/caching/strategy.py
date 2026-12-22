@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import collections
 import contextlib
 import contextvars
+import functools
+import gc
 import pathlib
+import threading
+import weakref
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any
 
@@ -136,6 +141,134 @@ def refuse_session_table_collision(expr: Expr) -> None:
             )
 
 
+def _table_identity(dt: ops.DatabaseTable) -> tuple:
+    # what a name-keyed session table's snapshot key names it by
+    return (dt.source.name, dt.name, dt.schema, dt.namespace)
+
+
+@frozen
+class LiveSource:
+    """A live source of a snapshot key's table, as the process record holds it.
+
+    ``ref`` is a weakref to the source, so the record never keeps a session
+    alive, and a source whose id is reused after collection is never taken
+    for the one recorded. ``token`` is the source's content token where one
+    exists to compare, ``None`` for a session table (whose contents are
+    mutable and are not compared).
+    """
+
+    ref = field(validator=instance_of(weakref.ref))
+    token = field(default=None)
+
+    def live_source(self) -> Any:
+        return self.ref()
+
+
+class LiveSourceRecord:
+    """Which live source produced each snapshot key, in this process.
+
+    A snapshot key names a session-held table by backend, name, schema and
+    namespace, never by session or data, by design: across processes a
+    re-run that holds the table with new data is the same source, changed,
+    and is served the snapshot already written. Within one process, two
+    sessions alive at once that hold a same-named table are two sources, so
+    a key the second produces is refused. A source collected since it
+    produced a key frees it.
+
+    The record is keyed by the computed key, so a table read under two
+    different expressions collides only where their keys do. It is never
+    part of a key.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sources: dict[str, dict[tuple, LiveSource]] = {}
+        # weakref callbacks may run during gc on a thread holding the lock,
+        # so they only queue, and the queue is drained under the lock
+        self._collected: collections.deque[tuple[str, tuple, weakref.ref]] = (
+            collections.deque()
+        )
+
+    def __len__(self) -> int:
+        with self._lock:
+            self._drain_collected()
+            return sum(map(len, self._sources.values()))
+
+    def _drain_collected(self) -> None:
+        while self._collected:
+            key, identity, ref = self._collected.popleft()
+            entries = self._sources.get(key, {})
+            if (entry := entries.get(identity)) is not None and entry.ref is ref:
+                del entries[identity]
+                if not entries:
+                    del self._sources[key]
+
+    def _conflicts(self, key: str, dts: tuple[ops.DatabaseTable, ...]) -> tuple:
+        entries = self._sources.get(key, {})
+        return tuple(
+            dt
+            for dt in dts
+            if (entry := entries.get(_table_identity(dt))) is not None
+            and (source := entry.live_source()) is not None
+            and source is not dt.source
+        )
+
+    def claim(self, key: str, expr: Expr) -> None:
+        """Record *expr*'s session tables as *key*'s sources, or raise.
+
+        Raises ``SessionTableCollisionError`` when another source that is
+        still alive produced *key* for one of *expr*'s session tables.
+        """
+        dts = _name_keyed_session_tables(expr)
+        if not dts:
+            return
+        with self._lock:
+            self._drain_collected()
+            conflicts = self._conflicts(key, dts)
+        if conflicts:
+            # a session kept alive only by a reference cycle is not live:
+            # collect outside the lock, since collection runs the callbacks
+            gc.collect()
+        with self._lock:
+            self._drain_collected()
+            match self._conflicts(key, dts):
+                case ():
+                    pass
+                case (dt, *_):
+                    raise _live_collision_error(dt)
+            entries = self._sources.setdefault(key, {})
+            for dt in dts:
+                identity = _table_identity(dt)
+                entry = entries.get(identity)
+                if entry is None or entry.live_source() is not dt.source:
+                    entries[identity] = LiveSource(
+                        weakref.ref(
+                            dt.source,
+                            functools.partial(self._queue_collected, key, identity),
+                        )
+                    )
+
+    def _queue_collected(self, key: str, identity: tuple, ref: weakref.ref) -> None:
+        self._collected.append((key, identity, ref))
+
+
+def _live_collision_error(dt: ops.DatabaseTable) -> Exception:
+    from xorq.common.exceptions import SessionTableCollisionError  # noqa: PLC0415
+
+    return SessionTableCollisionError(
+        f"table {dt.name!r} of a {dt.source.name} session produced a snapshot"
+        " key that another, still-live session's table of that name already"
+        " produced in this process; a snapshot key names a session table by"
+        " name, schema and namespace, never by session, so a snapshot cache"
+        " would serve the first session's rows for the second."
+        " Give the tables distinct names, use ParquetCache, or write the data"
+        " to a file and read it with a deferred read."
+    )
+
+
+LIVE_SOURCES = LiveSourceRecord()
+
+
 @frozen
 class CacheStrategy:
     key_prefix = field(
@@ -144,11 +277,14 @@ class CacheStrategy:
     )
 
     @abstractmethod
-    def calc_key(self, expr):
+    def calc_key(self, expr: Expr) -> str:
         pass
 
-    def refuse_unkeyable(self, expr) -> None:
+    def refuse_unkeyable(self, expr: Expr) -> None:
         """Raise if this strategy's key cannot tell *expr*'s data apart."""
+
+    def claim_key(self, key: str, expr: Expr) -> None:
+        """Raise if another live source in this process produced *key*."""
 
     def __dasher_tokenize__(self):
         return (type(self).__name__, self.key_prefix)
@@ -163,7 +299,12 @@ class ModificationTimeStrategy(CacheStrategy):
 @frozen
 class SnapshotStrategy(CacheStrategy):
     def refuse_unkeyable(self, expr: Expr) -> None:
+        # the fast path: two sessions in the one expression being keyed
         refuse_session_table_collision(expr)
+
+    def claim_key(self, key: str, expr: Expr) -> None:
+        # two sessions alive in one process, across expressions
+        LIVE_SOURCES.claim(key, expr)
 
     def calc_key(self, expr: Expr) -> str:
         with self.normalization_context(expr) as local:
@@ -308,6 +449,7 @@ class SnapshotStrategy(CacheStrategy):
 
 __all__ = [
     "CacheStrategy",
+    "LiveSourceRecord",
     "ModificationTimeStrategy",
     "SnapshotStrategy",
     "snapshot_normalize_read",
