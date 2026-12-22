@@ -1,4 +1,7 @@
+import contextlib
+import contextvars
 import functools
+from collections.abc import Iterator
 from keyword import iskeyword
 from typing import Any
 
@@ -25,6 +28,32 @@ from xorq.vendor.ibis.expr.operations.udf import (
 from xorq.vendor.ibis.expr.operations.udf import (
     agg as _agg,
 )
+
+
+# Results of the training expressions (``computed_kwargs_expr``) one execution
+# has run, by operation; ``None`` outside an execution.
+_training_memo: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "_xorq_training_memo", default=None
+)
+
+
+@contextlib.contextmanager
+def share_trainings() -> Iterator[None]:
+    """Run each distinct training expression once until the outermost scope exits.
+
+    One execution registers expression UDFs in several places: the outer query,
+    each remote or cached payload, and each training that itself uses a fitted
+    model. Nested scopes join the outermost one, so they all share its results.
+    Nothing outlives that scope: a later execution trains again.
+    """
+    if _training_memo.get() is not None:
+        yield
+        return
+    token = _training_memo.set({})
+    try:
+        yield
+    finally:
+        _training_memo.reset(token)
 
 
 def make_fields(schema):
@@ -103,6 +132,32 @@ class ExprScalarUDF(ScalarUDF):
     @property
     def schema(self):
         return self.__config__["schema"]
+
+    def compute_arg(self):
+        """The trained value ``fn`` receives. The training is shared (see
+        :func:`share_trainings`); ``post_process_fn`` runs for each UDF."""
+        memo = _training_memo.get()
+        # keyed by operation: ``==`` on a scalar expression builds a predicate
+        key = self.computed_kwargs_expr.op()
+        if memo is None:
+            value = self._execute_training()
+        elif key in memo:
+            value = memo[key]
+        else:
+            value = memo[key] = self._execute_training()
+        return self.post_process_fn(value)
+
+    def _execute_training(self):
+        import pandas as pd  # noqa: PLC0415
+
+        value = self.computed_kwargs_expr.execute()
+        if isinstance(value, pd.DataFrame):
+            if value.shape != (1, 1):
+                raise ValueError(
+                    f"Expected scalar (1,1) DataFrame, got shape {value.shape}"
+                )
+            ((value,),) = value.values
+        return value
 
     def on_expr(self, e, **kwargs):
         # rebind deferred_model (computed_kwargs_expr) to a new expr
@@ -293,8 +348,9 @@ def make_pandas_expr_udf(
     2. Serialize the trained model
     3. Use the model for predictions on new data
 
-    The computed_kwargs_expr is evaluated once and its result is passed to every
-    invocation of the main function, enabling efficient model reuse.
+    The computed_kwargs_expr is evaluated once per execution and its result is
+    passed to every invocation of the main function, enabling efficient model
+    reuse. UDFs that share a computed_kwargs_expr share that one evaluation.
 
     See Also
     --------

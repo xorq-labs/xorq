@@ -24,6 +24,7 @@ from xorq_datafusion import TeeTableProvider
 import xorq
 import xorq.common.exceptions as com
 import xorq.expr.datatypes as dt
+import xorq.expr.udf as expr_udf
 import xorq.internal as df
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.schema as sch
@@ -43,7 +44,6 @@ from xorq.common.utils.datafusion_utils import (
 from xorq.common.utils.deltalake_utils import import_delta_table
 from xorq.expr import Expr
 from xorq.expr.pyaggregator import PyAggregator, make_struct_type
-from xorq.expr.udf import ExprScalarUDF
 from xorq.internal import (
     DataFrame,
     SessionConfig,
@@ -330,10 +330,11 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
             )
             self.con.register_udf(udf)
 
+    @expr_udf.share_trainings()
     def _register_udfs(self, expr: ir.Expr) -> None:
         for udf_node in expr.op().find(ops.ScalarUDF):
             if udf_node.__input_type__ == InputType.PYARROW:
-                if isinstance(udf_node, ExprScalarUDF):
+                if isinstance(udf_node, expr_udf.ExprScalarUDF):
                     udf = self._compile_pyarrow_expr_udf(udf_node)
                 else:
                     udf = self._compile_pyarrow_udf(udf_node)
@@ -353,18 +354,8 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
                     self.con.register_udaf(udaf)
 
     def _compile_pyarrow_expr_udf(self, udf_node):
-        import pandas as pd  # noqa: PLC0415
-
-        value = udf_node.computed_kwargs_expr.execute()
-        if isinstance(value, pd.DataFrame):
-            if value.shape != (1, 1):
-                raise ValueError(
-                    f"Expected scalar (1,1) DataFrame, got shape {value.shape}"
-                )
-            ((value,),) = value.values
-        computed_arg = udf_node.post_process_fn(value)
         return df.udf(
-            functools.partial(udf_node.__func__, computed_arg=computed_arg),
+            functools.partial(udf_node.__func__, computed_arg=udf_node.compute_arg()),
             input_types=[PyArrowType.from_ibis(arg.dtype) for arg in udf_node.args],
             return_type=PyArrowType.from_ibis(udf_node.dtype),
             volatility=getattr(udf_node, "__config__", {}).get(

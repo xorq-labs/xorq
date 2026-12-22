@@ -920,6 +920,7 @@ def _widen_reader(
 
 
 @tracer.start_as_current_span("to_pyarrow_batches")
+@expr_udf.share_trainings()
 def to_pyarrow_batches(
     expr: ir.Expr,
     *,

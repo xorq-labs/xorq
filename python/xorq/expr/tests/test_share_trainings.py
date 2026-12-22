@@ -1,0 +1,160 @@
+"""Expression UDFs that share a training expression run it once per execution,
+and train again on the next one."""
+
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+
+import xorq.api as xo
+import xorq.expr.datatypes as dt
+from xorq.expr import udf as expr_udf
+
+
+def _identity(value):
+    return value
+
+
+def _add(value: float, frame: pd.DataFrame, **kwargs) -> pd.Series:
+    return (frame["v"] + value).astype(float)
+
+
+def _training(table, calls):
+    """The sum of ``table.v``; each run appends its result to ``calls``."""
+
+    def fit(frame):
+        calls.append(float(frame["v"].sum()))
+        return calls[-1]
+
+    return (
+        xo.udf.agg.pandas_df(
+            fn=fit, schema=table.schema(), return_type=dt.float64, name="fit"
+        )
+        .on_expr(table)
+        .name("fit")
+        .as_table()
+    )
+
+
+def _predict(training, table, name="predict", post_process_fn=_identity):
+    predict = xo.udf.make_pandas_expr_udf(
+        computed_kwargs_expr=training,
+        fn=_add,
+        schema=table.select("v").schema(),
+        name=name,
+        return_type=dt.float64,
+        post_process_fn=post_process_fn,
+    )
+    return table.select(v=predict.on_expr(table))
+
+
+def _values(expr):
+    return sorted(expr.execute()["v"].tolist())
+
+
+@pytest.fixture
+def con():
+    return xo.connect()
+
+
+@pytest.fixture
+def train(con):
+    return con.create_table("train", pd.DataFrame({"v": [10.0, 20.0]}))
+
+
+@pytest.fixture
+def test(con):
+    return con.create_table("test", pd.DataFrame({"v": [1.0, 2.0]}))
+
+
+def _same_unit(baseline, stressed):
+    return baseline.union(stressed)
+
+
+def _remote_units(baseline, stressed):
+    other = xo.connect()
+    return baseline.into_backend(other).union(stressed.into_backend(other))
+
+
+def _cached_units(baseline, stressed):
+    return baseline.cache().union(stressed.cache())
+
+
+@pytest.mark.parametrize("combine", (_same_unit, _remote_units, _cached_units))
+def test_two_predictions_train_once(train, test, combine):
+    calls = []
+    training = _training(train, calls)
+    stressed = test.mutate(v=test.v + 100)
+
+    expr = combine(_predict(training, test), _predict(training, stressed, "stressed"))
+
+    assert _values(expr) == [31.0, 32.0, 131.0, 132.0]
+    assert calls == [30.0]
+
+
+def test_training_nested_in_another_training_is_shared(train, test):
+    # like a scaler: the model trains on scaled rows and predicts on scaled rows
+    scaler_calls, model_calls = [], []
+    scaler = _training(train, scaler_calls)
+    model = _training(_predict(scaler, train, "scale_train"), model_calls)
+
+    expr = _predict(model, _predict(scaler, test, "scale_test"))
+
+    # scaled train: 40 + 50 = 90; scaled test: 31, 32
+    assert _values(expr) == [121.0, 122.0]
+    assert scaler_calls == [30.0]
+    assert model_calls == [90.0]
+
+
+def test_each_execution_trains_again(con, train, test):
+    calls = []
+    expr = _predict(_training(train, calls), test)
+
+    assert _values(expr) == [31.0, 32.0]
+    con.create_table("train", pd.DataFrame({"v": [1.0, 1.0]}), overwrite=True)
+    assert _values(expr) == [3.0, 4.0]
+    assert calls == [30.0, 2.0]
+
+
+def test_different_trainings_run_separately(train, test):
+    calls = []
+    small = _training(train.filter(train.v < 15), calls)
+    full = _training(train, calls)
+
+    expr = _predict(small, test, "small").union(_predict(full, test, "full"))
+
+    assert _values(expr) == [11.0, 12.0, 31.0, 32.0]
+    assert sorted(calls) == [10.0, 30.0]
+
+
+def test_each_udf_post_processes_the_shared_value(train, test):
+    calls = []
+    training = _training(train, calls)
+
+    expr = _predict(training, test, "plain").union(
+        _predict(training, test, "negated", post_process_fn=lambda value: -value)
+    )
+
+    assert _values(expr) == [-29.0, -28.0, 31.0, 32.0]
+    assert calls == [30.0]
+
+
+def test_streaming_reader_leaves_no_training_behind(train, test):
+    # the reader outlives the call that trained; an execution started while it
+    # is open is a separate one
+    calls = []
+    expr = _predict(_training(train, calls), test)
+
+    reader = expr.to_pyarrow_batches()
+    assert expr_udf._training_memo.get() is None
+    assert _values(expr) == [31.0, 32.0]
+    reader.read_all()
+    assert calls == [30.0, 30.0]
+
+
+def test_failed_execution_leaves_no_training_behind(train, test):
+    two_columns = train.agg(a=train.v.sum(), b=train.v.max())
+
+    with pytest.raises(ValueError, match="Expected scalar"):
+        _predict(two_columns, test).execute()
+    assert expr_udf._training_memo.get() is None
