@@ -458,6 +458,8 @@ def test_udfs_trained_on_equal_separately_built_scalars_run(train_test_dir):
     test = deferred_read_parquet(
         str(train_test_dir / "test.parquet"), con, table_name="test"
     )
+    # one fit for both: each pandas_df call makes a new class, so trainings from
+    # two calls are unequal and would not reach the comparison
     fit = xo.udf.agg.pandas_df(
         fn=_fit_sum, schema=train.schema(), return_type=dt.float64, name="fit_sum"
     )
