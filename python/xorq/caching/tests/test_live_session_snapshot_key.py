@@ -101,6 +101,53 @@ def test_two_live_sessions_cached_in_two_expressions_raise(
         second.cache(cache).execute()
 
 
+DISJOINT_SNAPSHOT_CACHES = [
+    pytest.param(
+        lambda path, name: ParquetSnapshotCache.from_kwargs(base_path=path / name),
+        id="parquet-snapshot-two-dirs",
+    ),
+    pytest.param(
+        lambda _, __: SourceSnapshotCache.from_kwargs(source=xo.connect()),
+        id="source-snapshot-two-sources",
+    ),
+]
+
+
+@pytest.mark.parametrize("make_cache", DISJOINT_SNAPSHOT_CACHES)
+@pytest.mark.parametrize("connect", EXECUTABLE)
+def test_two_live_sessions_cached_into_disjoint_storage_raise(
+    connect: Callable[[], Any],
+    make_cache: Callable[[Path, str], Any],
+    tmp_path: Path,
+) -> None:
+    # the record is keyed by the key alone, whatever storage each cache uses
+    first_cache, second_cache = (
+        make_cache(tmp_path, name) for name in ("first", "second")
+    )
+    first = _session_table(connect, FIRST)
+    second = _session_table(connect, SECOND)
+    assert _values(first.cache(first_cache)) == FIRST
+    with pytest.raises(SessionTableCollisionError, match="whatever storage"):
+        second.cache(second_cache).execute()
+
+
+@pytest.mark.duckdb
+def test_the_refusal_qualifies_parquet_cache_for_in_memory_duckdb(
+    tmp_path: Path,
+) -> None:
+    # duckdb's ParquetCache key ignores an in-memory table's data, so the
+    # message must not offer ParquetCache to it unqualified
+    cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "cache")
+    first = _session_table(xo.duckdb.connect, FIRST)
+    second = _session_table(xo.duckdb.connect, SECOND)
+    assert _values(first.cache(cache)) == FIRST
+    with pytest.raises(
+        SessionTableCollisionError,
+        match=r"use ParquetCache \(not for in-memory duckdb tables",
+    ):
+        second.cache(cache).execute()
+
+
 @pytest.mark.parametrize("connect", SESSION_HELD_NAME_ONLY)
 def test_the_ls_key_helpers_raise_for_a_second_live_session(
     connect: Callable[[], Any], tmp_path: Path

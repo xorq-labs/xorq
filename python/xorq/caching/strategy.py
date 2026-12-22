@@ -176,9 +176,12 @@ class LiveSourceRecord:
     produced a key frees it.
 
     The record is keyed by the computed key, so a table read under two
-    different expressions collides only where their keys do. It is never
-    part of a key. An entry is freed only when its source is collected, so a
-    session that lives for the process keeps one entry per key it produced.
+    different expressions collides only where their keys do. It is keyed by
+    the key alone, not by the cache's storage: two caches writing to
+    disjoint storage refuse alike, since two storage objects can name one
+    place. It is never part of a key. An entry is freed only when its source
+    is collected, so a session that lives for the process keeps one entry per
+    key it produced.
     """
 
     def __init__(self) -> None:
@@ -261,9 +264,11 @@ def _live_collision_error(dt: ops.DatabaseTable) -> Exception:
         " key that another, still-live session's table of that name already"
         " produced in this process; a snapshot key names a session table by"
         " name, schema and namespace, never by session, so a snapshot cache"
-        " would serve the first session's rows for the second."
-        " Give the tables distinct names, use ParquetCache, or write the data"
-        " to a file and read it with a deferred read."
+        " could serve the first session's rows for the second. The refusal is"
+        " per key in this process, whatever storage each cache writes to."
+        " Give the tables distinct names, use ParquetCache (not for in-memory"
+        " duckdb tables, whose ParquetCache key does not follow their data),"
+        " or write the data to a file and read it with a deferred read."
     )
 
 
