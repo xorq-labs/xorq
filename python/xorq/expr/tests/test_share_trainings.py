@@ -139,6 +139,90 @@ def test_each_udf_post_processes_the_shared_value(train, test):
     assert calls == [30.0]
 
 
+def test_equal_trainings_built_separately_train_once(train, test):
+    # equal but distinct operations: the memo compares structure, not identity
+    calls = []
+
+    def fit(frame):
+        calls.append(float(frame["v"].sum()))
+        return calls[-1]
+
+    udaf = xo.udf.agg.pandas_df(
+        fn=fit, schema=train.schema(), return_type=dt.float64, name="fit"
+    )
+    first, second = (udaf.on_expr(train).name("fit").as_table() for _ in range(2))
+    assert first.op() is not second.op()
+
+    expr = _predict(first, test, "first").union(_predict(second, test, "second"))
+
+    assert _values(expr) == [31.0, 31.0, 32.0, 32.0]
+    assert calls == [30.0]
+
+
+def test_direct_backend_execution_trains_once(con, train, test):
+    # con.execute does not pass through expr.api.to_pyarrow_batches
+    calls = []
+    training = _training(train, calls)
+    expr = _predict(training, test, "first").union(_predict(training, test, "second"))
+
+    result = con.execute(expr)
+
+    assert sorted(result["v"].tolist()) == [31.0, 31.0, 32.0, 32.0]
+    assert calls == [30.0]
+
+
+def test_post_process_changing_the_value_in_place_affects_one_udf(train, test):
+    training = (
+        xo.udf.agg.pandas_df(
+            fn=lambda frame: sorted(frame["v"], reverse=True),
+            schema=train.schema(),
+            return_type=dt.Array(dt.float64),
+            name="collect",
+        )
+        .on_expr(train)
+        .name("collect")
+        .as_table()
+    )
+
+    def add_first(value, frame, **kwargs):
+        return (frame["v"] + value[0]).astype(float)
+
+    def sort_in_place(value):
+        value.sort()
+        return value
+
+    def predict(name, post_process_fn):
+        return test.select(
+            v=xo.udf.make_pandas_expr_udf(
+                computed_kwargs_expr=training,
+                fn=add_first,
+                schema=test.schema(),
+                name=name,
+                return_type=dt.float64,
+                post_process_fn=post_process_fn,
+            ).on_expr(test)
+        )
+
+    expr = predict("descending", _identity).union(predict("ascending", sort_in_place))
+
+    assert _values(expr) == [11.0, 12.0, 21.0, 22.0]
+
+
+@pytest.mark.parametrize("column", ("compute_arg", "_execute_training"))
+def test_feature_column_named_like_a_helper(con, train, column):
+    table = con.create_table("features", pd.DataFrame({column: [1.0, 2.0]}))
+    predict = xo.udf.make_pandas_expr_udf(
+        computed_kwargs_expr=_training(train, []),
+        fn=lambda value, frame, **kwargs: frame[column] + value,
+        schema=table.schema(),
+        name="predict",
+        return_type=dt.float64,
+        post_process_fn=_identity,
+    )
+
+    assert _values(table.select(v=predict.on_expr(table))) == [31.0, 32.0]
+
+
 def test_streaming_reader_leaves_no_training_behind(train, test):
     # the reader outlives the call that trained; an execution started while it
     # is open is a separate one

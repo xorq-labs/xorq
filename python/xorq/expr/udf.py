@@ -1,5 +1,6 @@
 import contextlib
 import contextvars
+import copy
 import functools
 from collections.abc import Iterator
 from keyword import iskeyword
@@ -133,32 +134,6 @@ class ExprScalarUDF(ScalarUDF):
     def schema(self):
         return self.__config__["schema"]
 
-    def compute_arg(self):
-        """The trained value ``fn`` receives. The training is shared (see
-        :func:`share_trainings`); ``post_process_fn`` runs for each UDF."""
-        memo = _training_memo.get()
-        # keyed by operation: ``==`` on a scalar expression builds a predicate
-        key = self.computed_kwargs_expr.op()
-        if memo is None:
-            value = self._execute_training()
-        elif key in memo:
-            value = memo[key]
-        else:
-            value = memo[key] = self._execute_training()
-        return self.post_process_fn(value)
-
-    def _execute_training(self):
-        import pandas as pd  # noqa: PLC0415
-
-        value = self.computed_kwargs_expr.execute()
-        if isinstance(value, pd.DataFrame):
-            if value.shape != (1, 1):
-                raise ValueError(
-                    f"Expected scalar (1,1) DataFrame, got shape {value.shape}"
-                )
-            ((value,),) = value.values
-        return value
-
     def on_expr(self, e, **kwargs):
         # rebind deferred_model (computed_kwargs_expr) to a new expr
         return type(self)(*(e[c] for c in self.schema), **kwargs)
@@ -174,6 +149,37 @@ class ExprScalarUDF(ScalarUDF):
         return new_op
 
     __reduce__ = reduce_udf
+
+
+# functions, not methods: an ExprScalarUDF's fields are named after its feature
+# columns, and a column of the same name would shadow a method
+def _execute_training(udf_node: ExprScalarUDF) -> Any:
+    import pandas as pd  # noqa: PLC0415
+
+    value = udf_node.computed_kwargs_expr.execute()
+    if isinstance(value, pd.DataFrame):
+        if value.shape != (1, 1):
+            raise ValueError(
+                f"Expected scalar (1,1) DataFrame, got shape {value.shape}"
+            )
+        ((value,),) = value.values
+    return value
+
+
+@share_trainings()
+def compute_arg(udf_node: ExprScalarUDF) -> Any:
+    """The trained value ``udf_node``'s function receives.
+
+    The training is shared (see :func:`share_trainings`). ``post_process_fn``
+    runs for each UDF, on a copy, so a UDF that changes an array or struct in
+    place does not change it for the others. Copying ``bytes`` is free.
+    """
+    memo = _training_memo.get()
+    # keyed by operation: ``==`` on a scalar expression builds a predicate
+    key = udf_node.computed_kwargs_expr.op()
+    if key not in memo:
+        memo[key] = _execute_training(udf_node)
+    return udf_node.post_process_fn(copy.deepcopy(memo[key]))
 
 
 @toolz.curry

@@ -355,7 +355,9 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
 
     def _compile_pyarrow_expr_udf(self, udf_node):
         return df.udf(
-            functools.partial(udf_node.__func__, computed_arg=udf_node.compute_arg()),
+            functools.partial(
+                udf_node.__func__, computed_arg=expr_udf.compute_arg(udf_node)
+            ),
             input_types=[PyArrowType.from_ibis(arg.dtype) for arg in udf_node.args],
             return_type=PyArrowType.from_ibis(udf_node.dtype),
             volatility=getattr(udf_node, "__config__", {}).get(
