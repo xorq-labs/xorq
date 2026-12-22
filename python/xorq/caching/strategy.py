@@ -177,9 +177,10 @@ class LiveSourceRecord:
 
     The record is keyed by the computed key, so a table read under two
     different expressions collides only where their keys do. It is keyed by
-    the key alone, not by the cache's storage: two caches writing to
-    disjoint storage refuse alike, since two storage objects can name one
-    place. It is never part of a key. An entry is freed only when its source
+    the key alone, not by the cache's storage: two caches that compute one
+    key refuse alike whatever storage each writes to, since two storage
+    objects can name one place. A cache on a source of another backend can
+    compute another key. It is never part of a key. An entry is freed only when its source
     is collected, so a session that lives for the process keeps one entry per
     key it produced.
     """

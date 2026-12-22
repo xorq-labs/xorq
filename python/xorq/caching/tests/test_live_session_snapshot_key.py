@@ -136,7 +136,9 @@ def test_the_refusal_qualifies_parquet_cache_for_in_memory_duckdb(
     tmp_path: Path,
 ) -> None:
     # duckdb's ParquetCache key ignores an in-memory table's data, so the
-    # message must not offer ParquetCache to it unqualified
+    # message must not offer ParquetCache to it unqualified. Pins only the
+    # qualification's opening; its reason clause and "could serve" are not
+    # pinned
     cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "cache")
     first = _session_table(xo.duckdb.connect, FIRST)
     second = _session_table(xo.duckdb.connect, SECOND)
