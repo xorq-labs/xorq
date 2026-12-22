@@ -76,6 +76,31 @@ class Backend(IbisSQLiteBackend):
             }
         return "temp" in schemas or (bool(schemas) and "main" not in schemas)
 
+    def holds_in_session(self, table_name: str, database: str | None = None) -> bool:
+        """Whether ``table_name`` resolves, on this connection, to data that
+        only this connection holds: a ``temp`` table, or a ``main`` table of
+        an in-memory database.
+
+        ``database`` is the schema the name is qualified with, if any;
+        unqualified, the name resolves as SQLite resolves it, ``temp`` before
+        ``main``. A table in an attached database is not held, whether or not
+        ``main`` is in memory.
+        """
+        if database is None:
+            with closing(self.con.cursor()) as cur:
+                schemas = {
+                    schema.casefold()
+                    for (schema,) in cur.execute(
+                        "SELECT schema FROM pragma_table_list "
+                        "WHERE name = ? COLLATE NOCASE",
+                        (table_name,),
+                    )
+                }
+            schema = next((s for s in ("temp", "main") if s in schemas), None)
+        else:
+            schema = database.casefold()
+        return schema == "temp" or (schema == "main" and self.is_in_memory())
+
     def read_record_batches(
         self,
         record_batches: pa.RecordBatchReader,

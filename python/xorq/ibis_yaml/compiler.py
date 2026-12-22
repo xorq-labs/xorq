@@ -40,6 +40,7 @@ from xorq.caching import (
 )
 from xorq.common.compat import StrEnum
 from xorq.common.constants import REMOTE_SCHEMES
+from xorq.common.enums import BackendName
 from xorq.common.exceptions import (
     UnboundExpressionError,
     XorqError,
@@ -144,18 +145,19 @@ def _is_relocatable_candidate(node: Any) -> bool:
     return not str(hash_path).startswith(REMOTE_SCHEMES)
 
 
-def _bundles_database_table(backend: BaseBackend) -> bool:
-    """Whether a build bundles *backend*'s tables' data rather than naming them.
+def _bundles_database_table(node: DatabaseTable) -> bool:
+    """Whether a build bundles *node*'s data rather than naming the table.
 
-    True for a memory backend, file-backed duckdb included, and for a
-    session-held profile, such as an in-memory sqlite database, whose tables
-    a load could not find by name. The check reads the
-    profile, not the table, so a file ATTACHed to an in-memory sqlite
-    connection is bundled too: the loaded build reads the rows as of the
-    build, not the file's current rows.
+    True for a table of a memory backend, file-backed duckdb included, and
+    for a sqlite table that only its connection holds (``temp``, or ``main``
+    of an in-memory database), which a load could not find by name. A sqlite
+    table in an attached file database stays named, so the loaded build
+    reads the file's current rows.
     """
-    return backend.name in memory_backends or is_session_held(
-        backend._profile  # xorq-style: disable=protected-access
+    backend = node.source
+    return backend.name in memory_backends or (
+        backend.name == BackendName.SQLITE
+        and backend.holds_in_session(node.name, node.namespace.database)
     )
 
 
@@ -1313,9 +1315,7 @@ class ExprDumper:
                 plans.append(plan)
                 replacements[node] = node.__recreate__(args)
                 continue
-            elif isinstance(node, table_like_ops) or not _bundles_database_table(
-                node.source
-            ):
+            elif isinstance(node, table_like_ops) or not _bundles_database_table(node):
                 continue
             else:
                 which = BundledSourceTypes.database_table
