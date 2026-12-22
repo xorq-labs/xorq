@@ -3367,34 +3367,25 @@ def _share_sessions_env(ctx) -> tuple[tuple[str, str], ...]:
             return ()
 
 
-def _parent_run_env(rl) -> tuple[tuple[str, str], ...]:
-    """This run's ID for a re-invoked process, which records it as its parent's.
-
-    An environment variable, not a flag, for `_share_sessions_env`'s reason:
-    the entry's pinned xorq may predate it, and ignores what it does not read.
-    """
-    from xorq.common.utils.logging_utils import PARENT_RUN_ID_ENV  # noqa: PLC0415
-
-    return ((PARENT_RUN_ID_ENV, rl.run_id),) if rl.run_id else ()
-
-
 def _record_catalog(rl, catalog, entries):
     """Record which catalog the run read and the build hash each entry named
-    resolved to, in the order given. An entry that does not resolve is left to
-    the run itself to report: the hashes are then not recorded.
+    resolved to, in the order given. Bookkeeping only, so it never fails the
+    run: an entry that does not resolve, for whatever reason, is left to the
+    run itself to report, and the hashes are then not recorded.
     """
     rl.record(catalog_path=str(catalog.repo_path))
     try:
         hashes = tuple(
             catalog.get_catalog_entry(entry, maybe_alias=True).name for entry in entries
         )
-    except (ValueError, AssertionError):
+    except Exception:
         return
     rl.record(entry_hashes=",".join(hashes))
 
 
 def _reinvoke_and_log(ctx, catalog, entries, span, rl):
     """Reinvoke the current Click command in the entries' pinned env and log metrics."""
+    from xorq.common.utils.logging_utils import new_run_id  # noqa: PLC0415
     from xorq.common.utils.profile_utils import timed  # noqa: PLC0415
 
     # The outer span sets no ``kind`` on this path; the re-invoked process's
@@ -3411,6 +3402,9 @@ def _reinvoke_and_log(ctx, catalog, entries, span, rl):
         *forwarded,
         "--use-this-venv",
     )
+    # chosen here, so the parent reads the child's record without searching
+    # for it; handed down in the environment for `_share_sessions_env`'s reason
+    child_run_id = new_run_id()
     try:
         with (
             timed() as get_elapsed,
@@ -3418,13 +3412,13 @@ def _reinvoke_and_log(ctx, catalog, entries, span, rl):
                 catalog,
                 entries,
                 *inner_cmd,
-                env_overrides=(*_share_sessions_env(ctx), *_parent_run_env(rl)),
+                env_overrides=(*_share_sessions_env(ctx), *rl.child_env(child_run_id)),
             ),
         ):
             pass
     finally:
         # the child executed, so what the run found is in its record
-        rl.adopt_child()
+        rl.adopt_child(child_run_id)
 
     span_prefix = f"catalog_{ctx.info_name.replace('-', '_')}"
     _log_run_metrics(

@@ -27,7 +27,12 @@ from xorq.catalog.cli import (
 from xorq.catalog.tests.conftest import git_storage_only
 from xorq.cli import cli as top_cli
 from xorq.common.utils.defer_utils import deferred_read_parquet
-from xorq.common.utils.logging_utils import PARENT_RUN_ID_ENV, RunLogger, Runs
+from xorq.common.utils.logging_utils import (
+    PARENT_RUN_ID_ENV,
+    RUN_ID_ENV,
+    RunLogger,
+    Runs,
+)
 from xorq.ibis_yaml.enums import DumpFiles
 
 
@@ -1034,7 +1039,8 @@ def test_a_reinvoked_run_cached_adopts_its_childs_cache_key(
     catalog_with_source_and_transform, monkeypatch, tmp_path
 ):
     """The re-invoked process executes, so the cache key is in its record: it
-    is handed the parent's run ID, and the parent's meta.json takes the key."""
+    is handed the parent's run ID and the ID to record under, and the parent's
+    meta.json takes the key from that record."""
     runs_dir = tmp_path / "runs"
     monkeypatch.setattr(
         "xorq.common.utils.logging_utils.get_xorq_runs_dir", lambda: runs_dir
@@ -1043,16 +1049,14 @@ def test_a_reinvoked_run_cached_adopts_its_childs_cache_key(
 
     def child(*args, **kwargs):
         """Stand in for the re-invoked xorq: record a cached run as its child."""
-        (parent_run_id,) = (
-            value
-            for name, value in kwargs["env_overrides"]
-            if name == PARENT_RUN_ID_ENV
-        )
+        env = dict(kwargs["env_overrides"])
         with pytest.MonkeyPatch.context() as mp:
             # env_config is built from the environment at import
             mp.setattr(
                 "xorq.config.env_config",
-                xorq.config.env_config.clone(**{PARENT_RUN_ID_ENV: parent_run_id}),
+                xorq.config.env_config.clone(
+                    **{name: env[name] for name in (PARENT_RUN_ID_ENV, RUN_ID_ENV)}
+                ),
             )
             with RunLogger.from_expr_hash("src") as rl:
                 rl.record(cache_key="child-key", cache_hit=False, cache_path="/c/k")
@@ -1083,6 +1087,39 @@ def test_a_reinvoked_run_cached_adopts_its_childs_cache_key(
         parent_meta["cache_path"],
     ) == ("child-key", False, "/c/k")
     assert parent_meta["entry_hashes"] == source_name
+
+
+def test_bookkeeping_never_fails_a_run(
+    runner, catalog_with_source_and_transform, monkeypatch, tmp_path
+):
+    """An alias resolution that raises outside ValueError / AssertionError
+    leaves the hashes unrecorded; the run's own resolution reports the
+    entry as it did before."""
+    catalog_path, _, _ = catalog_with_source_and_transform
+    runs_dir = tmp_path / "runs"
+    calls = []
+    real = Catalog.get_catalog_entry
+
+    def flaky_on_first_call(self, name, maybe_alias=False):
+        calls.append(name)
+        if len(calls) == 1:
+            raise KeyError(name)
+        return real(self, name, maybe_alias=maybe_alias)
+
+    monkeypatch.setattr(Catalog, "get_catalog_entry", flaky_on_first_call)
+    with patch(
+        "xorq.common.utils.logging_utils.get_xorq_runs_dir", return_value=runs_dir
+    ):
+        result = runner.invoke(
+            cli, ["--path", catalog_path, "run", "src", "-o", "-", "-f", "csv"]
+        )
+    assert result.exit_code == 0, result.output
+    assert "user_id" in result.output
+
+    meta = _newest_run(runs_dir, ("src",)).read_meta()
+    assert meta["status"] == "ok"
+    assert Path(meta["catalog_path"]) == Path(catalog_path)
+    assert "entry_hashes" not in meta
 
 
 @pytest.mark.slow(level=1)

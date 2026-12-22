@@ -13,6 +13,7 @@ import xorq.config
 from xorq.caching import CacheEvent, report_cache_event
 from xorq.common.utils.logging_utils import (
     PARENT_RUN_ID_ENV,
+    RUN_ID_ENV,
     RunLogger,
     _NullRunLogger,
     get_log_path,
@@ -264,37 +265,79 @@ def test_a_run_without_cache_events_records_no_cache_key(tmp_path):
     assert not {"cache_key", "cache_hit", "cache_path"} & set(meta)
 
 
-def _as_child_of(monkeypatch, parent_run_id):
-    """Run as a process re-invoked by *parent_run_id* (``""`` for none):
-    ``env_config`` is built from the environment at import."""
+def _as_child_of(monkeypatch, parent_run_id="", run_id=""):
+    """Run as a process re-invoked by *parent_run_id* and told to record under
+    *run_id* (``""`` for neither): ``env_config`` is built from the
+    environment at import."""
     monkeypatch.setattr(
         "xorq.config.env_config",
-        xorq.config.env_config.clone(**{PARENT_RUN_ID_ENV: parent_run_id}),
+        xorq.config.env_config.clone(
+            **{PARENT_RUN_ID_ENV: parent_run_id, RUN_ID_ENV: run_id}
+        ),
     )
 
 
+def _meta(rl):
+    return json.loads((rl.run_dir / "meta.json").read_text())
+
+
 def test_from_expr_hash_records_the_parent_run_id(tmp_path, monkeypatch):
-    _as_child_of(monkeypatch, "parent-id")
+    _as_child_of(monkeypatch, parent_run_id="parent-id")
     with RunLogger.from_expr_hash("hash8", runs_dir=tmp_path) as rl:
         pass
 
-    meta = json.loads((rl.run_dir / "meta.json").read_text())
-    assert meta["parent_run_id"] == "parent-id"
+    assert _meta(rl)["parent_run_id"] == "parent-id"
 
 
-def test_adopt_child_takes_the_cache_fields_of_the_run_naming_it(tmp_path, monkeypatch):
+def test_from_expr_hash_records_under_the_assigned_run_id_once(tmp_path, monkeypatch):
+    _as_child_of(monkeypatch, run_id="assigned-id")
+    with RunLogger.from_expr_hash("hash11", runs_dir=tmp_path) as first:
+        pass
+    # the ID was for one run: a second run in the same process gets its own
+    with RunLogger.from_expr_hash("hash11", runs_dir=tmp_path) as second:
+        pass
+
+    assert first.run_id == "assigned-id"
+    assert second.run_id != "assigned-id"
+    assert _meta(first)["run_id"] == "assigned-id"
+    assert _meta(second)["run_id"] == second.run_id
+
+
+def test_child_env_hands_down_both_ids(tmp_path):
+    with RunLogger.from_expr_hash("hash12", runs_dir=tmp_path) as rl:
+        env = dict(rl.child_env("child-id"))
+
+    assert env == {PARENT_RUN_ID_ENV: rl.run_id, RUN_ID_ENV: "child-id"}
+
+
+def _record_child(monkeypatch, runs_dir, parent, child_run_id, **fields):
+    _as_child_of(monkeypatch, parent_run_id=parent.run_id, run_id=child_run_id)
+    with RunLogger.from_expr_hash("hash9", runs_dir=runs_dir) as child:
+        child.record(**fields)
+    _as_child_of(monkeypatch)
+    return child
+
+
+def test_adopt_child_takes_the_cache_fields_of_the_assigned_record(
+    tmp_path, monkeypatch
+):
     with RunLogger.from_expr_hash("hash9", runs_dir=tmp_path) as parent:
-        # an unrelated run of the same expression, which must not be adopted
-        with RunLogger.from_expr_hash("hash9", runs_dir=tmp_path) as stranger:
-            stranger.record(cache_key="stranger-key", cache_hit=True)
-        _as_child_of(monkeypatch, parent.run_id)
-        with RunLogger.from_expr_hash("hash9", runs_dir=tmp_path) as child:
-            child.record(cache_key="child-key", cache_hit=False, cache_path="/c/k")
-        _as_child_of(monkeypatch, "")
-        parent.adopt_child()
+        # another run of the same expression naming this parent: not the one
+        # assigned, so not read
+        _record_child(monkeypatch, tmp_path, parent, "other-id", cache_key="other")
+        child = _record_child(
+            monkeypatch,
+            tmp_path,
+            parent,
+            "child-id",
+            cache_key="child-key",
+            cache_hit=False,
+            cache_path="/c/k",
+        )
+        parent.adopt_child("child-id")
 
-    meta = json.loads((parent.run_dir / "meta.json").read_text())
-    assert meta["child_run_id"] == child.run_id
+    meta = _meta(parent)
+    assert child.run_id == meta["child_run_id"] == "child-id"
     assert (meta["cache_key"], meta["cache_hit"], meta["cache_path"]) == (
         "child-key",
         False,
@@ -303,13 +346,43 @@ def test_adopt_child_takes_the_cache_fields_of_the_run_naming_it(tmp_path, monke
     assert "parent_run_id" not in meta
 
 
-def test_adopt_child_records_nothing_without_a_child(tmp_path):
-    with RunLogger.from_expr_hash("hash10", runs_dir=tmp_path) as rl:
-        rl.adopt_child()
+def test_adopt_child_reads_only_the_assigned_record(tmp_path, monkeypatch):
+    """A corrupt sibling is never opened, so it cannot fail the parent."""
+    with RunLogger.from_expr_hash("hash13", runs_dir=tmp_path) as parent:
+        sibling = tmp_path / "hash13" / "sibling-id"
+        sibling.mkdir()
+        (sibling / "meta.json").write_text('{"parent_run_id": ')
+        _as_child_of(monkeypatch, parent_run_id=parent.run_id, run_id="child-id")
+        with RunLogger.from_expr_hash("hash13", runs_dir=tmp_path) as child:
+            child.record(cache_key="child-key")
+        _as_child_of(monkeypatch)
+        parent.adopt_child("child-id")
 
-    meta = json.loads((rl.run_dir / "meta.json").read_text())
-    assert "child_run_id" not in meta
-    assert "cache_key" not in meta
+    assert _meta(parent)["cache_key"] == "child-key"
+
+
+@pytest.mark.parametrize(
+    "child_meta",
+    (
+        pytest.param(None, id="absent"),
+        pytest.param('{"parent_run_id": ', id="truncated"),
+        pytest.param(
+            '{"parent_run_id": "someone-else", "cache_key": "k"}', id="other-parent"
+        ),
+        pytest.param('["not", "a", "record"]', id="not-a-record"),
+    ),
+)
+def test_adopt_child_records_nothing_and_never_raises(tmp_path, child_meta):
+    with RunLogger.from_expr_hash("hash10", runs_dir=tmp_path) as rl:
+        if child_meta is not None:
+            child_dir = tmp_path / "hash10" / "child-id"
+            child_dir.mkdir()
+            (child_dir / "meta.json").write_text(child_meta)
+        rl.adopt_child("child-id")
+
+    meta = _meta(rl)
+    assert meta["status"] == "ok"
+    assert not {"child_run_id", "cache_key"} & set(meta)
 
 
 def test_null_run_logger_accepts_the_recording_calls():
@@ -317,4 +390,5 @@ def test_null_run_logger_accepts_the_recording_calls():
     rl.record(cache_key="k")
     with rl.record_cache_events():
         pass
-    rl.adopt_child()
+    assert rl.child_env("child-id") == ()
+    rl.adopt_child("child-id")
