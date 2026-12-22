@@ -1014,7 +1014,7 @@ class ExprMetadata:
             else ParquetDummySnapshotCache.from_kwargs()
         )
         projected_cache_key = CacheKey(
-            key=cache.calc_key(expr.as_table()),
+            key=cache.project_key(expr.as_table()),
             relative_path=str(cache.storage.relative_path),
         )
 
