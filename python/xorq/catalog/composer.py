@@ -1,4 +1,4 @@
-from functools import cached_property, partial
+from functools import cached_property
 
 from attr import Attribute, field, frozen
 from attr.validators import deep_iterable, instance_of, optional
@@ -16,26 +16,6 @@ from xorq.catalog.catalog import CatalogEntry
 def _same_catalog(instance, attribute: Attribute, value):
     if value:
         _validate_one_catalog(instance.source, value)
-
-
-def translated_entry(old_name, *, remap, to_catalog):
-    """The entry of *to_catalog* that *old_name* was rebuilt as."""
-    new_name = remap.get(old_name, old_name) if remap else old_name
-    if new_name not in to_catalog.list():
-        raise RuntimeError(
-            f"rebuild: recipe references {old_name!r} which has not been "
-            f"rebuilt in target (translated to {new_name!r}). This indicates "
-            f"a reference to an entry outside the source catalog, or — "
-            f"less commonly — a non-topological op ordering."
-        )
-    return to_catalog.get_catalog_entry(new_name)
-
-
-def pinned_alias(alias, entry):
-    """*alias*, or *entry*'s first alias when there is none."""
-    if alias is None and entry.aliases:
-        return entry.aliases[0].alias
-    return alias
 
 
 @frozen
@@ -80,27 +60,6 @@ class ExprComposer:
             current = current.hashing_tag(CatalogTag.CODE, code=self.code)
 
         return current
-
-    def with_inputs_translated(self, remap, to_catalog):
-        """Return a new ExprComposer with catalog inputs translated through *remap*.
-
-        ``source`` and each entry in ``transforms`` is rewritten to the
-        corresponding entry in *to_catalog* (following *remap*). ``code``
-        is preserved byte-for-byte. ``alias`` is pinned explicitly when
-        the original was ``None`` so the rebuilt source tag's alias
-        metadata is independent of aliases-list ordering drift across
-        catalogs.
-        """
-
-        lookup = partial(translated_entry, remap=remap, to_catalog=to_catalog)
-        new_source = lookup(self.source.name)
-
-        return ExprComposer(
-            source=new_source,
-            transforms=tuple(lookup(t.name) for t in self.transforms),
-            code=self.code,
-            alias=pinned_alias(self.alias, new_source),
-        )
 
     @classmethod
     def from_expr(cls, expr, catalog):

@@ -2397,7 +2397,8 @@ def replay(
     entries containing catalog references (Composed, or ExprBuilder
     wrapping a composition) have each catalog source loaded again from its
     already-rebuilt entry in the target catalog, under the operations the
-    entry stored. Outer builder wrappings pass through untouched.
+    entry stored (`--code` is not evaluated again). Outer builder
+    wrappings pass through untouched.
 
     \b
     Arguments:

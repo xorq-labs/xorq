@@ -38,7 +38,7 @@ from xorq.catalog.replay import (
     _rebuild_subexpr,
 )
 from xorq.catalog.tests.conftest import _replay_rebuild, directory_store_config
-from xorq.common.utils.graph_utils import replace_nodes, walk_nodes
+from xorq.common.utils.graph_utils import find_all_sources, replace_nodes, walk_nodes
 from xorq.expr.builders import TagHandler, register_tag_handler
 from xorq.expr.relations import HashingTag, Tag
 from xorq.ibis_yaml.enums import ExprKind
@@ -444,6 +444,134 @@ def test_rebuild_composition_over_a_composed_entry(source_catalog, target_path):
     )
 
 
+def _catalog_entry_names(expr):
+    return {
+        ht.metadata["entry_name"]
+        for ht in walk_nodes(HashingTag, expr)
+        if ht.metadata.get("tag") in frozenset(CatalogTag)
+        and ht.metadata.get("entry_name")
+    }
+
+
+def _sorted_rows(expr):
+    return sorted(expr.execute().itertuples(index=False, name=None))
+
+
+def _register_threshold_handler(threshold, override=False):
+    def reemit(tag_node, rebuild_subexpr):
+        inner = rebuild_subexpr(tag_node.parent.to_expr())
+        return inner.filter(inner.amount > threshold)
+
+    register_tag_handler(
+        TagHandler(
+            tag_names=("threshold_handler",),
+            extract_metadata=lambda tag_node: {"type": "threshold_handler"},
+            reemit=reemit,
+        ),
+        override=override,
+    )
+
+
+def _compose_two(source, transform, _outer):
+    return bind(source, transform)
+
+
+def _compose_with_code(source, transform, _outer):
+    code = "source.mutate(tripled=source.amount * 3)"
+    return ExprComposer(source=source, transforms=(transform,), code=code).expr
+
+
+def _compose_code_over_composed(source, transform, outer):
+    composed = source.catalog.add(bind(source, transform), aliases=("inner",))
+    code = "source.mutate(tripled=source.doubled * 3)"
+    return ExprComposer(source=composed, transforms=(outer,), code=code).expr
+
+
+@pytest.mark.parametrize("changed", ("source", "transform"))
+@pytest.mark.parametrize(
+    "compose", (_compose_two, _compose_with_code, _compose_code_over_composed)
+)
+def test_rebuild_carries_a_changed_entry_into_a_composition(
+    tmp_path, saved_registry, compose, changed
+):
+    """The entry's own rebuild changes its rows and its name; the composition
+    over it must follow in both."""
+    _register_threshold_handler(0)
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    unbound = ops.UnboundTable(name="p", schema=source_expr.schema()).to_expr()
+    outer = catalog.add(unbound.mutate(doubled=unbound.amount * 2), aliases=("outer",))
+    tagged = {"source": source_expr, "transform": unbound}
+    tagged[changed] = tagged[changed].tag("threshold_handler")
+    source = catalog.add(tagged["source"], aliases=("s",))
+    transform = catalog.add(
+        tagged["transform"].select("user_id", "amount"), aliases=("t",)
+    )
+    entry = catalog.add(compose(source, transform, outer), aliases=("composed",))
+    assert len(_sorted_rows(entry.load_expr())) == 3
+
+    _register_threshold_handler(15, override=True)
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("composed", maybe_alias=True)
+
+    assert [row[0] for row in _sorted_rows(rebuilt.load_expr())] == [2, 3]
+    old_name = {"source": source, "transform": transform}[changed].name
+    assert old_name not in target.list()
+    names = _catalog_entry_names(rebuilt.lazy_expr)
+    assert names and names <= set(target.list())
+    assert {c["entry_name"] for c in rebuilt.composed_from} <= set(target.list())
+
+
+def _own_connection():
+    return None
+
+
+def _in_memory_connection():
+    return xo.connect()
+
+
+@pytest.mark.parametrize(
+    "make_con, n_connections", ((_own_connection, 1), (_in_memory_connection, 2))
+)
+def test_rebuild_keeps_the_connections_of_a_composition(
+    tmp_path, make_con, n_connections
+):
+    # a name per case: pytest reuses tmp_path's, and duckdb keeps the first
+    # case's database open in this process
+    path = tmp_path / f"t{n_connections}.duckdb"
+    con = xo.duckdb.connect(str(path))
+    con.create_table("t", pd.DataFrame({"amount": [10.0, 20.0]}))
+    # closing writes the file, which moves the table's cache key: do it first
+    con.disconnect()
+    table = xo.duckdb.connect(str(path)).table("t")
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source = catalog.add(table, aliases=("s",))
+    unbound = ops.UnboundTable(name="p", schema=table.schema()).to_expr()
+    transform = catalog.add(unbound.filter(unbound.amount > 15), aliases=("t",))
+    bound = bind(source, transform, con=make_con())
+    entry = catalog.add(bound, aliases=("c",))
+
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("c", maybe_alias=True)
+    assert rebuilt.name == entry.name
+    loaded = rebuilt.load_expr()
+    assert len({id(source) for source in find_all_sources(loaded)}) == n_connections
+    assert _sorted_rows(loaded.ls.fused) == [(20.0,)]
+
+
+def test_rebuild_source_tag_over_no_remote_table(tmp_path):
+    """A source tag written by hand, without the RemoteTable ``bind`` adds."""
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    expr = xo.memtable({"amount": [10.0, 20.0]})
+    source = catalog.add(expr, aliases=("s",))
+    tagged = expr.hashing_tag(CatalogTag.SOURCE, entry_name=source.name, alias="s")
+    catalog.add(tagged, aliases=("tagged",))
+
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("tagged", maybe_alias=True)
+    assert _sorted_rows(rebuilt.load_expr()) == [(10.0,), (20.0,)]
+
+
 def test_rebuild_preserves_outer_builder_wrapping(
     tmp_path: Path, saved_registry: None
 ) -> None:
@@ -551,7 +679,7 @@ def test_rebuild_handles_dag_shared_catalog_tag(source_catalog, target_path):
     shared = bound.filter(bound.amount > 0).union(bound.filter(bound.amount > 1))
 
     ctx = RebuildContext(rebuild=True, remap=src_to_tgt)
-    rebuilt = _rebuild_subexpr(shared, from_catalog=catalog, to_catalog=target, ctx=ctx)
+    rebuilt = _rebuild_subexpr(shared, to_catalog=target, ctx=ctx)
 
     rebuilt_tag_names = {
         ht.metadata.get("entry_name")

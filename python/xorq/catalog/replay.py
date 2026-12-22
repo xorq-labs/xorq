@@ -72,7 +72,7 @@ def _translate(name, remap):
     Lax by design: callers that pass the result to ``to_catalog.add_alias`` /
     ``to_catalog.remove`` rely on those mutators to surface "no such entry"
     errors with full provenance. The strict equivalent on the recipe-rebuild
-    path is :func:`xorq.catalog.composer.translated_entry`.
+    path is :func:`_translated_entry`.
     """
     return remap.get(name, name)
 
@@ -118,10 +118,43 @@ def _rebuild_expr_for_target(source_entry, to_catalog, ctx):
     """
     return _rebuild_subexpr(
         source_entry.lazy_expr,
-        from_catalog=source_entry.catalog,
         to_catalog=to_catalog,
         ctx=ctx,
     )
+
+
+def _translated_entry(old_name, *, remap, to_catalog):
+    """The entry of *to_catalog* that *old_name* was rebuilt as."""
+    new_name = _translate(old_name, remap)
+    if new_name not in to_catalog.list():
+        raise RuntimeError(
+            f"rebuild: recipe references {old_name!r} which has not been "
+            f"rebuilt in target (translated to {new_name!r}). This indicates "
+            f"a reference to an entry outside the source catalog, or — "
+            f"less commonly — a non-topological op ordering."
+        )
+    return to_catalog.get_catalog_entry(new_name)
+
+
+def _source_connection(tag):
+    """The ``con`` and ``con_cache`` to load the entry under SOURCE *tag* with.
+
+    ``con`` is the connection ``bind`` put the source on, which the steps above
+    it keep and which need not be the entry's own. Where it is the entry's own,
+    ``con_cache`` hands it to the load: a fresh one would leave the rebuilt
+    entry with two connections of one profile, so two logins.
+    """
+    from xorq.common.utils.graph_utils import find_all_sources  # noqa: PLC0415
+    from xorq.expr.relations import RemoteTable  # noqa: PLC0415
+    from xorq.ibis_yaml.compiler import profile_content_key  # noqa: PLC0415
+
+    if not isinstance(tag.parent, RemoteTable):
+        return None, None
+    con = tag.parent.source
+    if not any(con is source for source in find_all_sources(tag.parent.remote_expr)):
+        return con, None
+    profile = con._profile  # xorq-style: disable=protected-access
+    return con, {profile_content_key(profile): con}
 
 
 def _rebuild_catalog_tag(tag, *, rebuild_subexpr, to_catalog, ctx):
@@ -135,17 +168,17 @@ def _rebuild_catalog_tag(tag, *, rebuild_subexpr, to_catalog, ctx):
     loaded entry and ``bind``, and the tags do not show it.
     """
     from xorq.catalog.bind import _make_source_expr  # noqa: PLC0415
-    from xorq.catalog.composer import pinned_alias, translated_entry  # noqa: PLC0415
 
-    lookup = partial(translated_entry, remap=ctx.remap, to_catalog=to_catalog)
+    lookup = partial(_translated_entry, remap=ctx.remap, to_catalog=to_catalog)
     metadata = dict(tag.metadata)
     match metadata.pop("tag"):
         case CatalogTag.SOURCE:
-            entry = lookup(metadata["entry_name"])
+            con, con_cache = _source_connection(tag)
             return _make_source_expr(
-                entry,
-                con=tag.parent.source,
-                alias=pinned_alias(metadata.get("alias"), entry),
+                lookup(metadata["entry_name"]),
+                con=con,
+                alias=metadata.get("alias"),
+                con_cache=con_cache,
             )
         case CatalogTag.TRANSFORM:
             entry = lookup(metadata["entry_name"])
@@ -161,7 +194,7 @@ def _rebuild_catalog_tag(tag, *, rebuild_subexpr, to_catalog, ctx):
             raise RuntimeError(f"rebuild: unknown catalog tag {other!r}")
 
 
-def _rebuild_subexpr(expr, *, from_catalog, to_catalog, ctx):
+def _rebuild_subexpr(expr, *, to_catalog, ctx):
     """Rebuild every outermost rebuildable tag in *expr* under current code.
 
     Walks tags outermost-first and collects all outermost rebuildable
@@ -189,7 +222,6 @@ def _rebuild_subexpr(expr, *, from_catalog, to_catalog, ctx):
     catalog_tags = frozenset(CatalogTag)
     rebuild_subexpr = partial(
         _rebuild_subexpr,
-        from_catalog=from_catalog,
         to_catalog=to_catalog,
         ctx=ctx,
     )
@@ -499,9 +531,11 @@ class AddEntry:
 
         source_entry = from_catalog.get_catalog_entry(self.entry_hash)
         try:
+            # A composition loads its sources, so it connects anyway. Loaded lazily,
+            # its steps would hold a connection's proxy beside the connection
+            # itself, and the build would record the two as two profiles.
             expr = _rebuild_subexpr(
-                source_entry.lazy_expr,
-                from_catalog=from_catalog,
+                source_entry.load_expr(lazy=not source_entry.composed_from),
                 to_catalog=to_catalog,
                 ctx=ctx,
             )
