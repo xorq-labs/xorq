@@ -12,6 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 import xorq.api as xo
+import xorq.config
 from xorq.catalog import cli as cli_mod
 from xorq.catalog import zip_utils
 from xorq.catalog.catalog import Catalog
@@ -26,6 +27,7 @@ from xorq.catalog.cli import (
 from xorq.catalog.tests.conftest import git_storage_only
 from xorq.cli import cli as top_cli
 from xorq.common.utils.defer_utils import deferred_read_parquet
+from xorq.common.utils.logging_utils import PARENT_RUN_ID_ENV, RunLogger, Runs
 from xorq.ibis_yaml.enums import DumpFiles
 
 
@@ -942,6 +944,145 @@ def test_catalog_run_cached_reinvokes_via_uv(
     assert "run-cached" in args
     assert "--cache-dir" in args
     assert str(tmp_path) in args
+
+
+def _newest_run(runs_dir, entries):
+    return Runs(expr_dir=runs_dir / "+".join(entries)).runs[0]
+
+
+@pytest.mark.parametrize("fuse", ("--fuse", "--no-fuse"))
+def test_run_cached_records_the_parquet_it_wrote_and_the_catalog(
+    runner, catalog_with_source_and_transform, tmp_path, fuse
+):
+    """meta.json names the parquet the run wrote, fused or not, with the
+    catalog it read and the build hash its alias resolved to."""
+    catalog_path, source_name, _ = catalog_with_source_and_transform
+    cache_dir, runs_dir = tmp_path / "cache", tmp_path / "runs"
+    args = (
+        "--path",
+        catalog_path,
+        "run-cached",
+        "src",
+        "--cache-dir",
+        str(cache_dir),
+        "--cache-type",
+        "snapshot",
+        fuse,
+    )
+
+    with patch(
+        "xorq.common.utils.logging_utils.get_xorq_runs_dir", return_value=runs_dir
+    ):
+        cold = runner.invoke(cli, args)
+        assert cold.exit_code == 0, cold.output
+        cold_meta = _newest_run(runs_dir, ("src",)).read_meta()
+        warm = runner.invoke(cli, args)
+        assert warm.exit_code == 0, warm.output
+        warm_meta = _newest_run(runs_dir, ("src",)).read_meta()
+
+    (written,) = (cache_dir / "parquet").glob("*.parquet")
+    assert Path(cold_meta["cache_path"]) == written
+    assert cold_meta["cache_key"] == written.stem
+    assert (cold_meta["cache_hit"], warm_meta["cache_hit"]) == (False, True)
+    assert warm_meta["cache_key"] == cold_meta["cache_key"]
+    for meta in (cold_meta, warm_meta):
+        assert Path(meta["catalog_path"]) == Path(catalog_path)
+        assert meta["entry_hashes"] == source_name
+        assert meta["entries"] == "src"
+
+
+def test_run_records_the_catalog_and_no_cache_key(
+    runner, catalog_with_source_and_transform, tmp_path
+):
+    catalog_path, source_name, transform_name = catalog_with_source_and_transform
+    runs_dir = tmp_path / "runs"
+    entries = ("src", transform_name)
+
+    with patch(
+        "xorq.common.utils.logging_utils.get_xorq_runs_dir", return_value=runs_dir
+    ):
+        result = runner.invoke(
+            cli, ["--path", catalog_path, "run", *entries, "-o", "-", "-f", "csv"]
+        )
+    assert result.exit_code == 0, result.output
+
+    meta = _newest_run(runs_dir, entries).read_meta()
+    assert Path(meta["catalog_path"]) == Path(catalog_path)
+    assert meta["entry_hashes"] == f"{source_name},{transform_name}"
+    assert "cache_key" not in meta
+
+
+def test_a_run_of_an_unknown_entry_records_the_catalog_without_hashes(
+    runner, catalog_with_source_and_transform, tmp_path
+):
+    catalog_path, _, _ = catalog_with_source_and_transform
+    runs_dir = tmp_path / "runs"
+
+    with patch(
+        "xorq.common.utils.logging_utils.get_xorq_runs_dir", return_value=runs_dir
+    ):
+        result = runner.invoke(cli, ["--path", catalog_path, "run", "no-such-entry"])
+    assert result.exit_code != 0
+
+    meta = _newest_run(runs_dir, ("no-such-entry",)).read_meta()
+    assert meta["status"] == "error"
+    assert Path(meta["catalog_path"]) == Path(catalog_path)
+    assert "entry_hashes" not in meta
+
+
+def test_a_reinvoked_run_cached_adopts_its_childs_cache_key(
+    catalog_with_source_and_transform, monkeypatch, tmp_path
+):
+    """The re-invoked process executes, so the cache key is in its record: it
+    is handed the parent's run ID, and the parent's meta.json takes the key."""
+    runs_dir = tmp_path / "runs"
+    monkeypatch.setattr(
+        "xorq.common.utils.logging_utils.get_xorq_runs_dir", lambda: runs_dir
+    )
+    captured = {}
+
+    def child(*args, **kwargs):
+        """Stand in for the re-invoked xorq: record a cached run as its child."""
+        (parent_run_id,) = (
+            value
+            for name, value in kwargs["env_overrides"]
+            if name == PARENT_RUN_ID_ENV
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            # env_config is built from the environment at import
+            mp.setattr(
+                "xorq.config.env_config",
+                xorq.config.env_config.clone(**{PARENT_RUN_ID_ENV: parent_run_id}),
+            )
+            with RunLogger.from_expr_hash("src") as rl:
+                rl.record(cache_key="child-key", cache_hit=False, cache_path="/c/k")
+        captured["child_run_id"] = rl.run_id
+
+    monkeypatch.setattr(
+        "xorq.ibis_yaml.packager.uv_tool_run", _fake_uv_tool_run(side_effect=child)
+    )
+    monkeypatch.setattr(
+        cli_mod, "_resolve_single_entry", _must_not_call("_resolve_single_entry")
+    )
+
+    catalog_path, source_name, _ = catalog_with_source_and_transform
+    result = CliRunner().invoke(
+        cli, ["--path", catalog_path, "run-cached", "src", "--cache-dir", str(tmp_path)]
+    )
+    assert result.exit_code == 0, result.output
+
+    (parent_meta,) = (
+        meta
+        for run in Runs(expr_dir=runs_dir / "src").runs
+        if "parent_run_id" not in (meta := run.read_meta())
+    )
+    assert parent_meta["child_run_id"] == captured["child_run_id"]
+    assert (
+        parent_meta["cache_key"],
+        parent_meta["cache_hit"],
+        parent_meta["cache_path"],
+    ) == ("child-key", False, "/c/k")
+    assert parent_meta["entry_hashes"] == source_name
 
 
 @pytest.mark.slow(level=1)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 
 from attr import field, frozen
 from attr.validators import instance_of
@@ -21,6 +22,9 @@ from xorq.common.exceptions import XorqError
 
 
 __all__ = [
+    "CacheEvent",
+    "observe_cache_events",
+    "report_cache_event",
     "ParquetCache",
     "ParquetSnapshotCache",
     "ParquetTTLSnapshotCache",
@@ -29,6 +33,57 @@ __all__ = [
     "SourceSnapshotCache",
     "GCSCache",
 ]
+
+
+@frozen
+class CacheEvent:
+    """One `Cache.set_default`: the key it resolved and whether it held rows.
+
+    ``path`` is the artifact's location when the storage has one (a parquet
+    file), else ``None``. ``depth`` counts the `set_default` calls this one
+    ran inside: filling a missed key executes its expression, which
+    materializes the cache nodes beneath it, so those report at depth 1 and
+    deeper while the node being filled reports at 0.
+    """
+
+    key: str = field(validator=instance_of(str))
+    hit: bool = field(validator=instance_of(bool))
+    path: str | None = field(default=None)
+    depth: int = field(validator=instance_of(int), default=0)
+
+
+_cache_event_sink = contextvars.ContextVar("xorq_cache_event_sink", default=None)
+_set_default_depth = contextvars.ContextVar("xorq_set_default_depth", default=0)
+
+
+@contextlib.contextmanager
+def observe_cache_events(sink):
+    """Call ``sink(CacheEvent)`` for every `Cache.set_default` in this context.
+
+    An execution's outermost cache node is its last event at depth 0: a node
+    beneath it reports either before it, at depth 0, or while it is being
+    filled, at a greater depth.
+    """
+    token = _cache_event_sink.set(sink)
+    try:
+        yield
+    finally:
+        _cache_event_sink.reset(token)
+
+
+def report_cache_event(event: CacheEvent) -> None:
+    """Hand *event* to the sink observing this context, if there is one."""
+    if (sink := _cache_event_sink.get()) is not None:
+        sink(event)
+
+
+@contextlib.contextmanager
+def _nested_set_default():
+    token = _set_default_depth.set(_set_default_depth.get() + 1)
+    try:
+        yield
+    finally:
+        _set_default_depth.reset(token)
 
 
 @frozen
@@ -117,16 +172,30 @@ class Cache:
 
         with tracer.start_as_current_span("cache.set_default") as span:
             key = self.calc_key(expr)
-            if not self.key_exists(key):
+            hit = self.key_exists(key)
+            self._report(key, hit)
+            if not hit:
                 span.add_event("cache.miss", {"key": key})
                 with tracer.start_as_current_span("cache.put") as child_span:
                     child_span.add_event("cache.miss", {"key": key})
-                    return self.storage.put(
-                        key, default, parquet_metadata=parquet_metadata
-                    )
+                    with _nested_set_default():
+                        return self.storage.put(
+                            key, default, parquet_metadata=parquet_metadata
+                        )
             else:
                 span.add_event("cache.hit", {"key": key})
                 return self.storage.get(key)
+
+    def _report(self, key, hit):
+        get_path = getattr(self.storage, "get_path", None)
+        report_cache_event(
+            CacheEvent(
+                key=key,
+                hit=hit,
+                path=str(get_path(key)) if get_path is not None else None,
+                depth=_set_default_depth.get(),
+            )
+        )
 
     def drop(self, expr):
         key = self.calc_key(expr)

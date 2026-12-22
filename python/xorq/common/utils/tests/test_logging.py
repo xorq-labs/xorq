@@ -9,7 +9,10 @@ import structlog
 from opentelemetry.trace import StatusCode
 from structlog.testing import LogCapture
 
+import xorq.config
+from xorq.caching import CacheEvent, report_cache_event
 from xorq.common.utils.logging_utils import (
+    PARENT_RUN_ID_ENV,
     RunLogger,
     _NullRunLogger,
     get_log_path,
@@ -205,3 +208,107 @@ def test_null_run_logger_is_noop():
     nrl.log_event("x", {"a": 1})
     nrl.log_span_event(MagicMock(), "x", {"a": 1})
     nrl.finalize(status="ok", span_context=None, error=None)
+
+
+def test_record_lands_in_meta_and_a_later_value_replaces(tmp_path):
+    with RunLogger.from_expr_hash("hash5", runs_dir=tmp_path) as rl:
+        rl.record(catalog_path="/a", cache_hit=False)
+        rl.record(cache_hit=True)
+
+    meta = json.loads((rl.run_dir / "meta.json").read_text())
+    assert meta["catalog_path"] == "/a"
+    assert meta["cache_hit"] is True
+
+
+def test_record_cache_events_logs_each_and_records_the_last_at_depth_zero(tmp_path):
+    # a node materialized before the outermost one, then the outermost, then
+    # a node reached while the outermost was being filled
+    before = CacheEvent(key="inner-key", hit=True, path="/c/inner-key.parquet")
+    outer = CacheEvent(key="outer-key", hit=False, path="/c/outer-key.parquet")
+    during = CacheEvent(key="nested-key", hit=False, path="/c/n.parquet", depth=1)
+    with RunLogger.from_expr_hash("hash6", runs_dir=tmp_path) as rl:
+        with rl.record_cache_events():
+            for event in (before, outer, during):
+                report_cache_event(event)
+        # outside the context nothing is listening
+        report_cache_event(CacheEvent(key="unobserved-key", hit=True))
+
+    events = [
+        json.loads(line) for line in (rl.run_dir / "run.jsonl").read_text().splitlines()
+    ]
+    assert [(e["event"], e["key"], e["depth"]) for e in events] == [
+        ("cache.hit", "inner-key", 0),
+        ("cache.miss", "outer-key", 0),
+        ("cache.miss", "nested-key", 1),
+    ]
+    meta = json.loads((rl.run_dir / "meta.json").read_text())
+    assert (meta["cache_key"], meta["cache_hit"], meta["cache_path"]) == (
+        "outer-key",
+        False,
+        "/c/outer-key.parquet",
+    )
+
+
+def test_a_run_without_cache_events_records_no_cache_key(tmp_path):
+    with RunLogger.from_expr_hash("hash7", runs_dir=tmp_path) as rl:
+        with rl.record_cache_events():
+            pass
+
+    meta = json.loads((rl.run_dir / "meta.json").read_text())
+    assert not {"cache_key", "cache_hit", "cache_path"} & set(meta)
+
+
+def _as_child_of(monkeypatch, parent_run_id):
+    """Run as a process re-invoked by *parent_run_id* (``""`` for none):
+    ``env_config`` is built from the environment at import."""
+    monkeypatch.setattr(
+        "xorq.config.env_config",
+        xorq.config.env_config.clone(**{PARENT_RUN_ID_ENV: parent_run_id}),
+    )
+
+
+def test_from_expr_hash_records_the_parent_run_id(tmp_path, monkeypatch):
+    _as_child_of(monkeypatch, "parent-id")
+    with RunLogger.from_expr_hash("hash8", runs_dir=tmp_path) as rl:
+        pass
+
+    meta = json.loads((rl.run_dir / "meta.json").read_text())
+    assert meta["parent_run_id"] == "parent-id"
+
+
+def test_adopt_child_takes_the_cache_fields_of_the_run_naming_it(tmp_path, monkeypatch):
+    with RunLogger.from_expr_hash("hash9", runs_dir=tmp_path) as parent:
+        # an unrelated run of the same expression, which must not be adopted
+        with RunLogger.from_expr_hash("hash9", runs_dir=tmp_path) as stranger:
+            stranger.record(cache_key="stranger-key", cache_hit=True)
+        _as_child_of(monkeypatch, parent.run_id)
+        with RunLogger.from_expr_hash("hash9", runs_dir=tmp_path) as child:
+            child.record(cache_key="child-key", cache_hit=False, cache_path="/c/k")
+        _as_child_of(monkeypatch, "")
+        parent.adopt_child()
+
+    meta = json.loads((parent.run_dir / "meta.json").read_text())
+    assert meta["child_run_id"] == child.run_id
+    assert (meta["cache_key"], meta["cache_hit"], meta["cache_path"]) == (
+        "child-key",
+        False,
+        "/c/k",
+    )
+    assert "parent_run_id" not in meta
+
+
+def test_adopt_child_records_nothing_without_a_child(tmp_path):
+    with RunLogger.from_expr_hash("hash10", runs_dir=tmp_path) as rl:
+        rl.adopt_child()
+
+    meta = json.loads((rl.run_dir / "meta.json").read_text())
+    assert "child_run_id" not in meta
+    assert "cache_key" not in meta
+
+
+def test_null_run_logger_accepts_the_recording_calls():
+    rl = _NullRunLogger()
+    rl.record(cache_key="k")
+    with rl.record_cache_events():
+        pass
+    rl.adopt_child()

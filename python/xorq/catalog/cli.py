@@ -3367,6 +3367,32 @@ def _share_sessions_env(ctx) -> tuple[tuple[str, str], ...]:
             return ()
 
 
+def _parent_run_env(rl) -> tuple[tuple[str, str], ...]:
+    """This run's ID for a re-invoked process, which records it as its parent's.
+
+    An environment variable, not a flag, for `_share_sessions_env`'s reason:
+    the entry's pinned xorq may predate it, and ignores what it does not read.
+    """
+    from xorq.common.utils.logging_utils import PARENT_RUN_ID_ENV  # noqa: PLC0415
+
+    return ((PARENT_RUN_ID_ENV, rl.run_id),) if rl.run_id else ()
+
+
+def _record_catalog(rl, catalog, entries):
+    """Record which catalog the run read and the build hash each entry named
+    resolved to, in the order given. An entry that does not resolve is left to
+    the run itself to report: the hashes are then not recorded.
+    """
+    rl.record(catalog_path=str(catalog.repo_path))
+    try:
+        hashes = tuple(
+            catalog.get_catalog_entry(entry, maybe_alias=True).name for entry in entries
+        )
+    except (ValueError, AssertionError):
+        return
+    rl.record(entry_hashes=",".join(hashes))
+
+
 def _reinvoke_and_log(ctx, catalog, entries, span, rl):
     """Reinvoke the current Click command in the entries' pinned env and log metrics."""
     from xorq.common.utils.profile_utils import timed  # noqa: PLC0415
@@ -3385,13 +3411,20 @@ def _reinvoke_and_log(ctx, catalog, entries, span, rl):
         *forwarded,
         "--use-this-venv",
     )
-    with (
-        timed() as get_elapsed,
-        _uv_reinvoke_xorq_cli(
-            catalog, entries, *inner_cmd, env_overrides=_share_sessions_env(ctx)
-        ),
-    ):
-        pass
+    try:
+        with (
+            timed() as get_elapsed,
+            _uv_reinvoke_xorq_cli(
+                catalog,
+                entries,
+                *inner_cmd,
+                env_overrides=(*_share_sessions_env(ctx), *_parent_run_env(rl)),
+            ),
+        ):
+            pass
+    finally:
+        # the child executed, so what the run found is in its record
+        rl.adopt_child()
 
     span_prefix = f"catalog_{ctx.info_name.replace('-', '_')}"
     _log_run_metrics(
@@ -3575,6 +3608,7 @@ def run(
                 rl.log_span_event(span, "catalog_run.start", dict(run_params))
 
                 catalog = ctx.obj.make_catalog(init=False)
+                _record_catalog(rl, catalog, entries)
 
                 # Fast path: single unmodified entry run from archive. Not
                 # when the pool is chosen and the pinned xorq has it:
@@ -3748,6 +3782,7 @@ def run_cached(
                 rl.log_span_event(span, "catalog_run_cached.start", dict(run_params))
 
                 catalog = ctx.obj.make_catalog(init=False)
+                _record_catalog(rl, catalog, entries)
 
                 if not use_this_venv:
                     _reinvoke_and_log(ctx, catalog, entries, span, rl)
@@ -3775,15 +3810,16 @@ def run_cached(
                             )
                     return expr.cache(cache=cache)
 
-                _resolve_and_execute(
-                    ctx,
-                    catalog,
-                    span,
-                    rl,
-                    "catalog_run_cached",
-                    expr_transform=_wrap_cache,
-                    cache_dir=resolved_cache_dir,
-                )
+                with rl.record_cache_events():
+                    _resolve_and_execute(
+                        ctx,
+                        catalog,
+                        span,
+                        rl,
+                        "catalog_run_cached",
+                        expr_transform=_wrap_cache,
+                        cache_dir=resolved_cache_dir,
+                    )
 
 
 @cli.command("serve-unbound")
