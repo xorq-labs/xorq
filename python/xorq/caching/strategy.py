@@ -6,11 +6,15 @@ import pathlib
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any
 
+import toolz
 from attr import field, frozen
 from attr.validators import instance_of
 
 from xorq.common.constants import NAME_ONLY_BACKEND_NAMES
-from xorq.common.utils.dasher._relations import read_identity_kwargs
+from xorq.common.utils.dasher._relations import (
+    lookup_view_normalizer,
+    read_identity_kwargs,
+)
 
 
 if TYPE_CHECKING:
@@ -69,6 +73,69 @@ def snapshot_normalize_read(read: Read) -> tuple:
     return ("snapshot_normalize_read", read.schema, tpls)
 
 
+def _name_keyed_session_tables(expr: Expr) -> tuple[ops.DatabaseTable, ...]:
+    """The backend tables of *expr* whose snapshot key does not name a session.
+
+    A name-only backend normalizes to its name, and a table to its name,
+    schema and namespace, so where the session holds the data
+    (``is_session_held``) nothing in the key says which session's table it is.
+    """
+    from xorq.common.utils.graph_utils import walk_nodes  # noqa: PLC0415
+    from xorq.common.utils.session_utils import is_session_held  # noqa: PLC0415
+    from xorq.vendor.ibis.expr import operations as ops  # noqa: PLC0415
+
+    return tuple(
+        dt
+        for dt in walk_nodes(ops.DatabaseTable, expr)
+        if lookup_view_normalizer(dt, snapshot=True) is None
+        and dt.source.name in NAME_ONLY_BACKEND_NAMES
+        # read from the profile, as to_profile_name does: a lazy source stays
+        # unconnected
+        and is_session_held(dt.source._profile)  # xorq-style: disable=protected-access
+    )
+
+
+def refuse_session_table_collision(expr: Expr) -> None:
+    """Refuse *expr* if two sessions hold a table it reads under one key.
+
+    Their snapshot keys are equal, so a snapshot cache would serve the first
+    table's rows for the second, and two expressions that differ only in
+    which of the two tables sits where can get one key. This is the
+    snapshot-key twin of the expr.yaml guard
+    ``xorq.ibis_yaml.common._refuse_session_table_collision``.
+
+    Like that guard, the check reads the profile, not the table, which errs
+    both ways: one file read into two in-memory duckdb sessions under one
+    name is refused, though both tables hold the same rows; and two TEMP
+    tables of one name, on two connections to one duckdb file, are not,
+    though each holds its own rows, so a snapshot cache can serve one's rows
+    for the other.
+    """
+    from xorq.common.exceptions import SessionTableCollisionError  # noqa: PLC0415
+
+    sources_by_key = toolz.valmap(
+        lambda dts: frozenset(id(dt.source) for dt in dts),
+        toolz.groupby(
+            lambda dt: (dt.source.name, dt.name, dt.schema, dt.namespace),
+            _name_keyed_session_tables(expr),
+        ),
+    )
+    match tuple(
+        (key, sources) for key, sources in sources_by_key.items() if len(sources) > 1
+    ):
+        case ():
+            return
+        case (((backend_name, table, *_), sources), *_):
+            raise SessionTableCollisionError(
+                f"table {table!r} is held by {len(sources)} {backend_name}"
+                " sessions in one expression, and a snapshot key names it by"
+                " name, schema and namespace, never by session, so a snapshot"
+                " cache cannot keep them apart;"
+                " give the tables distinct names or create them on one"
+                " connection."
+            )
+
+
 @frozen
 class CacheStrategy:
     key_prefix = field(
@@ -79,6 +146,9 @@ class CacheStrategy:
     @abstractmethod
     def calc_key(self, expr):
         pass
+
+    def refuse_unkeyable(self, expr) -> None:
+        """Raise if this strategy's key cannot tell *expr*'s data apart."""
 
     def __dasher_tokenize__(self):
         return (type(self).__name__, self.key_prefix)
@@ -92,6 +162,9 @@ class ModificationTimeStrategy(CacheStrategy):
 
 @frozen
 class SnapshotStrategy(CacheStrategy):
+    def refuse_unkeyable(self, expr: Expr) -> None:
+        refuse_session_table_collision(expr)
+
     def calc_key(self, expr: Expr) -> str:
         with self.normalization_context(expr) as local:
             # No RemoteTable rewrite needed: the snapshot key is independent of

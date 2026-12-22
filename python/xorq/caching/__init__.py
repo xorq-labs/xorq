@@ -38,6 +38,10 @@ class Cache:
 
     strategy_typ = None
     storage_typ = None
+    # a cache a build uses only to project a key for its metadata, so it is
+    # not refused. The exemption is the class's: used as a real .cache(), such
+    # a cache serves rows and is still not refused.
+    projects_keys_only = False
 
     def __attrs_post_init__(self):
         if not isinstance(self.strategy, self.strategy_typ):
@@ -58,6 +62,8 @@ class Cache:
         while expr.ls.is_cached and expr.ls.cache == self:
             expr = expr.ls.uncached_one
         expr = maybe_prevent_cross_source_caching(expr, self)
+        if not self.projects_keys_only:
+            self.strategy.refuse_unkeyable(expr)
         return self.strategy.calc_key(expr)
 
     def key_exists(self, key):
@@ -226,6 +232,7 @@ class ParquetTTLSnapshotCache(Cache):
 @frozen
 class ParquetDummySnapshotCache(ParquetSnapshotCache):
     storage_typ = ParquetDummyStorage
+    projects_keys_only = True
 
 
 @frozen

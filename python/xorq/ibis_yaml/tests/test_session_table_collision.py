@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 import xorq.api as xo
+from xorq.caching import ParquetCache, ParquetSnapshotCache
 from xorq.caching.strategy import SnapshotStrategy
 from xorq.common.exceptions import SessionTableCollisionError
 from xorq.common.utils.content_hash import content_hash
@@ -114,6 +115,164 @@ def test_snapshot_expr_hash_refuses_same_named_tables_of_two_sessions(
     expr, _ = _union_of_two_sessions(connect)
     with pytest.raises(SessionTableCollisionError):
         compute_expr_hash(expr, SnapshotStrategy())
+
+
+SESSION_HELD_IN_SNAPSHOT_KEYS = [
+    *SESSION_HELD_NAME_ONLY,
+    pytest.param(lambda: xo.connect(), id="xorq"),
+]
+
+
+@pytest.mark.parametrize("connect", SESSION_HELD_IN_SNAPSHOT_KEYS)
+def test_a_snapshot_cache_refuses_same_named_tables_of_two_sessions(
+    connect: Callable[[], Any], tmp_path: Path
+) -> None:
+    # both tables key by backend, name, schema and namespace, never by session,
+    # so the key cannot tell them apart
+    expr, _ = _union_of_two_sessions(connect)
+    cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "cache")
+    with pytest.raises(SessionTableCollisionError):
+        cache.calc_key(expr)
+
+
+def test_a_snapshot_cache_does_not_serve_one_sessions_union_for_another(
+    tmp_path: Path,
+) -> None:
+    # two unions that differ only in which session's "t" is read twice: with
+    # the key refusing neither, the second was served the first one's rows
+    first, second, into = xo.connect(), xo.connect(), xo.connect()
+    left = first.create_table("t", pd.DataFrame({"a": [1, 2]})).into_backend(into)
+    right = second.create_table("t", pd.DataFrame({"a": [10, 20]})).into_backend(into)
+    cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "cache")
+    with pytest.raises(SessionTableCollisionError):
+        left.union(left).union(right).cache(cache).execute()
+    with pytest.raises(SessionTableCollisionError):
+        left.union(right).union(right).cache(cache).execute()
+
+
+@pytest.mark.parametrize(
+    "helper",
+    [
+        pytest.param(name, id=name)
+        for name in (
+            "get_key",
+            "get_keys",
+            "get_cache_path",
+            "get_cache_paths",
+            "cache_exists",
+        )
+    ],
+)
+def test_the_ls_key_helpers_refuse_same_named_tables_of_two_sessions(
+    helper: str, tmp_path: Path
+) -> None:
+    # the helpers derive the key execution would use, so they refuse as it does
+    expr, _ = _union_of_two_sessions(xo.connect)
+    cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "cache")
+    with pytest.raises(SessionTableCollisionError):
+        getattr(expr.cache(cache).ls, helper)()
+
+
+@pytest.mark.parametrize("connect", SESSION_HELD_IN_SNAPSHOT_KEYS)
+def test_a_snapshot_key_of_one_sessions_table_read_twice(
+    connect: Callable[[], Any],
+) -> None:
+    # one session, one table: nothing to tell apart
+    con, into = connect(), xo.connect()
+    remote = con.create_table("t", pd.DataFrame({"a": [1, 2]})).into_backend(into)
+    cache = ParquetSnapshotCache.from_kwargs()
+    assert cache.calc_key(remote.union(remote))
+
+
+@pytest.mark.sqlite
+def test_a_snapshot_key_keeps_two_in_memory_sqlite_sessions_apart() -> None:
+    # an in-memory sqlite key tells two sessions apart, so it is not refused
+    expr, _ = _union_of_two_sessions(lambda: xo.sqlite.connect())
+    assert ParquetSnapshotCache.from_kwargs().calc_key(expr)
+
+
+@pytest.mark.duckdb
+def test_a_snapshot_key_of_two_connections_to_one_duckdb_file(
+    tmp_path: Path,
+) -> None:
+    # config identifies a file's tables: both connections read the same one
+    path = str(tmp_path / "t.duckdb")
+    first = xo.duckdb.connect(path)
+    first.create_table("t", pd.DataFrame({"a": [1, 2]}))
+    second, into = xo.duckdb.connect(path), xo.connect()
+    expr = (
+        first.table("t").into_backend(into).union(second.table("t").into_backend(into))
+    )
+    assert ParquetSnapshotCache.from_kwargs().calc_key(expr)
+
+
+@pytest.mark.parametrize("connect", SESSION_HELD_IN_SNAPSHOT_KEYS)
+def test_a_default_cache_key_of_two_sessions_tables(
+    connect: Callable[[], Any],
+) -> None:
+    # the refusal is SnapshotStrategy's alone, so the default key is not
+    # refused; an in-memory duckdb's default key is shared by two sessions too
+    expr, _ = _union_of_two_sessions(connect)
+    assert ParquetCache.from_kwargs().calc_key(expr)
+
+
+def test_a_snapshot_key_of_two_sessions_differently_named_tables() -> None:
+    # distinct names key apart: the remedy the refusal's message gives
+    first, second, into = xo.connect(), xo.connect(), xo.connect()
+    df = pd.DataFrame({"a": [1, 2]})
+    expr = (
+        first.create_table("t", df)
+        .into_backend(into)
+        .union(second.create_table("u", df).into_backend(into))
+    )
+    assert ParquetSnapshotCache.from_kwargs().calc_key(expr)
+
+
+def test_a_snapshot_key_of_two_sessions_tables_of_two_schemas() -> None:
+    # a table's schema enters its snapshot key, so these key apart
+    first, second, into = xo.connect(), xo.connect(), xo.connect()
+    left = first.create_table("t", pd.DataFrame({"a": [1, 2]})).into_backend(into)
+    right = second.create_table("t", pd.DataFrame({"a": [1.5]})).into_backend(into)
+    expr = left.cross_join(right.rename(b="a"))
+    assert ParquetSnapshotCache.from_kwargs().calc_key(expr)
+
+
+def test_a_snapshot_key_of_two_sessions_deferred_reads_of_one_name(
+    tmp_path: Path,
+) -> None:
+    # a deferred read keys on how it reads its data, not on its name
+    paths = (tmp_path / "first.parquet", tmp_path / "second.parquet")
+    pd.DataFrame({"a": [1, 2]}).to_parquet(paths[0])
+    pd.DataFrame({"a": [10, 20]}).to_parquet(paths[1])
+    into = xo.connect()
+    left, right = (
+        xo.deferred_read_parquet(path, xo.connect(), table_name="t").into_backend(into)
+        for path in paths
+    )
+    assert ParquetSnapshotCache.from_kwargs().calc_key(left.union(right))
+
+
+@pytest.mark.duckdb
+def test_a_snapshot_key_of_two_sessions_tables_of_two_namespaces() -> None:
+    # a duckdb table's namespace enters its snapshot key, so these key apart
+    first, second, into = xo.duckdb.connect(), xo.duckdb.connect(), xo.connect()
+    first.raw_sql("CREATE SCHEMA s1")
+    second.raw_sql("CREATE SCHEMA s2")
+    df = pd.DataFrame({"a": [1, 2]})
+    left = first.create_table("t", df, database="s1").into_backend(into)
+    right = second.create_table("t", df, database="s2").into_backend(into)
+    assert ParquetSnapshotCache.from_kwargs().calc_key(left.union(right))
+
+
+@pytest.mark.datafusion
+def test_a_snapshot_key_of_two_backends_tables_of_one_name() -> None:
+    # a backend's name enters its snapshot key, so these key apart; both
+    # backends give "t" one schema and one namespace
+    into = xo.connect()
+    df = pd.DataFrame({"a": [1, 2]})
+    left = xo.datafusion.connect().create_table("t", df).into_backend(into)
+    right = xo.pandas.connect().create_table("t", df).into_backend(into)
+    assert ParquetSnapshotCache.from_kwargs().calc_key(left.union(right))
 
 
 @pytest.mark.duckdb
