@@ -149,10 +149,10 @@ def _bundles_database_table(node: DatabaseTable) -> bool:
     """Whether a build bundles *node*'s data rather than naming the table.
 
     True for a table of a memory backend, file-backed duckdb included, and
-    for a sqlite table that only its connection holds (``temp``, or ``main``
-    of an in-memory database), which a load could not find by name. A sqlite
-    table in an attached file database stays named, so the loaded build
-    reads the file's current rows.
+    for a ``temp`` or ``main`` table of an in-memory sqlite database, which a
+    load could not find by name. A sqlite table in an attached file database
+    stays named, so the loaded build reads the file's current rows; so does a
+    ``temp`` table on a file database, whose reload would write into the file.
     """
     backend = node.source
     return backend.name in memory_backends or (

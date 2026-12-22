@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import itertools
@@ -8,6 +10,7 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -659,28 +662,51 @@ def test_qualified_attached_sqlite_table_is_not_bundled(builds_dir, tmp_path, us
     assert not any(Path(build_path).rglob("*.parquet"))
 
 
-def test_temp_sqlite_table_on_file_is_bundled(builds_dir, tmp_path, users_df):
-    con = xo.sqlite.connect(str(tmp_path / "users.db"))
-    t = con.create_table("users", users_df, temp=True)
-    expr = t.filter(t.age > 30).select(t.user_id, t.name)
-
-    build_path = build_expr(expr, builds_dir=builds_dir)
-
-    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
-    assert any(Path(build_path).rglob("*.parquet"))
-
-
-def test_temp_sqlite_table_shadowing_main_is_bundled(builds_dir, tmp_path, users_df):
-    con = xo.sqlite.connect(str(tmp_path / "users.db"))
+def test_temp_sqlite_table_on_file_is_not_bundled(builds_dir, tmp_path, users_df):
+    db_path = tmp_path / "users.db"
+    con = xo.sqlite.connect(str(db_path))
     con.create_table("users", users_df.head(1))
     con.create_table("users", users_df, temp=True)
     t = con.table("users")
     expr = t.filter(t.age > 30).select(t.user_id, t.name)
 
     build_path = build_expr(expr, builds_dir=builds_dir)
+    load_expr(build_path)
+
+    with contextlib.closing(sqlite3.connect(db_path)) as raw:
+        ((n_main,),) = raw.execute("SELECT count(*) FROM main.users").fetchall()
+    assert n_main == 1
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+@pytest.mark.parametrize(
+    "database",
+    (
+        pytest.param("temp", id="qualified"),
+        pytest.param(None, id="unqualified"),
+    ),
+)
+def test_temp_memory_sqlite_table_is_bundled(builds_dir, users_df, database):
+    con = xo.sqlite.connect()
+    con.create_table("users", users_df, temp=True)
+    t = con.table("users", database=database)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
 
     assert_frame_equal(expr.execute(), load_expr(build_path).execute())
     assert any(Path(build_path).rglob("*.parquet"))
+
+
+def test_file_sqlite_table_builds_off_connecting_thread(builds_dir, tmp_path, users_df):
+    con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        build_path = pool.submit(build_expr, expr, builds_dir=builds_dir).result()
+
+    assert sorted(load_expr(build_path).execute().user_id) == [2, 4, 5]
 
 
 @pytest.mark.parametrize(
