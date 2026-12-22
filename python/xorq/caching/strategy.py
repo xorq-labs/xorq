@@ -104,9 +104,12 @@ def refuse_session_table_collision(expr: Expr) -> None:
     snapshot-key twin of the expr.yaml guard
     ``xorq.ibis_yaml.common._refuse_session_table_collision``.
 
-    Like that guard, the check reads the profile, not the table: one file
-    read into two in-memory duckdb sessions under one name is refused,
-    though both tables hold the same rows.
+    Like that guard, the check reads the profile, not the table, which errs
+    both ways: one file read into two in-memory duckdb sessions under one
+    name is refused, though both tables hold the same rows; and two TEMP
+    tables of one name, on two connections to one duckdb file, are not,
+    though each holds its own rows, so a snapshot cache can serve one's rows
+    for the other.
     """
     from xorq.common.exceptions import SessionTableCollisionError  # noqa: PLC0415
 
