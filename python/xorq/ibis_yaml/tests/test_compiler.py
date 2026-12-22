@@ -683,6 +683,17 @@ def test_temp_sqlite_table_shadowing_main_is_bundled(builds_dir, tmp_path, users
     assert any(Path(build_path).rglob("*.parquet"))
 
 
+def test_file_duckdb_table_is_bundled(builds_dir, tmp_path, users_df):
+    con = xo.duckdb.connect(str(tmp_path / "users.duckdb"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
 def test_build_pandas_backend(builds_dir, users_df):
     xo_con = xo.connect()
     pandas_con = xo.pandas.connect()
