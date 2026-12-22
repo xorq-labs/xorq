@@ -2395,9 +2395,9 @@ def replay(
     With `--rebuild`, each entry is re-added under current code: entries
     with no catalog references are re-added from their stored expression;
     entries containing catalog references (Composed, or ExprBuilder
-    wrapping a composition) have the catalog subtree recomposed against
-    their already-rebuilt dependencies in the target catalog. Outer
-    builder wrappings pass through untouched.
+    wrapping a composition) have each catalog source loaded again from its
+    already-rebuilt entry in the target catalog, under the operations the
+    entry stored. Outer builder wrappings pass through untouched.
 
     \b
     Arguments:

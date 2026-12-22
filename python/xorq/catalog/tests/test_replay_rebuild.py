@@ -38,7 +38,7 @@ from xorq.catalog.replay import (
     _rebuild_subexpr,
 )
 from xorq.catalog.tests.conftest import _replay_rebuild, directory_store_config
-from xorq.common.utils.graph_utils import walk_nodes
+from xorq.common.utils.graph_utils import replace_nodes, walk_nodes
 from xorq.expr.builders import TagHandler, register_tag_handler
 from xorq.expr.relations import HashingTag, Tag
 from xorq.ibis_yaml.enums import ExprKind
@@ -337,6 +337,111 @@ def test_rebuild_source_transform_code_composition(source_catalog, target_path):
     assert recovered.source.name == new_source.name
     assert tuple(t.name for t in recovered.transforms) == (new_transform.name,)
     assert recovered.code == "source.select('user_id')"
+
+
+def _negate_amount(expr):
+    return expr.mutate(amount=-expr.amount)
+
+
+def _interior_ops(source_entry, transform_entry):
+    """Ops of the user's own between the source tag and the transform."""
+    return bind(_negate_amount(source_entry.catalog.load("my-source")), transform_entry)
+
+
+def _interior_ops_over_into_backend(source_entry, transform_entry):
+    """The same, over a RemoteTable of the user's own: it wraps the source tag
+    exactly as the one bind() adds does, so the tags alone look like a chain."""
+    loaded = source_entry.catalog.load("my-source")
+    return bind(_negate_amount(loaded.into_backend(xo.connect())), transform_entry)
+
+
+def _interior_ops_between_transforms(source_entry, transform_entry):
+    return bind(_negate_amount(bind(source_entry, transform_entry)), transform_entry)
+
+
+def _interior_ops_under_code(source_entry, transform_entry):
+    code = "source.filter(source.amount < -15)"
+    inner = _negate_amount(bind(source_entry, transform_entry))
+    return inner.filter(inner.amount < -15).hashing_tag(CatalogTag.CODE, code=code)
+
+
+def _edited_transform_step(source_entry, transform_entry):
+    """An op inside the transform's step differs from the transform entry's."""
+    bound = bind(source_entry, transform_entry)
+    (step_filter,) = walk_nodes(ops.Filter, bound)
+    edited = step_filter.to_expr().limit(1).op()
+    return replace_nodes(
+        lambda node, kwargs: (
+            edited
+            if node is step_filter
+            else node.__recreate__(kwargs)
+            if kwargs
+            else node
+        ),
+        bound,
+    ).to_expr()
+
+
+@pytest.fixture
+def signed_catalog(tmp_path):
+    """A source and a transform that keeps every row whatever its sign."""
+    repo = Catalog.init_repo_path(tmp_path / "signed-repo")
+    catalog = Catalog(backend=GitBackend(repo=repo))
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    source_entry = catalog.add(source_expr, aliases=("my-source",))
+    unbound = ops.UnboundTable(name="p", schema=source_expr.schema()).to_expr()
+    transform_entry = catalog.add(
+        unbound.filter(unbound.user_id > 0).select("user_id", "amount"),
+        aliases=("my-transform",),
+    )
+    return catalog, source_entry, transform_entry
+
+
+@pytest.mark.parametrize(
+    "compose",
+    (
+        _interior_ops,
+        _interior_ops_over_into_backend,
+        _interior_ops_between_transforms,
+        _interior_ops_under_code,
+        _edited_transform_step,
+    ),
+)
+def test_rebuild_keeps_ops_the_recipe_does_not_name(
+    signed_catalog, target_path, compose
+):
+    catalog, source_entry, transform_entry = signed_catalog
+    entry = catalog.add(compose(source_entry, transform_entry), aliases=("composed",))
+    expected = entry.load_expr().execute().sort_values("user_id", ignore_index=True)
+    plain = bind(source_entry, transform_entry).execute()
+    assert not expected.equals(plain.sort_values("user_id", ignore_index=True))
+
+    target = _replay_rebuild(catalog, target_path)
+    rebuilt = target.get_catalog_entry("composed", maybe_alias=True)
+    actual = rebuilt.load_expr().execute().sort_values("user_id", ignore_index=True)
+    pd.testing.assert_frame_equal(actual, expected)
+    assert rebuilt.name == entry.name
+
+
+def test_rebuild_composition_over_a_composed_entry(source_catalog, target_path):
+    """The source entry is itself composed, so its own catalog tags sit under
+    the outer source tag."""
+    catalog, _source, _transform, bound_entry = source_catalog
+    unbound = ops.UnboundTable(
+        name="p", schema=bound_entry.lazy_expr.schema()
+    ).to_expr()
+    doubled = catalog.add(
+        unbound.mutate(doubled=unbound.amount * 2), aliases=("doubled",)
+    )
+    entry = catalog.add(bind(bound_entry, doubled), aliases=("nested",))
+
+    target = _replay_rebuild(catalog, target_path)
+    rebuilt = target.get_catalog_entry("nested", maybe_alias=True)
+    assert rebuilt.name == entry.name
+    assert {c["entry_name"] for c in rebuilt.composed_from} <= set(target.list())
+    pd.testing.assert_frame_equal(
+        rebuilt.load_expr().execute(), entry.load_expr().execute()
+    )
 
 
 def test_rebuild_preserves_outer_builder_wrapping(

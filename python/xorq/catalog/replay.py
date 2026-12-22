@@ -12,18 +12,17 @@ catalog, reproducing the source catalog's state.
 Rebuild mode (``rebuild=True``) re-executes each ``AddEntry`` against the
 target catalog under the current code. Entries whose expression contains no
 rebuildable tags are re-added from their stored ``lazy_expr``. Entries
-containing rebuildable tags walk outermost-first: the first ``CatalogTag``
-(SOURCE / TRANSFORM / CODE) goes through :class:`ExprComposer` as a
-single-output builder; any other tag registered via a ``TagHandler``
-goes through the handler's rebuild protocol. The fresh subtree is spliced
-back under any outer wrapping.
+containing rebuildable tags walk outermost-first: a ``CatalogTag`` (SOURCE /
+TRANSFORM / CODE) goes through :func:`_rebuild_catalog_tag`; any other tag
+registered via a ``TagHandler`` goes through the handler's rebuild protocol.
+The fresh subtree is spliced back under any outer wrapping.
 
 Rebuild protocols (see ``xorq.expr.builders.get_rebuild_dispatch``):
   1. Handler-level ``reemit`` callable on the ``TagHandler``.
   2. Domain-object ``reemit(tag_node, rebuild_subexpr)`` method
      (multi-output builders like ``FittedPipeline``).
   3. Domain-object ``with_inputs_translated(remap, to_catalog)`` +
-     ``expr`` (single-output builders like ``ExprComposer``).
+     ``expr`` (single-output builders).
 """
 
 from __future__ import annotations
@@ -73,7 +72,7 @@ def _translate(name, remap):
     Lax by design: callers that pass the result to ``to_catalog.add_alias`` /
     ``to_catalog.remove`` rely on those mutators to surface "no such entry"
     errors with full provenance. The strict equivalent on the recipe-rebuild
-    path is :meth:`ExprComposer.with_inputs_translated`'s ``lookup``.
+    path is :func:`xorq.catalog.composer.translated_entry`.
     """
     return remap.get(name, name)
 
@@ -125,6 +124,43 @@ def _rebuild_expr_for_target(source_entry, to_catalog, ctx):
     )
 
 
+def _rebuild_catalog_tag(tag, *, rebuild_subexpr, to_catalog, ctx):
+    """Rebuild the subtree under a catalog tag against *to_catalog*'s entries.
+
+    A SOURCE is loaded afresh from the entry it was rebuilt as, whatever that
+    entry holds (its own compositions included). A TRANSFORM or CODE step keeps
+    the ops stored under its tag, rebuilt inside, and has only its entry name
+    translated. The ops are not derived again from the entry or the code the
+    tag names: a step can hold ops neither has, such as a ``mutate`` between a
+    loaded entry and ``bind``, and the tags do not show it.
+    """
+    from xorq.catalog.bind import _make_source_expr  # noqa: PLC0415
+    from xorq.catalog.composer import pinned_alias, translated_entry  # noqa: PLC0415
+
+    lookup = partial(translated_entry, remap=ctx.remap, to_catalog=to_catalog)
+    metadata = dict(tag.metadata)
+    match metadata.pop("tag"):
+        case CatalogTag.SOURCE:
+            entry = lookup(metadata["entry_name"])
+            return _make_source_expr(
+                entry,
+                con=tag.parent.source,
+                alias=pinned_alias(metadata.get("alias"), entry),
+            )
+        case CatalogTag.TRANSFORM:
+            entry = lookup(metadata["entry_name"])
+            metadata |= {"entry_name": entry.name, "kind": str(entry.kind)}
+            return rebuild_subexpr(tag.parent.to_expr()).hashing_tag(
+                CatalogTag.TRANSFORM, **metadata
+            )
+        case CatalogTag.CODE:
+            return rebuild_subexpr(tag.parent.to_expr()).hashing_tag(
+                CatalogTag.CODE, **metadata
+            )
+        case other:
+            raise RuntimeError(f"rebuild: unknown catalog tag {other!r}")
+
+
 def _rebuild_subexpr(expr, *, from_catalog, to_catalog, ctx):
     """Rebuild every outermost rebuildable tag in *expr* under current code.
 
@@ -135,11 +171,7 @@ def _rebuild_subexpr(expr, *, from_catalog, to_catalog, ctx):
     fit UDF, and its predict-input subtree reached via the direct tree
     path) all get rebuilt in one pass.
 
-    - Catalog tag (``ExprKind.Composed``): recovers the full
-      ``SOURCE [TRANSFORM*] [CODE]`` chain via ``ExprComposer.from_expr``
-      and rebuilds it atomically via ``with_inputs_translated``. Inner
-      catalog tags inside the chain are rebuilt as part of the same
-      composition.
+    - Catalog tag (``ExprKind.Composed``): see :func:`_rebuild_catalog_tag`.
     - Registered builder tag (``ExprKind.ExprBuilder``): dispatches via
       the handler protocol. The handler's ``reemit`` recursively
       rebuilds its own inputs via the ``rebuild_subexpr`` closure
@@ -147,7 +179,6 @@ def _rebuild_subexpr(expr, *, from_catalog, to_catalog, ctx):
 
     Returns *expr* unchanged when no rebuildable tag is found.
     """
-    from xorq.catalog.composer import ExprComposer  # noqa: PLC0415
     from xorq.common.utils.graph_utils import walk_nodes  # noqa: PLC0415
     from xorq.expr.builders import (  # noqa: PLC0415
         _get_from_tag_node_registry,
@@ -168,15 +199,9 @@ def _rebuild_subexpr(expr, *, from_catalog, to_catalog, ctx):
 
     def _rebuild_tag(tag):
         if _is_catalog_tag(tag):
-            try:
-                composer = ExprComposer.from_expr(tag.to_expr(), from_catalog)
-            except ValueError as e:
-                raise RuntimeError(
-                    f"rebuild: cannot recover composition recipe: {e}. "
-                    "Only bind()/ExprComposer-produced composition shapes "
-                    "can be rebuilt."
-                ) from e
-            return composer.with_inputs_translated(ctx.remap, to_catalog).expr
+            return _rebuild_catalog_tag(
+                tag, rebuild_subexpr=rebuild_subexpr, to_catalog=to_catalog, ctx=ctx
+            )
         dispatch = get_rebuild_dispatch(tag)
         if dispatch is None:
             return None

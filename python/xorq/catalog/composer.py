@@ -1,4 +1,4 @@
-from functools import cached_property
+from functools import cached_property, partial
 
 from attr import Attribute, field, frozen
 from attr.validators import deep_iterable, instance_of, optional
@@ -16,6 +16,26 @@ from xorq.catalog.catalog import CatalogEntry
 def _same_catalog(instance, attribute: Attribute, value):
     if value:
         _validate_one_catalog(instance.source, value)
+
+
+def translated_entry(old_name, *, remap, to_catalog):
+    """The entry of *to_catalog* that *old_name* was rebuilt as."""
+    new_name = remap.get(old_name, old_name) if remap else old_name
+    if new_name not in to_catalog.list():
+        raise RuntimeError(
+            f"rebuild: recipe references {old_name!r} which has not been "
+            f"rebuilt in target (translated to {new_name!r}). This indicates "
+            f"a reference to an entry outside the source catalog, or — "
+            f"less commonly — a non-topological op ordering."
+        )
+    return to_catalog.get_catalog_entry(new_name)
+
+
+def pinned_alias(alias, entry):
+    """*alias*, or *entry*'s first alias when there is none."""
+    if alias is None and entry.aliases:
+        return entry.aliases[0].alias
+    return alias
 
 
 @frozen
@@ -72,27 +92,14 @@ class ExprComposer:
         catalogs.
         """
 
-        def lookup(old_name):
-            new_name = remap.get(old_name, old_name) if remap else old_name
-            if new_name not in to_catalog.list():
-                raise RuntimeError(
-                    f"rebuild: recipe references {old_name!r} which has not been "
-                    f"rebuilt in target (translated to {new_name!r}). This indicates "
-                    f"a reference to an entry outside the source catalog, or — "
-                    f"less commonly — a non-topological op ordering."
-                )
-            return to_catalog.get_catalog_entry(new_name)
-
+        lookup = partial(translated_entry, remap=remap, to_catalog=to_catalog)
         new_source = lookup(self.source.name)
-        pinned_alias = self.alias
-        if pinned_alias is None and new_source.aliases:
-            pinned_alias = new_source.aliases[0].alias
 
         return ExprComposer(
             source=new_source,
             transforms=tuple(lookup(t.name) for t in self.transforms),
             code=self.code,
-            alias=pinned_alias,
+            alias=pinned_alias(self.alias, new_source),
         )
 
     @classmethod
@@ -102,6 +109,10 @@ class ExprComposer:
         Walks the HashingTag nodes embedded by a prior ``ExprComposer.expr``
         call and reconstructs the original ``source``, ``transforms``,
         ``code``, and ``alias`` fields.
+
+        Only the tags are read: an op between two of them that no entry holds
+        (``bind(loaded.mutate(...), transform)``) is not in the recipe, and
+        nothing says so. Do not rebuild an arbitrary expression from it.
 
         Parameters
         ----------
