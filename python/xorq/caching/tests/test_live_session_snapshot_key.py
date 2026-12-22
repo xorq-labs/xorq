@@ -12,6 +12,7 @@ import pytest
 import xorq.api as xo
 from xorq.caching import (
     ParquetCache,
+    ParquetDummySnapshotCache,
     ParquetSnapshotCache,
     ParquetTTLSnapshotCache,
     SourceSnapshotCache,
@@ -219,12 +220,22 @@ def test_two_catalog_entries_of_same_named_tables_raise(tmp_path: Path) -> None:
 def test_building_two_live_sessions_uncached_tables_does_not_raise(
     tmp_path: Path,
 ) -> None:
-    # a build projects an uncached root's key with a cache exempt from the
-    # refusal
+    # a build projects an uncached root's key without claiming it
     first = _session_table(xo.connect, FIRST)
     second = _session_table(xo.connect, SECOND)
     for name, table in (("first", first), ("second", second)):
         assert build_expr(table, builds_dir=tmp_path / name)
+
+
+def test_a_dummy_snapshot_cache_claims_no_key(
+    live_sources: LiveSourceRecord,
+) -> None:
+    # the dummy cache is exempt by class, even keyed directly
+    cache = ParquetDummySnapshotCache.from_kwargs()
+    first = _session_table(xo.connect, FIRST)
+    second = _session_table(xo.connect, SECOND)
+    assert cache.calc_key(first) == cache.calc_key(second)
+    assert len(live_sources) == 0
 
 
 @pytest.mark.parametrize("connect", EXECUTABLE)

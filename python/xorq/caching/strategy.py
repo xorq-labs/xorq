@@ -152,9 +152,9 @@ class LiveSource:
 
     ``ref`` is a weakref to the source, so the record never keeps a session
     alive, and a source whose id is reused after collection is never taken
-    for the one recorded. ``token`` is the source's content token where one
-    exists to compare, ``None`` for a session table (whose contents are
-    mutable and are not compared).
+    for the one recorded. ``token`` is reserved for a source's content token:
+    no caller sets it yet, so every entry holds ``None`` and no claim
+    compares it.
     """
 
     ref = field(validator=instance_of(weakref.ref))
@@ -177,7 +177,8 @@ class LiveSourceRecord:
 
     The record is keyed by the computed key, so a table read under two
     different expressions collides only where their keys do. It is never
-    part of a key.
+    part of a key. An entry is freed only when its source is collected, so a
+    session that lives for the process keeps one entry per key it produced.
     """
 
     def __init__(self) -> None:
