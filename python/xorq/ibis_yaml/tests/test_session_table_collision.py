@@ -150,6 +150,29 @@ def test_a_snapshot_cache_does_not_serve_one_sessions_union_for_another(
         left.union(right).union(right).cache(cache).execute()
 
 
+@pytest.mark.parametrize(
+    "helper",
+    [
+        pytest.param(name, id=name)
+        for name in (
+            "get_key",
+            "get_keys",
+            "get_cache_path",
+            "get_cache_paths",
+            "cache_exists",
+        )
+    ],
+)
+def test_the_ls_key_helpers_refuse_same_named_tables_of_two_sessions(
+    helper: str, tmp_path: Path
+) -> None:
+    # the helpers derive the key execution would use, so they refuse as it does
+    expr, _ = _union_of_two_sessions(xo.connect)
+    cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "cache")
+    with pytest.raises(SessionTableCollisionError):
+        getattr(expr.cache(cache).ls, helper)()
+
+
 @pytest.mark.parametrize("connect", SESSION_HELD_IN_SNAPSHOT_KEYS)
 def test_a_snapshot_key_of_one_sessions_table_read_twice(
     connect: Callable[[], Any],
@@ -242,7 +265,6 @@ def test_a_snapshot_key_of_two_sessions_tables_of_two_namespaces() -> None:
 
 
 @pytest.mark.datafusion
-@pytest.mark.pandas
 def test_a_snapshot_key_of_two_backends_tables_of_one_name() -> None:
     # a backend's name enters its snapshot key, so these key apart; both
     # backends give "t" one schema and one namespace

@@ -103,6 +103,10 @@ def refuse_session_table_collision(expr: Expr) -> None:
     which of the two tables sits where can get one key. This is the
     snapshot-key twin of the expr.yaml guard
     ``xorq.ibis_yaml.common._refuse_session_table_collision``.
+
+    Like that guard, the check reads the profile, not the table: one file
+    read into two in-memory duckdb sessions under one name is refused,
+    though both tables hold the same rows.
     """
     from xorq.common.exceptions import SessionTableCollisionError  # noqa: PLC0415
 
