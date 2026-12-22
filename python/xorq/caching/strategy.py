@@ -78,10 +78,31 @@ def snapshot_normalize_read(read: Read) -> tuple:
     return ("snapshot_normalize_read", read.schema, tpls)
 
 
+def snapshot_keys_by_name(con: Any) -> bool:
+    """Whether a snapshot key names *con* by its backend name alone.
+
+    True for the name-only backends, and for an in-memory sqlite connection,
+    which xorq_dasher's backend rule would key on ``id(con.con)``: an address
+    that changes in every process, so a build id over it would never repeat.
+    ``SnapshotStrategy.normalize_backend`` keys by it, and the session-table
+    refusals select by it, so a backend keyed by name is always refused where
+    two sessions share a table's name. Read from the profile, as
+    ``is_in_memory_sqlite`` is: asking the backend would connect a lazy one.
+    """
+    from xorq.common.enums import BackendName  # noqa: PLC0415
+    from xorq.common.utils.session_utils import is_in_memory_sqlite  # noqa: PLC0415
+
+    return con.name in NAME_ONLY_BACKEND_NAMES or (
+        con.name == BackendName.SQLITE
+        and is_in_memory_sqlite(con._profile)  # xorq-style: disable=protected-access
+    )
+
+
 def _name_keyed_session_tables(expr: Expr) -> tuple[ops.DatabaseTable, ...]:
     """The backend tables of *expr* whose snapshot key does not name a session.
 
-    A name-only backend normalizes to its name, and a table to its name,
+    A backend keyed by name (``snapshot_keys_by_name``) normalizes to its
+    name, and a table to its name,
     schema and namespace, so where the session holds the data
     (``is_session_held``) nothing in the key says which session's table it is.
     """
@@ -93,7 +114,7 @@ def _name_keyed_session_tables(expr: Expr) -> tuple[ops.DatabaseTable, ...]:
         dt
         for dt in walk_nodes(ops.DatabaseTable, expr)
         if lookup_view_normalizer(dt, snapshot=True) is None
-        and dt.source.name in NAME_ONLY_BACKEND_NAMES
+        and snapshot_keys_by_name(dt.source)
         # read from the profile, as to_profile_name does: a lazy source stays
         # unconnected
         and is_session_held(dt.source._profile)  # xorq-style: disable=protected-access
@@ -405,10 +426,10 @@ class SnapshotStrategy(CacheStrategy):
         # In-memory backends identified by name alone; remote backends
         # delegate to HASHER.normalize which raises if unregistered. The name
         # set is canonical (constants.NAME_ONLY_BACKEND_NAMES), never respelled
-        # here — see test_backend_names.py (gh-1842).
-        name = con.name
-        if name in NAME_ONLY_BACKEND_NAMES:
-            return (name, None)
+        # here — see test_backend_names.py (gh-1842). In-memory sqlite is keyed
+        # by name too (``snapshot_keys_by_name``).
+        if snapshot_keys_by_name(con):
+            return (con.name, None)
         return HASHER.normalize(con)
 
     @staticmethod

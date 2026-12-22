@@ -32,6 +32,7 @@ SESSION_HELD_NAME_ONLY = [
     ),
     pytest.param(lambda: xo.pandas.connect(), id="pandas", marks=pytest.mark.pandas),
     pytest.param(lambda: xo.connect(), id="xorq"),
+    pytest.param(lambda: xo.sqlite.connect(), id="sqlite", marks=pytest.mark.sqlite),
 ]
 
 # executing a cached pandas table refuses to transfer it, which is not this
