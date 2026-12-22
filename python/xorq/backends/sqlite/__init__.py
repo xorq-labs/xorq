@@ -78,7 +78,7 @@ class Backend(IbisSQLiteBackend):
 
     def holds_in_session(self, table_name: str, database: str | None = None) -> bool:
         """Whether ``table_name`` is a ``temp`` or ``main`` table of an
-        in-memory database, which no other connection can open.
+        in-memory database, which a fresh process's connection cannot open.
 
         A file-backed database answers False without a query, ``temp``
         tables included: its reload would ingest into the file. On an
