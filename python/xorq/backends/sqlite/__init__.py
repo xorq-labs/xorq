@@ -77,14 +77,17 @@ class Backend(IbisSQLiteBackend):
         return "temp" in schemas or (bool(schemas) and "main" not in schemas)
 
     def holds_in_session(self, table_name: str, database: str | None = None) -> bool:
-        """Whether ``table_name`` resolves, on this connection, to data that
-        only this connection holds: a ``temp`` table, or a ``main`` table of
-        an in-memory database.
+        """Whether ``table_name`` resolves, on this connection, to a ``temp``
+        table or to a ``main`` table of an in-memory database.
 
-        ``database`` is the schema the name is qualified with, if any;
-        unqualified, the name resolves as SQLite resolves it, ``temp`` before
-        ``main``. A table in an attached database is not held, whether or not
-        ``main`` is in memory.
+        ``database`` is the schema the name is qualified with, if any, and is
+        trusted without a lookup; unqualified, the name resolves as SQLite
+        resolves it, ``temp`` before ``main``. The answer reads the schema's
+        name, not where its data lives: a table in an attached database is
+        reported not held even when that database is ``:memory:``, and a
+        ``temp`` view is reported held even when it reads an attached file.
+        Unqualified, it queries the connection, so it runs only on the thread
+        that opened it.
         """
         if database is None:
             with closing(self.con.cursor()) as cur:
