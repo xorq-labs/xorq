@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import itertools
@@ -8,10 +10,12 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +34,7 @@ import xorq.expr.datatypes as dt
 import xorq.expr.relations
 import xorq.vendor.ibis as ibis
 import xorq.vendor.ibis.expr.operations.relations as rel
+import xorq.vendor.ibis.expr.types as ir
 from xorq import udf
 from xorq.caching import (
     ParquetCache,
@@ -50,6 +55,7 @@ from xorq.common.utils.defer_utils import (
 from xorq.common.utils.file_utils import normalize_read_path_md5sum
 from xorq.common.utils.graph_utils import find_all_sources, walk_nodes
 from xorq.common.utils.name_utils import get_uid_prefix
+from xorq.common.utils.provenance_utils import get_expr_hash
 from xorq.conftest import array_types_df
 from xorq.expr.ml.pipeline_lib import get_outermost_pipeline
 from xorq.expr.operations import _MISSING
@@ -586,6 +592,153 @@ def test_roundtrip_database_table_behind_cache(
     )
     roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
     assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
+
+
+@pytest.mark.parametrize(
+    "backend",
+    (
+        pytest.param("sqlite", id="sqlite-memory"),
+        pytest.param("duckdb", id="duckdb-memory"),
+    ),
+)
+def test_roundtrip_session_held_table(builds_dir, users_df, backend):
+    con = getattr(xo, backend).connect()
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
+def test_file_sqlite_table_is_not_bundled(builds_dir, tmp_path, users_df):
+    con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    con.insert("users", pd.DataFrame({"user_id": [6], "age": [50], "name": ["Finn"]}))
+
+    loaded = load_expr(build_path).execute()
+    assert sorted(loaded.user_id) == [2, 4, 5, 6]
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+def test_attached_sqlite_file_is_not_bundled(builds_dir, tmp_path, users_df):
+    file_con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    file_con.create_table("users", users_df)
+    con = xo.sqlite.connect()
+    con.attach("other", str(tmp_path / "users.db"))
+    t = con.table("users")
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    file_con.insert(
+        "users", pd.DataFrame({"user_id": [6], "age": [50], "name": ["Finn"]})
+    )
+
+    loaded = load_expr(build_path).execute()
+    assert sorted(loaded.user_id) == [2, 4, 5, 6]
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+def test_qualified_attached_sqlite_table_is_not_bundled(builds_dir, tmp_path, users_df):
+    file_con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    file_con.create_table("users", users_df)
+    con = xo.sqlite.connect()
+    con.create_table("users", users_df.head(1))
+    con.attach("other", str(tmp_path / "users.db"))
+    t = con.table("users", database="other")
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    file_con.insert(
+        "users", pd.DataFrame({"user_id": [6], "age": [50], "name": ["Finn"]})
+    )
+
+    loaded = load_expr(build_path).execute()
+    assert sorted(loaded.user_id) == [2, 4, 5, 6]
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+def test_temp_sqlite_table_on_file_is_not_bundled(builds_dir, tmp_path, users_df):
+    db_path = tmp_path / "users.db"
+    con = xo.sqlite.connect(str(db_path))
+    con.create_table("users", users_df.head(1))
+    con.create_table("users", users_df, temp=True)
+    t = con.table("users")
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    load_expr(build_path)
+
+    with contextlib.closing(sqlite3.connect(db_path)) as raw:
+        ((n_main,),) = raw.execute("SELECT count(*) FROM main.users").fetchall()
+    assert n_main == 1
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+@pytest.mark.parametrize(
+    "database",
+    (
+        pytest.param("temp", id="qualified"),
+        pytest.param(None, id="unqualified"),
+    ),
+)
+def test_temp_memory_sqlite_table_is_bundled(builds_dir, users_df, database):
+    con = xo.sqlite.connect()
+    con.create_table("users", users_df, temp=True)
+    t = con.table("users", database=database)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
+def test_file_sqlite_table_builds_off_connecting_thread(builds_dir, tmp_path, users_df):
+    con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        build_path = pool.submit(build_expr, expr, builds_dir=builds_dir).result()
+
+    assert sorted(load_expr(build_path).execute().user_id) == [2, 4, 5]
+
+
+@pytest.mark.parametrize(
+    ("name", "database"),
+    (
+        pytest.param("USERS", None, id="name-case"),
+        pytest.param("users", "MAIN", id="qualifier-case"),
+    ),
+)
+def test_memory_sqlite_table_read_in_another_case_is_bundled(
+    builds_dir, users_df, name, database
+):
+    con = xo.sqlite.connect()
+    con.create_table("users", users_df)
+    t = con.table(name, database=database)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
+def test_file_duckdb_table_is_bundled(builds_dir, tmp_path, users_df):
+    con = xo.duckdb.connect(str(tmp_path / "users.duckdb"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
 
 
 def test_build_pandas_backend(builds_dir, users_df):
@@ -1170,13 +1323,14 @@ def test_build_lineage_of_a_bundled_memtable_names_no_original_location(
     assert read["table_name"] == "people"
 
 
-def test_build_lineage_collapses_twin_tables_as_expr_yaml_does(
+def test_build_lineage_shows_twin_tables_once_by_node_hash(
     tmp_path: Path,
 ) -> None:
     # Two in-memory tables with the same name and contents, on two
     # connections, bundle to one parquet, and expr.yaml stores them as one
-    # Read. Lineage is that stored graph, so it shows one leaf and one
-    # RemoteTable where the expression has two of each.
+    # Read. The two RemoteTables stay two definitions, so they load as two
+    # tables, but the ordinal that names the second apart is no part of its
+    # node_hash: both share one, and lineage, keyed by node_hash, shows one.
     con = xo.connect()
     left = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
     right = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
@@ -1185,7 +1339,13 @@ def test_build_lineage_collapses_twin_tables_as_expr_yaml_does(
 
     build_dir = build_expr(expr, builds_dir=tmp_path)
 
+    stored = yaml12.parse_yaml((build_dir / DumpFiles.expr).read_text())["definitions"][
+        "nodes"
+    ].values()
+    remote_hashes = [n["node_hash"] for n in stored if n["op"] == "RemoteTable"]
     types = [n["type"] for n in _lineage_nodes(build_dir)]
+    assert len(remote_hashes) == 2
+    assert len(set(remote_hashes)) == 1
     assert types.count("Read") == 1
     assert types.count("RemoteTable") == 1
 
@@ -1777,6 +1937,72 @@ def test_relocate_reads_build_is_load_rebuild_hash_stable(
         load_expr(fresh), builds_dir=builds_dir / "rebuilt", relocate_reads=True
     )
     assert fresh.name == rebuilt.name
+
+
+def _remote_join(right: Callable[[ir.Table], ir.Table] = identity) -> ir.Table:
+    # into_backend twice: two twin RemoteTables, which differ only in their
+    # generated names, so they share a token. ``right`` changes what the
+    # right side moves: a table of the same name elsewhere, or a filter of
+    # this one.
+    source, into = xo.connect(), xo.connect()
+    table = source.create_table("t", pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]}))
+    left = table.into_backend(into)
+    other = right(table).into_backend(into).view()
+    return left.join(other, left.b == other.a)
+
+
+def test_a_join_of_twin_remote_tables_is_load_rebuild_hash_stable(
+    builds_dir: pathlib.Path,
+) -> None:
+    """expr.yaml names the two RemoteTables apart, so the loaded join has the
+    two leaves the built one had, and hashes as it did."""
+    fresh = build_expr(_remote_join(), builds_dir=builds_dir / "fresh")
+    loaded = load_expr(fresh)
+    rebuilt = build_expr(loaded, builds_dir=builds_dir / "rebuilt")
+    assert fresh.name == rebuilt.name == get_expr_hash(loaded)
+
+
+def test_a_cached_join_of_twin_remote_tables_keeps_its_cache_key(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A loaded build finds what a live run cached: the loaded join keeps both
+    RemoteTables, so its cache key is the live one."""
+    database = str(tmp_path / "t.db")
+    xo.sqlite.connect(database=database).create_table(
+        "t", pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]})
+    )
+    table = xo.sqlite.connect(database=database).table("t")
+    into = xo.connect()
+    left, right = table.into_backend(into), table.into_backend(into).view()
+    expr = left.join(right, left.b == right.a).cache(
+        ParquetCache.from_kwargs(base_path=tmp_path / "cache")
+    )
+    loaded = load_expr(build_expr(expr, builds_dir=tmp_path / "builds"))
+    live_key, loaded_key = (
+        tuple(node.cache.calc_key(node.parent) for node in walk_nodes(CachedNode, e))
+        for e in (expr, loaded)
+    )
+    assert live_key == loaded_key
+
+
+@pytest.mark.parametrize(
+    "right",
+    [
+        pytest.param(
+            lambda table: xo.connect().create_table(
+                "t", pd.DataFrame({"a": [1, 2, 3], "b": [3, 1, 2]})
+            ),
+            id="other-table",
+        ),
+        pytest.param(lambda table: table.filter(table.a > 1), id="other-remote-expr"),
+    ],
+)
+def test_a_join_of_two_remote_tables_hashes_apart_from_a_twin_join(
+    right: Callable[[ir.Table], ir.Table],
+) -> None:
+    # a control: the structural SQL of the two joins can match, and only the
+    # leaves tell them apart
+    assert get_expr_hash(_remote_join(right)) != get_expr_hash(_remote_join())
 
 
 def test_relocatable_api_and_flag_produce_same_hash(

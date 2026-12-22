@@ -112,6 +112,11 @@ def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None, as_stored
     ``node_hash`` the build recorded; under ``SnapshotStrategy`` each node is
     hashed as its stored counterpart, so a hash copied from the build's
     expr.yaml or lineage finds it.
+
+    Twin RemoteTables (one remote expression moved twice) share a
+    ``node_hash`` (see ``OrdinalName``), and so do equal nodes above each
+    twin. A lookup of one of them raises "found multiple nodes", live and,
+    since a loaded build keeps the twins apart, loaded.
     """
 
     def matching(hash_of):
