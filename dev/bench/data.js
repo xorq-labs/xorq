@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797876378597,
+  "lastUpdate": 1797929007766,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -117502,6 +117502,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.17031224984062682",
             "extra": "mean: 1.3574270366000178 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1c96f4ce82a707a18bfb4afa375fc93a724646ed",
+          "message": "fix(ibis_yaml): bundle in-memory sqlite tables into builds (#2836)\n\n## What breaks\n\nA table created on an in-memory sqlite connection builds without error,\nbut the loaded build cannot find it:\n\n```python\ncon = xo.sqlite.connect()                 # :memory:\nt = con.create_table(\"users\", df)\nexpr = t.filter(t.age > 30)\nload_expr(build_expr(expr)).execute()     # sqlite3.OperationalError: no such table: users\n```\n\n`load_expr` succeeds; `execute()` raises, in the building process and in\na fresh one. The same shape on in-memory duckdb loads its rows.\n\n## Cause\n\n`ExprDumper._replace_tables` (`python/xorq/ibis_yaml/compiler.py`)\nwrites a `DatabaseTable`'s data into the build, and swaps in a\n`deferred_read_parquet` Read, only when the backend's name is in\n`memory_backends` (pandas, duckdb, datafusion, xorq_datafusion). sqlite\nis not in it, so an in-memory sqlite table goes into `expr.yaml` by\nname, and the load's fresh `:memory:` connection has no such table.\n\n## Change\n\n`_bundles_database_table(node)` bundles a `DatabaseTable` when its\nbackend is in `memory_backends`, **or** when it is a `temp` or `main`\ntable of an in-memory sqlite database. The sqlite backend's new\n`holds_in_session(table_name, database)` decides that per table. On a\nfile-backed database it answers False before any query. On an in-memory\none it trusts a qualifier, and otherwise looks the name up in `temp` and\n`main`.\n\n- A table in a file ATTACHed to an in-memory connection stays named, so\nthe loaded build reads the file's current rows, as on main.\n- `memory_backends` itself is unchanged, so `catalog/drift.py`'s\n`read_is_session_scoped`, which also reads it, is unchanged.\n- Adding `\"sqlite\"` to `memory_backends` instead was rejected: it would\nbundle file-backed sqlite tables too, turning a build that reads the\nlive table into a snapshot.\n- A `temp` table on a file-backed database stays named, as on main.\nBundling it was tried at an earlier head and dropped, because its reload\ningested the snapshot into the file and replaced a same-named `main`\ntable.\n- An earlier head of this PR read the connection's profile\n(`is_session_held`) instead, which bundled attached files. The per-table\ncheck replaced it.\n\n## Known limits\n\n- **A `temp` table on a file-backed sqlite database is named, as on\nmain, so its build does not reproduce it.** When it is read qualified\n(as `create_table(..., temp=True)` returns it), `load_expr` succeeds and\n`execute()` raises `no such table: temp.users`. When it is read\nunqualified and shadows a `main` table of the same name, the loaded\nbuild silently returns the `main` table's rows: 1 row where the original\nsaw 5. Both were measured by round 3's reviewer on this branch before\nits last two commits, with the same results on main.\n- **An in-memory sqlite build cannot be made off the thread that opened\nits connection.** Bundling reads the table's data through that\nthread-bound connection, so `build_expr` raises\n`sqlite3.ProgrammingError`. On main the same build returned a build id,\nand that build then failed at `execute()` (measured by round 3's\nreviewer). A file-backed build off-thread works\n(`test_file_sqlite_table_builds_off_connecting_thread`).\n- **A table in an ATTACHed in-memory sqlite database is named, not\nbundled,** so its load fails (measured by round 2's reviewer; on main,\nreasoned, the same). The check reads the schema's name, not whether its\ndatabase has a file.\n- **Sub-millisecond timestamps are truncated on load.** A bundled\nin-memory sqlite `TIMESTAMP` column reloads as `TIMESTAMP(6)`, which the\ncompiled SQL reads through `STRFTIME('%f')`. Measured: `01:02:03.123456`\nloads as `01:02:03.123000`. On main the same build does not load at all.\nThe fix belongs in the sqlite backend's reload, outside this diff.\n- **Some in-memory sqlite tables still do not load.** A table with a\n`DECIMAL`/`NUMERIC` column, or with an all-null column, fails inside\n`load_expr`. On main these fail at `execute()`. This was found by the\nreviewer's probe and not re-run here.\n\n## Tests\n\nIn `python/xorq/ibis_yaml/tests/test_compiler.py`:\n- `test_roundtrip_session_held_table[sqlite-memory]` fails on main (`no\nsuch table: users`) and passes here. `[duckdb-memory]` is the control\nand passes on both.\n- `test_file_sqlite_table_is_not_bundled` builds a file-backed sqlite\ntable, inserts a row after the build, and checks that the loaded build\nsees the row and that no parquet was bundled.\n- `test_attached_sqlite_file_is_not_bundled` and\n`test_qualified_attached_sqlite_table_is_not_bundled` do the same for a\nfile ATTACHed to an in-memory connection, read unqualified and qualified\n(the qualified one with a `main` table of the same name).\n- `test_temp_sqlite_table_on_file_is_not_bundled` builds a `temp` table\non a file database that also has a `main` table of the same name, loads\nthe build, and checks that the file's `main` table is unchanged and that\nno parquet was bundled. At an earlier head of this PR the load rewrote\nthat table.\n- `test_temp_memory_sqlite_table_is_bundled[qualified|unqualified]`\nchecks that a `temp` table on an in-memory database is bundled and\nround-trips.\n- `test_file_sqlite_table_builds_off_connecting_thread` builds a\nfile-backed table on a worker thread and loads it.\n- `test_memory_sqlite_table_read_in_another_case_is_bundled` reads an\nin-memory table as `USERS`, and qualified as `MAIN`, and checks that it\nis still bundled.\n- `test_file_duckdb_table_is_bundled` checks that a file-backed duckdb\ntable is still bundled.\n\nOn this branch, before and after its last code commit: `pytest\npython/xorq/ibis_yaml/tests/test_compiler.py -k 'session_held_table or\nsqlite_table or sqlite_file or duckdb_table or another_case or\noff_connecting'` → `12 passed`.\n\nEach change below was applied alone to `holds_in_session` before the\nlast two commits, checked to have changed the file as intended, and run\nagainst that command. The author ran them, and round 3's reviewer re-ran\nall nine with the same results.\n\n| change to `holds_in_session` | result |\n|---|---|\n| restored to an earlier head's version | caught:\n`test_temp_sqlite_table_on_file_is_not_bundled`,\n`test_file_sqlite_table_builds_off_connecting_thread` |\n| in-memory early return deleted | caught: those two and\n`test_file_sqlite_table_is_not_bundled` |\n| early return moved after the lookup | caught:\n`test_file_sqlite_table_builds_off_connecting_thread` |\n| `\"temp\"` dropped, unqualified | caught:\n`test_temp_memory_sqlite_table_is_bundled[unqualified]` |\n| `\"temp\"` dropped, qualified | caught: `[qualified]` |\n| `\"main\"` dropped, unqualified | caught:\n`test_roundtrip_session_held_table[sqlite-memory]`, `[name-case]` |\n| qualifier ignored | caught:\n`test_qualified_attached_sqlite_table_is_not_bundled` |\n| qualifier `casefold()` removed | caught: `[qualifier-case]` |\n| `COLLATE NOCASE` removed | caught: `[name-case]` |\n\nThe gate's other clauses were probed at an earlier head of this PR and\nreproduced by round 2's reviewer: the profile-read revert, and deleting\nthe `memory_backends` clause (caught by\n`test_file_duckdb_table_is_bundled` and `[duckdb-memory]`).\n\nNot pinned by a local test: the `backend.name == BackendName.SQLITE`\nguard in `_bundles_database_table`. Without it a postgres table would\nreach `holds_in_session` and raise `AttributeError` (reasoned, not run:\npostgres was not running locally).\n\nLocal wider run on this branch before its last two commits: `pytest\npython/xorq/ibis_yaml python/xorq/backends/sqlite\npython/xorq/backends/duckdb python/xorq/catalog -n 8 -W ignore` gives\n`15 failed, 3571 passed, 49 skipped, 3 xfailed, 1 xpassed`.\n- 6 are postgres tests failing with `Connection refused` on\n127.0.0.1:5432; postgres was not running locally.\n- 7 are `catalog/tests/test_rebase.py` tests that assert on warnings,\nwhich `-W ignore` suppressed. Re-run without it: `7 passed`.\n- 2 are catalog tests (`test_init_default`, `test_from_kwargs_default`)\nthat fail when `XORQ_DEFAULT_CATALOG` is unset, as it was for this run.\nThey pass with `XORQ_DEFAULT_CATALOG=default`.\n\nThe new tests are in the same file as this PR's earlier ones, which CI\nruns in ci-test's `core` entry.\n\n## Which hashes move\n\nBuild id (`build_expr(expr).name`) and the sha256 of `expr.yaml`, main\nvs this branch, one fresh process per run, two runs each, with each\nfile-backed database at the same path on both sides:\n\n| table on | build id | `expr.yaml` |\n|---|---|---|\n| file-backed sqlite | unchanged | unchanged |\n| in-memory duckdb | unchanged | unchanged |\n| file-backed duckdb | unchanged | unchanged |\n| in-memory sqlite | differs on every run, on main as here | changes\n(now a Read); stable across runs on each side |\n\nA file-backed database's build id and `expr.yaml` include its path, so\nthis comparison holds only at equal paths.\n\nThe table covers these four cases only. Round 3's reviewer re-measured\nall four rows against main before the last two commits, with two\nfresh-process runs each and the databases at equal paths; every row\nheld. The last two commits change no behaviour and were not re-measured:\none drops a `casefold()` of schema names sqlite already reports in lower\ncase, and the other changes a docstring.\n\nThe per-run build id of in-memory sqlite is not addressed here; #2837\naddresses it.\n\nThe author first measured the table before the per-table check, and\nround 1's reviewer re-ran it then; on the in-memory rows, the re-run's\n`expr.yaml` hashes matched the author's.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T03:37:37-05:00",
+          "tree_id": "0193acce3021cbc332145b04efdd18c5dba4431a",
+          "url": "https://github.com/xorq-labs/xorq/commit/1c96f4ce82a707a18bfb4afa375fc93a724646ed"
+        },
+        "date": 1797929001916,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 9.939226272959365,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00615855676354168",
+            "extra": "mean: 100.61145330000159 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.908248878188203,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05008223254924604",
+            "extra": "mean: 343.8495266000018 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.0994256769355328,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10340455125212264",
+            "extra": "mean: 909.5658042000025 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.6292012032340124,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014785038184924576",
+            "extra": "mean: 275.5427280000049 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.1736491394016344,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0461729271152542",
+            "extra": "mean: 315.09469259999605 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.146727835128746,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0488684810025024",
+            "extra": "mean: 317.79043259999185 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 224.69611535619651,
+            "unit": "iter/sec",
+            "range": "stddev: 0.020170511296317244",
+            "extra": "mean: 4.4504552222220815 msec\nrounds: 432"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.699520607850239,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12516658810620307",
+            "extra": "mean: 175.45335279999676 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 25.79369005270521,
+            "unit": "iter/sec",
+            "range": "stddev: 0.046541762965161465",
+            "extra": "mean: 38.76917176087108 msec\nrounds: 46"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 13.912179442396017,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0795149859658624",
+            "extra": "mean: 71.87946389999809 msec\nrounds: 20"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 35.26972325520303,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0066572605516617795",
+            "extra": "mean: 28.352930153838923 msec\nrounds: 39"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 12.972919124426081,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007598261969787145",
+            "extra": "mean: 77.08365329412625 msec\nrounds: 17"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 9.79928021641014,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011741045018732722",
+            "extra": "mean: 102.04831149999904 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.232944034854671,
+            "unit": "iter/sec",
+            "range": "stddev: 0.022212974962837202",
+            "extra": "mean: 138.25628888888434 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 5.1241018938115275,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0533782168128932",
+            "extra": "mean: 195.15615042856942 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 5.678898727741694,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00632851871304686",
+            "extra": "mean: 176.09047950000445 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.1610091214117015,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04520158737550587",
+            "extra": "mean: 316.35467080000126 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.179485538089974,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05556552863068497",
+            "extra": "mean: 314.5162914000025 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.9553997845500715,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09047335944159846",
+            "extra": "mean: 511.4043725999977 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.9627862340684947,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09372768337182863",
+            "extra": "mean: 509.47983159999245 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.762136145115401,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07823698300241518",
+            "extra": "mean: 567.4930412000094 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.7556657035248202,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11423161390982979",
+            "extra": "mean: 569.584516000009 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.4881003875425862,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11153281216210749",
+            "extra": "mean: 671.9976746000157 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.3655336025060496,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08459275490604005",
+            "extra": "mean: 732.3144579999962 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.1613206412909896,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10777463955703658",
+            "extra": "mean: 861.0886300000175 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.671192063621108,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11415680743858388",
+            "extra": "mean: 1.489886508199993 sec\nrounds: 5"
           }
         ]
       }
