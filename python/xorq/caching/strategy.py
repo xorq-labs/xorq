@@ -10,13 +10,7 @@ from attr import field, frozen
 from attr.validators import instance_of
 
 from xorq.common.constants import NAME_ONLY_BACKEND_NAMES
-from xorq.common.utils.dasher._canonical import (
-    normalize_memory_databasetable_canonical,
-)
-from xorq.common.utils.dasher._relations import (
-    lookup_view_normalizer,
-    read_identity_kwargs,
-)
+from xorq.common.utils.dasher._relations import read_identity_kwargs
 
 
 if TYPE_CHECKING:
@@ -205,6 +199,9 @@ class SnapshotStrategy(CacheStrategy):
         # and ``lookup_view_normalizer`` raises rather than let a
         # DatabaseTableView reach it.
         from xorq.common.enums import BackendName  # noqa: PLC0415
+        from xorq.common.utils.dasher._relations import (  # noqa: PLC0415
+            lookup_view_normalizer,
+        )
         from xorq.common.utils.redshift_utils import (  # noqa: PLC0415
             resolve_redshift_schema,
         )
@@ -216,13 +213,6 @@ class SnapshotStrategy(CacheStrategy):
         normalizer = lookup_view_normalizer(dt, snapshot=True)
         if normalizer is not None:
             result = normalizer(dt)
-        elif dt.source.name == BackendName.SQLITE and dt.source.is_in_memory():
-            # The fallback's `source` part would key an in-memory sqlite
-            # connection on id(con.con) (xorq_dasher's backend rule): an
-            # address that changes in every process. Its name alone would
-            # give two sessions' same-named tables one key. Its data is its
-            # identity, as on the cache path.
-            result = normalize_memory_databasetable_canonical(dt)
         else:
             keys = ("name", "schema", "source", "namespace")
             result = tuple((k, getattr(dt, k)) for k in keys)
