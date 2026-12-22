@@ -97,7 +97,7 @@ class Backend(IbisSQLiteBackend):
             return database.casefold() in ("temp", "main")
         with closing(self.con.cursor()) as cur:
             schemas = {
-                schema.casefold()
+                schema
                 for (schema,) in cur.execute(
                     "SELECT schema FROM pragma_table_list "
                     "WHERE name = ? COLLATE NOCASE",
