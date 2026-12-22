@@ -196,6 +196,7 @@ def test_two_loaded_builds_of_same_named_tables_raise(
         second.cache(cache).execute()
 
 
+@pytest.mark.uv_export
 def test_two_catalog_entries_of_same_named_tables_raise(tmp_path: Path) -> None:
     # two catalogs: both builds hash alike, so one catalog keeps one entry
     entries = tuple(
