@@ -50,18 +50,40 @@ def serialize_callable(fn: callable) -> str:
     return encoded
 
 
-def pickled_callable(fn: callable) -> Pickled:
+def pickled_callable(fn: callable, context: TranslationContext | None) -> Pickled:
     """*fn* serialized for expr.yaml, hashed by its dasher token.
 
     The structural hash tokenizes a callable the same way; the pickle bytes
-    never reach a hash (see ``Pickled``).
+    never reach a hash (see ``Pickled``). With a *context*, the bytes go to
+    its registry and the value is their ref (``Registry.register_pickle``);
+    with ``None`` the value is the bytes themselves, as before the registry
+    held them.
     """
-    return Pickled(serialize_callable(fn), tokenize(fn))
+    pickled = Pickled(serialize_callable(fn), tokenize(fn))
+    match context:
+        case None:
+            return pickled
+        case _:
+            return context.registry.register_pickle(pickled)
 
 
 def deserialize_callable(encoded_fn: str) -> callable:
     pickled = base64.b64decode(encoded_fn)
     return cloudpickle.loads(pickled)
+
+
+def unpickled_callable(value: str, context: TranslationContext | None) -> callable:
+    """The callable an expr.yaml *value* holds: a pickle ref, or a pickle
+    written inline (``Registry.pickle``). With ``None``, as ``pickled_callable``
+    writes without a context, only an inline pickle reads; a ref raises
+    ``Registry.get``'s ``ValueError``, there being no registry to hold it.
+    """
+    match context:
+        case None:
+            registry = Registry()
+        case _:
+            registry = context.registry
+    return deserialize_callable(registry.pickle(value))
 
 
 def tuplify(obj, snapshot=False):
@@ -218,22 +240,58 @@ def _refuse_session_table_collision(
         )
 
 
+# a pickle ref's prefix: "_" is no base64 character, so no pickle written
+# inline, as builds made before the registry held them, spells a ref
+PICKLE_REF_PREFIX = "pickle_"
+
+
 class Registry:
-    def __init__(self, dtypes=(), nodes=(), schemas=()):
+    def __init__(self, dtypes=(), nodes=(), schemas=(), pickles=()):
         self.dtypes = dict(dtypes)
         self.nodes = dict(nodes)
         self.schemas = dict(schemas)
+        self.pickles = dict(pickles)
         # not serialized: registration and content_hash read it
         self.see_through = {}
 
     def getstate(self):
+        # pickles only where there are any: a build with no callable writes
+        # the expr.yaml it wrote before the registry held them
         return freeze(
             {
                 RegistryEnum.dtypes: self.dtypes,
                 RegistryEnum.nodes: self.nodes,
                 RegistryEnum.schemas: self.schemas,
             }
+            | ({RegistryEnum.pickles: self.pickles} if self.pickles else {})
         )
+
+    def register_pickle(self, pickled: Pickled) -> Pickled:
+        """Store *pickled*'s bytes once and return their ref.
+
+        A composed build repeats one callable in many nodes (chargeoff-dash-roc:
+        1,540 copies of 17 pickles, 11.5 MB of a 28.9 MB expr.yaml). The ref
+        is the bytes' token, so only identical bytes share one entry; two
+        callables of one dasher token whose bytes differ keep one each. The
+        ref keeps the ``content_hash``, so a node's ref and ``node_hash`` are
+        those of the inline pickle.
+        """
+        ref = f"{PICKLE_REF_PREFIX}{tokenize(str(pickled))}"
+        self.pickles.setdefault(ref, str(pickled))
+        return Pickled(ref, pickled.content_hash)
+
+    def pickle(self, value: str) -> str:
+        """The pickle bytes *value* stands for: a ref's, or *value* itself,
+        written inline by a build made before the registry held them.
+
+        A ref with no entry raises ``Registry.get``'s ``ValueError``, as a
+        missing ref of any other kind does.
+        """
+        match value:
+            case str() if value.startswith(PICKLE_REF_PREFIX):
+                return self.get(RegistryEnum.pickles, value)
+            case _:
+                return value
 
     def register_dtype(self, dtype, dtype_dict):
         dtype_ref = f"dtype_{tokenize(tuplify(dtype_dict))[: config.hash_length]}"
@@ -314,6 +372,8 @@ class Registry:
                 dct = self.nodes
             case RegistryEnum.schemas:
                 dct = self.schemas
+            case RegistryEnum.pickles:
+                dct = self.pickles
             case _:
                 raise ValueError(f"don't know how to handle which={which}")
         try:
