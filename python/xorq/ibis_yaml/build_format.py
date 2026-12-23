@@ -15,10 +15,11 @@ from xorq.ibis_yaml.enums import DumpFiles
 
 # The build-directory format: what expr.yaml's schema and the hash scheme it
 # records must agree on with the code that loads it. Bump it with any change to
-# either. 1 is the node_hash format. Builds written before this field carry
-# "0.0.0" or no field, and read as 0 whichever hash scheme they used: the
-# node_hash format predates the field.
-BUILD_FORMAT_VERSION = 1
+# either. 1 is the node_hash format; 2 stores each pickle once, in
+# definitions.pickles, which a reader of 1 cannot resolve. Builds written
+# before this field carry "0.0.0" or no field, and read as 0 whichever hash
+# scheme they used: the node_hash format predates the field.
+BUILD_FORMAT_VERSION = 2
 LEGACY_BUILD_FORMAT_VERSION = "0.0.0"
 
 
