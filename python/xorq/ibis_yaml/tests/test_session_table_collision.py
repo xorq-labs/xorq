@@ -414,6 +414,74 @@ def test_reads_of_one_file_on_two_same_config_connections_keep_their_own(
     assert load_expr(build_path).execute().sort_values("k")["b"].tolist() == [1, 2]
 
 
+def _write_keyed(tmp_path: Path, *names: str) -> None:
+    for name in names:
+        pd.DataFrame({"k": [1, 2], name: [1.0, 2.0]}).to_parquet(
+            tmp_path / f"{name}.parquet"
+        )
+
+
+def _read_on(tmp_path: Path, table: str, con: Any) -> xo.Expr:
+    return xo.deferred_read_parquet(
+        str(tmp_path / f"{table}.parquet"), con, table_name=table
+    )
+
+
+def test_a_lone_read_into_each_session_keeps_one_definition_beside_other_reads(
+    tmp_path: Path,
+) -> None:
+    # the second session also reads another file, in a scope of its own: each
+    # panel read is still alone where it runs, so one definition serves both
+    _write_keyed(tmp_path, "panel", "a")
+    first, second, into = xo.connect(), xo.connect(), xo.connect()
+    expr = xo.union(
+        _read_on(tmp_path, "panel", first).into_backend(into),
+        _read_on(tmp_path, "panel", second).into_backend(into),
+        _read_on(tmp_path, "a", second).rename(panel="a").into_backend(into),
+    )
+    names = [
+        read[NodeKey.name]
+        for read in _read_definitions(YamlExpressionTranslator.to_yaml(expr))
+    ]
+    assert sorted(names) == ["a", "panel"]
+
+
+def _moved_into(tmp_path, other, target):
+    return _read_on(tmp_path, "a", other).into_backend(target)
+
+
+def _cached_on(tmp_path, other, target):
+    return _read_on(tmp_path, "a", other).cache(
+        ParquetCache.from_kwargs(source=target, relative_path=tmp_path / "cache")
+    )
+
+
+@pytest.mark.parametrize(
+    "beside",
+    (
+        pytest.param(_moved_into, id="remote-table"),
+        pytest.param(_cached_on, id="cached-node"),
+    ),
+)
+def test_a_read_joined_with_a_table_brought_to_its_connection_keeps_it(
+    beside: Callable[..., xo.Expr], tmp_path: Path
+) -> None:
+    # the first connection reads panel alone; the second joins panel with a
+    # table moved or cached onto it, so its panel must stay on it
+    _write_keyed(tmp_path, "panel", "a")
+    first, second, other, into = (xo.connect() for _ in range(4))
+    left = _read_on(tmp_path, "panel", first).into_backend(into)
+    right = (
+        _read_on(tmp_path, "panel", second)
+        .join(beside(tmp_path, other, second), "k")
+        .select("k", "a")
+        .into_backend(into)
+    )
+    expr = left.join(right, "k")
+    build_path = build_expr(expr, builds_dir=tmp_path / "builds")
+    assert load_expr(build_path).execute().sort_values("k")["a"].tolist() == [1, 2]
+
+
 @pytest.mark.parametrize(
     "connect, held",
     [

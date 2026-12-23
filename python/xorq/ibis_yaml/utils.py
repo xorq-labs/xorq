@@ -32,12 +32,11 @@ class ProfileName(str):
     plain string that happens to spell a profile name is user data and stays
     as written.
 
-    ``ordinal`` numbers a Read's connection among the same-config ones that
-    read different tables in an expression
-    (``TranslationContext.connection_ordinal``). The first keeps the bare
-    token and each later one adds its ordinal to the ref, as ``OrdinalName``
-    does for RemoteTables, so the ref tells them apart without the
-    process-local idx.
+    ``ordinal`` numbers a Read's connection among the copies of that Read that
+    must stay apart (``TranslationContext.connection_ordinal``). The first
+    keeps the bare token and each later one adds its ordinal to the ref, as
+    ``OrdinalName`` does for RemoteTables, so the ref tells them apart without
+    the process-local idx.
     """
 
     def __new__(
