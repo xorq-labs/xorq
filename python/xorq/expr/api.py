@@ -680,6 +680,8 @@ def _own_leaves(unit: ir.Expr) -> tuple[ops.PhysicalTable, ...]:
 def _unique_units(units: Iterable[ir.Expr]) -> Iterator[ir.Expr]:
     # Expression equality may build a deferred predicate. Deduplicate by the
     # operation, as the nested-unit memo does, and keep the first expression.
+    # Accepted: which of two equal expressions is kept is untested; no caller
+    # reads anything of the kept one beyond its operation.
     return toolz.unique(units, key=lambda unit: unit.op())
 
 
@@ -770,6 +772,8 @@ def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
     memo = {}
     # a leaf can sit in several groups; it is tokenized once
     token_of = functools.cache(lambda node: tokenize(node.to_expr()))
+    # Accepted: no test pins dropping an equal unit here. Checking it twice
+    # gives the same verdict, as its groups are computed from unit.op().
     collisions = tuple(
         (name, distinct)
         for unit in _unique_units((*units, *tee_parents))
