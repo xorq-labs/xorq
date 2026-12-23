@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798053245089,
+  "lastUpdate": 1798055370286,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -118738,6 +118738,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.12725481306130476",
             "extra": "mean: 1.2385885252000093 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4f55948499e175cda9c6b8384a66fa1c75789694",
+          "message": "fix(expr): run a shared training expression once per execution (#2841)\n\nA fitted model used for two predictions in one expression (for example\nbaseline and stressed inputs) was fitted twice. The xorq-datafusion\nbackend executed `computed_kwargs_expr` once per expression UDF and\nshared nothing between them. This PR runs each distinct training once\nper execution.\n\nFits counted in one execution:\n\n| Expression | `main` | This PR |\n|---|---|---|\n| Model, baseline and stressed predictions | 2 | 1 |\n| The same, both moved to another connection with `into_backend` | 2 | 1\n|\n| Scaler and model, one prediction | scaler 2, model 1 | 1 each |\n\nThese are the counts the tests below assert\n(`test_two_predictions_train_once[_same_unit]`, `[_remote_units]`,\n`test_training_nested_in_another_training_is_shared`). On `main` each of\nthose fails with `assert [30.0, 30.0] == [30.0]`.\n\n**How it works**\n- `share_trainings` (`expr/udf.py`) holds a memo in a `ContextVar`. The\noutermost `to_pyarrow_batches` call opens it, and nested calls join it.\nThat covers remote, cached and nested training payloads, which each\nregister their own UDFs. An execution on another thread keeps its own\nmemo (`test_another_thread_executes_separately`).\n- `_register_udfs` opens it too, for callers that reach the backend\ndirectly.\n- The key is `computed_kwargs_expr.op()`, because `==` on a scalar\nexpression builds a predicate.\n- The memo stores the raw training result. Each UDF runs its own\n`post_process_fn` on its own deep copy, so changing a result in place,\nnested values included, does not affect the other UDFs. `copy.deepcopy`\nreturns a `bytes` value (a pickled fitted model) as the same object\n(CPython `Lib/copy.py`: `d[bytes] = _deepcopy_atomic`), so a model is\nnot copied.\n- The memo is dropped when the outermost call returns. A later execution\ntrains again and sees changed training data.\n\n**Behavior to know when reviewing**\n- A training without a fixed seed now gives every prediction in one\nexecution the same model (but see the reader note below). Before, each\nprediction got its own.\n- If something changes a training table while an execution is running,\nlater uses of that training in the same execution keep the first result.\n- Reasoned from the code, not run: a training that first runs while the\nreturned reader is being consumed, after `to_pyarrow_batches` returns,\nis outside the memo and is not shared. No test or probe here produced\none. Every path the tests and the review probes ran (one connection,\n`into_backend`, `.cache()`, `ParquetCache`, nested trainings, build then\nload) trained before the call returned.\n- A feature column named `computed_kwargs_expr` or `post_process_fn`\nstill shadows that attribute, as on `main`. The two new helpers are\nfunctions, so a column named after them does not.\n\n**Tests.** `test_share_trainings.py` has 17 cases, and\n`test_pipeline_lib.py` gains `test_two_predictions_fit_each_step_once`.\nAll 18 pass at the head. Run against `origin/main` (242224883) with the\ntwo test files copied in, 12 of the 18 fail:\n- Nine count training runs and find too many: the three\n`test_two_predictions_train_once` cases, nested training, separate\n`post_process_fn`, equal table trainings built separately, equal scalar\ntrainings built separately in one `mutate`, direct `con.execute`, and\nthe scikit-learn pipeline.\n- Three fail because `share_trainings` or `_training_memo` does not\nexist on `main`: another thread, a streaming reader, and a failed\nexecution.\n- The other six check that the memo does not share too much and leaves\nno state behind: different trainings, a second execution, in-place\nchanges to a flat and to a nested result, and feature columns named like\nthe helpers.\n\nRun locally at the head, in this repo's direnv dev shell:\n- `pytest python/xorq/expr/tests\npython/xorq/expr/ml/tests/test_pipeline_lib.py\npython/xorq/backends/xorq_datafusion -m \"core and not slow\" -n 8\n--dist=loadfile`: 465 passed.\n- `pytest python/xorq/backends/xorq_datafusion python/xorq/expr -m\n\"xorq_datafusion and not slow and not bare_install\" -n 8\n--dist=loadfile`: 1258 passed, 11 skipped, 3 xfailed.\n\n**Related.** #2840 fixed two equal scalar trainings written separately\nfailing before reaching this code.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.6 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-23T14:43:50-05:00",
+          "tree_id": "fb86cf905aff889ba9f923ac64286de8680c9a6a",
+          "url": "https://github.com/xorq-labs/xorq/commit/4f55948499e175cda9c6b8384a66fa1c75789694"
+        },
+        "date": 1798055364610,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 9.976152388622573,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00459938581308783",
+            "extra": "mean: 100.2390461818188 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.0493499855237642,
+            "unit": "iter/sec",
+            "range": "stddev: 0.037358005365066026",
+            "extra": "mean: 327.9387426000028 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.9889415883071062,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15760314542863924",
+            "extra": "mean: 1.0111820675999923 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.449450031070131,
+            "unit": "iter/sec",
+            "range": "stddev: 0.025071545637733134",
+            "extra": "mean: 289.90128600000844 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.681026180223091,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007180719661049258",
+            "extra": "mean: 271.6633762000015 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.003677878007986,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03553439548731608",
+            "extra": "mean: 332.92518059998883 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 308.2241348528391,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004104827477945782",
+            "extra": "mean: 3.244392268235087 msec\nrounds: 425"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.383123519428119,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14728508350065733",
+            "extra": "mean: 185.76575409999805 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 38.825295014899204,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007081295245384434",
+            "extra": "mean: 25.75640441666316 msec\nrounds: 48"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 15.514842360909954,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011755250521941651",
+            "extra": "mean: 64.45440931578692 msec\nrounds: 19"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 21.06322374830019,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06373763569267721",
+            "extra": "mean: 47.47611343589798 msec\nrounds: 39"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 14.792064773880513,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011562642212846542",
+            "extra": "mean: 67.60381429411918 msec\nrounds: 17"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 12.546108989278144,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003164622414507517",
+            "extra": "mean: 79.70598700000104 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 8.834470193743632,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0036302625854734843",
+            "extra": "mean: 113.19297910000046 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 6.271703509982936,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010147814148820263",
+            "extra": "mean: 159.446312857146 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 5.825342011684106,
+            "unit": "iter/sec",
+            "range": "stddev: 0.002768354710720669",
+            "extra": "mean: 171.66374059999612 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.196222071648084,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0467772003859693",
+            "extra": "mean: 312.86937439999747 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.764048230680251,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03586902690341911",
+            "extra": "mean: 265.6714097999952 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.03412187783363,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08483132872608441",
+            "extra": "mean: 491.6126270000177 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.0454356817029518,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09862035934033873",
+            "extra": "mean: 488.8933975999862 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.8320510253705278,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09739505561726616",
+            "extra": "mean: 545.8363256000212 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.9057155342530305,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06651769336041008",
+            "extra": "mean: 524.7372874000121 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.6416620630631584,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08242814879375976",
+            "extra": "mean: 609.1387640000107 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.4575553617014714,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10680689001433423",
+            "extra": "mean: 686.0802863999993 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.1591253871227405,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1367745472125838",
+            "extra": "mean: 862.7194358000111 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.7085406094194164,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15611581512524114",
+            "extra": "mean: 1.4113517090000074 sec\nrounds: 5"
           }
         ]
       }
