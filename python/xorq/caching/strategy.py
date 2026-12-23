@@ -79,11 +79,12 @@ def snapshot_normalize_read(read: Read) -> tuple:
 
 
 def snapshot_keys_by_name(con: Any) -> bool:
-    """Whether a snapshot key names *con* by its backend name alone.
+    """Whether a snapshot key names *con* by its backend name, not its session.
 
     True for the name-only backends, and for an in-memory sqlite connection,
     which xorq_dasher's backend rule would key on ``id(con.con)``: an address
     that differs from process to process, and so does a build id over it.
+    Such a sqlite key also carries the files it attached (``_attached_files``).
     ``SnapshotStrategy.normalize_backend`` keys by it, and the session-table
     refusals select by it, so a snapshot cache refuses two live sessions'
     same-named session-held tables of such a backend. ``get_expr_hash`` does
@@ -128,7 +129,8 @@ def _name_keyed_session_tables(expr: Expr) -> tuple[ops.DatabaseTable, ...]:
     """The backend tables of *expr* whose snapshot key does not name a session.
 
     A backend keyed by name (``snapshot_keys_by_name``) normalizes to its
-    name, and a table to its name, schema and namespace, so where the session
+    name (and in-memory sqlite's attached files), and a table to its name,
+    schema and namespace, so where the session
     holds the data
     (``is_session_held``) nothing in the key says which session's table it is.
     """
