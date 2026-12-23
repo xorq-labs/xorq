@@ -261,15 +261,14 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx, rebuilt=None):
             return None
         return dispatch(rebuild_subexpr, ctx.remap, to_catalog)
 
-    # Collect outermost rebuildable tags. We rely on walk_nodes yielding
-    # any node before its descendants (DFS via list-pop, root pushed
-    # first). When a tag is selected we add its whole subtree to
-    # `claimed`, so any descendant tag encountered later is skipped.
-    # Sibling order is unspecified but irrelevant: siblings can never be
-    # in each other's subtrees.
-    #
-    # Selection depends on parent-before-descendant order: if a descendant
-    # were yielded first, both it and its ancestor would land in `outermost`.
+    # Collect outermost rebuildable tags. When a tag is selected we add its
+    # whole subtree to `claimed`, so a descendant tag encountered later is
+    # skipped. walk_nodes yields a node once, so a tag reached both inside a
+    # selected tag and beside it can be yielded before that ancestor, and
+    # then both are selected: the memo rebuilds it once, and the splice
+    # replaces every copy of each. A tag yielded only inside a selected tag
+    # is not selected here; a copy of it beside that tag, under a SOURCE tag
+    # written by hand rather than by bind(), then keeps its stored subtree.
     outermost = []
     claimed = set()
     for tag in walk_nodes((Tag, HashingTag), expr):
@@ -291,22 +290,14 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx, rebuilt=None):
         for descendant in walk_nodes((Tag, HashingTag), tag.to_expr()):
             claimed.add(id(descendant))
 
-    assert all(
-        id(a) not in {id(d) for d in walk_nodes((Tag, HashingTag), b.to_expr())}
-        for i, a in enumerate(outermost)
-        for b in outermost[i + 1 :]
-    ), (
-        "walk_nodes yielded a descendant before its ancestor — "
-        "parent-before-descendant order invariant violated"
-    )
-
     fresh = [_rebuild_tag(tag) for tag in outermost]
     if all(new is None for new in fresh):
         return expr
     # One splice, matching by equality, with every tag rebuilt so far: a loaded
     # entry holds equal but distinct copies of a tag (one per opaque
     # sub-expression), and walk_nodes yields only one of them, possibly one
-    # inside a step whose own rebuild then hides it from this level.
+    # inside a step whose own rebuild then hides it from this level. (The None
+    # filter is redundant: _splice treats a None value as absent.)
     return _splice(expr, {old: new for old, new in rebuilt.items() if new is not None})
 
 

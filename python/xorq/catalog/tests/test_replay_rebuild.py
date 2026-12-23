@@ -7,6 +7,7 @@ import pytest
 from click.testing import CliRunner
 
 import xorq.api as xo
+from xorq.catalog import replay
 from xorq.catalog.backend import GitBackend, GitPointerBackend
 from xorq.catalog.bind import bind
 from xorq.catalog.catalog import (
@@ -669,6 +670,82 @@ def test_rebuild_rebuilds_every_use_of_a_shared_source(tmp_path, saved_registry,
     assert sorted(rebuilt.load_expr().execute()["user_id"]) == [2, 3]
 
 
+@pytest.mark.parametrize("outer_first", (False, True))
+def test_rebuild_rebuilds_a_tag_once_however_often_it_occurs(
+    tmp_path, saved_registry, monkeypatch, outer_first
+):
+    """A step used beside a step over it: the inner step occurs twice, and
+    in one join order the walk selects it before the step over it."""
+    _register_threshold_handler(0)
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    catalog.add(source_expr.tag("threshold_handler"), aliases=("s",))
+    unbound = ops.UnboundTable(name="p", schema=source_expr.schema()).to_expr()
+    transform = catalog.add(
+        unbound.filter(unbound.user_id > 0).select("user_id", "amount"),
+        aliases=("t",),
+    )
+    plain, negated = _a_step_and_a_step_over_it(catalog.load("s"), transform)
+    plain = plain.rename(amount2="amount")
+    joined = (
+        negated.join(plain, "user_id", how="right")
+        if outer_first
+        else plain.join(negated, "user_id", how="left")
+    )
+    catalog.add(joined, aliases=("c",))
+    rebuilt_tags = []
+    rebuild_catalog_tag = replay._rebuild_catalog_tag
+
+    def recording_rebuild_catalog_tag(tag, **kwargs):
+        rebuilt_tags.append(tag)
+        return rebuild_catalog_tag(tag, **kwargs)
+
+    monkeypatch.setattr(replay, "_rebuild_catalog_tag", recording_rebuild_catalog_tag)
+    _replay_rebuild(catalog, tmp_path / "tgt")
+    assert rebuilt_tags
+    assert len(set(rebuilt_tags)) == len(rebuilt_tags)
+
+
+def _register_passthrough_handler():
+    def reemit(tag_node, rebuild_subexpr):
+        return rebuild_subexpr(tag_node.parent.to_expr()).tag("passthrough")
+
+    register_tag_handler(
+        TagHandler(
+            tag_names=("passthrough",),
+            extract_metadata=lambda tag_node: {"type": "passthrough"},
+            reemit=reemit,
+        )
+    )
+
+
+@pytest.mark.parametrize("tagged_first", (False, True))
+def test_rebuild_a_source_under_a_builder_tag_and_beside_it(
+    tmp_path, saved_registry, tagged_first
+):
+    """Which of the two the walk reaches first depends on the join's order."""
+    _register_threshold_handler(0)
+    _register_passthrough_handler()
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    catalog.add(source_expr.tag("threshold_handler"), aliases=("s",))
+    loaded = catalog.load("s")
+    tagged = _negate_amount(loaded).tag("passthrough")
+    plain = loaded.rename(amount2="amount")
+    joined = (
+        tagged.join(plain, "user_id", how="right")
+        if tagged_first
+        else plain.join(tagged, "user_id", how="left")
+    )
+    catalog.add(joined, aliases=("c",))
+
+    _register_threshold_handler(15, override=True)
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("c", maybe_alias=True)
+    assert _catalog_entry_names(rebuilt.lazy_expr) <= set(target.list())
+    assert sorted(rebuilt.load_expr().execute()["user_id"]) == [2, 3]
+
+
 def test_rebuild_preserves_outer_builder_wrapping(
     tmp_path: Path, saved_registry: None
 ) -> None:
@@ -747,11 +824,8 @@ def test_rebuild_pure_builder_without_catalog_refs(tmpdir, saved_registry):
 
 def test_rebuild_handles_dag_shared_catalog_tag(source_catalog, target_path):
     """Same catalog-tagged subexpression reached via multiple paths in one
-    rebuild input. ``walk_nodes`` dedupes by node equality and ``claimed``
-    uses identity; ``replace_nodes`` then replaces every occurrence by
-    identity. The contract holds *because* an identity-shared tag is also
-    equality-shared, so both walk-side dedupe and splice-side replacement
-    converge on the same node.
+    rebuild input. ``walk_nodes`` dedupes by node equality, and the splice
+    replaces every occurrence by equality, so both converge on the same node.
 
     Note: when source/transform content is unchanged, the rebuilt entry
     hashes equal the originals (content-addressing). So we can't assert
