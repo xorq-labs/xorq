@@ -245,9 +245,11 @@ def test_a_build_with_pickles_records_a_format_that_reads_them(
 
 def test_a_flight_expr_build_loads_its_callables(tmp_path: Path) -> None:
     # its rows would come back the same through the default makers too, so
-    # the load is checked by the makers it resolves. No test runs a loaded
-    # FlightExpr (RUNNING has none): an edit to flight_expr_from_yaml that
-    # keeps the makers but mangles its expressions would pass here
+    # the load is checked by the makers it resolves. No test here runs a loaded
+    # FlightExpr (RUNNING has none), so an edit to flight_expr_from_yaml that
+    # keeps the makers but mangles its expressions passes this file;
+    # test_flight_udxf.py's test_flight_expr runs one loaded by from_yaml, but
+    # none runs one loaded from a build on disk or with its pickles inline
     expr = _serve(_table(), make_server=_make_server, make_connection=_make_connection)
     op = load_expr(build_expr(expr, builds_dir=tmp_path / "b")).op()
     assert op.make_server.__qualname__ == _make_server.__qualname__
