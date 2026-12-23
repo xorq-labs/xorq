@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798026597666,
+  "lastUpdate": 1798050084487,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -118326,6 +118326,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.21145702691424817",
             "extra": "mean: 1.8239045814000066 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "114d0f1c525d6365c9e651ee28a46d72c502638f",
+          "message": "feat(ibis_yaml): expr.yaml stores each pickle once (#2832)\n\n## What\n\nA composed build repeats one callable in many nodes.\nchargeoff-dash-roc's expr.yaml writes 17 distinct pickles 1,540 times:\n11.5 MB of its 28.9 MB. They are almost all the `fn` and\n`post_process_fn` in `ExprScalarUDF.meta`.\n\nA pickle now goes to a new `definitions.pickles` section, keyed by the\ntoken of its bytes, and the node holds its ref (`pickle_<token>`). This\ncovers:\n\n- a `Callable`'s `pickled_fn`\n- a `ScalarUDF`'s `pickle`\n- `make_server`, `make_connection` and `udxf` of `FlightExpr` and\n`FlightUDXF`\n\n## What does not move\n\n- **Hashes.** The ref is a `Pickled` carrying the callable's\n`content_hash`, so `tuplify` hashes it as it hashed the inline pickle.\nNode refs, `node_hash` and the build hash are unchanged.\n- **Sharing.** Only identical bytes share an entry. Two callables with\none dasher token but different bytes keep one entry each.\n- **Builds with no callable.** They write no `pickles` section, so their\nexpr.yaml is byte-for-byte what it was. Their `build_metadata.json`\nstill records format 2 (see Compatibility).\n- **Older builds.** A build that wrote its pickles inline still loads. A\nref's `_` is not a base64 character, so no inline pickle can be read as\na ref.\n\n## Compatibility\n\n`BUILD_FORMAT_VERSION` goes from 1 to 2, and every build this branch\nwrites records 2, a build with no callable included: one version for\nevery build keeps the field saying what the writer was. What older xorq\ndoes with such a build:\n\n- **v0.5.3 and v0.5.4** check the format version before reading either\ndocument, both on load (`compiler.py`) and in catalog inspection\n(`BuildRecord.from_reader`, `inspection.py:573` at v0.5.4). They refuse\nevery build of this branch with `BuildFormatVersionError`, a build with\nno callable too, instead of failing on `Registry.__init__() got an\nunexpected keyword argument 'pickles'`.\n- **Releases before v0.5.3** do not check the version. Catalog\ninspection keeps only the `dtypes` and `schemas` sections\n(`inspection.py:122` at v0.5.2), so it reads these builds; loading one\nthat has a `pickles` section fails on the unknown `Registry` argument\n(`compiler.py:339` at v0.5.2 passes every section to `Registry`).\n\nA `Callable` translated with a context holds a ref into that context's\nregistry, so its YAML only means something inside that build's document;\ntranslated with `None`, it holds its pickle inline and reads back with\n`None`, as on main; a ref read with `None` raises the `ValueError`\nbelow. A ref with no entry in `definitions.pickles` raises `ValueError:\nref ... not found in definitions for which=pickles`, as a missing ref of\nany other kind does.\n\n**Overlap with #2838**, which also sets `BUILD_FORMAT_VERSION = 2`, for\nwindow frames. Whichever merges second takes 3 in its base merge and\nkeeps the other's comment for 2.\n\n## chargeoff-dash-roc (Snowflake)\n\nMeasured by the author; not re-run in review.\n\n| | main | this PR |\n|---|---|---|\n| expr.yaml | 28.87 MB | 17.35 MB |\n| build hash | `2f7703d3e952` | `2f7703d3e952` |\n| node refs and `node_hash` | | all identical |\n| output | | identical |\n\nLoad time barely moves: 29.2 s, against about 32 s for main's build on\nthe same machine. Most of the load time is the 40 Snowflake logins,\nwhich the session pool (`--share-sessions` / `XORQ_SESSION_POOL=1`)\naddresses separately.\n\n## Tests\n\n`ibis_yaml/tests/test_pickle_registry.py` builds each kind of node that\ncarries a pickle, each repeated:\n\n- a scalar UDF and an `ExprScalarUDF` (roc's shape), each used in two\nnodes\n- a `FlightUDXF` used twice, and a `FlightExpr` used twice\n\nIt checks:\n\n- each pickle is stored once and every node names it, wherever the node\nsits in the document (Flight ops sit inline in a remote expression or\nthe root, not in `definitions.nodes`)\n- the build loads the same rows\n- build hash and every `node_hash` equal those of the same build written\ninline\n- a build with inline pickles still loads\n- a build with no callable writes no section\n- a build with a `pickles` section records format 2 or later\n- a `FlightExpr` build loads holding the `make_server` and\n`make_connection` it was built with\n\nThe inline build patches `Registry.register_pickle`, so it reaches every\ncaller, including `udf.py`'s.\n\nThe repeated Flight shapes are checked as written, not run: two\n`flight_udxf` over one memtable fail live with `The table t already\nexists`, and a `FlightExpr` in a union with `OperationNotDefinedError:\nNo translation rule for FlightExpr`. The load tests run a single\n`FlightUDXF`. The `FlightExpr` load test builds with makers of its own\nand checks the loaded op holds them: `FlightExpr.from_exprs` fills a\nmissing maker with `FlightServer` or `xo_connect`, so the rows would not\nshow a dropped one.\n\nRevert probes, each caught:\n\n- storing pickles inline again\n- a ref without the `content_hash`\n- treating every value as a ref\n- `udxf` not registered (fails flight-udxf)\n- `make_server` not registered (fails flight-udxf and flight-expr)\n- `flight_expr_from_yaml` decoding its pickles inline again (fails\n`test_a_flight_expr_build_loads_its_callables`: `binascii.Error:\nIncorrect padding`)\n- `flight_expr_from_yaml` passing `None` for `make_server`, then for\n`make_connection` (fails the same test: `assert 'FlightServer' ==\n'_make_server'`, `assert 'connect' == '_make_connection'`)\n- `BUILD_FORMAT_VERSION = 1` (fails\n`test_a_build_with_pickles_records_a_format_that_reads_them`: `assert 1\n>= 2`)\n- `Registry.pickle` indexing `definitions.pickles` directly (fails\n`test_a_dangling_pickle_ref_raises_as_other_refs_do`: `KeyError:\n'pickle_deadbeef'`)\n- `Registry.get` without its pickles case (fails that test, the 3\nstored-once load cases and the `FlightExpr` load test: `don't know how\nto handle which=pickles`)\n- `pickled_callable` registering with a `None` context (fails\n`test_a_callable_translated_without_a_context_stays_inline`:\n`AttributeError: 'NoneType' object has no attribute 'registry'`)\n- `pickled_callable` with `None` returning a `Pickled` with an empty\n`content_hash` (fails the same test: `assert '' ==\n'5fc93c5a57e6...7c35e57b4c9e3'`), or a plain `str` (fails it:\n`isinstance(..., Pickled)`)\n- `unpickled_callable` reading `context.registry` with a `None` context\n(fails `test_a_callable_translated_without_a_context_reads_without_one`\nand `test_a_dangling_pickle_ref_raises_as_other_refs_do[none]`:\n`AttributeError: 'NoneType' object has no attribute 'registry'`)\n- `unpickled_callable` with `None` decoding the value without\n`Registry.pickle` (fails\n`test_a_dangling_pickle_ref_raises_as_other_refs_do[none]`: `Incorrect\npadding` for the expected `ValueError`)\n\nAt this PR's head, `pytest -n 8 python/xorq/backends/conftest.py\npython/xorq/ibis_yaml python/xorq/catalog/tests/test_inspection.py -m\n'not slow'`: 951 passed, 6 failed, each a `psycopg.OperationalError`\nwith no local postgres\n(`test_benchmark.py::test_baseball_stats_compilation`, three in\n`test_lazy_load_expr.py`, two in `test_sql.py`).\n`test_pickle_registry.py` alone: 21 passed.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-23T13:15:25-05:00",
+          "tree_id": "ee72d41bf4c659c6aac28c30a5e5458650840490",
+          "url": "https://github.com/xorq-labs/xorq/commit/114d0f1c525d6365c9e651ee28a46d72c502638f"
+        },
+        "date": 1798050077099,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 7.171887107915731,
+            "unit": "iter/sec",
+            "range": "stddev: 0.021944510684688796",
+            "extra": "mean: 139.43331580000518 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.2181547861615005,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011706051049590847",
+            "extra": "mean: 310.73707339999146 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.9106685952429795,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12085648098610328",
+            "extra": "mean: 1.0980943069999967 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.076934568563402,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02730217483838852",
+            "extra": "mean: 324.9987862000239 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.3267308814439893,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01200773510785955",
+            "extra": "mean: 300.5953999999974 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.0522609959076505,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06286168375565548",
+            "extra": "mean: 327.62597999999343 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 199.5363854385495,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01585304204362332",
+            "extra": "mean: 5.011617293769042 msec\nrounds: 337"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.727241177462924,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08423992860781772",
+            "extra": "mean: 174.60413644444847 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 33.51805885735446,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007667434598643917",
+            "extra": "mean: 29.834663285716562 msec\nrounds: 42"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 16.176357548800823,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004816739241341633",
+            "extra": "mean: 61.81861379999797 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 23.31358196384073,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05179825598601331",
+            "extra": "mean: 42.89345161764485 msec\nrounds: 34"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 11.625438953506777,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012961176225288947",
+            "extra": "mean: 86.01825737499169 msec\nrounds: 16"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 8.758549426426496,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014840092239556322",
+            "extra": "mean: 114.17415730769036 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 6.421979436403428,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015774987957687343",
+            "extra": "mean: 155.71522922222888 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 3.9030650861844576,
+            "unit": "iter/sec",
+            "range": "stddev: 0.038995056571297475",
+            "extra": "mean: 256.2088968333285 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 5.160319822896091,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008814677309832812",
+            "extra": "mean: 193.78643850000307 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.9718021486273702,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03823555549746532",
+            "extra": "mean: 336.4961561999962 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 2.8577535525451006,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04244429995847804",
+            "extra": "mean: 349.9252057999911 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.8981106762095628,
+            "unit": "iter/sec",
+            "range": "stddev: 0.054008870905493896",
+            "extra": "mean: 526.8396688000053 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.8921786034876764,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08087737064108999",
+            "extra": "mean: 528.4913370000027 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.6705794890360754,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0738877262316909",
+            "extra": "mean: 598.5946832000195 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.7182814011429788,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07812715058191803",
+            "extra": "mean: 581.976851599984 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.3798289473520224,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10873076828248945",
+            "extra": "mean: 724.7275119999927 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.2256787340067925,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10023405685132959",
+            "extra": "mean: 815.8744802000115 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.126225750178932,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11683639031465448",
+            "extra": "mean: 887.9214490000095 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.6955529515305052,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14545573273912465",
+            "extra": "mean: 1.4377050629999986 sec\nrounds: 5"
           }
         ]
       }
