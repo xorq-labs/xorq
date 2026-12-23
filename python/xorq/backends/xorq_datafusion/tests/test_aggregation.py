@@ -770,3 +770,24 @@ def test_argextreme_window_raises(
     expr = t.mutate(r=getattr(t.x, method)(t.y).over(group_by="g"))
     with pytest.raises(com.UnsupportedOperationError):
         con.execute(expr)
+
+
+@pytest.mark.parametrize(
+    ("order_by", "expected"),
+    [
+        param(lambda t: t.k, {1: "a,c", 2: "b,d"}, id="asc"),
+        param(lambda t: t.k.desc(), {1: "c,a", 2: "d,b"}, id="desc"),
+        param(lambda t: t.n, {1: "c,a", 2: "d,b"}, id="other_column"),
+    ],
+)
+def test_group_concat_order_by(con, order_by, expected) -> None:
+    t = xo.memtable({"g": [1, 1, 2, 2], "k": ["a", "c", "d", "b"], "n": [2, 1, 1, 2]})
+    expr = t.group_by("g").aggregate(c=t.k.group_concat(",", order_by=order_by(t)))
+    result = con.execute(expr)
+    assert dict(zip(result.g, result.c)) == expected
+
+
+def test_group_concat_order_by_with_where(con) -> None:
+    t = xo.memtable({"k": ["a", "c", "b", "z"]})
+    expr = t.k.group_concat(",", where=t.k != "z", order_by=t.k.desc())
+    assert con.execute(expr) == "c,b,a"
