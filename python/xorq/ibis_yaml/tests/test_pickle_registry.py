@@ -18,9 +18,11 @@ from xorq.flight import FlightServer
 from xorq.ibis_yaml.build_format import parse_build_format_version
 from xorq.ibis_yaml.common import (
     PICKLE_REF_PREFIX,
+    Pickled,
     Registry,
     TranslationContext,
     deserialize_callable,
+    translate_from_yaml,
     translate_to_yaml,
     unpickled_callable,
 )
@@ -263,8 +265,17 @@ def test_a_flight_expr_build_loads_its_callables(tmp_path: Path) -> None:
     assert op.make_connection.__qualname__ == _make_connection.__qualname__
 
 
-def test_a_dangling_pickle_ref_raises_as_other_refs_do() -> None:
-    context = TranslationContext()
+@pytest.mark.parametrize(
+    "make_context",
+    (
+        pytest.param(TranslationContext, id="context"),
+        pytest.param(lambda: None, id="none"),
+    ),
+)
+def test_a_dangling_pickle_ref_raises_as_other_refs_do(
+    make_context: Callable[[], TranslationContext | None],
+) -> None:
+    context = make_context()
     with pytest.raises(
         ValueError,
         match="ref pickle_deadbeef not found in definitions for which=pickles",
@@ -279,3 +290,15 @@ def test_a_callable_translated_without_a_context_stays_inline() -> None:
     pickled_fn = translate_to_yaml(add_one, None)["pickled_fn"]
     assert not pickled_fn.startswith(PICKLE_REF_PREFIX)
     assert deserialize_callable(pickled_fn)(1) == 2
+    # hashed as a context's ref is: tuplify reads the content_hash
+    ref = translate_to_yaml(add_one, TranslationContext())["pickled_fn"]
+    assert isinstance(pickled_fn, Pickled)
+    assert pickled_fn.content_hash == ref.content_hash
+
+
+def test_a_callable_translated_without_a_context_reads_without_one() -> None:
+    def add_one(x: int) -> int:
+        return x + 1
+
+    loaded = translate_from_yaml(translate_to_yaml(add_one, None), None)
+    assert loaded(1) == 2

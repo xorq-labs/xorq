@@ -72,10 +72,18 @@ def deserialize_callable(encoded_fn: str) -> callable:
     return cloudpickle.loads(pickled)
 
 
-def unpickled_callable(value: str, context: TranslationContext) -> callable:
+def unpickled_callable(value: str, context: TranslationContext | None) -> callable:
     """The callable an expr.yaml *value* holds: a pickle ref, or a pickle
-    written inline (``Registry.pickle``)."""
-    return deserialize_callable(context.registry.pickle(value))
+    written inline (``Registry.pickle``). With ``None``, as ``pickled_callable``
+    writes without a context, only an inline pickle reads; a ref raises
+    ``Registry.get``'s ``ValueError``, there being no registry to hold it.
+    """
+    match context:
+        case None:
+            registry = Registry()
+        case _:
+            registry = context.registry
+    return deserialize_callable(registry.pickle(value))
 
 
 def tuplify(obj, snapshot=False):
