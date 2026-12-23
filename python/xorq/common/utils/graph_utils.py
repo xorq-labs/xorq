@@ -362,8 +362,8 @@ def walk_nodes(
     gen_children: Callable[[Node], Any] = gen_children_of,
 ) -> Tuple[Node, ...]:
     """DFS walk yielding matching nodes in parent-before-descendant order
-    for tree-shaped expressions; shared (DAG) nodes may appear before a
-    non-matching ancestor.
+    for tree-shaped expressions; a shared (DAG) node may appear before an
+    ancestor, matching or not.
 
     ``_rebuild_subexpr`` relies on this order to skip tags inside one it has
     already selected (a shared tag yielded before its ancestor is selected

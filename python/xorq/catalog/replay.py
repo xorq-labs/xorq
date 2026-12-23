@@ -271,8 +271,11 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx, rebuilt=None):
     # is not selected here, so a copy of it beside that tag is replaced only
     # when the selected tag's rebuild went through rebuild_subexpr, which
     # records it in the memo. Where that rebuild does not, the copy keeps its
-    # stored subtree: a SOURCE tag written by hand rather than by bind(), or a
-    # builder on the with_inputs_translated protocol (no builder in xorq is).
+    # stored subtree: under a SOURCE tag, which is loaded afresh rather than
+    # recursed into, or a builder on the with_inputs_translated protocol (no
+    # builder in xorq is). Through catalog.load, a tag inside a loaded entry is
+    # not equal to one beside it (expr.yaml names twin RemoteTables apart);
+    # the copy is reached by taking a tag out of a loaded entry and reusing it.
     outermost = []
     claimed = set()
     for tag in walk_nodes((Tag, HashingTag), expr):

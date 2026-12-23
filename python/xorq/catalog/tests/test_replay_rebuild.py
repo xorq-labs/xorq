@@ -746,6 +746,43 @@ def test_rebuild_a_source_under_a_builder_tag_and_beside_it(
     assert sorted(rebuilt.load_expr().execute()["user_id"]) == [2, 3]
 
 
+def _join_renamed(left, right, right_first):
+    left = left.rename(amount2="amount")
+    if right_first:
+        return right.join(left, "user_id", how="right")
+    return left.join(right, "user_id", how="left")
+
+
+@pytest.mark.parametrize("inner_right_first", (False, True))
+def test_rebuild_splices_a_tag_an_earlier_step_rebuilt(
+    tmp_path: Path, saved_registry: None, inner_right_first: bool
+) -> None:
+    """A step over the source joined to a step over the source and a step
+    over it: the source the first step's rebuild put in the memo must also
+    replace the copy the walk finds only inside the later step's sibling."""
+    _register_threshold_handler(0)
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    catalog.add(source_expr.tag("threshold_handler"), aliases=("s",))
+    unbound = ops.UnboundTable(name="p", schema=source_expr.schema()).to_expr()
+    transform = catalog.add(
+        unbound.filter(unbound.user_id > 0).select("user_id", "amount"),
+        aliases=("t",),
+    )
+    loaded = catalog.load("s")
+    plain = bind(loaded, transform)
+    step = bind(_negate_amount(loaded), transform)
+    inner = _join_renamed(loaded, step, inner_right_first).select("user_id", "amount")
+    catalog.add(_join_renamed(plain, bind(inner, transform), True), aliases=("c",))
+
+    _register_threshold_handler(15, override=True)
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("c", maybe_alias=True)
+    assert _catalog_entry_names(rebuilt.lazy_expr) <= set(target.list())
+    assert {c["entry_name"] for c in rebuilt.composed_from} <= set(target.list())
+    assert sorted(set(rebuilt.load_expr().execute()["user_id"])) == [2, 3]
+
+
 def test_rebuild_skips_a_tag_only_inside_a_selected_source(
     tmp_path: Path, saved_registry: None
 ) -> None:
