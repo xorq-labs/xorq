@@ -1057,7 +1057,9 @@ class DataFusionCompiler(SQLGlotCompiler):
     def visit_MapGet(self, op, *, arg, key, default):
         if op.dtype.is_null():
             return NULL
-        return self.f.coalesce(self.f.map_extract(arg, key)[1], default)
+        # map_extract returns a one-element list; sqlglot adds this dialect's
+        # index offset, so [0] renders as DataFusion's first element, [1]
+        return self.f.coalesce(self.f.map_extract(arg, key)[0], default)
 
     def visit_MapContains(self, op, *, arg, key):
         return self.f.array_has(self.f.map_keys(arg), key)
