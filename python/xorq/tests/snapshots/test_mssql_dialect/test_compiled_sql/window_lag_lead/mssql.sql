@@ -1,0 +1,35 @@
+SELECT
+  [t1].[id],
+  [t1].[i32],
+  [t1].[x],
+  [t1].[dec],
+  [t1].[s],
+  [t1].[grp],
+  [t1].[flag],
+  [t1].[d],
+  [t1].[ts],
+  [t1].[b],
+  [t1].[prev],
+  [t1].[nxt]
+FROM (
+  SELECT
+    [t0].[id],
+    [t0].[i32],
+    [t0].[x],
+    [t0].[dec],
+    [t0].[s],
+    [t0].[grp],
+    [t0].[flag],
+    [t0].[d],
+    [t0].[ts],
+    [t0].[b],
+    LAG([t0].[x]) OVER (
+      PARTITION BY [t0].[grp]
+      ORDER BY CASE WHEN [t0].[ts] IS NULL THEN 1 ELSE 0 END, [t0].[ts] ASC
+    ) AS [prev],
+    LEAD([t0].[x], 2) OVER (
+      PARTITION BY [t0].[grp]
+      ORDER BY CASE WHEN [t0].[ts] IS NULL THEN 1 ELSE 0 END, [t0].[ts] ASC
+    ) AS [nxt]
+  FROM [t] AS [t0]
+) AS [t1]

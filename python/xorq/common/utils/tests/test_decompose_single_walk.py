@@ -405,15 +405,18 @@ def test_warm_hit_walk_count(tmp_path, monkeypatch):
 
 # Captured at 344653c2 (before the single-walk change), stable across
 # processes. They backstop the oracle tests above, which are the real guard;
-# regenerate them when the hashing rules change on purpose.
+# regenerate them when the hashing rules change on purpose. The provenance
+# values were regenerated when the mssql dasher rule was registered: a new
+# rule pair moves the rule-set fingerprint folded into them (#2200). The
+# cache keys still date from 344653c2.
 GOLDENS = {
     "nest3": {
-        "provenance": "69739b75b3b4",
+        "provenance": "0d93b3976289",
         "snapshot_key": "xorq_cache-snapshot-dac88638d88225fa67cbd2003363dabe",
         "mtime_key": "xorq_cache-4aaddf294186d1f8080bf12bc5244f23",
     },
     "tee": {
-        "provenance": "e5847f48da5f",
+        "provenance": "c84e23d2c50e",
         "snapshot_key": "xorq_cache-snapshot-3884662f190bba799e90fb63dee51399",
         "mtime_key": "xorq_cache-beac912696729b02ebf42ce2649e4557",
     },

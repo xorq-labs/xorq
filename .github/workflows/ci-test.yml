@@ -16,6 +16,13 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # the dbc CLI and the ADBC mssql driver it installs, for the mssql entry
+  DBC_VERSION: "0.3.1"
+  MSSQL_DRIVER_VERSION: "1.9.0"
+  # sha256 of the linux_amd64 libadbc_driver_mssql.so that dbc installs for
+  # MSSQL_DRIVER_VERSION; change the two together
+  MSSQL_DRIVER_SHA256: d02c4a7794248f77ca4878ecb137ce6f3cbb7d543486df8a1976fa3880341268
 
 jobs:
   changes:
@@ -135,6 +142,14 @@ jobs:
             extras:
               - --extra trino
               - --extra duckdb
+          # not parallel: one engine and one database, until each xdist
+          # worker gets its own database
+          - name: mssql
+            services: mssql
+            extras:
+              - --extra mssql
+              - --extra duckdb
+              - --extra datafusion
     steps:
       - uses: actions/checkout@v6
 
@@ -196,9 +211,55 @@ jobs:
       - uses: ./.github/actions/postgres
         if: ${{ contains(matrix.backend.services, 'postgres') }}
 
+      # mssql starts in its own step below: up-ci does not retry
       - name: start services
-        if: ${{ matrix.backend.services && matrix.backend.services != 'postgres' }}
+        if: ${{ matrix.backend.services && matrix.backend.services != 'postgres' && matrix.backend.name != 'mssql' }}
         run: just up-ci ${{ matrix.backend.services }}
+
+      # The backend loads the driver through the ADBC driver manager, which
+      # finds what dbc installs under ~/.config/adbc. Both versions pinned:
+      # this job runs on fork pull requests. dbc comes from PyPI rather than
+      # the curl | sh installer, so uv pins and verifies it.
+      - name: Cache the ADBC mssql driver
+        id: mssql-driver
+        if: matrix.backend.name == 'mssql'
+        uses: actions/cache@v5
+        with:
+          path: ~/.config/adbc
+          key: adbc-mssql-${{ env.MSSQL_DRIVER_VERSION }}-${{ env.MSSQL_DRIVER_SHA256 }}-${{ runner.os }}-${{ runner.arch }}
+
+      # dbc checks the driver's signature against Columnar's key at install,
+      # but pins no checksum (it only records one), and a cache hit skips dbc
+      # altogether: so check the library the manifest names against the
+      # pinned sha256 on every run, restored or freshly installed.
+      - name: Install the ADBC mssql driver
+        if: matrix.backend.name == 'mssql' && steps.mssql-driver.outputs.cache-hit != 'true'
+        run: uvx "dbc@$DBC_VERSION" install "mssql=$MSSQL_DRIVER_VERSION"
+
+      - name: Verify the ADBC mssql driver
+        if: matrix.backend.name == 'mssql'
+        run: |
+          lib="$HOME/.config/adbc/drivers/mssql_linux_amd64_v$MSSQL_DRIVER_VERSION/libadbc_driver_mssql.so"
+          manifest="$HOME/.config/adbc/drivers/mssql.toml"
+          # the driver manager loads the path in the manifest: it must be this one
+          grep -qxF "linux_amd64 = '$lib'" "$manifest" || {
+            echo "::error::$manifest does not point at $lib"; cat "$manifest"; exit 1; }
+          echo "$MSSQL_DRIVER_SHA256  $lib" | sha256sum -c -
+
+      # The 2025 engine starts alone, with nothing else starting beside it
+      # (its startup-crash rate rises under concurrency), and up-mssql starts
+      # it up to three times, then loads the testing data.
+      - name: start mssql
+        if: matrix.backend.name == 'mssql'
+        run: |
+          just up-mssql
+          cat >> "$GITHUB_ENV" <<'ENV'
+          MSSQL_HOST=localhost
+          MSSQL_PORT=1433
+          MSSQL_USER=sa
+          MSSQL_PASSWORD=1bis_Testing!
+          MSSQL_DATABASE=ibis_testing
+          ENV
 
       # Leaves out what other steps already run: bare_install (the bare-install
       # step below), scripts/tests (ci-adr) and scripts/style_tests (ci-lint),

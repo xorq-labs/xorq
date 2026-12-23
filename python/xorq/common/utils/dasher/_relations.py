@@ -44,6 +44,7 @@ from xorq.common.utils.dasher._paths import (
     _normalize_path_stat,
     _stat_or_canonical,
 )
+from xorq.common.utils.mssql_utils import normalize_mssql_databasetable
 from xorq.common.utils.redact_utils import redact_location
 from xorq.common.utils.redshift_utils import normalize_redshift_databasetable
 from xorq.vendor.ibis.expr.schema import Schema
@@ -548,6 +549,12 @@ def _dispatch_databasetable(dt: ops.DatabaseTable) -> tuple:
     # Redshift catalog read can serve as a freshness signal.
     if dt.source.name == BackendName.REDSHIFT:
         return normalize_redshift_databasetable(dt)
+    # SQL Server is absent from dasher's dispatch dict too (KeyError: 'mssql').
+    # The rule keys on the table's change-tracking state and refuses a table
+    # change tracking does not cover, rather than fall back to an
+    # identity-only key that would let freshness caches serve stale results.
+    if dt.source.name == BackendName.MSSQL:
+        return normalize_mssql_databasetable(dt)
     # pandas-backend tables and in-memory sqlite are memory-resident:
     # xorq_dasher's dispatch hashes the IPC bytes of their
     # ``to_pyarrow_batches()`` stream, which is pyarrow-version-coupled

@@ -6579,6 +6579,9 @@ gizmosql = [
 ibis = [
     { name = "ibis-framework", extra = ["duckdb"] },
 ]
+mssql = [
+    { name = "adbc-driver-manager" },
+]
 postgres = [
     { name = "adbc-driver-postgresql" },
     { name = "psycopg", extra = ["binary"] },
@@ -6654,6 +6657,7 @@ requires-dist = [
     { name = "adbc-driver-gizmosql", marker = "extra == 'gizmosql'", specifier = ">=1.1.5" },
     { name = "adbc-driver-manager", marker = "extra == 'bigquery'", specifier = ">=1.8.0" },
     { name = "adbc-driver-manager", marker = "extra == 'databricks'", specifier = ">=1.0.0" },
+    { name = "adbc-driver-manager", marker = "extra == 'mssql'", specifier = ">=1.9.0" },
     { name = "adbc-driver-postgresql", marker = "extra == 'examples'", specifier = ">=1.4.0" },
     { name = "adbc-driver-postgresql", marker = "extra == 'postgres'", specifier = ">=1.4.0" },
     { name = "adbc-driver-postgresql", marker = "extra == 'redshift'", specifier = ">=1.4.0" },
@@ -6736,7 +6740,7 @@ requires-dist = [
     { name = "xxhash", marker = "python_full_version == '3.12.*'", specifier = ">=3.4" },
     { name = "xxhash", marker = "python_full_version >= '3.13'", specifier = ">=3.5" },
 ]
-provides-extras = ["pyiceberg", "duckdb", "datafusion", "snowflake", "examples", "postgres", "redshift", "sqlite", "gizmosql", "ibis", "geospatial", "trino", "bigquery", "bsl", "databricks", "annex"]
+provides-extras = ["pyiceberg", "duckdb", "datafusion", "snowflake", "examples", "postgres", "redshift", "sqlite", "gizmosql", "ibis", "geospatial", "trino", "bigquery", "bsl", "mssql", "databricks", "annex"]
 
 [package.metadata.requires-dev]
 dev = [

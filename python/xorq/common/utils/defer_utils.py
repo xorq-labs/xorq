@@ -44,7 +44,9 @@ DEFAULT_CHUNKSIZE = 10_000
 # redshift qualifies with no ADBC branch at all -- its ingest is psycopg only.
 # Snowflake is excluded: its read_record_batches is ADBC, but read_parquet/read_csv
 # are native (kwargs become FILE_FORMAT options, where ``mode`` is invalid).
-_ADBC_BACKENDS = frozenset(("sqlite", "postgres", "databricks", "redshift"))
+# mssql qualifies: its read_parquet/read_csv read through the default backend
+# and hand ``mode`` to its ADBC read_record_batches.
+_ADBC_BACKENDS = frozenset(("sqlite", "postgres", "databricks", "redshift", "mssql"))
 
 # Backend-specific parameter names for the file path argument.
 _PATH_PARAM_NAMES = frozenset(("path", "paths", "source", "source_list"))

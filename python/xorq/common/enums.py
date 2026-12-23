@@ -21,6 +21,7 @@ class BackendName(StrEnum):
     SQLITE = "sqlite"
     BIGQUERY = "bigquery"
     REDSHIFT = "redshift"
+    MSSQL = "mssql"
     PYICEBERG = "pyiceberg"
 
 
