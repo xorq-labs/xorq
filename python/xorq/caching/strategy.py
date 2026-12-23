@@ -78,12 +78,65 @@ def snapshot_normalize_read(read: Read) -> tuple:
     return ("snapshot_normalize_read", read.schema, tpls)
 
 
+def snapshot_keys_by_name(con: Any) -> bool:
+    """Whether a snapshot key names *con* by its backend name, not its session.
+
+    True for the name-only backends, and for an in-memory sqlite connection,
+    which xorq_dasher's backend rule would key on ``id(con.con)``: an address
+    that differs from process to process, and so does a build id over it.
+    Such a sqlite key also carries the files it attached (``_attached_files``).
+    ``SnapshotStrategy.normalize_backend`` keys by it, and the session-table
+    refusals select by it, so a snapshot cache refuses two live sessions'
+    same-named session-held tables of such a backend. ``get_expr_hash`` does
+    not consult the refusals: two such tables get one build id, in one
+    process or two.
+
+    In-memory is read from the profile, as ``is_session_held`` reads it for
+    the same tables. Reading ``con.name`` connects a lazy backend. The sqlite
+    name test keeps a backend with no profile (xorq_flight) from being read.
+    ``is_session_held`` implies this predicate today, so no test tells its use
+    in ``_name_keyed_session_tables`` from its absence; it is there so a table
+    the refusals select is one this predicate keys by name, should
+    ``is_session_held`` change.
+    """
+    from xorq.common.enums import BackendName  # noqa: PLC0415
+    from xorq.common.utils.session_utils import is_in_memory_sqlite  # noqa: PLC0415
+
+    return con.name in NAME_ONLY_BACKEND_NAMES or (
+        con.name == BackendName.SQLITE
+        and is_in_memory_sqlite(con._profile)  # xorq-style: disable=protected-access
+    )
+
+
+def _attached_files(con: Any) -> tuple | None:
+    """The ``(name, path)`` pairs an in-memory sqlite *con* attached, sorted.
+
+    Its name key would otherwise be one for two connections that attach
+    different files under one schema name and read a table there. They come
+    from the profile, which ``attach`` updates; an ``ATTACH`` sent as SQL is
+    not recorded there, and a relative path is kept as spelled. None for the
+    name-only backends.
+
+    They key the connection, not the table: attaching any file moves the key
+    of every table on it, its in-memory main tables included, so a snapshot
+    cached before the attach is not found after it.
+    """
+    from xorq.common.enums import BackendName  # noqa: PLC0415
+
+    if con.name != BackendName.SQLITE:
+        return None
+    profile = con._profile  # xorq-style: disable=protected-access
+    return tuple(sorted(dict(profile.kwargs_tuple).get("attached", ())))
+
+
 def _name_keyed_session_tables(expr: Expr) -> tuple[ops.DatabaseTable, ...]:
     """The backend tables of *expr* whose snapshot key does not name a session.
 
-    A name-only backend normalizes to its name, and a table to its name,
-    schema and namespace, so where the session holds the data
-    (``is_session_held``) nothing in the key says which session's table it is.
+    A backend keyed by name (``snapshot_keys_by_name``) normalizes to its
+    name and, for in-memory sqlite, the files it attached
+    (``_attached_files``), and a table to its name, schema and namespace, so
+    where the session holds the data (``is_session_held``) nothing in the key
+    says which session's table it is.
     """
     from xorq.common.utils.graph_utils import walk_nodes  # noqa: PLC0415
     from xorq.common.utils.session_utils import is_session_held  # noqa: PLC0415
@@ -93,7 +146,7 @@ def _name_keyed_session_tables(expr: Expr) -> tuple[ops.DatabaseTable, ...]:
         dt
         for dt in walk_nodes(ops.DatabaseTable, expr)
         if lookup_view_normalizer(dt, snapshot=True) is None
-        and dt.source.name in NAME_ONLY_BACKEND_NAMES
+        and snapshot_keys_by_name(dt.source)
         # read from the profile, as to_profile_name does: a lazy source stays
         # unconnected
         and is_session_held(dt.source._profile)  # xorq-style: disable=protected-access
@@ -121,7 +174,13 @@ def refuse_session_table_collision(expr: Expr) -> None:
     sources_by_key = toolz.valmap(
         lambda dts: frozenset(id(dt.source) for dt in dts),
         toolz.groupby(
-            lambda dt: (dt.source.name, dt.name, dt.schema, dt.namespace),
+            lambda dt: (
+                dt.source.name,
+                dt.name,
+                dt.schema,
+                dt.namespace,
+                _attached_files(dt.source),
+            ),
             _name_keyed_session_tables(expr),
         ),
     )
@@ -134,7 +193,8 @@ def refuse_session_table_collision(expr: Expr) -> None:
             raise SessionTableCollisionError(
                 f"table {table!r} is held by {len(sources)} {backend_name}"
                 " sessions in one expression, and a snapshot key names it by"
-                " name, schema and namespace, never by session, so a snapshot"
+                " name, schema, namespace and, for in-memory sqlite, the files"
+                " its connection attached, never by session, so a snapshot"
                 " cache cannot keep them apart;"
                 " give the tables distinct names or create them on one"
                 " connection."
@@ -405,10 +465,11 @@ class SnapshotStrategy(CacheStrategy):
         # In-memory backends identified by name alone; remote backends
         # delegate to HASHER.normalize which raises if unregistered. The name
         # set is canonical (constants.NAME_ONLY_BACKEND_NAMES), never respelled
-        # here — see test_backend_names.py (gh-1842).
-        name = con.name
-        if name in NAME_ONLY_BACKEND_NAMES:
-            return (name, None)
+        # here — see test_backend_names.py (gh-1842). In-memory sqlite is keyed
+        # by name too (``snapshot_keys_by_name``), with the files ``attach``
+        # recorded on its profile.
+        if snapshot_keys_by_name(con):
+            return (con.name, _attached_files(con))
         return HASHER.normalize(con)
 
     @staticmethod

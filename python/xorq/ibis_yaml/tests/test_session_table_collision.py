@@ -120,6 +120,8 @@ def test_snapshot_expr_hash_refuses_same_named_tables_of_two_sessions(
 SESSION_HELD_IN_SNAPSHOT_KEYS = [
     *SESSION_HELD_NAME_ONLY,
     pytest.param(lambda: xo.connect(), id="xorq"),
+    # keyed by name in a snapshot key, though its expr.yaml ref keeps the idx
+    pytest.param(lambda: xo.sqlite.connect(), id="sqlite", marks=pytest.mark.sqlite),
 ]
 
 
@@ -182,13 +184,6 @@ def test_a_snapshot_key_of_one_sessions_table_read_twice(
     remote = con.create_table("t", pd.DataFrame({"a": [1, 2]})).into_backend(into)
     cache = ParquetSnapshotCache.from_kwargs()
     assert cache.calc_key(remote.union(remote))
-
-
-@pytest.mark.sqlite
-def test_a_snapshot_key_keeps_two_in_memory_sqlite_sessions_apart() -> None:
-    # an in-memory sqlite key tells two sessions apart, so it is not refused
-    expr, _ = _union_of_two_sessions(lambda: xo.sqlite.connect())
-    assert ParquetSnapshotCache.from_kwargs().calc_key(expr)
 
 
 @pytest.mark.duckdb

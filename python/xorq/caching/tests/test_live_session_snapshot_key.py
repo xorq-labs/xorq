@@ -32,6 +32,7 @@ SESSION_HELD_NAME_ONLY = [
     ),
     pytest.param(lambda: xo.pandas.connect(), id="pandas", marks=pytest.mark.pandas),
     pytest.param(lambda: xo.connect(), id="xorq"),
+    pytest.param(lambda: xo.sqlite.connect(), id="sqlite", marks=pytest.mark.sqlite),
 ]
 
 # executing a cached pandas table refuses to transfer it, which is not this
@@ -318,3 +319,38 @@ def test_the_record_holds_no_session_alive(
     del table
     gc.collect()
     assert len(live_sources) == 0
+
+
+def _attached_session_table(attach: Path, values: list[int]) -> Any:
+    con = xo.sqlite.connect()
+    con.attach("other", attach)
+    return con.create_table("t", pd.DataFrame({"a": values})).into_backend(xo.connect())
+
+
+def _attached_union_key(tmp_path: Path, attaches: tuple[str, str]) -> str:
+    for name in set(attaches):
+        xo.sqlite.connect(str(tmp_path / name)).create_table(
+            "o", pd.DataFrame({"a": [0]}), overwrite=True
+        )
+    cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "cache")
+    first, second = (
+        _attached_session_table(tmp_path / name, values)
+        for name, values in zip(attaches, (FIRST, SECOND))
+    )
+    return first.union(second).cache(cache).ls.get_key()
+
+
+@pytest.mark.sqlite
+def test_two_in_memory_sqlite_sessions_attaching_different_files_do_not_raise(
+    tmp_path: Path,
+) -> None:
+    # their keys differ by the attached files, so one expression may hold both
+    assert _attached_union_key(tmp_path, ("a.db", "b.db"))
+
+
+@pytest.mark.sqlite
+def test_two_in_memory_sqlite_sessions_attaching_one_file_raise(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(SessionTableCollisionError, match="files its connection"):
+        _attached_union_key(tmp_path, ("a.db", "a.db"))

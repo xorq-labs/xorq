@@ -45,6 +45,17 @@ def is_in_memory_sqlite(profile: Profile) -> bool:
     identifies it. Read from the profile, as ``Backend.is_in_memory`` is not:
     asking the backend would connect a lazy one. sqlite opens a path-like
     database by its string, so ``Path(":memory:")`` is in memory too.
+
+    The spelling decides, so some profiles read otherwise than their
+    connection, accepted as known limits:
+
+    - ``SqliteBackend.from_connection`` records no database, so it reads as
+      in memory whatever the connection opened.
+    - A URI whose query repeats ``mode`` (``file:x?mode=memory&mode=rwc``)
+      reads as in memory, though sqlite opens it as a file.
+    - A shared-cache URI (``file:<name>?mode=memory&cache=shared``) reads as
+      private to its connection, though every connection to that name in the
+      process shares it, so two of them are refused as two sessions.
     """
     if profile.con_name != BackendName.SQLITE:
         return False
