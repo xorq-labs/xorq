@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798055370286,
+  "lastUpdate": 1798064289797,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -118944,6 +118944,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.15611581512524114",
             "extra": "mean: 1.4113517090000074 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b1c79722e860132fb20ba161fdd4874545099a93",
+          "message": "fix(catalog): replay --rebuild keeps the ops an entry stored (#2839)\n\n## What breaks\n\n`xorq catalog replay --rebuild` can change what an entry computes, with\nno error. It rebuilt a composed entry from the entry names in its\ncatalog tags, so an op between two tags, which no entry holds, was\ndropped:\n\n```python\nexpr = bind(catalog.load(\"src\").mutate(amount=-_.amount), double)\nexpr.execute()[\"buf\"]        # [-20, -40, -60]\n# the same entry after `replay --rebuild` on main: [20, 40, 60]\n```\n\nAn op inside a transform's step that differs from the transform's entry\nwas lost the same way. An entry composed over a composed entry aborted\nthe whole rebuild: `Unexpected non-transform tag found between source\nand code tags`.\n\n## The change\n\nReplay no longer derives a step again from its recipe.\n`_rebuild_catalog_tag`:\n- loads a **source** again from the entry it was rebuilt as in the\ntarget, whatever that entry holds\n- puts that source on the connection its steps already hold, so a\nrebuilt entry logs in as often as the original (a composed entry is\ntherefore loaded non-lazily; plain entries stay lazy)\n- keeps the ops stored under a **transform** or **code** tag, rebuilds\nwhat is inside them, and translates the entry name\n\nEach tag is rebuilt once, and every copy of it in the entry takes that\nrebuild, except a copy beside a selected tag whose own rebuild does not\ngo through `rebuild_subexpr` (any SOURCE tag, which is loaded afresh\nrather than recursed into, or a builder on the `with_inputs_translated`\nprotocol, which no builder in xorq implements): that copy keeps its\nstored subtree. Through `catalog.load` such a copy is not equal to one\nbeside it, since expr.yaml names twin `RemoteTable`s apart; it takes a\ntag taken out of a loaded entry and reused. A loaded entry holds equal\nbut distinct copies of a tag, one per opaque sub-expression (a cache, an\n`into_backend`, a bound step), and the walk that finds tags yields one\ncopy per equality class. Rebuilt tags therefore go in one memo shared\nacross the recursion, and are spliced back by equality in one\n`replace_nodes` walk. Matched by identity instead, the other copies kept\ntheir stored subtree: two caches over one loaded source, for one,\nrebuilt to an entry naming a source entry absent from the target, with\nrows the rebuilt source had dropped. Main does the same on these shapes,\nwithout an error.\n\nAn entry using a loaded source both under a builder tag and beside it\naborted the rebuild in one join order, on an assert that the walk yields\nan ancestor before its descendants; the walk yields a shared node once,\nso the copy beside the tag can come first. With the memo, a tag selected\ntwice is rebuilt once, so the assert is removed. Main aborts the same\nway.\n\nDetecting a bad recipe instead was rejected. The tags alone cannot show\nit: a user's `into_backend` above a loaded entry looks the same as the\n`RemoteTable` that `bind` adds. It would also leave such entries\nimpossible to rebuild.\n\n**Behaviour change:** `--code` is not evaluated again on rebuild; the\nops it produced are kept, as they are for an entry with no catalog tags.\n\n`ExprComposer.from_expr` still reads only the tags. Replay no longer\nuses it, and its docstring now says what it misses.\n`ExprComposer.with_inputs_translated` had no other caller and is\nremoved.\n\n## Tests\n\nIn `test_replay_rebuild.py`. Against origin/main `242224883` with this\nbranch's test file: `23 failed, 40 passed`. The 23 are every case of the\nfirst two tests below (6), every case of\n`test_rebuild_rebuilds_every_use_of_a_shared_source` (5), both cases of\n`test_rebuild_a_source_under_a_builder_tag_and_beside_it` and of\n`test_rebuild_rebuilds_a_tag_once_however_often_it_occurs` (the latter\nonly because main has no `_rebuild_catalog_tag`),\n`test_rebuild_carries_a_changed_entry_into_a_composition[_compose_code_over_composed-source]`\nand `[…-transform]`,\n`test_rebuild_keeps_the_connections_of_a_composition[_in_memory_connection-2]`\nand `[_same_file_connection-2]`,\n`test_rebuild_keeps_the_alias_a_source_was_loaded_under`,\n`test_rebuild_handles_dag_shared_catalog_tag` (only because the function\nit calls changed), and both cases of\n`test_rebuild_splices_a_tag_an_earlier_step_rebuilt`.\n- `test_rebuild_keeps_ops_the_recipe_does_not_name`: ops above a loaded\nsource, above an `into_backend`, between two transforms, under a code\ntag, and inside a transform's step. Rows and entry name are unchanged by\nthe rebuild.\n- `test_rebuild_composition_over_a_composed_entry`\n- `test_rebuild_carries_a_changed_entry_into_a_composition`: a source or\ntransform whose own rebuild changes its rows and name, under a chain, a\ncode step, and code over a composed entry\n- `test_rebuild_keeps_the_connections_of_a_composition`: one connection\nwhen `bind` was given none, two when it was given another, of another\nprofile or of the entry's own\n- `test_rebuild_rebuilds_every_use_of_a_shared_source`: one loaded\nsource, whose own rebuild drops a row, reached twice: through two steps,\ndirectly and through a step, through two `into_backend`s, through two\ncaches, and through a step and a step over it\n- `test_rebuild_a_source_under_a_builder_tag_and_beside_it`, in both\njoin orders, and\n`test_rebuild_rebuilds_a_tag_once_however_often_it_occurs`\n- `test_rebuild_skips_a_tag_only_inside_a_selected_source` (passes on\nmain, which has the same skip), and\n`test_rebuild_splices_a_tag_an_earlier_step_rebuilt` in both inner join\norders\n- `test_rebuild_keeps_the_alias_a_source_was_loaded_under`,\n`test_rebuild_keeps_a_plain_entry_lazy`,\n`test_rebuild_raises_when_a_transform_was_not_rebuilt_in_target`,\n`test_rebuild_source_tag_over_no_remote_table`\n\nEach mutant below, applied to a scratch copy of the branch, fails at\nleast one of these tests: source connection dropped, connection not\nshared, `con is source` clause deleted, transform name not translated,\ntransform lookup and refusal skipped, transform or code step not rebuilt\ninside, renames ignored, plain entries loaded non-lazily, source alias\ndropped; and the shared-source test fails with the splice matching by\nidentity, with only the outermost tags' rebuilds spliced, or with the\nmemo not passed down; the builder-tag test fails with the order assert\nrestored, the once test with the memo never hit, the skip test with the\nskip of a tag inside one already selected deleted, and\n`test_rebuild_splices_a_tag_an_earlier_step_rebuilt` with the splice\nrestricted to tags this call rebuilt or selected. Six clauses are left\nunpinned, each named in a comment where it sits: the `case other` arm\n(unreachable while `CatalogTag` has three members), the transform `kind`\nrefresh, passing `con` beside a `con_cache` that holds it, the splice's\nroot-replacement shortcut, the skip of a tag whose dispatch returns\nNone, and the redundant None filter on the splice's replacements.\n\nRun locally at the head: `test_replay_rebuild.py`,\n`test_replay_rebuild_builders.py` and `test_bind.py` give `170 passed`.\nThe catalog CI `git` shard's selection (`pytest\npython/xorq/catalog/tests -m \"not annex and not slow\" -n 8`,\n`XORQ_DEFAULT_CATALOG=default`) gave `2171 passed, 48 skipped` before\n#2841 (which touches only `expr/udf.py`) was merged in. The annex shard\nwas not run locally.\n\n## Hashes\n\nRebuilt entry names are the same as on main, and as the originals, for a\ntwo-transform chain, a source with transform and code, and a cached\ncomposition, over a memtable, a duckdb file, an in-memory duckdb read\nand an embedded read (12 cases, re-run on the PR head).\n\nNot fixed here: rebuilding a plain sqlite table fails with `No\nnormalizer registered for LazyBackend`, on main too.\n\nDraft PR #2103 edits the same lines of `replay.py`, `composer.py`,\n`test_replay_rebuild_builders.py` and `expr/builders/__init__.py`; it\nconflicts with this branch there and not with main.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.6 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-23T17:11:44-05:00",
+          "tree_id": "1554e550aab64419bfe44c926297321af4ed0090",
+          "url": "https://github.com/xorq-labs/xorq/commit/b1c79722e860132fb20ba161fdd4874545099a93"
+        },
+        "date": 1798064282731,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 6.37475664366524,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02129040490031179",
+            "extra": "mean: 156.8687333333306 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.616060691515545,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07676463511309838",
+            "extra": "mean: 382.2541286000046 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8141365803049772,
+            "unit": "iter/sec",
+            "range": "stddev: 0.21041459290976638",
+            "extra": "mean: 1.2282951339999955 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.5556106473653677,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07509926502137011",
+            "extra": "mean: 391.29591240000536 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.328550088767007,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07499619240631687",
+            "extra": "mean: 429.4517884000129 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.237551627761516,
+            "unit": "iter/sec",
+            "range": "stddev: 0.048687542780534485",
+            "extra": "mean: 446.9170621999979 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 187.51271821198245,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0080101148458798",
+            "extra": "mean: 5.332971595396018 msec\nrounds: 304"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 3.754801937581782,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13582273544997595",
+            "extra": "mean: 266.32563225000183 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 23.868719956162987,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01646131290721079",
+            "extra": "mean: 41.89583697142488 msec\nrounds: 35"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 12.625576925981091,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00861548722332911",
+            "extra": "mean: 79.20430138461126 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 19.091641502680226,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06052226968847006",
+            "extra": "mean: 52.3789428928682 msec\nrounds: 28"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 11.615035713178592,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011085303292754693",
+            "extra": "mean: 86.09530135713531 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.210778363538894,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00640684219454666",
+            "extra": "mean: 97.93572677777875 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 6.76339084344867,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010414349574661143",
+            "extra": "mean: 147.85482950000528 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.642464880108542,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010130790178692608",
+            "extra": "mean: 215.4028141999902 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.753133049514004,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010580259477105253",
+            "extra": "mean: 210.3875463999998 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.3282253540503923,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07944661908371753",
+            "extra": "mean: 429.5116871999994 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.1462187877397447,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03752950171876346",
+            "extra": "mean: 317.84185000001344 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.569743859707978,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14375770950517255",
+            "extra": "mean: 637.0466071999999 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.6812460835645808,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11256746043420757",
+            "extra": "mean: 594.7969245999957 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.5208107603004144,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10805542386927171",
+            "extra": "mean: 657.5440061999984 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.4781096977852668,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11085595160808076",
+            "extra": "mean: 676.5397734000089 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.1822360692520177,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09916294104206333",
+            "extra": "mean: 845.8547544000112 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1308358168734423,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11011096234741216",
+            "extra": "mean: 884.3016688000034 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 0.9391053380662294,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12278526231419437",
+            "extra": "mean: 1.064843270999995 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.5925247763675323,
+            "unit": "iter/sec",
+            "range": "stddev: 0.23127647319349004",
+            "extra": "mean: 1.6876931393999939 sec\nrounds: 5"
           }
         ]
       }
