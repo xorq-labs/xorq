@@ -16,7 +16,14 @@ from xorq.backends.xorq_datafusion import connect as xo_connect
 from xorq.expr.relations import FlightExpr, flight_udxf
 from xorq.flight import FlightServer
 from xorq.ibis_yaml.build_format import parse_build_format_version
-from xorq.ibis_yaml.common import Registry
+from xorq.ibis_yaml.common import (
+    PICKLE_REF_PREFIX,
+    Registry,
+    TranslationContext,
+    deserialize_callable,
+    translate_to_yaml,
+    unpickled_callable,
+)
 from xorq.ibis_yaml.compiler import build_expr, load_expr
 from xorq.ibis_yaml.enums import DumpFiles, RegistryEnum
 
@@ -254,3 +261,21 @@ def test_a_flight_expr_build_loads_its_callables(tmp_path: Path) -> None:
     op = load_expr(build_expr(expr, builds_dir=tmp_path / "b")).op()
     assert op.make_server.__qualname__ == _make_server.__qualname__
     assert op.make_connection.__qualname__ == _make_connection.__qualname__
+
+
+def test_a_dangling_pickle_ref_raises_as_other_refs_do() -> None:
+    context = TranslationContext()
+    with pytest.raises(
+        ValueError,
+        match="ref pickle_deadbeef not found in definitions for which=pickles",
+    ):
+        unpickled_callable("pickle_deadbeef", context)
+
+
+def test_a_callable_translated_without_a_context_stays_inline() -> None:
+    def add_one(x: int) -> int:
+        return x + 1
+
+    pickled_fn = translate_to_yaml(add_one, None)["pickled_fn"]
+    assert not pickled_fn.startswith(PICKLE_REF_PREFIX)
+    assert deserialize_callable(pickled_fn)(1) == 2

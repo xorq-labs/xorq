@@ -50,18 +50,21 @@ def serialize_callable(fn: callable) -> str:
     return encoded
 
 
-def pickled_callable(fn: callable, context: TranslationContext) -> Pickled:
+def pickled_callable(fn: callable, context: TranslationContext | None) -> Pickled:
     """*fn* serialized for expr.yaml, hashed by its dasher token.
 
     The structural hash tokenizes a callable the same way; the pickle bytes
-    never reach a hash (see ``Pickled``). The bytes go to *context*'s
-    registry and the value is their ref (``Registry.register_pickle``), so a
-    callable has no translation without a context: ``None`` raises
-    ``AttributeError``.
+    never reach a hash (see ``Pickled``). With a *context*, the bytes go to
+    its registry and the value is their ref (``Registry.register_pickle``);
+    with ``None`` the value is the bytes themselves, as before the registry
+    held them.
     """
-    return context.registry.register_pickle(
-        Pickled(serialize_callable(fn), tokenize(fn))
-    )
+    pickled = Pickled(serialize_callable(fn), tokenize(fn))
+    match context:
+        case None:
+            return pickled
+        case _:
+            return context.registry.register_pickle(pickled)
 
 
 def deserialize_callable(encoded_fn: str) -> callable:
@@ -273,12 +276,12 @@ class Registry:
         """The pickle bytes *value* stands for: a ref's, or *value* itself,
         written inline by a build made before the registry held them.
 
-        A ref with no entry, which only a truncated or hand-edited
-        ``definitions.pickles`` holds, raises a bare ``KeyError``.
+        A ref with no entry raises ``Registry.get``'s ``ValueError``, as a
+        missing ref of any other kind does.
         """
         match value:
             case str() if value.startswith(PICKLE_REF_PREFIX):
-                return self.pickles[value]
+                return self.get(RegistryEnum.pickles, value)
             case _:
                 return value
 
@@ -361,6 +364,8 @@ class Registry:
                 dct = self.nodes
             case RegistryEnum.schemas:
                 dct = self.schemas
+            case RegistryEnum.pickles:
+                dct = self.pickles
             case _:
                 raise ValueError(f"don't know how to handle which={which}")
         try:
