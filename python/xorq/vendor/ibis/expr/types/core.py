@@ -1014,7 +1014,7 @@ class ExprMetadata:
             else ParquetDummySnapshotCache.from_kwargs()
         )
         projected_cache_key = CacheKey(
-            key=cache.calc_key(expr.as_table()),
+            key=cache.project_key(expr.as_table()),
             relative_path=str(cache.storage.relative_path),
         )
 
@@ -1455,6 +1455,11 @@ class LETSQLAccessor:
 
         Raises
         ------
+        SessionTableCollisionError
+            When the cache keys the expression with a snapshot key and two
+            sessions hold a table it reads under one key, as executing it
+            would; `get_key`, `get_keys`, `get_cache_path` and
+            `get_cache_paths` raise it too.
         Exception
             Propagates any error raised by the cache storage while probing
             for the key (filesystem or database access inside

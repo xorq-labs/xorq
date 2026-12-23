@@ -48,7 +48,13 @@ from xorq.ibis_yaml.compiler import (
     load_expr,
     normalize_profiles,
 )
-from xorq.ibis_yaml.utils import GeneratedName, LocalCounter, Pickled, ProfileName
+from xorq.ibis_yaml.utils import (
+    GeneratedName,
+    LocalCounter,
+    OrdinalName,
+    Pickled,
+    ProfileName,
+)
 from xorq.vendor import ibis
 from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.expr.schema import Schema
@@ -367,7 +373,7 @@ def test_flight_exprs_with_generated_names_hash_the_same() -> None:
     assert content_hash(build().op()) == content_hash(build().op())
 
 
-MARKERS = (ProfileName, LocalCounter, Pickled, GeneratedName)
+MARKERS = (ProfileName, LocalCounter, OrdinalName, Pickled, GeneratedName)
 
 
 def _leaves(obj: Any) -> list[Any]:
@@ -416,7 +422,14 @@ def test_a_yaml_with_every_marker_survives_copy_and_pickle(copier: Any) -> None:
     # == ignores a marker's fields and its type: compare the hashed views
     t = xo.connect().create_table("t", pd.DataFrame({"a": [1, 2]}))
     view = t.view()
-    expr = view.union(xo.memtable(pd.DataFrame({"a": [3]}))).mutate(b=_add_two(xo._.a))
+    into = xo.connect()
+    # two RemoteTables of one token: the second is named by an OrdinalName
+    twins = (t.into_backend(into) for _ in range(2))
+    expr = (
+        view.union(xo.memtable(pd.DataFrame({"a": [3]})))
+        .union(*twins)
+        .mutate(b=_add_two(xo._.a))
+    )
     yaml_dict = YamlExpressionTranslator.to_yaml(expr)
     marked = [leaf for leaf in _leaves(yaml_dict) if isinstance(leaf, MARKERS)]
     assert {type(leaf) for leaf in marked} == set(MARKERS)

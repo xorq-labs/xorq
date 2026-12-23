@@ -706,6 +706,29 @@ def test_uv_tool_run_propagates_link_mode(monkeypatch, use_hardlink, flag_presen
         assert args[args.index("--link-mode") + 1] == "hardlink"
 
 
+def test_uv_tool_run_capture_stdout_captures_stdout_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """capture_stdout hands back the child's stdout as text and leaves its
+    stderr to this process: rebase --json reads the document from it."""
+    real_run = subprocess.run
+
+    def run_a_child(args, **kwargs):
+        child = (
+            sys.executable,
+            "-c",
+            "import sys; print('document'); sys.stderr.write('progress')",
+        )
+        return real_run(child, **kwargs)
+
+    monkeypatch.setattr("xorq.ibis_yaml.packager.subprocess.run", run_a_child)
+    result = uv_tool_run(
+        "xorq", "--version", check=False, capture_output=False, capture_stdout=True
+    )
+    assert result.stdout == "document\n"
+    assert result.stderr is None
+
+
 @pytest.mark.parametrize(
     ("use_hardlink", "flag_present"),
     [(True, True), (False, False)],
