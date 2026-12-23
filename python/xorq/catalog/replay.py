@@ -12,18 +12,18 @@ catalog, reproducing the source catalog's state.
 Rebuild mode (``rebuild=True``) re-executes each ``AddEntry`` against the
 target catalog under the current code. Entries whose expression contains no
 rebuildable tags are re-added from their stored ``lazy_expr``. Entries
-containing rebuildable tags walk outermost-first: the first ``CatalogTag``
-(SOURCE / TRANSFORM / CODE) goes through :class:`ExprComposer` as a
-single-output builder; any other tag registered via a ``TagHandler``
-goes through the handler's rebuild protocol. The fresh subtree is spliced
-back under any outer wrapping.
+containing rebuildable tags walk outermost-first: a ``CatalogTag`` (SOURCE /
+TRANSFORM / CODE) goes through :func:`_rebuild_catalog_tag`; any other tag
+registered via a ``TagHandler`` goes through the handler's rebuild protocol.
+The fresh subtree is spliced back under any outer wrapping.
 
 Rebuild protocols (see ``xorq.expr.builders.get_rebuild_dispatch``):
   1. Handler-level ``reemit`` callable on the ``TagHandler``.
   2. Domain-object ``reemit(tag_node, rebuild_subexpr)`` method
      (multi-output builders like ``FittedPipeline``).
   3. Domain-object ``with_inputs_translated(remap, to_catalog)`` +
-     ``expr`` (single-output builders like ``ExprComposer``).
+     ``expr`` (single-output builders). No builder in xorq implements it
+     now; only a test's fake builder does.
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ def _translate(name, remap):
     Lax by design: callers that pass the result to ``to_catalog.add_alias`` /
     ``to_catalog.remove`` rely on those mutators to surface "no such entry"
     errors with full provenance. The strict equivalent on the recipe-rebuild
-    path is :meth:`ExprComposer.with_inputs_translated`'s ``lookup``.
+    path is :func:`_translated_entry`.
     """
     return remap.get(name, name)
 
@@ -114,40 +114,116 @@ def _tempfile_patch(patch_text):
 def _rebuild_expr_for_target(source_entry, to_catalog, ctx):
     """Return an expression for re-adding *source_entry* into *to_catalog*.
 
-    Thin wrapper around :func:`_rebuild_subexpr` that reads ``lazy_expr``
-    and ``catalog`` from *source_entry*.
+    Thin wrapper around :func:`_rebuild_subexpr` over *source_entry*'s
+    ``lazy_expr``. Only tests call it: ``AddEntry.do`` loads a composition
+    non-lazily instead.
     """
     return _rebuild_subexpr(
         source_entry.lazy_expr,
-        from_catalog=source_entry.catalog,
         to_catalog=to_catalog,
         ctx=ctx,
     )
 
 
-def _rebuild_subexpr(expr, *, from_catalog, to_catalog, ctx):
+def _translated_entry(old_name, *, remap, to_catalog):
+    """The entry of *to_catalog* that *old_name* was rebuilt as."""
+    new_name = _translate(old_name, remap)
+    if new_name not in to_catalog.list():
+        raise RuntimeError(
+            f"rebuild: recipe references {old_name!r} which has not been "
+            f"rebuilt in target (translated to {new_name!r}). This indicates "
+            f"a reference to an entry outside the source catalog, or — "
+            f"less commonly — a non-topological op ordering."
+        )
+    return to_catalog.get_catalog_entry(new_name)
+
+
+def _source_connection(tag):
+    """The ``con`` and ``con_cache`` to load the entry under SOURCE *tag* with.
+
+    ``con`` is the connection ``bind`` put the source on, which the steps above
+    it keep and which need not be the entry's own. Where it is the entry's own,
+    ``con_cache`` hands it to the load: a fresh one would leave the rebuilt
+    entry with two connections of one profile, so two logins.
+    """
+    from xorq.common.utils.graph_utils import find_all_sources  # noqa: PLC0415
+    from xorq.expr.relations import RemoteTable  # noqa: PLC0415
+    from xorq.ibis_yaml.compiler import profile_content_key  # noqa: PLC0415
+
+    if not isinstance(tag.parent, RemoteTable):
+        return None, None
+    con = tag.parent.source
+    if not any(con is source for source in find_all_sources(tag.parent.remote_expr)):
+        return con, None
+    profile = con._profile  # xorq-style: disable=protected-access
+    # The cache alone would give the load this same con; test_replay_rebuild.py
+    # does not tell the two apart.
+    return con, {profile_content_key(profile): con}
+
+
+def _rebuild_catalog_tag(tag, *, rebuild_subexpr, to_catalog, ctx):
+    """Rebuild the subtree under a catalog tag against *to_catalog*'s entries.
+
+    A SOURCE is loaded afresh from the entry it was rebuilt as, whatever that
+    entry holds (its own compositions included). A TRANSFORM or CODE step keeps
+    the ops stored under its tag, rebuilt inside, and has only its entry name
+    translated. The ops are not derived again from the entry or the code the
+    tag names: a step can hold ops neither has, such as a ``mutate`` between a
+    loaded entry and ``bind``, and the tags do not show it.
+    """
+    from xorq.catalog.bind import _make_source_expr  # noqa: PLC0415
+
+    lookup = partial(_translated_entry, remap=ctx.remap, to_catalog=to_catalog)
+    metadata = dict(tag.metadata)
+    match metadata.pop("tag"):
+        case CatalogTag.SOURCE:
+            con, con_cache = _source_connection(tag)
+            return _make_source_expr(
+                lookup(metadata["entry_name"]),
+                con=con,
+                alias=metadata.get("alias"),
+                con_cache=con_cache,
+            )
+        case CatalogTag.TRANSFORM:
+            entry = lookup(metadata["entry_name"])
+            # bind() takes only unbound_expr transform entries (bind.py), so for
+            # a tag bind() wrote this refresh changes nothing a test can see.
+            metadata |= {"entry_name": entry.name, "kind": str(entry.kind)}
+            return rebuild_subexpr(tag.parent.to_expr()).hashing_tag(
+                CatalogTag.TRANSFORM, **metadata
+            )
+        case CatalogTag.CODE:
+            return rebuild_subexpr(tag.parent.to_expr()).hashing_tag(
+                CatalogTag.CODE, **metadata
+            )
+        case other:
+            # Unreachable, and untested, while CatalogTag has only the three
+            # members above: _rebuild_subexpr passes only CatalogTag tags.
+            raise RuntimeError(f"rebuild: unknown catalog tag {other!r}")
+
+
+def _rebuild_subexpr(expr, *, to_catalog, ctx, rebuilt=None):
     """Rebuild every outermost rebuildable tag in *expr* under current code.
 
-    Walks tags outermost-first and collects all outermost rebuildable
-    tags (those with no rebuildable tag among their ancestors). Each is
-    rebuilt atomically and spliced back, so parallel rebuildable
+    Walks tags and collects each rebuildable tag not inside one already
+    selected (the walk yields a shared tag once, so one also reached inside
+    a selected tag may be selected beside it). Each is rebuilt once and
+    every copy of it spliced back, so parallel rebuildable
     subtrees (e.g., a ``FittedPipeline``'s training subtree reached via
     fit UDF, and its predict-input subtree reached via the direct tree
     path) all get rebuilt in one pass.
 
-    - Catalog tag (``ExprKind.Composed``): recovers the full
-      ``SOURCE [TRANSFORM*] [CODE]`` chain via ``ExprComposer.from_expr``
-      and rebuilds it atomically via ``with_inputs_translated``. Inner
-      catalog tags inside the chain are rebuilt as part of the same
-      composition.
+    - Catalog tag (``ExprKind.Composed``): see :func:`_rebuild_catalog_tag`.
     - Registered builder tag (``ExprKind.ExprBuilder``): dispatches via
       the handler protocol. The handler's ``reemit`` recursively
       rebuilds its own inputs via the ``rebuild_subexpr`` closure
-      passed in; outer processing does not re-enter its subtree.
+      passed in; outer processing selects no tag found only inside it.
+
+    *rebuilt* maps each tag rebuilt so far, under this call and the calls
+    it makes, to its rebuild; a tag is rebuilt once however often it occurs.
 
     Returns *expr* unchanged when no rebuildable tag is found.
     """
-    from xorq.catalog.composer import ExprComposer  # noqa: PLC0415
     from xorq.common.utils.graph_utils import walk_nodes  # noqa: PLC0415
     from xorq.expr.builders import (  # noqa: PLC0415
         _get_from_tag_node_registry,
@@ -156,45 +232,50 @@ def _rebuild_subexpr(expr, *, from_catalog, to_catalog, ctx):
     from xorq.expr.relations import HashingTag, Tag  # noqa: PLC0415
 
     catalog_tags = frozenset(CatalogTag)
+    rebuilt = {} if rebuilt is None else rebuilt
     rebuild_subexpr = partial(
         _rebuild_subexpr,
-        from_catalog=from_catalog,
         to_catalog=to_catalog,
         ctx=ctx,
+        rebuilt=rebuilt,
     )
 
     def _is_catalog_tag(node):
         return isinstance(node, HashingTag) and node.metadata.get("tag") in catalog_tags
 
     def _rebuild_tag(tag):
+        if tag not in rebuilt:
+            fresh = _rebuild_tag_once(tag)
+            # None only from a dispatch that returns None; no test has one.
+            if fresh is not None:
+                _assert_schema_preserved(tag, fresh)
+            rebuilt[tag] = None if fresh is None else fresh.op()
+        return rebuilt[tag]
+
+    def _rebuild_tag_once(tag):
         if _is_catalog_tag(tag):
-            try:
-                composer = ExprComposer.from_expr(tag.to_expr(), from_catalog)
-            except ValueError as e:
-                raise RuntimeError(
-                    f"rebuild: cannot recover composition recipe: {e}. "
-                    "Only bind()/ExprComposer-produced composition shapes "
-                    "can be rebuilt."
-                ) from e
-            return composer.with_inputs_translated(ctx.remap, to_catalog).expr
+            return _rebuild_catalog_tag(
+                tag, rebuild_subexpr=rebuild_subexpr, to_catalog=to_catalog, ctx=ctx
+            )
         dispatch = get_rebuild_dispatch(tag)
         if dispatch is None:
             return None
         return dispatch(rebuild_subexpr, ctx.remap, to_catalog)
 
-    # Collect outermost rebuildable tags. We rely on walk_nodes yielding
-    # any node before its descendants (DFS via list-pop, root pushed
-    # first). When a tag is selected we add its whole subtree to
-    # `claimed`, so any descendant tag encountered later is skipped.
-    # Sibling order is unspecified but irrelevant: siblings can never be
-    # in each other's subtrees.
-    #
-    # Correctness DOES depend on parent-before-descendant order. If a
-    # descendant were yielded first, both it and its ancestor would land
-    # in `outermost`; splicing the descendant first then rebuilds the
-    # ancestor node (replace_nodes rebuilds parents on a changed child),
-    # so the second splice can no longer find its `old` target by
-    # identity and silently no-ops, leaving the ancestor unrebuilt.
+    # Collect outermost rebuildable tags. When a tag is selected we add its
+    # whole subtree to `claimed`, so a descendant tag encountered later is
+    # skipped. walk_nodes yields a node once, so a tag reached both inside a
+    # selected tag and beside it can be yielded before that ancestor, and
+    # then both are selected: the memo rebuilds it once, and the splice
+    # replaces every copy of each. A tag yielded only inside a selected tag
+    # is not selected here, so a copy of it beside that tag is replaced only
+    # when the selected tag's rebuild went through rebuild_subexpr, which
+    # records it in the memo. Where that rebuild does not, the copy keeps its
+    # stored subtree: under a SOURCE tag, which is loaded afresh rather than
+    # recursed into, or a builder on the with_inputs_translated protocol (no
+    # builder in xorq is). Through catalog.load, a tag inside a loaded entry is
+    # not equal to one beside it (expr.yaml names twin RemoteTables apart);
+    # the copy is reached by taking a tag out of a loaded entry and reusing it.
     outermost = []
     claimed = set()
     for tag in walk_nodes((Tag, HashingTag), expr):
@@ -216,23 +297,15 @@ def _rebuild_subexpr(expr, *, from_catalog, to_catalog, ctx):
         for descendant in walk_nodes((Tag, HashingTag), tag.to_expr()):
             claimed.add(id(descendant))
 
-    assert all(
-        id(a) not in {id(d) for d in walk_nodes((Tag, HashingTag), b.to_expr())}
-        for i, a in enumerate(outermost)
-        for b in outermost[i + 1 :]
-    ), (
-        "walk_nodes yielded a descendant before its ancestor — "
-        "parent-before-descendant order invariant violated"
-    )
-
-    for tag in outermost:
-        fresh = _rebuild_tag(tag)
-        if fresh is None:
-            continue
-        _assert_schema_preserved(tag, fresh)
-        expr = _splice_or_return(expr, old=tag, new=fresh)
-
-    return expr
+    fresh = [_rebuild_tag(tag) for tag in outermost]
+    if all(new is None for new in fresh):
+        return expr
+    # One splice, matching by equality, with every tag rebuilt so far: a loaded
+    # entry holds equal but distinct copies of a tag (one per opaque
+    # sub-expression), and walk_nodes yields only one of them, possibly one
+    # inside a step whose own rebuild then hides it from this level. (The None
+    # filter is redundant: _splice treats a None value as absent.)
+    return _splice(expr, {old: new for old, new in rebuilt.items() if new is not None})
 
 
 def _assert_schema_preserved(tag_node, fresh):
@@ -253,22 +326,15 @@ def _assert_schema_preserved(tag_node, fresh):
         )
 
 
-def _splice_or_return(expr, *, old, new):
-    """Replace *old* with *new* in *expr*; return *new* if *expr*'s root is *old*.
+def _splice(expr, replacements):
+    """Return expr with each node in *replacements* replaced, rebuilding parents.
 
-    Skips the ``replace_nodes`` walk in the root-replacement case where
-    there are no parents to rebuild.
-    """
-    if expr.op() is old:
-        return new
-    return _splice(expr, old=old, new=new.op())
+    *replacements* maps each old node to its new one; a node is matched by
+    equality, so every copy of an old node is replaced, in one
+    ``replace_nodes`` walk.
 
-
-def _splice(expr, *, old, new):
-    """Return expr with node `old` replaced by `new`, rebuilding parents.
-
-    PRECONDITION: `new` must have the same schema and node type as `old`.
-    `replace_nodes` rebuilds every parent of `old` with `new` as its
+    PRECONDITION: each `new` must have the same schema and node type as its
+    `old`. `replace_nodes` rebuilds every parent of `old` with `new` as its
     child, so any parent validator that checks schema/type compatibility
     (e.g. builder tags that pre-computed schema-dependent metadata) will
     reject a mismatched substitution. Schema preservation is enforced by
@@ -276,8 +342,13 @@ def _splice(expr, *, old, new):
     """
     from xorq.common.utils.graph_utils import replace_nodes  # noqa: PLC0415
 
+    # replace_nodes would replace the root through the replacer as well; this
+    # only skips the walk, and no test tells the two apart.
+    if (root := replacements.get(expr.op())) is not None:
+        return root.to_expr()
+
     def replacer(node, kwargs):
-        if node is old:
+        if (new := replacements.get(node)) is not None:
             return new
         if kwargs:
             return node.__recreate__(kwargs)
@@ -474,9 +545,11 @@ class AddEntry:
 
         source_entry = from_catalog.get_catalog_entry(self.entry_hash)
         try:
+            # A composition loads its sources, so it connects anyway. Loaded lazily,
+            # its steps would hold a connection's proxy beside the connection
+            # itself, and the build would record the two as two profiles.
             expr = _rebuild_subexpr(
-                source_entry.lazy_expr,
-                from_catalog=from_catalog,
+                source_entry.load_expr(lazy=not source_entry.composed_from),
                 to_catalog=to_catalog,
                 ctx=ctx,
             )
