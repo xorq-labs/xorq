@@ -83,18 +83,20 @@ def snapshot_keys_by_name(con: Any) -> bool:
 
     True for the name-only backends, and for an in-memory sqlite connection,
     which xorq_dasher's backend rule would key on ``id(con.con)``: an address
-    that changes in every process, so a build id over it would never repeat.
+    that differs from process to process, and so does a build id over it.
     ``SnapshotStrategy.normalize_backend`` keys by it, and the session-table
     refusals select by it, so a snapshot cache refuses two live sessions'
-    same-named session-held tables of such a backend. A build id is never
-    refused: two such tables get one build id, in one process or two.
+    same-named session-held tables of such a backend. ``get_expr_hash`` does
+    not consult the refusals: two such tables get one build id, in one
+    process or two.
 
     In-memory is read from the profile, as ``is_session_held`` reads it for
     the same tables. Reading ``con.name`` connects a lazy backend. The sqlite
     name test keeps a backend with no profile (xorq_flight) from being read.
     ``is_session_held`` implies this predicate today, so no test tells its use
-    in ``_name_keyed_session_tables`` from its absence; it is there so the key
-    and the refusals cannot drift apart if either changes.
+    in ``_name_keyed_session_tables`` from its absence; it is there so a table
+    the refusals select is one this predicate keys by name, should
+    ``is_session_held`` change.
     """
     from xorq.common.enums import BackendName  # noqa: PLC0415
     from xorq.common.utils.session_utils import is_in_memory_sqlite  # noqa: PLC0415
