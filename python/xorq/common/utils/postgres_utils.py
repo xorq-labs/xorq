@@ -176,48 +176,136 @@ def do_checkpoint(con):
     con.raw_sql("CHECKPOINT")
 
 
-def do_analyze(con, name):
-    con.raw_sql(f'ANALYZE "{name}"')
+def get_postgres_schema(dt):
+    """The postgres schema ``dt`` lives in.
+
+    ibis keeps a postgres schema in ``Namespace.database``:
+    ``con.table(name, database="analytics")`` and
+    ``con.table(name, database=("db", "analytics"))`` both put ``"analytics"``
+    there (the catalog is the postgres database, which a statement cannot
+    cross). An unqualified table gives ``None`` and stays unqualified, so
+    ``ANALYZE`` and the stats reads below resolve it through the ``search_path``
+    of ``con``'s own session, the one ``raw_sql`` uses, not only against
+    ``current_schema()``.
+    """
+    return dt.namespace.database
 
 
+def qualified_table_sql(name, database=None):
+    return sg.table(name, db=database, quoted=True).sql(dialect="postgres")
+
+
+def do_analyze(con, name, database=None):
+    con.raw_sql(f"ANALYZE {qualified_table_sql(name, database)}").close()
+
+
+def read_relation_value(con, sql, name, database=None):
+    """The single value ``sql`` returns for the relation ``name``.
+
+    ``sql`` takes the relation's quoted, qualified name as its one ``%s``
+    parameter and finds the relation with ``pg_catalog.to_regclass(%s)``.
+    Catalog names are qualified because a user schema can precede
+    ``pg_catalog`` on ``search_path``. It runs on the session ``ANALYZE`` ran
+    on (``con.con``), not on the fresh connection ``con.sql(...).execute()``
+    opens, whose ``search_path`` is the default: an unqualified name then
+    resolves the same way for both.
+    """
+    qualified = qualified_table_sql(name, database)
+    with con.begin() as cur:
+        cur.execute(sql, (qualified,))
+        rows = cur.fetchall()
+    match rows:
+        case [(value,)]:
+            return value
+        case _:
+            raise ValueError(
+                f"expected one row for postgres relation {qualified}, got"
+                f" {len(rows)}: it is not on this session's search_path, or the"
+                " query excludes it (the reltuples read keys only permanent"
+                " relations, not temporary or unlogged ones)"
+            )
+
+
+def refuse_ambiguous_unqualified(con, name, database=None):
+    """Refuse an unqualified ``name`` that more than one schema holds.
+
+    The cache key records the name and the connection, not the schema
+    ``search_path`` resolved it to, so two sessions whose ``search_path`` picks
+    different schemas would share one key and serve each other's data. This
+    session cannot see another's ``search_path``, so every schema but the two
+    system ones counts, including one on no ``search_path`` today;
+    ``database=<schema>`` is the way out. Only relations the reltuples read
+    can key are counted: permanent tables, partitioned tables, views,
+    materialized views and foreign tables. Indexes, sequences, temporary and
+    unlogged tables are not, nor are relations in ``pg_catalog`` and
+    ``information_schema``: a session that caches such a system relation
+    unqualified shares a key with one that binds a same-named user table only
+    if their ``reltuples`` agree, an accepted limit.
+
+    Accepted limit: inside a hand-opened transaction that has already failed,
+    this read raises ``InFailedSqlTransaction`` and leaves the session in the
+    failed state, where a qualified read (which skips it) is rolled back by
+    ``raw_sql``.
+    """
+    if database is not None:
+        return
+    with con.begin() as cur:
+        cur.execute(
+            "SELECT n.nspname FROM pg_catalog.pg_class c"
+            " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+            " WHERE c.relname = %s AND c.relpersistence = 'p'"
+            " AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
+            " AND n.nspname NOT IN ('pg_catalog', 'information_schema')"
+            " ORDER BY 1",
+            (name,),
+        )
+        schemas = tuple(schema for (schema,) in cur.fetchall())
+    if len(schemas) > 1:
+        raise ValueError(
+            f"postgres table {name!r} is unqualified and exists in schemas"
+            f" {schemas}; its cache key cannot tell them apart, so pass"
+            " database=<schema> to con.table"
+        )
+
+
+# Accepted limit: these reads qualify catalog relations and functions, not
+# their operators. pg_catalog has no exact ``=(oid, regclass)``, so a user
+# operator of that signature in any schema on search_path, even one after
+# pg_catalog, wins resolution and can point the read at another relation.
 def get_postgres_n_changes(dt):
-    (con, name, schemaname) = (dt.source, dt.name, dt.namespace.catalog or "public")
-    sql = f"""
-        SELECT n_tup_upd + n_tup_ins + n_tup_del AS n_changes FROM pg_stat_user_tables
-        WHERE relname = '{name}' AND schemaname = '{schemaname}';
+    (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
+    sql = """
+        SELECT n_tup_upd + n_tup_ins + n_tup_del AS n_changes
+        FROM pg_catalog.pg_stat_user_tables
+        WHERE relid = pg_catalog.to_regclass(%s)
     """
     do_checkpoint(con)
-    do_analyze(con, name)
-    ((n_changes,),) = con.sql(sql).execute().values
-    return n_changes
+    do_analyze(con, name, schema)
+    return read_relation_value(con, sql, name, schema)
 
 
 def get_postgres_n_reltuples(dt):
     # FIXME: determine how to track "temporary" tables
-    (con, name) = (dt.source, dt.name)
-    which = "reltuples"
-    sql = f"""
-        SELECT {which}
-        FROM pg_class
-        WHERE relname = '{name}'
+    (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
+    sql = """
+        SELECT reltuples
+        FROM pg_catalog.pg_class
+        WHERE oid = pg_catalog.to_regclass(%s)
         AND relpersistence = 'p'
     """
+    refuse_ambiguous_unqualified(con, name, schema)
     do_checkpoint(con)
-    do_analyze(con, name)
-    (n_reltuples, *rest) = con.sql(sql).execute()[which]
-    if rest:
-        raise ValueError(str((n_reltuples, rest)))
-    return n_reltuples
+    do_analyze(con, name, schema)
+    return read_relation_value(con, sql, name, schema)
 
 
 def get_postgres_n_scans(dt):
-    (con, name, schemaname) = (dt.source, dt.name, dt.namespace.catalog or "public")
-    sql = f"""
-        SELECT seq_scan FROM pg_stat_user_tables
-        WHERE relname = '{name}' AND schemaname = '{schemaname}';
+    (con, name, schema) = (dt.source, dt.name, get_postgres_schema(dt))
+    sql = """
+        SELECT seq_scan FROM pg_catalog.pg_stat_user_tables
+        WHERE relid = pg_catalog.to_regclass(%s)
     """
-    ((n_scans,),) = con.sql(sql).execute().values
-    return n_scans
+    return read_relation_value(con, sql, name, schema)
 
 
 def make_table_temporary(con, name):
