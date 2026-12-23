@@ -22,7 +22,8 @@ Rebuild protocols (see ``xorq.expr.builders.get_rebuild_dispatch``):
   2. Domain-object ``reemit(tag_node, rebuild_subexpr)`` method
      (multi-output builders like ``FittedPipeline``).
   3. Domain-object ``with_inputs_translated(remap, to_catalog)`` +
-     ``expr`` (single-output builders).
+     ``expr`` (single-output builders). No builder in xorq implements it
+     now; only a test's fake builder does.
 """
 
 from __future__ import annotations
@@ -113,8 +114,9 @@ def _tempfile_patch(patch_text):
 def _rebuild_expr_for_target(source_entry, to_catalog, ctx):
     """Return an expression for re-adding *source_entry* into *to_catalog*.
 
-    Thin wrapper around :func:`_rebuild_subexpr` that reads ``lazy_expr``
-    and ``catalog`` from *source_entry*.
+    Thin wrapper around :func:`_rebuild_subexpr` over *source_entry*'s
+    ``lazy_expr``. Only tests call it: ``AddEntry.do`` loads a composition
+    non-lazily instead.
     """
     return _rebuild_subexpr(
         source_entry.lazy_expr,
@@ -154,6 +156,7 @@ def _source_connection(tag):
     if not any(con is source for source in find_all_sources(tag.parent.remote_expr)):
         return con, None
     profile = con._profile  # xorq-style: disable=protected-access
+    # The cache alone would give the load this same con; no test tells the two apart.
     return con, {profile_content_key(profile): con}
 
 
@@ -182,6 +185,8 @@ def _rebuild_catalog_tag(tag, *, rebuild_subexpr, to_catalog, ctx):
             )
         case CatalogTag.TRANSFORM:
             entry = lookup(metadata["entry_name"])
+            # A transform entry's kind is always unbound_expr today, so
+            # refreshing it changes nothing that a test can see.
             metadata |= {"entry_name": entry.name, "kind": str(entry.kind)}
             return rebuild_subexpr(tag.parent.to_expr()).hashing_tag(
                 CatalogTag.TRANSFORM, **metadata
@@ -191,6 +196,8 @@ def _rebuild_catalog_tag(tag, *, rebuild_subexpr, to_catalog, ctx):
                 CatalogTag.CODE, **metadata
             )
         case other:
+            # Unreachable, and untested, while CatalogTag has only the three
+            # members above: _rebuild_subexpr passes only CatalogTag tags.
             raise RuntimeError(f"rebuild: unknown catalog tag {other!r}")
 
 
@@ -248,10 +255,9 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx):
     #
     # Correctness DOES depend on parent-before-descendant order. If a
     # descendant were yielded first, both it and its ancestor would land
-    # in `outermost`; splicing the descendant first then rebuilds the
-    # ancestor node (replace_nodes rebuilds parents on a changed child),
-    # so the second splice can no longer find its `old` target by
-    # identity and silently no-ops, leaving the ancestor unrebuilt.
+    # in `outermost`, and the one splice below would replace the ancestor
+    # with a fresh subtree that already dropped the descendant's rebuild,
+    # or replace the descendant inside an ancestor it then discards.
     outermost = []
     claimed = set()
     for tag in walk_nodes((Tag, HashingTag), expr):
@@ -282,14 +288,18 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx):
         "parent-before-descendant order invariant violated"
     )
 
+    replacements = {}
     for tag in outermost:
         fresh = _rebuild_tag(tag)
         if fresh is None:
             continue
         _assert_schema_preserved(tag, fresh)
-        expr = _splice_or_return(expr, old=tag, new=fresh)
+        replacements[id(tag)] = (tag, fresh.op())
 
-    return expr
+    # One splice for all of them: a splice recreates the opaque nodes it
+    # passes through, so a sibling that shares one with an earlier sibling
+    # (two steps over one loaded source) would no longer be found by identity.
+    return _splice(expr, replacements) if replacements else expr
 
 
 def _assert_schema_preserved(tag_node, fresh):
@@ -310,22 +320,14 @@ def _assert_schema_preserved(tag_node, fresh):
         )
 
 
-def _splice_or_return(expr, *, old, new):
-    """Replace *old* with *new* in *expr*; return *new* if *expr*'s root is *old*.
+def _splice(expr, replacements):
+    """Return expr with each node in *replacements* replaced, rebuilding parents.
 
-    Skips the ``replace_nodes`` walk in the root-replacement case where
-    there are no parents to rebuild.
-    """
-    if expr.op() is old:
-        return new
-    return _splice(expr, old=old, new=new.op())
+    *replacements* maps ``id(old)`` to ``(old, new)``; *old* is matched by
+    identity, in one ``replace_nodes`` walk.
 
-
-def _splice(expr, *, old, new):
-    """Return expr with node `old` replaced by `new`, rebuilding parents.
-
-    PRECONDITION: `new` must have the same schema and node type as `old`.
-    `replace_nodes` rebuilds every parent of `old` with `new` as its
+    PRECONDITION: each `new` must have the same schema and node type as its
+    `old`. `replace_nodes` rebuilds every parent of `old` with `new` as its
     child, so any parent validator that checks schema/type compatibility
     (e.g. builder tags that pre-computed schema-dependent metadata) will
     reject a mismatched substitution. Schema preservation is enforced by
@@ -333,8 +335,15 @@ def _splice(expr, *, old, new):
     """
     from xorq.common.utils.graph_utils import replace_nodes  # noqa: PLC0415
 
+    def _replacement(node):
+        old, new = replacements.get(id(node), (None, None))
+        return new if old is node else None
+
+    if (root := _replacement(expr.op())) is not None:
+        return root.to_expr()
+
     def replacer(node, kwargs):
-        if node is old:
+        if (new := _replacement(node)) is not None:
             return new
         if kwargs:
             return node.__recreate__(kwargs)

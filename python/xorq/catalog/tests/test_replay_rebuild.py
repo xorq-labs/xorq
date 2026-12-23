@@ -42,6 +42,7 @@ from xorq.common.utils.graph_utils import find_all_sources, replace_nodes, walk_
 from xorq.expr.builders import TagHandler, register_tag_handler
 from xorq.expr.relations import HashingTag, Tag
 from xorq.ibis_yaml.enums import ExprKind
+from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.expr import operations as ops
 
 
@@ -522,23 +523,33 @@ def test_rebuild_carries_a_changed_entry_into_a_composition(
     assert {c["entry_name"] for c in rebuilt.composed_from} <= set(target.list())
 
 
-def _own_connection():
+def _own_connection(_path):
     return None
 
 
-def _in_memory_connection():
+def _in_memory_connection(_path):
     return xo.connect()
 
 
+def _same_file_connection(path):
+    """Another connection of the entry's own profile."""
+    return xo.duckdb.connect(str(path))
+
+
 @pytest.mark.parametrize(
-    "make_con, n_connections", ((_own_connection, 1), (_in_memory_connection, 2))
+    "make_con, n_connections",
+    (
+        (_own_connection, 1),
+        (_in_memory_connection, 2),
+        (_same_file_connection, 2),
+    ),
 )
 def test_rebuild_keeps_the_connections_of_a_composition(
     tmp_path, make_con, n_connections
 ):
     # a name per case: pytest reuses tmp_path's, and duckdb keeps the first
     # case's database open in this process
-    path = tmp_path / f"t{n_connections}.duckdb"
+    path = tmp_path / f"t-{make_con.__name__}.duckdb"
     con = xo.duckdb.connect(str(path))
     con.create_table("t", pd.DataFrame({"amount": [10.0, 20.0]}))
     # closing writes the file, which moves the table's cache key: do it first
@@ -548,7 +559,7 @@ def test_rebuild_keeps_the_connections_of_a_composition(
     source = catalog.add(table, aliases=("s",))
     unbound = ops.UnboundTable(name="p", schema=table.schema()).to_expr()
     transform = catalog.add(unbound.filter(unbound.amount > 15), aliases=("t",))
-    bound = bind(source, transform, con=make_con())
+    bound = bind(source, transform, con=make_con(path))
     entry = catalog.add(bound, aliases=("c",))
 
     target = _replay_rebuild(catalog, tmp_path / "tgt")
@@ -570,6 +581,60 @@ def test_rebuild_source_tag_over_no_remote_table(tmp_path):
     target = _replay_rebuild(catalog, tmp_path / "tgt")
     rebuilt = target.get_catalog_entry("tagged", maybe_alias=True)
     assert _sorted_rows(rebuilt.load_expr()) == [(10.0,), (20.0,)]
+
+
+def test_rebuild_keeps_a_plain_entry_lazy(tmp_path, monkeypatch):
+    """A plain entry is rebuilt without connecting to its backend."""
+    path = tmp_path / "t.duckdb"
+    con = xo.duckdb.connect(str(path))
+    con.create_table("t", pd.DataFrame({"amount": [10.0, 20.0]}))
+    con.disconnect()
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    catalog.add(xo.duckdb.connect(str(path)).table("t"), aliases=("s",))
+    lazy_args = []
+    get_con = Profile.get_con
+
+    def recording_get_con(self, lazy=False, **kwargs):
+        lazy_args.append(lazy)
+        return get_con(self, lazy=lazy, **kwargs)
+
+    monkeypatch.setattr(Profile, "get_con", recording_get_con)
+    _replay_rebuild(catalog, tmp_path / "tgt")
+    assert lazy_args and all(lazy_args)
+
+
+def test_rebuild_keeps_the_alias_a_source_was_loaded_under(signed_catalog, target_path):
+    catalog, source_entry, transform_entry = signed_catalog
+    catalog.add_alias(source_entry.name, "my-source-2")
+    loaded = catalog.load("my-source-2")
+    entry = catalog.add(bind(_negate_amount(loaded), transform_entry), aliases=("c",))
+
+    target = _replay_rebuild(catalog, target_path)
+    assert target.get_catalog_entry("c", maybe_alias=True).name == entry.name
+
+
+def test_rebuild_rebuilds_every_step_over_a_shared_source(tmp_path, saved_registry):
+    """Two steps over one loaded source, whose own rebuild drops a row: each
+    step must take the rebuilt source, or the left join keeps the dropped row."""
+    _register_threshold_handler(0)
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    catalog.add(source_expr.tag("threshold_handler"), aliases=("s",))
+    unbound = ops.UnboundTable(name="p", schema=source_expr.schema()).to_expr()
+    transform = catalog.add(
+        unbound.filter(unbound.user_id > 0).select("user_id", "amount"),
+        aliases=("t",),
+    )
+    loaded = catalog.load("s")
+    negated = bind(_negate_amount(loaded), transform)
+    plain = bind(loaded, transform).rename(amount2="amount")
+    catalog.add(plain.join(negated, "user_id", how="left"), aliases=("c",))
+
+    _register_threshold_handler(15, override=True)
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("c", maybe_alias=True)
+    assert {c["entry_name"] for c in rebuilt.composed_from} <= set(target.list())
+    assert sorted(rebuilt.load_expr().execute()["user_id"]) == [2, 3]
 
 
 def test_rebuild_preserves_outer_builder_wrapping(
@@ -705,6 +770,22 @@ def test_rebuild_raises_when_recipe_references_unknown_target_entry(
     op = AddEntry(entry_hash=bound_entry.name, aliases=("bound1",))
     with pytest.raises(RuntimeError, match="not been rebuilt in target"):
         op.do(catalog, target, RebuildContext(rebuild=True))
+
+
+def test_rebuild_raises_when_a_transform_was_not_rebuilt_in_target(
+    source_catalog, target_path
+):
+    """The source is in the target and the transform is not."""
+    catalog, source_entry, _transform, bound_entry = source_catalog
+    target = Catalog.from_repo_path(target_path, init=True)
+    ctx = RebuildContext(rebuild=True)
+    AddEntry(entry_hash=source_entry.name, aliases=("my-source",)).do(
+        catalog, target, ctx
+    )
+
+    op = AddEntry(entry_hash=bound_entry.name, aliases=("bound1",))
+    with pytest.raises(RuntimeError, match="not been rebuilt in target"):
+        op.do(catalog, target, ctx)
 
 
 def test_rebuild_preserves_aliases(source_catalog, target_path):
