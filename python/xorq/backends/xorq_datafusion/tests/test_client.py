@@ -460,6 +460,18 @@ def test_default_schema_set_at_runtime():
             id="map-int-values",
         ),
         param(
+            pa.array([[("a", "x")]], type=pa.map_(pa.string(), pa.string())),
+            id="map-string-values",
+        ),
+        param(
+            pa.array([1_700_000_000_000_000], type=pa.timestamp("us", tz="UTC")),
+            id="timestamp-tz",
+        ),
+        param(
+            pa.array([1_700_000_000_000_000_000], type=pa.timestamp("ns")),
+            id="timestamp-ns",
+        ),
+        param(
             pa.array([decimal.Decimal("1.50")], type=pa.decimal128(10, 2)), id="decimal"
         ),
         param(pa.array(["a"], type=pa.large_string()), id="largestring"),
