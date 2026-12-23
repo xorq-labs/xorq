@@ -156,6 +156,44 @@ def test_in_memory_sqlite_build_id_does_not_depend_on_the_connection() -> None:
     assert _users_build_id(first) == _users_build_id(second)
 
 
+def _attached_build_id(tmp_path: Path, filename: str) -> str:
+    path = tmp_path / filename
+    if not path.exists():
+        xo.sqlite.connect(str(path)).create_table("t", pd.DataFrame({"x": [1]}))
+    con = xo.sqlite.connect()
+    con.attach("other", path)
+    return get_expr_hash(con.table("t", database="other"))
+
+
+def test_in_memory_sqlite_build_id_keeps_two_attached_files_apart(
+    tmp_path: Path,
+) -> None:
+    assert _attached_build_id(tmp_path, "a.db") != _attached_build_id(tmp_path, "b.db")
+
+
+def test_in_memory_sqlite_build_id_is_one_for_one_attached_file(
+    tmp_path: Path,
+) -> None:
+    assert _attached_build_id(tmp_path, "a.db") == _attached_build_id(tmp_path, "a.db")
+
+
+def _two_attached_build_id(tmp_path: Path, names: tuple[str, str]) -> str:
+    for name in ("first", "second"):
+        path = tmp_path / f"{name}.db"
+        if not path.exists():
+            xo.sqlite.connect(str(path)).create_table(name, pd.DataFrame({"x": [1]}))
+    con = xo.sqlite.connect()
+    for name in names:
+        con.attach(name, tmp_path / f"{name}.db")
+    return get_expr_hash(con.table("first", database="first"))
+
+
+def test_in_memory_sqlite_build_id_ignores_attach_order(tmp_path: Path) -> None:
+    assert _two_attached_build_id(
+        tmp_path, ("first", "second")
+    ) == _two_attached_build_id(tmp_path, ("second", "first"))
+
+
 def test_file_sqlite_build_id_keeps_the_database(tmp_path: Path) -> None:
     first = xo.sqlite.connect(str(tmp_path / "first.db"))
     second = xo.sqlite.connect(str(tmp_path / "second.db"))

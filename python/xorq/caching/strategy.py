@@ -107,6 +107,23 @@ def snapshot_keys_by_name(con: Any) -> bool:
     )
 
 
+def _attached_files(con: Any) -> tuple | None:
+    """The ``(name, path)`` pairs an in-memory sqlite *con* attached, sorted.
+
+    Its name key would otherwise be one for two connections that attach
+    different files under one schema name and read a table there. They come
+    from the profile, which ``attach`` updates; an ``ATTACH`` sent as SQL is
+    not recorded there, and a relative path is kept as spelled. None for the
+    name-only backends.
+    """
+    from xorq.common.enums import BackendName  # noqa: PLC0415
+
+    if con.name != BackendName.SQLITE:
+        return None
+    profile = con._profile  # xorq-style: disable=protected-access
+    return tuple(sorted(dict(profile.kwargs_tuple).get("attached", ())))
+
+
 def _name_keyed_session_tables(expr: Expr) -> tuple[ops.DatabaseTable, ...]:
     """The backend tables of *expr* whose snapshot key does not name a session.
 
@@ -436,9 +453,10 @@ class SnapshotStrategy(CacheStrategy):
         # delegate to HASHER.normalize which raises if unregistered. The name
         # set is canonical (constants.NAME_ONLY_BACKEND_NAMES), never respelled
         # here — see test_backend_names.py (gh-1842). In-memory sqlite is keyed
-        # by name too (``snapshot_keys_by_name``).
+        # by name too (``snapshot_keys_by_name``), with the files ``attach``
+        # recorded on its profile.
         if snapshot_keys_by_name(con):
-            return (con.name, None)
+            return (con.name, _attached_files(con))
         return HASHER.normalize(con)
 
     @staticmethod
