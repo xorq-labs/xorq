@@ -95,8 +95,6 @@ class DataFusion(Postgres):
             sge.ArraySize: rename_func("array_length"),
             sge.IntDiv: _int_div_sql,
             sge.TryCast: Generator.trycast_sql,
-            # Postgres spells it gen_random_uuid, which DataFusion lacks
-            sge.Uuid: rename_func("uuid"),
         }
 
         TYPE_MAPPING = Postgres.Generator.TYPE_MAPPING.copy() | {
@@ -106,6 +104,11 @@ class DataFusion(Postgres):
 
 with contextlib.suppress(AttributeError):
     DataFusion.Generator.TRANSFORMS[sge.Median] = rename_func("median")
+
+# sqlglot versions with a Uuid node inherit Postgres's gen_random_uuid, which
+# DataFusion lacks; older ones leave uuid() an anonymous function already
+with contextlib.suppress(AttributeError):
+    DataFusion.Generator.TRANSFORMS[sge.Uuid] = rename_func("uuid")
 
 
 def _narrow_int_arrow_type(dtype):
