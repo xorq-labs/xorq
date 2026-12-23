@@ -34,10 +34,8 @@ def get_sqlite_stats(dt):
         "SELECT type, wr FROM pragma_table_list(?) WHERE schema = ? COLLATE NOCASE",
         (name, schema),
     ).fetchall()
-    match ("id" in map(str.lower, dt.schema), kind, without_rowid):
-        case (True, _, _):
-            stamp = "id"
-        case (_, "view", _):
+    match (kind, without_rowid):
+        case ("view", _):
             # a view stores no rows of its own: key on its row count and
             # its definition
             return query(
@@ -45,7 +43,7 @@ def get_sqlite_stats(dt):
                 f" WHERE name = ?) FROM {table}",
                 (name,),
             ).fetchone()
-        case (_, _, 0):
+        case (_, 0):
             stamp = "rowid"
         case _:
             ((stamp,),) = query(
