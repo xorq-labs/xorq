@@ -8,6 +8,7 @@ from typing import Callable
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 from pytest import param
 
@@ -688,3 +689,64 @@ def test_clip(alltypes, alltypes_df, ibis_func, pandas_func):
     result = ibis_func(alltypes.int_col).execute()
     expected = pandas_func(alltypes_df.int_col).astype(result.dtype)
     assert_series_equal(result, expected, check_names=False)
+
+
+def test_integer_mod_by_zero_is_null(con):
+    t = xo.memtable({"x": [5, 7, 9], "z": [0, 2, 0]})
+    result = con.execute(t.select(by_col=t.x % t.z, by_lit=t.x % 0))
+    assert result.by_col.isna().tolist() == [True, False, True]
+    assert result.by_col.tolist()[1] == 1
+    assert result.by_lit.isna().all()
+
+
+def test_integer_mod_by_zero_keeps_precedence(con):
+    t = xo.memtable({"x": [7], "y": [1], "z": [3]})
+    # (x % (y + 2)) * 2, not x % (y + 2 * 2)
+    assert con.execute(t.select(r=(t.x % (t.y + 2)) * 2)).r.tolist() == [2]
+    assert con.execute(t.select(r=(t.x + 1) % t.z)).r.tolist() == [2]
+
+
+def test_mod_by_zero_guard_keeps_the_divisor_type(con):
+    # NULLIF against an untyped 0 widened uint64 to Decimal128(20, 0) and
+    # narrow ints to Int64, which broke nested use on rows with no zero
+    big = pa.table(
+        {
+            "u": pa.array([2**64 - 2], type=pa.uint64()),
+            "z": pa.array([2**64 - 1], type=pa.uint64()),
+        }
+    )
+    t = con.register(big, "mod_u64")
+    result = con.execute(t.select(a=(t.u % t.z) & 1, s=(t.u % t.z) >> 1))
+    assert result.a.tolist() == [0]
+    assert result.s.tolist() == [(2**64 - 2) >> 1]
+
+    small = pa.table(
+        {
+            "x": pa.array([200, 5], type=pa.uint8()),
+            "z": pa.array([7, 0], type=pa.uint8()),
+        }
+    )
+    t = con.register(small, "mod_u8")
+    expr = t.select(r=t.x % t.z)
+    assert expr.schema()["r"] == dt.uint8
+    assert con.execute(expr).r.isna().tolist() == [False, True]
+    assert con.execute(expr).r.tolist()[0] == 200 % 7
+
+
+def test_decimal_mod_by_zero_is_null(con):
+    d = pa.table(
+        {
+            "d": pa.array(
+                [decimal.Decimal("5.25"), decimal.Decimal("7.50")],
+                type=pa.decimal128(10, 2),
+            ),
+            "zd": pa.array(
+                [decimal.Decimal(0), decimal.Decimal(2)], type=pa.decimal128(10, 2)
+            ),
+        }
+    )
+    t = con.register(d, "mod_dec")
+    result = con.execute(t.select(r=t.d % t.zd, lit=t.d % 0))
+    assert result.r.isna().tolist() == [True, False]
+    assert result.r.tolist()[1] == decimal.Decimal("1.50")
+    assert result.lit.isna().all()
