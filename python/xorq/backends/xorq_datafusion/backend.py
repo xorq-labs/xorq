@@ -28,7 +28,12 @@ import xorq.internal as df
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.schema as sch
 import xorq.vendor.ibis.expr.types as ir
-from xorq.backends.xorq_datafusion.compiler import compiler
+from xorq.backends.xorq_datafusion.compiler import (
+    _arrow_type,
+    _sql_lacks,
+    _sql_misspells,
+    compiler,
+)
 from xorq.backends.xorq_datafusion.provider import IbisTableProvider
 from xorq.common.utils import classproperty
 from xorq.common.utils.arrow_utils import (
@@ -114,6 +119,14 @@ def _target_schema(schema: pa.Schema | None, default: pa.Schema) -> pa.Schema:
     ``schema`` still round-trips.
     """
     return drop_pandas_schema_metadata(schema if schema is not None else default)
+
+
+def _cast_column(col: sge.Expression, dtype: dt.DataType) -> sge.Expression:
+    # SQL CAST cannot parse STRUCT<...> or spell maps, LargeUtf8 and the other
+    # types _sql_lacks names, so those go through arrow_cast, as in visit_Cast
+    if _sql_misspells(dtype) or _sql_lacks(dtype):
+        return compiler.f.arrow_cast(col, _arrow_type(dtype))
+    return compiler.cast(col, dtype)
 
 
 def _compile_pyarrow_udwf(udwf_node: Any) -> WindowUDF:
@@ -1099,13 +1112,9 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         relname = "_"
         query = sg.select(
             *(
-                compiler.cast(sg.column(col, table=relname, quoted=quoted), dtype).as_(
+                _cast_column(sg.column(col, table=relname, quoted=quoted), dtype).as_(
                     col, quoted=quoted
                 )
-                if not isinstance(dtype, dt.LargeString)
-                else compiler.f.arrow_cast(
-                    sg.column(col, table=relname, quoted=quoted), "LargeUtf8"
-                ).as_(col, quoted=quoted)
                 for col, dtype in table.schema().items()
             )
         ).from_(
