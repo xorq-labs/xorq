@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797983014821,
+  "lastUpdate": 1798026597666,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -118120,6 +118120,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.1310314740181195",
             "extra": "mean: 1.3344338437999794 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "203e01fa1c4e4e677711b8c544a507855b844bbb",
+          "message": "fix(caching): key an in-memory sqlite table by name, under both snapshot refusals (#2837)\n\n## Status\n\nStructural review rounds 1 and 2 are done and their decisions\nimplemented. Round 2's two findings followed from keying the attached\nfiles: the per-expression refusal now groups by them too, and attaching\na file moving every table's key on that connection is accepted and named\nbelow. No round 3: the last commit, which implements round 2's picks,\nhas had no review round.\n\n## What breaks\n\nA build over a table on an in-memory sqlite connection gets a new build\nid in every process, so build → load → rebuild never lands on an\nexisting build.\n\n## Cause\n\nThe build id is `get_expr_hash` under `SnapshotStrategy`, which keys a\n`DatabaseTable` on its name, schema, connection and namespace.\n`SnapshotStrategy.normalize_backend` keyed only\n`NAME_ONLY_BACKEND_NAMES` (pandas, duckdb, the datafusion backends) by\nname; every other backend went to `xorq_dasher`'s connection rule, whose\nsqlite arm is\n\n```python\n(\"backend.sqlite\", id(con.con) if con.is_in_memory() else con.uri)\n```\n\n`id()` is the connection object's address, so it differs in every\nprocess.\n\n## Change\n\nOne predicate, `snapshot_keys_by_name(con)` in\n`python/xorq/caching/strategy.py`: true for `NAME_ONLY_BACKEND_NAMES`,\nand for an in-memory sqlite connection. In-memory is read from the\nprofile with `is_in_memory_sqlite`, as `is_session_held` reads it for\nthe same tables; reading `con.name` connects a lazy backend. Two places\nuse it:\n\n- `SnapshotStrategy.normalize_backend` keys such a connection by its\nbackend name, as in-memory duckdb already is, plus the `(name, path)`\npairs `attach` recorded on its profile, sorted. Without them, two\nprocesses attaching different files under one schema name and reading a\ntable there would share a build id and a snapshot key; on main the\n`id()` key kept them apart. File-backed sqlite keeps its uri.\n- `_name_keyed_session_tables`, which selects the tables for both\nsession-table refusals: the per-expression one (#2830) and the\nprocess-wide live-source record (#2842). A name key gives two live\nsessions' same-named tables one snapshot key, so in-memory sqlite now\ncomes under both, as in-memory duckdb is. The per-expression refusal\ngroups tables by what the key names them by, attached files included, so\ntwo in-memory sqlite sessions attaching different files are not refused.\nKeying the table and selecting it for the refusals through one predicate\nkeeps the two from drifting apart again.\n\nA snapshot key does not follow the data (the no-invalidation contract in\n`python/xorq/backends/conftest.py`, which `test_sqlite_snapshot` and\n`test_cross_source_snapshot` pin); a name key keeps that.\n\nCorrection to #2842's description, which says in-memory sqlite keys\n\"tell two sessions apart today, so they are not name-keyed and not\nrecorded\": after this PR they are name-keyed and recorded.\n\n## What it does not cover\n\n- Two sessions' same-named in-memory sqlite tables holding different\ndata get one build id, in one process or in two: `get_expr_hash` does\nnot consult the refusals, the name is the identity across processes, and\nfolding bundled data into the build id is separate work.\n- The attached files key the connection, not the table: attaching any\nfile moves the key of every table on that connection, its in-memory main\ntables included, so a snapshot cached before the attach is not found\nafter it, and a script that attaches a per-run temp path gets a new\nbuild id every run. Named in `_attached_files`' docstring.\n- A file attached by an `ATTACH` sent as SQL is not on the profile, so\nit is not in the key; a relative attached path is keyed as spelled.\n- Accepted limits, named in `is_in_memory_sqlite`'s docstring: spellings\nwhere the profile and the connection disagree about \"in memory\"\n(`SqliteBackend.from_connection`, a URI repeating `mode`), and two\nconnections to one `cache=shared` in-memory database, which are refused\nas two sessions though they hold one table.\n- As for the other name-keyed backends under #2842's rule, two live\nsessions are refused even when their tables hold the same rows, and an\nexpression executed alongside its own loaded build in one process raises\nwhile the original session is alive.\n\n## Tests\n\n- `test_live_session_snapshot_key.py`: an in-memory sqlite case in\n`SESSION_HELD_NAME_ONLY`, so the one-union, two-expression,\ndisjoint-storage, ls-helper and loaded-build refusals run on sqlite for\nevery snapshot cache; and two in-memory sqlite sessions in one cached\nunion are not refused when they attach different files and are refused\nwhen they attach the same one.\n- `test_session_table_collision.py`: an in-memory sqlite case in\n`SESSION_HELD_IN_SNAPSHOT_KEYS` (per-expression refusal; one session\nread twice is not refused; `ParquetCache` is not refused).\n`test_a_snapshot_key_keeps_two_in_memory_sqlite_sessions_apart` is\nremoved: it pinned the `id()` key.\n- `test_provenance_utils.py`: two live in-memory connections over the\nsame data give one build id; two file-backed databases give two; an\nin-memory connection attaching two different files gives two build ids,\nthe same file one, and attach order does not move it. No test runs build\n→ load → rebuild; it holds by probe (the rebuild lands in the same build\ndirectory), and the tests pin its mechanism.\n\nNo test tells `snapshot_keys_by_name`'s use in\n`_name_keyed_session_tables` from its absence (`is_session_held` implies\nit today), nor its sqlite name test (it guards only a backend with no\nprofile); both are named in its docstring.\n\nEach clause seen failing alone (one-line reverts, these files plus\n`backends/sqlite/tests/test_basic.py`):\n\n| revert | fails |\n|---|---|\n| `normalize_backend` keys only `NAME_ONLY_BACKEND_NAMES` | the\nsame-data build-id test and the 10 sqlite live-record cases |\n| `_name_keyed_session_tables` selects only `NAME_ONLY_BACKEND_NAMES` |\nthe 10 sqlite live-record cases and the sqlite per-expression refusal |\n| every sqlite connection keyed by name | the file-backed build-id test\n|\n| `normalize_backend` keys in-memory sqlite as `(name, None)` (attached\nfiles dropped) | the two-attached-files build-id test (`a11508169dec`\nboth sides) |\n| attached pairs not sorted | the attach-order build-id test |\n| per-expression refusal groups without the attached files | the\ndifferent-attached-files union test |\n| refusal message without its attached-files clause | the\nsame-attached-file union test |\n\nLocal run before the attached-files change of `caching`, `ibis_yaml`,\n`common`, `expr` and\n`backends/{sqlite,duckdb,datafusion,pandas,xorq_flight}` (`-n 8`): 4820\npassed; the 37 failing or erroring IDs fail the same way on main\n(postgres not running locally), plus `test_create_table_temp[schema]`\n(datafusion), which passed alone three times. After it, a narrower run\n(`caching`, `backends/sqlite/tests`, and the `common/utils/tests` files\nthat name sqlite or the snapshot key, `-n 8`): 659 passed, 1 xfailed;\nthe 7 failures and 1 error are `test_deferred_read.py` postgres cases,\neach `Connection refused` on port 5432. At the head, after the\nrefusal-grouping change (`caching`, `ibis_yaml`,\n`common/utils/tests/test_provenance_utils.py`, `-n 8`): 974 passed, 1\nskipped, 3 xfailed, 1 xpassed; the 6 failures are postgres `Connection\nrefused` on port 5432.\n\n## Which hashes move\n\nBuild id, a fresh process per run, two runs each:\n\n| table on | main | here |\n|---|---|---|\n| in-memory sqlite | different every run | one id across runs |\n| in-memory sqlite, a file attached | different every run | one id per\nattached file (same file twice: one id; another file: another) |\n| file-backed sqlite | unchanged | unchanged |\n| in-memory duckdb | unchanged | unchanged |\n\nContent hashes, same probe shape, over an in-memory sqlite table,\nmeasured before the attached-files change: a `RemoteTable` over it (main\n`2e0059abfba5` / `6f0b511ffe0c`, branch `aada9d070b33` twice) and a\n`Filter` above that (main `942039ce6fc1` / `a9c9f789f498`, branch\n`8b1f9608f5bc` twice) repeat across processes; the `DatabaseTable`'s own\nhash is `f4372b33a463` on both. The attached-files change alters the\nbackend's key, so those two branch values have moved since; not\nre-measured. Every snapshot cache key over such a table moves the same\nway.\n\nRe-run by round 1's separate reviewer, before the attached-files change,\non exported copies of head and main: the build-id table, the three\nrevert rows, the removed test's coverage, and build → load → rebuild\nlanding on one id; its local counts differ (an exported copy is not a\ngit checkout) but the failing-ID sets of head and main match apart from\nthe flaky datafusion test. The content-hash figures are the reviewer's,\nre-run by the author.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T06:43:48-05:00",
+          "tree_id": "f476f5f7c6c1a83ef1b3b37a44d77d73c29ab1c9",
+          "url": "https://github.com/xorq-labs/xorq/commit/203e01fa1c4e4e677711b8c544a507855b844bbb"
+        },
+        "date": 1798026590687,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 7.708302382692304,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005643161665050606",
+            "extra": "mean: 129.73025062500554 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.1184954104602123,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03958851050961416",
+            "extra": "mean: 472.0331207999948 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.8608295576651639,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1505731205105044",
+            "extra": "mean: 1.1616701484000032 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 2.272098243361346,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05743943867947753",
+            "extra": "mean: 440.1218138000047 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 2.351630519270249,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07724866240272187",
+            "extra": "mean: 425.2368694000097 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.5959594502764243,
+            "unit": "iter/sec",
+            "range": "stddev: 0.057995505992213724",
+            "extra": "mean: 385.2140294000037 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 151.50018799355513,
+            "unit": "iter/sec",
+            "range": "stddev: 0.021686250310945024",
+            "extra": "mean: 6.600651875379457 msec\nrounds: 329"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.36776177085279,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10631534089248275",
+            "extra": "mean: 186.2973884999981 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 28.486633386512185,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008038086363051746",
+            "extra": "mean: 35.10418329999918 msec\nrounds: 30"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 8.772334182996467,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10234411184592587",
+            "extra": "mean: 113.9947452000077 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 20.623736324632574,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013255240853973359",
+            "extra": "mean: 48.48781929032036 msec\nrounds: 31"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 11.043582087072572,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01755844339686951",
+            "extra": "mean: 90.55032978571172 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 8.732882370622571,
+            "unit": "iter/sec",
+            "range": "stddev: 0.018833501361342778",
+            "extra": "mean: 114.50972972726638 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 6.544828745589694,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02488643834489232",
+            "extra": "mean: 152.79238599999445 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.902451133564232,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012444463956045404",
+            "extra": "mean: 203.97959566666182 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 4.581907182649188,
+            "unit": "iter/sec",
+            "range": "stddev: 0.010386500902148965",
+            "extra": "mean: 218.24972880000928 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.4436903153140284,
+            "unit": "iter/sec",
+            "range": "stddev: 0.054528821770330846",
+            "extra": "mean: 409.21715559996983 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.194916234973712,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015035214539244817",
+            "extra": "mean: 312.99725139999737 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.739832806194263,
+            "unit": "iter/sec",
+            "range": "stddev: 0.116665961102451",
+            "extra": "mean: 574.7678721999819 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.8225865997457078,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09187030184226624",
+            "extra": "mean: 548.6707738000064 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.5300416781486226,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1074757011551343",
+            "extra": "mean: 653.5769674000107 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.498070742252519,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10308177713436865",
+            "extra": "mean: 667.5252188000059 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.2801298337581182,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1120382177901124",
+            "extra": "mean: 781.170763800003 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.1407853280733442,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12236846410630915",
+            "extra": "mean: 876.5891139999894 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 0.9261010665581275,
+            "unit": "iter/sec",
+            "range": "stddev: 0.17544708735771228",
+            "extra": "mean: 1.079795754600002 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.548274295814539,
+            "unit": "iter/sec",
+            "range": "stddev: 0.21145702691424817",
+            "extra": "mean: 1.8239045814000066 sec\nrounds: 5"
           }
         ]
       }
