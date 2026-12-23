@@ -1054,6 +1054,16 @@ class DataFusionCompiler(SQLGlotCompiler):
             map(partial(self.cast, to=op.dtype), arg),
         )
 
+    def visit_Modulus(self, op, *, left, right):
+        # DataFusion fails the whole query on an integer modulus by zero; the
+        # remainder there is NULL instead, as a float one is already NaN
+        left = self._add_parens(op.left, left)
+        if op.dtype.is_integer():
+            right = self.f.nullif(right, 0)
+        else:
+            right = self._add_parens(op.right, right)
+        return sge.Mod(this=left, expression=right)
+
     def visit_MapGet(self, op, *, arg, key, default):
         if op.dtype.is_null():
             return NULL

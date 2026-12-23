@@ -688,3 +688,18 @@ def test_clip(alltypes, alltypes_df, ibis_func, pandas_func):
     result = ibis_func(alltypes.int_col).execute()
     expected = pandas_func(alltypes_df.int_col).astype(result.dtype)
     assert_series_equal(result, expected, check_names=False)
+
+
+def test_integer_mod_by_zero_is_null(con):
+    t = xo.memtable({"x": [5, 7, 9], "z": [0, 2, 0]})
+    result = con.execute(t.select(by_col=t.x % t.z, by_lit=t.x % 0))
+    assert result.by_col.isna().tolist() == [True, False, True]
+    assert result.by_col.tolist()[1] == 1
+    assert result.by_lit.isna().all()
+
+
+def test_integer_mod_by_zero_keeps_precedence(con):
+    t = xo.memtable({"x": [7], "y": [1], "z": [3]})
+    # (x % (y + 2)) * 2, not x % (y + 2 * 2)
+    assert con.execute(t.select(r=(t.x % (t.y + 2)) * 2)).r.tolist() == [2]
+    assert con.execute(t.select(r=(t.x + 1) % t.z)).r.tolist() == [2]
