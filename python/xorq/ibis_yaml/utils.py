@@ -31,23 +31,46 @@ class ProfileName(str):
     so that only the idx tells two same-config connections' data apart. A
     plain string that happens to spell a profile name is user data and stays
     as written.
+
+    ``ordinal`` numbers a Read's connection among the same-config ones that
+    read different tables in an expression
+    (``TranslationContext.connection_ordinal``). The first keeps the bare
+    token and each later one adds its ordinal to the ref, as ``OrdinalName``
+    does for RemoteTables, so the ref tells them apart without the
+    process-local idx.
     """
 
     def __new__(
-        cls, hash_name: str, content_hash: str, keeps_idx: bool, session_held: bool
+        cls,
+        hash_name: str,
+        content_hash: str,
+        keeps_idx: bool,
+        session_held: bool,
+        ordinal: int = 0,
     ) -> ProfileName:
         name = super().__new__(cls, hash_name)
         name.content_hash = content_hash
         name.keeps_idx = keeps_idx
         name.session_held = session_held
+        name.ordinal = ordinal
         return name
 
     @property
     def ref_token(self) -> str:
-        return str(self) if self.keeps_idx else self.content_hash
+        token = str(self) if self.keeps_idx else self.content_hash
+        return f"{token}_{self.ordinal}" if self.ordinal else token
 
-    def __getnewargs__(self) -> tuple[str, str, bool, bool]:
-        return (str(self), self.content_hash, self.keeps_idx, self.session_held)
+    def with_ordinal(self, ordinal: int) -> ProfileName:
+        return ProfileName(*self.__getnewargs__()[:4], ordinal)
+
+    def __getnewargs__(self) -> tuple[str, str, bool, bool, int]:
+        return (
+            str(self),
+            self.content_hash,
+            self.keeps_idx,
+            self.session_held,
+            self.ordinal,
+        )
 
 
 class GeneratedName(str):

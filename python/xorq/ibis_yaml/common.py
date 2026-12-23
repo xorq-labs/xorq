@@ -23,7 +23,7 @@ import xorq.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.common.exceptions import SessionTableCollisionError
 from xorq.common.utils.dasher import tokenize
-from xorq.common.utils.graph_utils import postorder
+from xorq.common.utils.graph_utils import postorder, walk_nodes
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable, Tag, TeeNode
 from xorq.ibis_yaml.config import config
 from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RefEnum, RegistryEnum
@@ -34,6 +34,7 @@ from xorq.ibis_yaml.utils import (
     Pickled,
     ProfileName,
     freeze,
+    to_profile_name,
 )
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
 from xorq.vendor.ibis.common.graph import Node
@@ -202,6 +203,13 @@ def is_transparent_tag(node) -> bool:
     )
 
 
+def _read_identity(read: Read) -> str:
+    # what a Read reads, leaving out the connection it reads into
+    return tokenize(
+        tuplify((read.method_name, read.name, read.read_kwargs, read.schema))
+    )
+
+
 def _refuse_session_table_collision(
     node_ref: str, existing: Mapping, node_dict: Mapping
 ) -> None:
@@ -214,7 +222,10 @@ def _refuse_session_table_collision(
     serves. Where the session holds it (``ProfileName.session_held``) the two
     may differ, and keeping one would read the first table in both places.
     Only a DatabaseTable is checked: a Read, RemoteTable or CachedNode
-    definition says how its data is made, so one serves either connection.
+    definition says how its data is made, so one serves either connection. A
+    Read's ref still numbers apart two connections that read different tables
+    (``TranslationContext.connection_ordinal``), where keeping one would move
+    a Read away from the Reads it joins.
 
     The registry also backs ``content_hash``, and ``compute_expr_hash`` under
     ``SnapshotStrategy``, which hashes through it, so they refuse such an
@@ -328,8 +339,9 @@ class Registry:
             node_dict = freeze(node_dict | {NodeKey.read_kwargs: modified_read_kwargs})
         # the serialized form is the identity, as for dtypes and schemas:
         # child relations are already refs named by their hashes. Hashed
-        # without the values a handler marks (see tuplify): a profile's idx,
-        # a generated name, a view's counter, a twin RemoteTable's ordinal.
+        # without the values a handler marks (see tuplify): a profile's idx
+        # (a Read's connection ordinal stays in), a generated name, a view's
+        # counter, a twin RemoteTable's ordinal.
         # One written unmarked stays in.
         # The ref sees every node, so a tagged relation and its untagged
         # twin are two definitions. node_hash follows SnapshotStrategy's tag
@@ -460,6 +472,16 @@ class TranslationContext:
     remote_tables_by_token: dict[str, list[RemoteTable]] = field(
         validator=instance_of(dict), factory=dict, eq=False
     )
+    # what each connection reads in the expression being translated, by its
+    # hash_name (note_connection_reads), and the distinct ones seen so far
+    # for one Read, by ref_token and Read, in translation order
+    # (connection_ordinal)
+    reads_by_connection: dict[str, frozenset[str]] = field(
+        validator=instance_of(dict), factory=dict, eq=False
+    )
+    read_sets_by_ref_token: dict[tuple[str, str], list[frozenset[str] | None]] = field(
+        validator=instance_of(dict), factory=dict, eq=False
+    )
 
     @property
     def definitions(self):
@@ -497,6 +519,49 @@ class TranslationContext:
                 return token
             case ordinal:
                 return OrdinalName(token, ordinal)
+
+    def note_connection_reads(self, op: Node) -> None:
+        """Record what each connection reads under *op*, once per context.
+
+        Called with the root before anything is translated, so that
+        ``connection_ordinal`` sees the whole expression. Later calls, on a
+        RemoteTable's expression or another relation of the same graph, keep
+        the first record.
+        """
+        if self.reads_by_connection:
+            return
+        reads = toolz.groupby(
+            lambda read: str(to_profile_name(read.source)),
+            (read for read in walk_nodes(Read, op) if hasattr(read.source, "_profile")),
+        )
+        self.reads_by_connection.update(
+            (name, frozenset(map(_read_identity, group)))
+            for name, group in reads.items()
+        )
+
+    def connection_ordinal(self, profile_name: ProfileName, read: Read) -> ProfileName:
+        """*profile_name*, for *read*, numbered among the connections that read alike.
+
+        A name-only backend's ref drops the idx, so the same Read on two
+        same-config connections has one definition, kept on the first
+        connection. Where the two connections read the same tables that is
+        sound: every Read moves to the first connection with the Reads it
+        joins. Where they read different tables, the moved Read would run on
+        another connection than the Reads it joins, and the loaded expression
+        would span two databases. So the connections that make the same Read
+        are numbered by what they read, and the Read's ref carries its
+        connection's number. The first keeps the bare token, so a build with
+        no such pair is unchanged. Translation order is fixed by the graph, so
+        a loaded build numbers them alike again. With nothing noted
+        (``note_connection_reads`` not called) every connection reads alike.
+        """
+        reads = self.reads_by_connection.get(str(profile_name))
+        seen = self.read_sets_by_ref_token.setdefault(
+            (profile_name.ref_token, _read_identity(read)), []
+        )
+        if reads not in seen:
+            seen.append(reads)
+        return profile_name.with_ordinal(seen.index(reads))
 
     @property
     def current_remote_table(self) -> str | None:
@@ -705,6 +770,7 @@ def warm_translate_to_yaml(
     raise ``RecursionError``, as on ``main``.
     """
     warmed = set() if warmed is None else warmed
+    context.note_connection_reads(op)
 
     def children(node: Node) -> tuple[Node, ...]:
         return () if node in warmed else serialization_children(node)

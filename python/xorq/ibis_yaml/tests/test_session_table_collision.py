@@ -349,6 +349,14 @@ def test_another_session_on_a_plain_string_profile_raises() -> None:
         registry.register_node(t.op(), _table_node_dict(second))
 
 
+def _read_definitions(yaml_dict: dict) -> list[dict]:
+    return [
+        node
+        for node in yaml_dict["definitions"]["nodes"].values()
+        if node["op"] == "Read"
+    ]
+
+
 @pytest.mark.duckdb
 def test_one_file_read_into_two_sessions_serializes(tmp_path: Path) -> None:
     # a Read says how its data is made, so one definition serves both
@@ -362,12 +370,48 @@ def test_one_file_read_into_two_sessions_serializes(tmp_path: Path) -> None:
         for _ in range(2)
     )
     yaml_dict = YamlExpressionTranslator.to_yaml(first.union(second))
-    reads = [
-        node
-        for node in yaml_dict["definitions"]["nodes"].values()
-        if node["op"] == "Read"
-    ]
-    assert len(reads) == 1
+    assert len(_read_definitions(yaml_dict)) == 1
+
+
+def test_one_read_used_twice_on_one_connection_keeps_one_definition(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "t.parquet"
+    pd.DataFrame({"k": [1, 2], "a": [1.0, 2.0]}).to_parquet(path)
+    read = xo.deferred_read_parquet(str(path), xo.connect(), table_name="t")
+    expr = read.join(read.view().select("k", b="a"), "k")
+    assert len(_read_definitions(YamlExpressionTranslator.to_yaml(expr))) == 1
+
+
+def test_reads_of_one_file_on_two_same_config_connections_keep_their_own(
+    tmp_path: Path,
+) -> None:
+    # the second connection's reads add its ordinal to the profile in the ref,
+    # so neither read of the shared file is dropped for the other, and each
+    # stays on the connection of the read it joins; expr.yaml still spells
+    # each profile as its own hash_name
+    for name in ("shared", "a", "b"):
+        pd.DataFrame({"k": [1, 2], name: [1.0, 2.0]}).to_parquet(
+            tmp_path / f"{name}.parquet"
+        )
+
+    def side(name: str) -> xo.Expr:
+        con = xo.connect()
+
+        def read(table: str) -> xo.Expr:
+            return xo.deferred_read_parquet(
+                str(tmp_path / f"{table}.parquet"), con, table_name=table
+            )
+
+        return read("shared").join(read(name), "k").select("k", name).into_backend(into)
+
+    into = xo.connect()
+    expr = side("a").join(side("b"), "k")
+    reads = _read_definitions(YamlExpressionTranslator.to_yaml(expr))
+    assert len(reads) == 4
+    assert len({read[NodeKey.profile] for read in reads}) == 2
+    build_path = build_expr(expr, builds_dir=tmp_path / "builds")
+    assert load_expr(build_path).execute().sort_values("k")["b"].tolist() == [1, 2]
 
 
 @pytest.mark.parametrize(
