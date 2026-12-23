@@ -156,7 +156,8 @@ def _source_connection(tag):
     if not any(con is source for source in find_all_sources(tag.parent.remote_expr)):
         return con, None
     profile = con._profile  # xorq-style: disable=protected-access
-    # The cache alone would give the load this same con; no test tells the two apart.
+    # The cache alone would give the load this same con; test_replay_rebuild.py
+    # does not tell the two apart.
     return con, {profile_content_key(profile): con}
 
 
@@ -185,8 +186,8 @@ def _rebuild_catalog_tag(tag, *, rebuild_subexpr, to_catalog, ctx):
             )
         case CatalogTag.TRANSFORM:
             entry = lookup(metadata["entry_name"])
-            # A transform entry's kind is always unbound_expr today, so
-            # refreshing it changes nothing that a test can see.
+            # bind() takes only unbound_expr transform entries (bind.py), so for
+            # a tag bind() wrote this refresh changes nothing a test can see.
             metadata |= {"entry_name": entry.name, "kind": str(entry.kind)}
             return rebuild_subexpr(tag.parent.to_expr()).hashing_tag(
                 CatalogTag.TRANSFORM, **metadata
@@ -253,11 +254,9 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx):
     # Sibling order is unspecified but irrelevant: siblings can never be
     # in each other's subtrees.
     #
-    # Correctness DOES depend on parent-before-descendant order. If a
-    # descendant were yielded first, both it and its ancestor would land
-    # in `outermost`, and the one splice below would replace the ancestor
-    # with a fresh subtree that already dropped the descendant's rebuild,
-    # or replace the descendant inside an ancestor it then discards.
+    # Rebuilding each tag once depends on parent-before-descendant order:
+    # if a descendant were yielded first, both it and its ancestor would
+    # land in `outermost`, and the descendant would be rebuilt twice.
     outermost = []
     claimed = set()
     for tag in walk_nodes((Tag, HashingTag), expr):
