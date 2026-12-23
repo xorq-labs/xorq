@@ -791,3 +791,19 @@ def test_group_concat_order_by_with_where(con) -> None:
     t = xo.memtable({"k": ["a", "c", "b", "z"]})
     expr = t.k.group_concat(",", where=t.k != "z", order_by=t.k.desc())
     assert con.execute(expr) == "c,b,a"
+
+
+def test_group_concat_order_by_window_raises(con) -> None:
+    # DataFusion rejects an aggregate ORDER BY inside OVER (...)
+    t = xo.memtable({"g": [1, 1], "k": ["a", "c"], "n": [2, 1]})
+    expr = t.mutate(c=t.k.group_concat(",", order_by=t.n).over(group_by="g"))
+    with pytest.raises(com.UnsupportedOperationError):
+        con.execute(expr)
+
+
+def test_group_concat_window_without_order_by(con) -> None:
+    t = xo.memtable({"g": [1, 1, 2], "k": ["a", "c", "b"]})
+    expr = t.mutate(c=t.k.group_concat(",").over(group_by="g"))
+    result = con.execute(expr)
+    assert sorted(result[result.g == 1].c.iloc[0].split(",")) == ["a", "c"]
+    assert result[result.g == 2].c.iloc[0] == "b"
