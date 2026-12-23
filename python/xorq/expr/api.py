@@ -1252,26 +1252,39 @@ def _resolve_bind_op_params(expr: ir.Expr, params: dict) -> dict:
         for name, nodes in named.items()
         if name not in params and not defaults_of(nodes)
     )
-    if missing:
-        raise ValueError(f"Missing required parameters: {', '.join(missing)}")
-
     conflicting = tuple(
         f"{name} (defaults {', '.join(sorted(repr(d) for d in defaults_of(nodes)))})"
         for name, nodes in named.items()
         if name not in params and len(defaults_of(nodes)) > 1
     )
+    unresolved = []
+    if missing:
+        unresolved.append(f"Missing required parameters: {', '.join(missing)}")
     if conflicting:
-        raise ValueError(
+        unresolved.append(
             "Parameters declared with conflicting defaults need an explicit "
             f"value: {', '.join(conflicting)}"
         )
+    if unresolved:
+        raise ValueError("\n".join(unresolved))
 
     # one declared default is the parameter's default, also for a node of the
-    # same name declared without one
+    # same name declared without one, so it is checked against that node's
+    # dtype as an explicit value is
     values = {
         name: params[name] if name in params else defaults_of(nodes)[0]
         for name, nodes in named.items()
     }
+    borrowed = tuple(
+        f"Parameter {name!r}: default {values[name]!r} is not compatible with "
+        f"declared dtype {dtype}"
+        for name, nodes in named.items()
+        if name not in params
+        for dtype in toolz.unique(node.dtype for node in nodes)
+        if values[name] is not None and not dt.infer(values[name]).castable(dtype)
+    )
+    if borrowed:
+        raise TypeError("\n".join(borrowed))
     return {node: values[name] for name, nodes in named.items() for node in nodes}
 
 

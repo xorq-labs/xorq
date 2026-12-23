@@ -141,3 +141,23 @@ def test_bind_checks_the_value_against_every_param_sharing_a_name():
     )
     with pytest.raises(TypeError, match="declared dtype string"):
         xo.bind_params(expr, {"rp": 1})
+
+
+def test_bind_checks_a_borrowed_default_against_every_param_sharing_a_name():
+    t = xo.memtable({"x": [1, 2], "s": ["a", "b"]})
+    expr = t.filter(
+        (t.x > xo.param("rp", "int64", default=1)) & (t.s != xo.param("rp", "string"))
+    )
+    with pytest.raises(TypeError, match="default 1 is not compatible.*string"):
+        xo.bind_params(expr, {})
+
+
+def test_bind_reports_missing_and_conflicting_params_together():
+    t = xo.memtable({"x": [1, 2]})
+    expr = t.filter(
+        (t.x > xo.param("a", "int64", default=1))
+        & (t.x > xo.param("a", "int64", default=2))
+        & (t.x < xo.param("b", "int64"))
+    )
+    with pytest.raises(ValueError, match=r"(?s)Missing.*b \(int64\).*conflicting.*a"):
+        xo.bind_params(expr, {})
