@@ -205,9 +205,10 @@ def _rebuild_catalog_tag(tag, *, rebuild_subexpr, to_catalog, ctx):
 def _rebuild_subexpr(expr, *, to_catalog, ctx, rebuilt=None):
     """Rebuild every outermost rebuildable tag in *expr* under current code.
 
-    Walks tags outermost-first and collects all outermost rebuildable
-    tags (those with no rebuildable tag among their ancestors). Each is
-    rebuilt atomically and spliced back, so parallel rebuildable
+    Walks tags and collects each rebuildable tag not inside one already
+    selected (the walk yields a shared tag once, so one also reached inside
+    a selected tag may be selected beside it). Each is rebuilt once and
+    every copy spliced back, so parallel rebuildable
     subtrees (e.g., a ``FittedPipeline``'s training subtree reached via
     fit UDF, and its predict-input subtree reached via the direct tree
     path) all get rebuilt in one pass.
@@ -216,7 +217,7 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx, rebuilt=None):
     - Registered builder tag (``ExprKind.ExprBuilder``): dispatches via
       the handler protocol. The handler's ``reemit`` recursively
       rebuilds its own inputs via the ``rebuild_subexpr`` closure
-      passed in; outer processing does not re-enter its subtree.
+      passed in; outer processing selects no tag found only inside it.
 
     *rebuilt* maps each tag rebuilt so far, under this call and the calls
     it makes, to its rebuild; a tag is rebuilt once however often it occurs.
@@ -267,8 +268,11 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx, rebuilt=None):
     # selected tag and beside it can be yielded before that ancestor, and
     # then both are selected: the memo rebuilds it once, and the splice
     # replaces every copy of each. A tag yielded only inside a selected tag
-    # is not selected here; a copy of it beside that tag, under a SOURCE tag
-    # written by hand rather than by bind(), then keeps its stored subtree.
+    # is not selected here, so a copy of it beside that tag is replaced only
+    # when the selected tag's rebuild went through rebuild_subexpr, which
+    # records it in the memo. Where that rebuild does not, the copy keeps its
+    # stored subtree: a SOURCE tag written by hand rather than by bind(), or a
+    # builder on the with_inputs_translated protocol (no builder in xorq is).
     outermost = []
     claimed = set()
     for tag in walk_nodes((Tag, HashingTag), expr):

@@ -746,6 +746,35 @@ def test_rebuild_a_source_under_a_builder_tag_and_beside_it(
     assert sorted(rebuilt.load_expr().execute()["user_id"]) == [2, 3]
 
 
+def test_rebuild_skips_a_tag_only_inside_a_selected_source(
+    tmp_path: Path, saved_registry: None
+) -> None:
+    """A builder tag with no rebuild protocol, stored only inside a loaded
+    source: replaying its own entry warns once, and the composition over the
+    source must not select it again (a second warning) once the SOURCE tag
+    above it is selected."""
+
+    class Bare:
+        pass
+
+    register_tag_handler(
+        TagHandler(tag_names=("test_bare",), from_tag_node=lambda tag_node: Bare())
+    )
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    catalog.add(source_expr.tag("test_bare"), aliases=("s",))
+    loaded = catalog.load("s")
+    catalog.add(loaded.filter(loaded.user_id > 1), aliases=("c",))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _replay_rebuild(catalog, tmp_path / "tgt", on_unrebuilt_builder="warn")
+    messages = [
+        str(w.message) for w in caught if "'test_bare' has no rebuild" in str(w.message)
+    ]
+    assert len(messages) == 1
+
+
 def test_rebuild_preserves_outer_builder_wrapping(
     tmp_path: Path, saved_registry: None
 ) -> None:
