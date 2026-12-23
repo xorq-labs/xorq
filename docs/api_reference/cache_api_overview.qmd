@@ -24,7 +24,18 @@ For the conceptual treatment of those two axes, see
 - `ModificationTimeStrategy` folds backend-specific change metadata into the key,
   so the cache invalidates when the source data changes.
 - `SnapshotStrategy` keys on expression structure only (table name, path,
-  schema), so the first cached result is served until you delete it.
+  schema), so the first cached result is served until you delete it. A table
+  held in an in-memory session is keyed by its name, not its session: when two
+  sessions alive in one process hold a table of the same name, the second
+  to compute that key raises `SessionTableCollisionError`. The refusal is per
+  key in the process, whatever storage each cache writes to: two caches in
+  different directories, or on two sources of one backend, compute one key
+  and refuse alike. A cache on a source of another backend can compute
+  another key, and is then not refused. Give the
+  tables distinct names, use `ParquetCache` (not for in-memory DuckDB tables,
+  whose `ParquetCache` key doesn't follow their data, so the second session
+  is served the first session's rows), or write the data to a file and read it
+  with a deferred read.
 
 ## Building a cache
 

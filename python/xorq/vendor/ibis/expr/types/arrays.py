@@ -86,10 +86,10 @@ class ArrayValue(Value):
         Returns
         -------
         Value
-            - If `index` is an [](`int`) or
+            - If `index` is an `int` or
               `IntegerValue`
               then the return type is the element type of `self`.
-            - If `index` is a [](`slice`) then the return type is the same
+            - If `index` is a `slice` then the return type is the same
               type as the input.
 
         Examples
@@ -1313,9 +1313,9 @@ class ArrayColumn(Column, ArrayValue):
 def array(values: Iterable[V]) -> ArrayValue:
     """Create an array expression.
 
-    If any values are [column expressions](../concepts/datatypes.qmd) the
+    If any values are column expressions the
     result will be a column. Otherwise the result will be a
-    [scalar](../concepts/datatypes.qmd).
+    scalar.
 
     Parameters
     ----------

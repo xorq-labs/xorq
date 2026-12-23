@@ -9,6 +9,8 @@ HTTP and cloud paths use ``HEAD`` / object-metadata calls.
 
 from __future__ import annotations
 
+import functools
+import http.client
 import itertools
 import pathlib
 import re
@@ -19,6 +21,7 @@ import yaml12
 
 from xorq.common.constants import CLOUD_SCHEMES, HTTP_SCHEMES, REMOTE_SCHEMES
 from xorq.common.utils.file_utils import normalize_read_path_stat
+from xorq.common.utils.redact_utils import redact_location
 
 
 # Catalog-extract tempdir prefix. ``xorq.catalog.expr_utils.load_expr_from_zip``
@@ -43,27 +46,70 @@ def _canonicalize_catalog_path(s: str) -> tuple[str, bool]:
     return canonical, canonical != s
 
 
+def _describe_head_failure(path: str, exc: Exception) -> str:
+    """A local failure's text (``exc``), with ``path`` and any file name it
+    names shown redacted, or its class name when it has no text."""
+    urls = (path, getattr(exc, "filename", None))
+    text = functools.reduce(
+        lambda text, url: text.replace(url, redact_location(url)),
+        (url for url in urls if isinstance(url, str) and url),
+        str(exc),
+    )
+    return text or type(exc).__name__
+
+
+def _head(path: str):
+    """The HEAD response for ``path``, or why it failed. The reason carries no
+    text the server chose, which can echo the request line or a redirect
+    target with its signature."""
+    try:
+        req = urllib.request.Request(
+            path, method="HEAD", headers={"User-Agent": "xorq-cache"}
+        )
+        return urllib.request.urlopen(req, timeout=10)
+    except (ValueError, http.client.InvalidURL):
+        # http.client.InvalidURL quotes the netloc (a password split at an
+        # unencoded / reads as a port) and urllib's own ValueErrors quote the
+        # whole URL: name the kind only
+        return "invalid URL"
+    except urllib.error.HTTPError as exc:
+        # the reason phrase and a refused redirect's target are the server's
+        return f"HTTP Error {exc.code}"
+    except http.client.HTTPException as exc:
+        # a dropped connection or a garbage status line (which may echo the
+        # request line): a server failure, named by its kind only
+        return type(exc).__name__
+    except (urllib.error.URLError, OSError) as exc:
+        return _describe_head_failure(path, exc)
+
+
 def _normalize_path_stat(path: str, **kwargs) -> tuple:
     """Stable metadata for a path: HTTP HEAD, cloud metadata, or local stat."""
 
     if isinstance(path, str) and path.startswith(HTTP_SCHEMES):
-        req = urllib.request.Request(
-            path, method="HEAD", headers={"User-Agent": "xorq-cache"}
-        )
-        try:
-            resp = urllib.request.urlopen(req, timeout=10)
-        except (urllib.error.URLError, OSError) as exc:
-            raise OSError(
-                f"failed to HEAD {path!r} for cache-key metadata: {exc}"
-            ) from exc
-        headers = resp.info()
-        return (
-            ("url", path),
-            *(
-                (k, headers.get(k))
-                for k in ("ETag", "Last-Modified", "Content-Length", "Content-Type")
-            ),
-        )
+        match _head(path):
+            case str() as reason:
+                # raised outside any except block: the urllib exception (whose
+                # .url/.filename hold the URL, or a redirect target carrying an
+                # X-Amz-Signature) is neither __cause__ nor __context__
+                raise OSError(
+                    f"failed to HEAD {redact_location(path)!r} for cache-key "
+                    f"metadata: {reason}"
+                )
+            case resp:
+                headers = resp.info()
+                return (
+                    ("url", path),
+                    *(
+                        (k, headers.get(k))
+                        for k in (
+                            "ETag",
+                            "Last-Modified",
+                            "Content-Length",
+                            "Content-Type",
+                        )
+                    ),
+                )
     if isinstance(path, str) and path.startswith(CLOUD_SCHEMES):
         from xorq.expr import api  # noqa: PLC0415
 
@@ -75,7 +121,7 @@ def _normalize_path_stat(path: str, **kwargs) -> tuple:
     p = pathlib.Path(path)
     if p.exists():
         return normalize_read_path_stat(p)
-    raise FileNotFoundError(f"local path does not exist: {path!r}")
+    raise FileNotFoundError(f"local path does not exist: {redact_location(path)!r}")
 
 
 def _stat_or_canonical(path: str) -> tuple:
