@@ -920,22 +920,31 @@ def gen_children_flight_leaf(node: Node) -> Tuple[Node, ...]:
 _SCOPE_EDGES = MappingProxyType(dict.fromkeys(OPAQUE_EDGES, ()))
 
 
-def execution_scope_leaves(expr: Expr | Node) -> Tuple[Tuple[Node, ...], ...]:
+def execution_scope_leaves(
+    expr: Expr | Node,
+    *,
+    gen_children: Callable[[Node], Any] = _gen_children_exec,
+) -> Tuple[Tuple[Node, ...], ...]:
     """The backend-bearing leaves of each part of *expr* that one backend runs.
 
     The root is one part, and so is each sub-expression an opaque op runs on
-    its own (``OPAQUE_SPECS``, along the execution path): a ``RemoteTable``'s
-    ``remote_expr``, a cache's ``parent``, a Flight input, a UDF's computed
-    kwargs. An opaque op is a leaf of the part holding it.
+    its own (``OPAQUE_SPECS``): a ``RemoteTable``'s ``remote_expr``, a cache's
+    ``parent``, a Flight input, a UDF's computed kwargs. An opaque op is a leaf
+    of the part holding it. *gen_children* picks the opaque edges followed,
+    by default along the execution path; ``gen_children_of`` also reaches a
+    pin's ``uncached`` payload, which serialization writes. A part reached
+    through several opaque ops is walked once.
     """
     op = expr.op() if isinstance(expr, Expr) else expr
-    roots = (
-        op,
-        *(
-            child
-            for opaque in walk_nodes(opaque_ops, op, gen_children=_gen_children_exec)
-            for child in _gen_children_exec(opaque)
-        ),
+    roots = toolz.unique(
+        (
+            op,
+            *(
+                child
+                for opaque in walk_nodes(opaque_ops, op, gen_children=gen_children)
+                for child in gen_children(opaque)
+            ),
+        )
     )
     return tuple(
         walk_nodes(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -14,11 +15,13 @@ from xorq.common.exceptions import SessionTableCollisionError
 from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.node_utils import compute_expr_hash
 from xorq.common.utils.session_utils import is_in_memory_duckdb, is_session_held
+from xorq.expr.relations import unpin_cache
 from xorq.ibis_yaml.common import Registry
 from xorq.ibis_yaml.compiler import YamlExpressionTranslator, build_expr, load_expr
 from xorq.ibis_yaml.enums import NodeKey
 from xorq.ibis_yaml.utils import freeze, to_profile_name
 from xorq.vendor.ibis.backends.profiles import Profile
+from xorq.writes import ParquetWriteThrough
 
 
 SESSION_HELD_NAME_ONLY = [
@@ -480,6 +483,50 @@ def test_a_read_joined_with_a_table_brought_to_its_connection_keeps_it(
     expr = left.join(right, "k")
     build_path = build_expr(expr, builds_dir=tmp_path / "builds")
     assert load_expr(build_path).execute().sort_values("k")["a"].tolist() == [1, 2]
+
+
+def test_a_teed_lone_read_into_each_session_keeps_one_definition(
+    tmp_path: Path,
+) -> None:
+    # a tee writes the read out; it is not a second source beside it
+    _write_keyed(tmp_path, "panel")
+    first, second, into = xo.connect(), xo.connect(), xo.connect()
+
+    def side(con: Any, column: str) -> xo.Expr:
+        return (
+            _read_on(tmp_path, "panel", con)
+            .tee(ParquetWriteThrough(path=tmp_path / "tee.parquet"))
+            .select("k", **{column: "panel"})
+            .into_backend(into)
+        )
+
+    expr = side(first, "x").join(side(second, "y"), "k")
+    assert len(_read_definitions(YamlExpressionTranslator.to_yaml(expr))) == 1
+
+
+def test_a_pinned_payload_keeps_each_read_on_its_connection(tmp_path: Path) -> None:
+    # a pin's uncached payload is serialized too: unpinned after the cache is
+    # gone, each side must still run on one connection
+    _write_keyed(tmp_path, "panel", "a", "b")
+    into = xo.connect()
+
+    def pinned_side(name: str) -> xo.Expr:
+        con = xo.connect()
+        side = (
+            _read_on(tmp_path, "panel", con)
+            .join(_read_on(tmp_path, name, con), "k")
+            .select("k", name)
+            .cache(
+                ParquetCache.from_kwargs(source=into, relative_path=tmp_path / "pins")
+            )
+        )
+        side.execute()
+        return side.ls.pin()
+
+    expr = pinned_side("a").join(pinned_side("b"), "k")
+    loaded = load_expr(build_expr(expr, builds_dir=tmp_path / "builds"))
+    shutil.rmtree(tmp_path / "pins")
+    assert unpin_cache(loaded).execute().sort_values("k")["b"].tolist() == [1, 2]
 
 
 @pytest.mark.parametrize(

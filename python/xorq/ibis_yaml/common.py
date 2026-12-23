@@ -23,7 +23,11 @@ import xorq.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.common.exceptions import SessionTableCollisionError
 from xorq.common.utils.dasher import tokenize
-from xorq.common.utils.graph_utils import execution_scope_leaves, postorder
+from xorq.common.utils.graph_utils import (
+    execution_scope_leaves,
+    gen_children_of,
+    postorder,
+)
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable, Tag, TeeNode
 from xorq.ibis_yaml.config import config
 from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RefEnum, RegistryEnum
@@ -529,9 +533,15 @@ class TranslationContext:
         """
         if "accompanied" in self.read_scope_notes:
             return
+        # along serialization edges, so a pin's uncached payload counts too;
+        # a TeeNode above a Read writes it out and is no companion
+        scopes = (
+            tuple(leaf for leaf in leaves if not isinstance(leaf, TeeNode))
+            for leaves in execution_scope_leaves(op, gen_children=gen_children_of)
+        )
         self.read_scope_notes["accompanied"] = frozenset(
             read
-            for leaves in execution_scope_leaves(op)
+            for leaves in scopes
             if len(leaves) > 1
             for read in leaves
             if isinstance(read, Read)
