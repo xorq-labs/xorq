@@ -116,6 +116,10 @@ def _attached_files(con: Any) -> tuple | None:
     from the profile, which ``attach`` updates; an ``ATTACH`` sent as SQL is
     not recorded there, and a relative path is kept as spelled. None for the
     name-only backends.
+
+    They key the connection, not the table: attaching any file moves the key
+    of every table on it, its in-memory main tables included, so a snapshot
+    cached before the attach is not found after it.
     """
     from xorq.common.enums import BackendName  # noqa: PLC0415
 
@@ -129,10 +133,10 @@ def _name_keyed_session_tables(expr: Expr) -> tuple[ops.DatabaseTable, ...]:
     """The backend tables of *expr* whose snapshot key does not name a session.
 
     A backend keyed by name (``snapshot_keys_by_name``) normalizes to its
-    name (and in-memory sqlite's attached files), and a table to its name,
-    schema and namespace, so where the session
-    holds the data
-    (``is_session_held``) nothing in the key says which session's table it is.
+    name and, for in-memory sqlite, the files it attached
+    (``_attached_files``), and a table to its name, schema and namespace, so
+    where the session holds the data (``is_session_held``) nothing in the key
+    says which session's table it is.
     """
     from xorq.common.utils.graph_utils import walk_nodes  # noqa: PLC0415
     from xorq.common.utils.session_utils import is_session_held  # noqa: PLC0415
@@ -170,7 +174,13 @@ def refuse_session_table_collision(expr: Expr) -> None:
     sources_by_key = toolz.valmap(
         lambda dts: frozenset(id(dt.source) for dt in dts),
         toolz.groupby(
-            lambda dt: (dt.source.name, dt.name, dt.schema, dt.namespace),
+            lambda dt: (
+                dt.source.name,
+                dt.name,
+                dt.schema,
+                dt.namespace,
+                _attached_files(dt.source),
+            ),
             _name_keyed_session_tables(expr),
         ),
     )
@@ -183,7 +193,8 @@ def refuse_session_table_collision(expr: Expr) -> None:
             raise SessionTableCollisionError(
                 f"table {table!r} is held by {len(sources)} {backend_name}"
                 " sessions in one expression, and a snapshot key names it by"
-                " name, schema and namespace, never by session, so a snapshot"
+                " name, schema, namespace and, for in-memory sqlite, the files"
+                " its connection attached, never by session, so a snapshot"
                 " cache cannot keep them apart;"
                 " give the tables distinct names or create them on one"
                 " connection."
