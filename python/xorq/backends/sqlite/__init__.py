@@ -76,6 +76,36 @@ class Backend(IbisSQLiteBackend):
             }
         return "temp" in schemas or (bool(schemas) and "main" not in schemas)
 
+    def holds_in_session(self, table_name: str, database: str | None = None) -> bool:
+        """Whether ``table_name`` is a ``temp`` or ``main`` table of an
+        in-memory database, which a fresh process's connection cannot open.
+
+        A file-backed database answers False without a query, ``temp``
+        tables included: its reload would ingest into the file. On an
+        in-memory database, ``database`` is the schema the name is qualified
+        with, if any, and is trusted without a lookup; unqualified, the name
+        is looked up in ``temp`` and ``main``. The answer reads the schema's
+        name, not where its data lives: a table in an attached database is
+        reported not held even when that database is ``:memory:``, and a
+        ``temp`` view is reported held even when it reads an attached file.
+        The lookup queries the connection, so on an in-memory database it
+        runs only on the thread that opened it.
+        """
+        if not self.is_in_memory():
+            return False
+        if database is not None:
+            return database.casefold() in ("temp", "main")
+        with closing(self.con.cursor()) as cur:
+            schemas = {
+                schema
+                for (schema,) in cur.execute(
+                    "SELECT schema FROM pragma_table_list "
+                    "WHERE name = ? COLLATE NOCASE",
+                    (table_name,),
+                )
+            }
+        return not schemas.isdisjoint(("temp", "main"))
+
     def read_record_batches(
         self,
         record_batches: pa.RecordBatchReader,
