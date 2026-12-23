@@ -1327,3 +1327,45 @@ def test_fused_entry_survives_gc_of_loaded_wrapper(catalog: Catalog) -> None:
     del loaded
     gc.collect()
     assert fused.limit(5).execute()["total"].tolist() == [11910941]
+
+
+def _write_keyed_parquets(tmp_path, names):
+    for name in names:
+        pd.DataFrame({"k": [1, 2, 3], name: [1.0, 2.0, 3.0]}).to_parquet(
+            tmp_path / f"{name}.parquet"
+        )
+
+
+def test_reads_of_one_file_on_two_connections_survive_a_save(catalog, tmp_path):
+    # each entry reads the shared panel file and its own file on its own
+    # connection; the two panel reads must stay on their own connections, or
+    # the saved composition runs one of them away from what it joins
+    _write_keyed_parquets(tmp_path, ("a", "b", "panel"))
+
+    def entry(name):
+        con = xo.connect()
+
+        def read(table):
+            return deferred_read_parquet(
+                tmp_path / f"{table}.parquet", con=con, table_name=table
+            )
+
+        return read("panel").join(read(name), "k").select("k", name)
+
+    for name in "ab":
+        catalog.add(entry(name), aliases=(name,), relocate_reads=False)
+    con = xo.connect()
+    both = fuse_catalog_source(
+        catalog.load("a", con=con)
+        .join(catalog.load("b", con=con), "k")
+        .select("k", "a", "b")
+    )
+    expected = both.execute().sort_values("k", ignore_index=True)
+
+    catalog.add(both, aliases=("both",), relocate_reads=False)
+    loaded = fuse_catalog_source(catalog.load("both"))
+
+    assert len(walk_nodes(Read, loaded)) == 4
+    pd.testing.assert_frame_equal(
+        loaded.execute().sort_values("k", ignore_index=True), expected
+    )

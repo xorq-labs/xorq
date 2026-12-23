@@ -23,7 +23,11 @@ import xorq.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.common.exceptions import SessionTableCollisionError
 from xorq.common.utils.dasher import tokenize
-from xorq.common.utils.graph_utils import postorder
+from xorq.common.utils.graph_utils import (
+    execution_scope_leaves,
+    gen_children_of,
+    postorder,
+)
 from xorq.expr.relations import CacheTag, HashingTag, Read, RemoteTable, Tag, TeeNode
 from xorq.ibis_yaml.config import config
 from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RefEnum, RegistryEnum
@@ -202,6 +206,13 @@ def is_transparent_tag(node) -> bool:
     )
 
 
+def _read_identity(read: Read) -> str:
+    # what a Read reads, leaving out the connection it reads into
+    return tokenize(
+        tuplify((read.method_name, read.name, read.read_kwargs, read.schema))
+    )
+
+
 def _refuse_session_table_collision(
     node_ref: str, existing: Mapping, node_dict: Mapping
 ) -> None:
@@ -214,7 +225,10 @@ def _refuse_session_table_collision(
     serves. Where the session holds it (``ProfileName.session_held``) the two
     may differ, and keeping one would read the first table in both places.
     Only a DatabaseTable is checked: a Read, RemoteTable or CachedNode
-    definition says how its data is made, so one serves either connection.
+    definition says how its data is made, so one serves either connection. A
+    Read's ref still numbers apart the connections of copies that share their
+    execution scope with other sources (``TranslationContext.connection_ordinal``),
+    where keeping one would move a Read away from what it joins.
 
     The registry also backs ``content_hash``, and ``compute_expr_hash`` under
     ``SnapshotStrategy``, which hashes through it, so they refuse such an
@@ -328,8 +342,9 @@ class Registry:
             node_dict = freeze(node_dict | {NodeKey.read_kwargs: modified_read_kwargs})
         # the serialized form is the identity, as for dtypes and schemas:
         # child relations are already refs named by their hashes. Hashed
-        # without the values a handler marks (see tuplify): a profile's idx,
-        # a generated name, a view's counter, a twin RemoteTable's ordinal.
+        # without the values a handler marks (see tuplify): a profile's idx
+        # (a Read's connection ordinal stays in), a generated name, a view's
+        # counter, a twin RemoteTable's ordinal.
         # One written unmarked stays in.
         # The ref sees every node, so a tagged relation and its untagged
         # twin are two definitions. node_hash follows SnapshotStrategy's tag
@@ -460,6 +475,15 @@ class TranslationContext:
     remote_tables_by_token: dict[str, list[RemoteTable]] = field(
         validator=instance_of(dict), factory=dict, eq=False
     )
+    # the Reads that share their execution scope with another source, noted
+    # once from the root (note_read_scopes), and the slots seen so far for one
+    # Read, by ref_token and Read, in translation order (connection_ordinal)
+    read_scope_notes: dict[str, frozenset[Read]] = field(
+        validator=instance_of(dict), factory=dict, eq=False
+    )
+    read_slots: dict[tuple[str, str], list[str | None]] = field(
+        validator=instance_of(dict), factory=dict, eq=False
+    )
 
     @property
     def definitions(self):
@@ -497,6 +521,55 @@ class TranslationContext:
                 return token
             case ordinal:
                 return OrdinalName(token, ordinal)
+
+    def note_read_scopes(self, op: Node) -> None:
+        """Note which Reads under *op* share their execution scope, once.
+
+        Called with the root before anything is translated, so that
+        ``connection_ordinal`` sees the whole expression; a later call, on a
+        RemoteTable's expression or another relation of the same graph, keeps
+        the first note. A Read outside the noted graph counts as alone in its
+        scope.
+        """
+        if "accompanied" in self.read_scope_notes:
+            return
+        # along serialization edges, so a pin's uncached payload counts too;
+        # a TeeNode above a Read writes it out and is no companion
+        scopes = (
+            tuple(leaf for leaf in leaves if not isinstance(leaf, TeeNode))
+            for leaves in execution_scope_leaves(op, gen_children=gen_children_of)
+        )
+        self.read_scope_notes["accompanied"] = frozenset(
+            read
+            for leaves in scopes
+            if len(leaves) > 1
+            for read in leaves
+            if isinstance(read, Read)
+        )
+
+    def connection_ordinal(self, profile_name: ProfileName, read: Read) -> ProfileName:
+        """*profile_name*, for *read*, numbered so the Read keeps its scope's connection.
+
+        A name-only backend's ref drops the idx, so the same Read on two
+        same-config connections has one definition, kept on the first
+        connection. A Read alone in its execution scope (``into_backend`` of
+        the bare read, say) runs anywhere, so one definition serves every
+        connection. A Read that shares its scope with another source must stay
+        on its own connection, or the loaded expression spans two databases.
+        So the copies of one Read take slots: every lone copy one slot, and
+        each connection of a shared-scope copy its own. The ref carries the
+        slot's number; the first keeps the bare token, so an expression with
+        no Read in two slots is unchanged. Translation order is fixed by the
+        graph, so a loaded build numbers them alike again.
+        """
+        accompanied = self.read_scope_notes.get("accompanied", frozenset())
+        slot = str(profile_name) if read in accompanied else None
+        slots = self.read_slots.setdefault(
+            (profile_name.ref_token, _read_identity(read)), []
+        )
+        if slot not in slots:
+            slots.append(slot)
+        return profile_name.with_ordinal(slots.index(slot))
 
     @property
     def current_remote_table(self) -> str | None:
@@ -705,6 +778,7 @@ def warm_translate_to_yaml(
     raise ``RecursionError``, as on ``main``.
     """
     warmed = set() if warmed is None else warmed
+    context.note_read_scopes(op)
 
     def children(node: Node) -> tuple[Node, ...]:
         return () if node in warmed else serialization_children(node)

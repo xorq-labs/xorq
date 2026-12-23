@@ -888,7 +888,9 @@ def warn_on_local_path(items: Iterable[tuple[str, Any]]) -> None:
 @convert_to_node_ref
 def _read_to_yaml(op: Read, context: TranslationContext) -> dict:
     profile_hash_name = (
-        to_profile_name(op.source) if hasattr(op.source, "_profile") else None
+        context.connection_ordinal(to_profile_name(op.source), op)
+        if hasattr(op.source, "_profile")
+        else None
     )
 
     warn_on_local_path(op.read_kwargs)
