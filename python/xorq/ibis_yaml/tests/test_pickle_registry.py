@@ -12,6 +12,7 @@ import xorq.api as xo
 import xorq.expr.datatypes as dt
 import xorq.expr.udf as udf
 from xorq.expr.relations import FlightExpr, flight_udxf
+from xorq.ibis_yaml.build_format import parse_build_format_version
 from xorq.ibis_yaml.common import Registry
 from xorq.ibis_yaml.compiler import build_expr, load_expr
 from xorq.ibis_yaml.enums import DumpFiles, RegistryEnum
@@ -85,16 +86,16 @@ def _flight_udxf_twice() -> xo.Expr:
     return _exchange(t).union(_exchange(t.filter(t.a > 1)))
 
 
+def _serve(table: xo.Table) -> xo.Expr:
+    unbound = xo.table(_table().schema(), name="unbound")
+    return FlightExpr.from_exprs(
+        table, unbound.mutate(c=unbound.a + 1), name="plus_one"
+    ).to_expr()
+
+
 def _flight_expr_twice() -> xo.Expr:
     t = _table()
-    unbound = xo.table(t.schema(), name="unbound")
-
-    def serve(table: xo.Table) -> xo.Expr:
-        return FlightExpr.from_exprs(
-            table, unbound.mutate(c=unbound.a + 1), name="plus_one"
-        ).to_expr()
-
-    return serve(t).union(serve(t.filter(t.a > 1)))
+    return _serve(t).union(_serve(t.filter(t.a > 1)))
 
 
 # expressions that repeat a pickle, checked as written: two flight_udxf
@@ -213,3 +214,25 @@ def test_a_build_without_callables_writes_no_pickles(tmp_path: Path) -> None:
     t = _table()
     build_path = build_expr(t.mutate(c=t.a + t.b), builds_dir=tmp_path / "b")
     assert RegistryEnum.pickles not in _document(build_path)["definitions"]
+
+
+# the first build format whose reader resolves definitions.pickles
+PICKLES_FORMAT_VERSION = 2
+
+
+def test_a_build_with_pickles_records_a_format_that_reads_them(
+    tmp_path: Path,
+) -> None:
+    build_path = build_expr(_scalar_udf_twice(), builds_dir=tmp_path / "b")
+    assert RegistryEnum.pickles in _document(build_path)["definitions"]
+    metadata = (build_path / DumpFiles.build_metadata).read_bytes()
+    assert parse_build_format_version(metadata) >= PICKLES_FORMAT_VERSION
+
+
+def test_a_flight_expr_build_loads_its_callables(tmp_path: Path) -> None:
+    # a FlightExpr does not run live here (see REPEATING), so its load is
+    # checked by the callables it resolves
+    build_path = build_expr(_serve(_table()), builds_dir=tmp_path / "b")
+    op = load_expr(build_path).op()
+    assert callable(op.make_server)
+    assert callable(op.make_connection)

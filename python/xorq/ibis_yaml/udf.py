@@ -12,7 +12,6 @@ from xorq.ibis_yaml.common import (
     TranslationContext,
     pickled_callable,
     register_from_yaml_handler,
-    register_pickled,
     serialize_callable,
     translate_from_yaml,
     translate_to_yaml,
@@ -385,12 +384,11 @@ def flight_udxf_to_yaml(op: FlightUDXF, context: any) -> dict:
     # identified as dasher's normalize_flight_udxf does: op.udxf is the
     # exchanger class (its type is the metaclass), and two exchangers that
     # inherit exchange_f differ by qualname alone
-    udxf_pickle = register_pickled(
+    udxf_pickle = context.registry.register_pickle(
         Pickled(
             serialize_callable(op.udxf),
             tokenize((op.udxf.__qualname__, getattr(op.udxf, "exchange_f", None))),
-        ),
-        context,
+        )
     )
     make_server_pickle = pickled_callable(op.make_server, context)
     make_connection_pickle = pickled_callable(op.make_connection, context)
