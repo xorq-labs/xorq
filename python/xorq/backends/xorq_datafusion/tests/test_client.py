@@ -488,7 +488,7 @@ def test_create_table_from_data_keeps_types(column):
 
 
 def test_create_table_from_dataframe_nested_array_of_struct():
-    # the kata 27e2 repro: an array of structs holding an array, from pandas
+    # an array of structs holding an array, loaded from pandas, failed on SQL CAST
     con = xo.connect()
     df = pd.DataFrame({"l": [[{"a": 1, "b": [2]}], []]})
 
