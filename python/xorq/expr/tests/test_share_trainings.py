@@ -161,6 +161,38 @@ def test_equal_trainings_built_separately_train_once(train, test):
     assert calls == [30.0]
 
 
+def test_equal_scalar_trainings_in_one_mutate_train_once(train, test):
+    # equal scalar trainings built separately, side by side in one query: the
+    # memo keys them by operation, so the two share one fit
+    calls = []
+
+    def fit(frame):
+        calls.append(float(frame["v"].sum()))
+        return calls[-1]
+
+    udaf = xo.udf.agg.pandas_df(
+        fn=fit, schema=train.schema(), return_type=dt.float64, name="fit"
+    )
+
+    def predict(name):
+        return xo.udf.make_pandas_expr_udf(
+            computed_kwargs_expr=udaf.on_expr(train),
+            fn=_add,
+            schema=test.schema(),
+            name=name,
+            return_type=dt.float64,
+            post_process_fn=_identity,
+        ).on_expr(test)
+
+    first, second = predict("first"), predict("second")
+    assert first.op().computed_kwargs_expr is not second.op().computed_kwargs_expr
+
+    result = test.mutate(first=first, second=second).execute()
+
+    assert sorted(result.values.tolist()) == [[1.0, 31.0, 31.0], [2.0, 32.0, 32.0]]
+    assert calls == [30.0]
+
+
 def test_direct_backend_execution_trains_once(con, train, test):
     # con.execute does not pass through expr.api.to_pyarrow_batches
     calls = []
