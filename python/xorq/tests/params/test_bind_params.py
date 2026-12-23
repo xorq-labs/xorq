@@ -80,3 +80,84 @@ def test_bind_raises_on_incompatible_value_type():
     expr = t.filter(t.d >= cutoff)
     with pytest.raises(TypeError, match="not compatible with declared dtype"):
         xo.bind_params(expr, {"cutoff": 42})
+
+
+def _join_on_shared_name(left_param, right_param):
+    # two filters of one table, each on its own param of the same name, joined:
+    # the shape that composing two saved entries with a common param gives
+    t = xo.memtable({"k": [1, 2, 3], "p": [10, 11, 11], "v": [1.0, 2.0, 3.0]})
+    left = t.filter(t.p == left_param)
+    right = t.view()
+    right = right.filter(right.p == right_param).select("k", w="v")
+    return left.join(right, "k")
+
+
+@pytest.mark.parametrize(
+    ("left_default", "right_default", "params", "expected_rows"),
+    (
+        pytest.param(10, 10, {}, 1, id="equal-defaults"),
+        pytest.param(10, 10, {"rp": 11}, 2, id="equal-defaults-value"),
+        pytest.param(10, 11, {"rp": 11}, 2, id="different-defaults-value"),
+        pytest.param(10, None, {"rp": 11}, 2, id="one-default-value"),
+        pytest.param(10, None, {}, 1, id="one-default"),
+        pytest.param(None, None, {"rp": 11}, 2, id="no-defaults-value"),
+    ),
+)
+def test_bind_every_param_sharing_a_name(
+    left_default, right_default, params, expected_rows
+):
+    def make(default):
+        kwargs = {} if default is None else {"default": default}
+        return xo.param("rp", "int64", **kwargs)
+
+    expr = _join_on_shared_name(make(left_default), make(right_default))
+    bound = xo.bind_params(expr, params)
+    assert walk_nodes(NamedScalarParameter, bound) == ()
+    assert len(bound.execute()) == expected_rows
+    assert len(expr.execute(params=params)) == expected_rows
+
+
+def test_bind_raises_on_conflicting_defaults_of_one_name():
+    expr = _join_on_shared_name(
+        xo.param("rp", "int64", default=10), xo.param("rp", "int64", default=11)
+    )
+    with pytest.raises(
+        ValueError, match=r"conflicting defaults.*rp \(defaults 10, 11\)"
+    ):
+        xo.bind_params(expr, {})
+
+
+def test_bind_raises_on_missing_param_sharing_a_name():
+    expr = _join_on_shared_name(xo.param("rp", "int64"), xo.param("rp", "int64"))
+    with pytest.raises(ValueError, match=r"Missing required parameters: rp \(int64\)"):
+        xo.bind_params(expr, {})
+
+
+def test_bind_checks_the_value_against_every_param_sharing_a_name():
+    t = xo.memtable({"x": [1, 2], "s": ["a", "b"]})
+    expr = t.filter(
+        (t.x > xo.param("rp", "int64", default=0))
+        & (t.s != xo.param("rp", "string", default="z"))
+    )
+    with pytest.raises(TypeError, match="declared dtype string"):
+        xo.bind_params(expr, {"rp": 1})
+
+
+def test_bind_checks_a_borrowed_default_against_every_param_sharing_a_name():
+    t = xo.memtable({"x": [1, 2], "s": ["a", "b"]})
+    expr = t.filter(
+        (t.x > xo.param("rp", "int64", default=1)) & (t.s != xo.param("rp", "string"))
+    )
+    with pytest.raises(TypeError, match="default 1 is not compatible.*string"):
+        xo.bind_params(expr, {})
+
+
+def test_bind_reports_missing_and_conflicting_params_together():
+    t = xo.memtable({"x": [1, 2]})
+    expr = t.filter(
+        (t.x > xo.param("a", "int64", default=1))
+        & (t.x > xo.param("a", "int64", default=2))
+        & (t.x < xo.param("b", "int64"))
+    )
+    with pytest.raises(ValueError, match=r"(?s)Missing.*b \(int64\).*conflicting.*a"):
+        xo.bind_params(expr, {})
