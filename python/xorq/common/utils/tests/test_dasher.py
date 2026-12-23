@@ -25,14 +25,20 @@ from __future__ import annotations
 
 import decimal
 import functools
+import hashlib
 import importlib
 import numbers
 import operator
 import pathlib
 import pickle
+import re
+import socket
 import tempfile
 import threading
+import traceback
 import types
+import urllib.error
+import urllib.request
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -75,6 +81,7 @@ from xorq.common.utils.dasher._opaque import (
     _normalize_computed_kwargs_expr,
     _parent_token,
 )
+from xorq.common.utils.dasher._paths import _normalize_path_stat
 from xorq.common.utils.dasher._relations import (
     _bigquery_last_modified_query,
     _normalize_bigquery_databasetable_xorq,
@@ -718,6 +725,230 @@ def test_http_modification_time_key_tracks_etag(head_server):
 
     assert key_for('"v1"') == key_for('"v1"')
     assert key_for('"v1"') != key_for('"v2"')
+
+
+class _NotFoundHandler(BaseHTTPRequestHandler):
+    """404 everything, after redirecting ``/redirect.csv`` to a presigned-looking
+    URL (whose signature an HTTPError would hold in ``.url``)."""
+
+    def do_HEAD(self):
+        match self.path:
+            case "/redirect.csv":
+                self.send_response(302)
+                self.send_header("Location", "/data.csv?X-Amz-Signature=REDIRECTSIG")
+            case "/redirect-file.csv":
+                # urllib refuses the scheme and quotes the target URL in its
+                # error text
+                self.send_response(302)
+                self.send_header("Location", "file:///x/a.csv?sig=FILESIG&u=1")
+            case "/drop.csv":
+                self.close_connection = True
+                return
+            case echoed if echoed.startswith("/echo-reason.csv"):
+                # a reason phrase that echoes the request target, query included
+                self.send_response(404, f"no such key {self.path}")
+            case _:
+                self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def not_found_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NotFoundHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+# how the query of http://host/a.csv?sig=SECRET prints, redacted
+_HEAD_MARKER = f"<redacted:{hashlib.sha256(b'sig=SECRET').hexdigest()[:8]}>"
+
+_HEAD_SECRETS = frozenset(
+    (
+        "USERNAME",
+        "PASSWORD",
+        "PASS",
+        "WORD",
+        "SIGNATURE",
+        "FRAGMENT",
+        "REDIRECTSIG",
+        "FILESIG",
+    )
+)
+
+
+@pytest.mark.parametrize(
+    ("userinfo", "file_and_tail"),
+    (
+        pytest.param(
+            "", "data.csv?X-Amz-Signature=SIGNATURE#FRAGMENT", id="query-fragment"
+        ),
+        pytest.param("USERNAME:PASSWORD@", "data.csv", id="userinfo"),
+        # urllib reads PASS as a port and quotes it in InvalidURL
+        pytest.param(
+            "USERNAME:PASS/WORD@", "data.csv", id="userinfo-password-with-slash"
+        ),
+        # the 404 comes from the redirect target, carrying REDIRECTSIG
+        pytest.param("", "redirect.csv", id="redirect-to-presigned"),
+        # urllib's error text quotes the file:// target, carrying FILESIG
+        pytest.param("", "redirect-file.csv", id="redirect-text-names-a-url"),
+    ),
+)
+def test_http_head_failure_message_carries_no_credentials(
+    not_found_server, userinfo, file_and_tail
+):
+    """A failed HEAD, issued while tokenizing an http read, names the URL
+    without its query, fragment or userinfo; no urllib exception (whose
+    ``.url`` holds the URL) is chained to it."""
+    host, port = not_found_server.server_address
+    expr = xo.deferred_read_csv(
+        f"http://{userinfo}{host}:{port}/{file_and_tail}",
+        con=xo.connect(),
+        schema=xo.schema({"a": "int64"}),
+    )
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        ModificationTimeStrategy().calc_key(expr)
+
+    exc = excinfo.value
+    assert f"{host}:{port}/{file_and_tail.partition('?')[0]}" in str(exc)
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    shown = (
+        "".join(traceback.format_exception(exc)),
+        repr((exc.args, exc.filename, exc.filename2, vars(exc))),
+    )
+    assert not _HEAD_SECRETS & {
+        word for text in shown for word in re.findall(r"\w+", text)
+    }
+
+
+def test_http_head_dropped_connection_is_not_an_invalid_url(not_found_server):
+    """A server that closes the connection without answering is reported as a
+    server failure, not as a malformed URL."""
+    host, port = not_found_server.server_address
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(f"http://{host}:{port}/drop.csv")
+
+    assert str(excinfo.value).endswith("metadata: RemoteDisconnected")
+    assert excinfo.value.__context__ is None
+
+
+@pytest.fixture
+def echo_peer():
+    """A peer that is not an HTTP server: it answers with the request line."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def answer():
+        conn, _ = listener.accept()
+        with conn:
+            conn.sendall(conn.recv(65536).split(b"\r\n")[0] + b"\r\n")
+
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    try:
+        yield listener.getsockname()
+    finally:
+        listener.close()
+        thread.join(timeout=5)
+
+
+def test_http_head_echoed_request_line_is_not_printed(echo_peer):
+    """A garbage status line that echoes the request line (query and all) is
+    named by its kind, not printed."""
+    host, port = echo_peer
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(f"http://{host}:{port}/a.csv?X-Amz-Signature=SIGSECRET")
+
+    assert str(excinfo.value).endswith("metadata: BadStatusLine")
+    assert "SIGSECRET" not in str(excinfo.value)
+
+
+def test_http_head_reason_phrase_is_not_printed(not_found_server):
+    """An HTTP error is named by its status code: the reason phrase, which the
+    server chooses and can echo the request target, is left out."""
+    host, port = not_found_server.server_address
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(
+            f"http://{host}:{port}/echo-reason.csv?X-Amz-Signature=SIGSECRET"
+        )
+
+    assert str(excinfo.value).endswith("metadata: HTTP Error 404")
+    assert "SIGSECRET" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("make_error", "reason"),
+    (
+        pytest.param(
+            lambda url: urllib.error.URLError(f"cannot reach {url}"),
+            f"<urlopen error cannot reach http://host/a.csv?{_HEAD_MARKER}>",
+            id="url-error-naming-the-path",
+        ),
+        pytest.param(
+            # a file name other than the path: redacted on its own
+            lambda url: OSError(2, "No such file", "/cache/a.csv?sig=OTHER"),
+            "[Errno 2] No such file: '/cache/a.csv?sig="
+            f"<redacted:{hashlib.sha256(b'OTHER').hexdigest()[:8]}>'",
+            id="os-error-naming-a-file",
+        ),
+        pytest.param(lambda url: OSError(), "OSError", id="os-error-without-text"),
+    ),
+)
+def test_http_head_local_failure_text(monkeypatch, make_error, reason):
+    """A local failure keeps its own text, any URL in it redacted, and falls
+    back to its class name when it has none."""
+    url = "http://host/a.csv?sig=SECRET"
+
+    def fail(*args, **kwargs):
+        raise make_error(url)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(url)
+
+    assert str(excinfo.value).endswith(f"metadata: {reason}")
+
+
+@pytest.mark.parametrize(
+    "url",
+    (
+        # urllib's Request rejects it with a ValueError
+        pytest.param("http://[::1/a?sig=SECRET", id="value-error"),
+        # http.client reads PASS as a port and raises InvalidURL before
+        # connecting
+        pytest.param("http://user:PASS/SECRET@127.0.0.1:9/a.csv", id="invalid-url"),
+    ),
+)
+def test_http_head_malformed_url_raises_the_head_failure(url):
+    """A URL urllib or http.client rejects still raises the failed-HEAD
+    error, its secret redacted, rather than their own exception."""
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(url)
+
+    assert str(excinfo.value).endswith("invalid URL")
+    assert "SECRET" not in str(excinfo.value)
+    assert excinfo.value.__context__ is None
+
+
+def test_missing_local_path_message_carries_no_credentials(tmp_path):
+    """A missing local path is named redacted in its FileNotFoundError."""
+    with pytest.raises(FileNotFoundError, match="local path does not exist") as excinfo:
+        _normalize_path_stat(f"{tmp_path}/absent.csv?sig=SECRET")
+
+    assert "SECRET" not in str(excinfo.value)
 
 
 def test_dasher_tokenize_dunder_is_invoked():

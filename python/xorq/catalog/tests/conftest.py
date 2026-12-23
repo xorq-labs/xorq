@@ -474,7 +474,8 @@ def root_repo(tmpdir):
 
 class _AutoVenvCliRunner(CliRunner):
     """CliRunner that auto-injects ``--use-this-venv`` on ``run`` /
-    ``run-cached`` / ``compose`` invocations.
+    ``run-cached`` / ``compose`` / ``pin`` / ``unpin`` / ``rebase``
+    invocations.
 
     These commands default to spawning ``uv tool run`` for isolated execution.
     Under CliRunner the subprocess writes to OS fd 1, which bypasses
@@ -504,10 +505,11 @@ class _AutoVenvCliRunner(CliRunner):
             if any(a.startswith(f"{opt}=") for opt in catalog_opts_with_value):
                 i += 1
                 continue
-            if a.startswith("-"):
+            # `xorq catalog ...` through the top-level CLI: look past the group.
+            if a.startswith("-") or a == "catalog":
                 i += 1
                 continue
-            if a in ("run", "run-cached", "compose"):
+            if a in ("run", "run-cached", "compose", "pin", "unpin", "rebase"):
                 args = args[: i + 1] + ["--use-this-venv"] + args[i + 1 :]
             break
         return super().invoke(cli, args, **kwargs)

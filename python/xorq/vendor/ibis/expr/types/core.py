@@ -237,7 +237,7 @@ class Expr(Immutable, Coercible):
         label_edges
             Show operation input names as edge labels
         verbose
-            Print the graphviz DOT code to stderr if [](`True`)
+            Print the graphviz DOT code to stderr if `True`
         node_attr
             Mapping of `(attribute, value)` pairs set for all nodes.
             Options are specified by the `graphviz` Python library.
@@ -371,10 +371,10 @@ class Expr(Immutable, Coercible):
         Parameters
         ----------
         use_default
-            If [](`True`) and the default backend isn't set, initialize the
+            If `True` and the default backend isn't set, initialize the
             default backend and use that. This should only be set to `True` for
             `.execute()`. For other contexts such as compilation, this option
-            doesn't make sense so the default value is [](`False`).
+            doesn't make sense so the default value is `False`.
 
         Returns
         -------
@@ -1014,7 +1014,7 @@ class ExprMetadata:
             else ParquetDummySnapshotCache.from_kwargs()
         )
         projected_cache_key = CacheKey(
-            key=cache.calc_key(expr.as_table()),
+            key=cache.project_key(expr.as_table()),
             relative_path=str(cache.storage.relative_path),
         )
 
@@ -1455,6 +1455,11 @@ class LETSQLAccessor:
 
         Raises
         ------
+        SessionTableCollisionError
+            When the cache keys the expression with a snapshot key and two
+            sessions hold a table it reads under one key, as executing it
+            would; `get_key`, `get_keys`, `get_cache_path` and
+            `get_cache_paths` raise it too.
         Exception
             Propagates any error raised by the cache storage while probing
             for the key (filesystem or database access inside
