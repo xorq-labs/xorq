@@ -95,6 +95,8 @@ class DataFusion(Postgres):
             sge.ArraySize: rename_func("array_length"),
             sge.IntDiv: _int_div_sql,
             sge.TryCast: Generator.trycast_sql,
+            # Postgres spells it gen_random_uuid, which DataFusion lacks
+            sge.Uuid: rename_func("uuid"),
         }
 
         TYPE_MAPPING = Postgres.Generator.TYPE_MAPPING.copy() | {
