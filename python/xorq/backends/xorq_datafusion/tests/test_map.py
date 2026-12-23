@@ -136,3 +136,20 @@ def test_map_contains_null(con):
 def test_map_length(con):
     expr = xo.literal({"a": "A", "b": "B"}).length()
     assert con.execute(expr) == 2
+
+
+def test_map_get_present_key_literal(con):
+    value = xo.literal({"A": 1, "B": 2})
+    assert con.execute(value.get("A", 3)) == 1
+    assert con.execute(value["B"]) == 2
+
+
+def test_map_get_present_key_column(con):
+    t = xo.memtable({"k": [["a", "b"], ["c"]], "v": [[1, 2], [3]]})
+    m = xo.map(t.k, t.v)
+    expr = t.select(a=m.get("a", -1), c=m.get("c", -1), b=m["b"])
+    result = con.execute(expr)
+    assert result.a.tolist() == [1, -1]
+    assert result.c.tolist() == [-1, 3]
+    assert result.b.tolist()[0] == 2
+    assert pd.isna(result.b.tolist()[1])
