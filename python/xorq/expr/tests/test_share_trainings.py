@@ -3,6 +3,8 @@ and train again on the next one."""
 
 from __future__ import annotations
 
+import threading
+
 import pandas as pd
 import pytest
 
@@ -206,6 +208,61 @@ def test_post_process_changing_the_value_in_place_affects_one_udf(train, test):
     expr = predict("descending", _identity).union(predict("ascending", sort_in_place))
 
     assert _values(expr) == [11.0, 12.0, 21.0, 22.0]
+
+
+def test_post_process_changing_a_nested_value_in_place_affects_one_udf(train, test):
+    # the copy is deep: an inner list a post_process_fn sorts stays the others'
+    training = (
+        xo.udf.agg.pandas_df(
+            fn=lambda frame: [sorted(frame["v"], reverse=True)],
+            schema=train.schema(),
+            return_type=dt.Array(dt.Array(dt.float64)),
+            name="collect_nested",
+        )
+        .on_expr(train)
+        .name("collect_nested")
+        .as_table()
+    )
+
+    def add_first(value, frame, **kwargs):
+        return (frame["v"] + value[0][0]).astype(float)
+
+    def sort_inner_in_place(value):
+        value[0].sort()
+        return value
+
+    def predict(name, post_process_fn):
+        return test.select(
+            v=xo.udf.make_pandas_expr_udf(
+                computed_kwargs_expr=training,
+                fn=add_first,
+                schema=test.schema(),
+                name=name,
+                return_type=dt.float64,
+                post_process_fn=post_process_fn,
+            ).on_expr(test)
+        )
+
+    expr = predict("descending", _identity).union(
+        predict("ascending", sort_inner_in_place)
+    )
+
+    assert _values(expr) == [11.0, 12.0, 21.0, 22.0]
+
+
+def test_another_thread_executes_separately(train, test):
+    # the memo is per context: a thread does not join a scope another holds
+    calls, results = [], []
+    expr = _predict(_training(train, calls), test)
+
+    with expr_udf.share_trainings():
+        assert _values(expr) == [31.0, 32.0]
+        thread = threading.Thread(target=lambda: results.append(_values(expr)))
+        thread.start()
+        thread.join()
+
+    assert results == [[31.0, 32.0]]
+    assert calls == [30.0, 30.0]
 
 
 @pytest.mark.parametrize("column", ("compute_arg", "_execute_training"))

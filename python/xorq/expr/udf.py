@@ -152,7 +152,9 @@ class ExprScalarUDF(ScalarUDF):
 
 
 # functions, not methods: an ExprScalarUDF's fields are named after its feature
-# columns, and a column of the same name would shadow a method
+# columns, and a column of the same name would shadow a method. The attributes
+# compute_arg reads (computed_kwargs_expr, post_process_fn) are still shadowed
+# by a feature column of that name, as before this memo.
 def _execute_training(udf_node: ExprScalarUDF) -> Any:
     import pandas as pd  # noqa: PLC0415
 
@@ -166,6 +168,8 @@ def _execute_training(udf_node: ExprScalarUDF) -> Any:
     return value
 
 
+# a fallback opener: its only caller runs inside _register_udfs's scope, so
+# no test reaches it opening one
 @share_trainings()
 def compute_arg(udf_node: ExprScalarUDF) -> Any:
     """The trained value ``udf_node``'s function receives.
