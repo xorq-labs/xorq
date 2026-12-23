@@ -40,6 +40,7 @@ from xorq.caching import (
 )
 from xorq.common.compat import StrEnum
 from xorq.common.constants import REMOTE_SCHEMES
+from xorq.common.enums import BackendName
 from xorq.common.exceptions import (
     UnboundExpressionError,
     XorqError,
@@ -142,6 +143,22 @@ def _is_relocatable_candidate(node: Any) -> bool:
     if hash_path is None or is_multi_read_path(hash_path):
         return False
     return not str(hash_path).startswith(REMOTE_SCHEMES)
+
+
+def _bundles_database_table(node: DatabaseTable) -> bool:
+    """Whether a build bundles *node*'s data rather than naming the table.
+
+    True for a table of a memory backend, file-backed duckdb included, and
+    for a ``temp`` or ``main`` table of an in-memory sqlite database, which a
+    load could not find by name. A sqlite table in an attached file database
+    stays named, so the loaded build reads the file's current rows; so does a
+    ``temp`` table on a file database, whose reload would write into the file.
+    """
+    backend = node.source
+    return backend.name in memory_backends or (
+        backend.name == BackendName.SQLITE
+        and backend.holds_in_session(node.name, node.namespace.database)
+    )
 
 
 def _is_relocatable_read(node: Any) -> bool:
@@ -1298,10 +1315,7 @@ class ExprDumper:
                 plans.append(plan)
                 replacements[node] = node.__recreate__(args)
                 continue
-            elif (
-                isinstance(node, table_like_ops)
-                or node.source.name not in memory_backends
-            ):
+            elif isinstance(node, table_like_ops) or not _bundles_database_table(node):
                 continue
             else:
                 which = BundledSourceTypes.database_table

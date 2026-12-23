@@ -65,7 +65,7 @@ class UnsupportedOperationError(TranslationError):
 
 
 class SessionTableCollisionError(TranslationError):
-    """Two connections' session-held tables share one expr.yaml ref."""
+    """Two connections' session-held tables share one expr.yaml ref or snapshot key."""
 
 
 class RegisteredNameCollisionError(ExpressionError):
