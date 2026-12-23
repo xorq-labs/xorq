@@ -439,6 +439,12 @@ class DataFusionCompiler(SQLGlotCompiler):
                 f"{type(op.func).__name__} is not supported as a window function "
                 "in DataFusion"
             )
+        # DataFusion does not implement an aggregate ORDER BY inside OVER (...)
+        if isinstance(op.func, ops.GroupConcat) and op.func.order_by:
+            raise com.UnsupportedOperationError(
+                "DataFusion does not support order-sensitive group_concat as a "
+                "window function"
+            )
         return super().visit_WindowFunction(op, **kwargs)
 
     def visit_Variance(self, op, *, arg, how, where):
@@ -870,15 +876,6 @@ class DataFusionCompiler(SQLGlotCompiler):
             args.append(sge.convert(name))
             args.append(value)
         return self.f.named_struct(*args)
-
-    def visit_GroupConcat(self, op, *, arg, sep, where, order_by):
-        if order_by:
-            raise com.UnsupportedOperationError(
-                "DataFusion does not support order-sensitive group_concat"
-            )
-        return super().visit_GroupConcat(
-            op, arg=arg, sep=sep, where=where, order_by=order_by
-        )
 
     def visit_ArrayFlatten(self, op, *, arg):
         return self.if_(arg.is_(NULL), NULL, self.f.flatten(arg))
