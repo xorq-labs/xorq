@@ -208,7 +208,7 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx, rebuilt=None):
     Walks tags and collects each rebuildable tag not inside one already
     selected (the walk yields a shared tag once, so one also reached inside
     a selected tag may be selected beside it). Each is rebuilt once and
-    every copy spliced back, so parallel rebuildable
+    every copy of it spliced back, so parallel rebuildable
     subtrees (e.g., a ``FittedPipeline``'s training subtree reached via
     fit UDF, and its predict-input subtree reached via the direct tree
     path) all get rebuilt in one pass.
