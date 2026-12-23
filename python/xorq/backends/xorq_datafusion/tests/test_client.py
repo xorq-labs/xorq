@@ -473,3 +473,14 @@ def test_create_table_from_data_keeps_types(column):
 
     assert t.schema() == ibis.schema({"c": xo.schema(data.schema)["c"]})
     assert t.to_pyarrow().column("c").to_pylist() == column.to_pylist()
+
+
+def test_create_table_from_dataframe_nested_array_of_struct():
+    # the kata 27e2 repro: an array of structs holding an array, from pandas
+    con = xo.connect()
+    df = pd.DataFrame({"l": [[{"a": 1, "b": [2]}], []]})
+
+    t = con.create_table("s", df)
+
+    assert t.schema() == ibis.schema({"l": "array<struct<a: int64, b: array<int64>>>"})
+    assert t.to_pyarrow().column("l").to_pylist() == [[{"a": 1, "b": [2]}], []]
