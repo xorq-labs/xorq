@@ -525,6 +525,31 @@ def test_node_token_golden(
     snapshot.assert_match("\n".join(tokens) + "\n", filename)
 
 
+# the goldens the window cases had before build format 2 recorded a window's
+# frame kind: the node_hash a format 1 build recorded for each
+FORMAT_1_WINDOWS: tuple[tuple[str, Callable[[], ibis.Expr], str], ...] = (
+    ("WindowFunction", _window, "271f2f51f863327f256dcd813bde111e"),
+    (
+        "WindowFunction-bare",
+        lambda: _t().mutate(s=_t().a.sum().over()),
+        "5c22bbe347acf3d1fefd5c2e83730af6",
+    ),
+)
+
+
+def _format_1_window_token(expr: ibis.Expr) -> str:
+    (node,) = walk_nodes(ops.WindowFunction, expr)
+    return content_hash(node, build_format_version=1)
+
+
+@pytest.mark.parametrize(
+    ("build", "token"),
+    [pytest.param(build, token, id=name) for name, build, token in FORMAT_1_WINDOWS],
+)
+def test_format_1_window_token(build: Callable, token: str) -> None:
+    assert _format_1_window_token(build()) == token
+
+
 def _value_token(value: Any) -> str:
     context = TranslationContext()
     return node_token(
@@ -726,6 +751,8 @@ def _unrun_paths() -> tuple[dict[str, list[str]], set[tuple[str, str]]]:
             _tokens(op_type, build())
         for _, build in VALUES:
             _value_token(build())
+        for _, build, _ in FORMAT_1_WINDOWS:
+            _format_1_window_token(build())
     finally:
         cov.stop()
     unrun = {}

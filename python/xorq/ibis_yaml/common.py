@@ -400,6 +400,10 @@ class TranslationContext:
     remote_tables_by_token: dict[str, list[RemoteTable]] = field(
         validator=instance_of(dict), factory=dict, eq=False
     )
+    # the build format to spell nodes in (build_format.BUILD_FORMAT_VERSION);
+    # None is the current one. An older one hashes a node as a build of that
+    # format recorded it, so its node_hash still finds the node
+    build_format_version: int | None = field(default=None)
 
     @property
     def definitions(self):

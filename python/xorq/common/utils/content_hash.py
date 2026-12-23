@@ -46,7 +46,10 @@ from xorq.vendor.ibis.expr.schema import Schema
 
 
 def content_hash(
-    node: Node | Schema, context: Any = None, warmed: set[Node] | None = None
+    node: Node | Schema,
+    context: Any = None,
+    warmed: set[Node] | None = None,
+    build_format_version: int | None = None,
 ) -> str:
     """Return the content hash of *node*.
 
@@ -65,6 +68,10 @@ def content_hash(
     warmed
         Nodes already translated into *context*, shared with the other
         calls on the same context so each node is warmed once. Mutated.
+    build_format_version
+        Hash *node* as a build of that format recorded it (see
+        ``TranslationContext.build_format_version``); None is the current
+        format. Used only without *context*.
 
     Contract
     --------
@@ -83,7 +90,7 @@ def content_hash(
 
     with ExitStack() as stack:
         if context is None:
-            context = TranslationContext()
+            context = TranslationContext(build_format_version=build_format_version)
             stack.enter_context(SnapshotStrategy().normalization_context(node))
         # children first, so the handlers' recursion stays one level deep
         warm_translate_to_yaml(node, context, warmed)

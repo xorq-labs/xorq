@@ -1,11 +1,22 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+import pandas as pd
 import pytest
 
 import xorq.api as xo
 import xorq.vendor.ibis as ibis
+import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.types as ir
-from xorq.ibis_yaml.compiler import YamlExpressionTranslator, build_expr, load_expr
+from xorq.caching.strategy import SnapshotStrategy
+from xorq.common.utils.node_utils import find_by_expr_hash
+from xorq.ibis_yaml.compiler import (
+    YamlExpressionTranslator,
+    build_expr,
+    load_build,
+    load_expr,
+)
 from xorq.ibis_yaml.enums import RefEnum, RegistryEnum
 
 
@@ -182,3 +193,41 @@ def test_sparse_range_window_after_build(tmp_path):
     for result in (expr.execute(), loaded.execute()):
         assert result.by_value.tolist() == [1, 2, 3, 3, 3, 3, 4]
         assert result.by_row.tolist() == [1, 2, 3, 4, 4, 4, 4]
+
+
+@pytest.mark.parametrize(
+    ("how", "op_type", "node_hash"),
+    [
+        # the node_hash values build format 1 (before the frame kind was
+        # recorded) wrote for these nodes, read from such a build's expr.yaml
+        pytest.param(
+            "rows", ops.Project, "d5c406a5106bedabed46830b9b22f5bb", id="rows-Project"
+        ),
+        pytest.param(
+            "rows", ops.Filter, "5d0669f343e86fa0ca788aea854e32ef", id="rows-Filter"
+        ),
+        pytest.param(
+            "range", ops.Project, "d5c406a5106bedabed46830b9b22f5bb", id="range-Project"
+        ),
+        pytest.param(
+            "range", ops.Filter, "5d0669f343e86fa0ca788aea854e32ef", id="range-Filter"
+        ),
+    ],
+)
+def test_format_1_node_hash_finds_window_node(
+    tmp_path: Path, how: str, op_type: type, node_hash: str
+) -> None:
+    t = xo.memtable(
+        pd.DataFrame({"a": [1, 2, 3, 5, 6], "c": [1.0, 2.0, 3.0, 4.0, 5.0]}), name="t"
+    )
+    win = ibis.window(order_by=t.a, **{how: (-3, 0)})
+    expr = t.mutate(x=t.c.sum().over(win)).filter(xo._.x > 2)
+    loaded = load_build(build_expr(expr, builds_dir=tmp_path))
+    found = find_by_expr_hash(
+        loaded.expr,
+        node_hash,
+        typs=(ops.Relation,),
+        strategy=SnapshotStrategy(),
+        as_stored=loaded.stored_nodes,
+    )
+    assert isinstance(found, op_type)
