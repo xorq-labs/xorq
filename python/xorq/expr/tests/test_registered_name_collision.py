@@ -448,6 +448,65 @@ def test_udf_training_memtable_beside_a_cached_unit_on_another_backend_runs(
     assert sorted(result.values.tolist()) == TRAINED
 
 
+def test_udfs_trained_on_equal_separately_built_scalars_run(train_test_dir):
+    # equal scalars hash alike, and comparing them as expressions raised "The
+    # truth value of an Ibis expression is not defined" before the query ran
+    con = xo.connect()
+    train = deferred_read_parquet(
+        str(train_test_dir / "train.parquet"), con, table_name="train"
+    )
+    test = deferred_read_parquet(
+        str(train_test_dir / "test.parquet"), con, table_name="test"
+    )
+    # one fit for both: each pandas_df call makes a new class, so trainings from
+    # two calls are unequal and would not reach the comparison
+    fit = xo.udf.agg.pandas_df(
+        fn=_fit_sum, schema=train.schema(), return_type=dt.float64, name="fit_sum"
+    )
+
+    def predict(name):
+        return xo.udf.make_pandas_expr_udf(
+            computed_kwargs_expr=fit.on_expr(train),
+            fn=_add_sum,
+            schema=test.schema(),
+            name=name,
+            return_type=dt.float64,
+            post_process_fn=lambda value: value,
+        ).on_expr(test)
+
+    result = test.mutate(first=predict("first"), second=predict("second")).execute()
+
+    assert sorted(result.values.tolist()) == [[1.0, 31.0, 31.0], [2.0, 32.0, 32.0]]
+
+
+def test_equal_training_scalars_are_deduplicated_by_operation():
+    # Distinct wrappers for the same scalar compare with a deferred predicate.
+    train = xo.table({"v": "float64"}, name="train")
+    test = xo.table({"v": "float64"}, name="test")
+    fitted = train.v.sum()
+
+    def predict(training, name):
+        return xo.udf.make_pandas_expr_udf(
+            computed_kwargs_expr=training,
+            fn=_add_sum,
+            schema=test.schema(),
+            name=name,
+            return_type=dt.float64,
+        ).on_expr(test)
+
+    expr = test.mutate(
+        first=predict(fitted, "first_sum"),
+        second=predict(fitted.op().to_expr(), "second_sum"),
+    )
+    (nested,) = expr_api._nested_units(expr, {})
+    assert nested.equals(fitted)
+
+
+def test_equal_scalar_execution_units_do_not_compare_expressions():
+    scalar = xo.table({"v": "float64"}, name="train").v.sum()
+    expr_api._raise_on_registered_name_collision((scalar, scalar.op().to_expr()))
+
+
 def test_shared_training_expressions_are_searched_once(train_test_dir, monkeypatch):
     # each level trains and predicts on the level below: without the memo each
     # training expression is walked once per UDF holding it, doubling per level
