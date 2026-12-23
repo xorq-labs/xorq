@@ -55,7 +55,9 @@ def pickled_callable(fn: callable, context: TranslationContext) -> Pickled:
 
     The structural hash tokenizes a callable the same way; the pickle bytes
     never reach a hash (see ``Pickled``). The bytes go to *context*'s
-    registry and the value is their ref (``Registry.register_pickle``).
+    registry and the value is their ref (``Registry.register_pickle``), so a
+    callable has no translation without a context: ``None`` raises
+    ``AttributeError``.
     """
     return context.registry.register_pickle(
         Pickled(serialize_callable(fn), tokenize(fn))

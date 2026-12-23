@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pyarrow.compute as pc
@@ -11,7 +12,9 @@ import yaml12
 import xorq.api as xo
 import xorq.expr.datatypes as dt
 import xorq.expr.udf as udf
+from xorq.backends.xorq_datafusion import connect as xo_connect
 from xorq.expr.relations import FlightExpr, flight_udxf
+from xorq.flight import FlightServer
 from xorq.ibis_yaml.build_format import parse_build_format_version
 from xorq.ibis_yaml.common import Registry
 from xorq.ibis_yaml.compiler import build_expr, load_expr
@@ -86,11 +89,22 @@ def _flight_udxf_twice() -> xo.Expr:
     return _exchange(t).union(_exchange(t.filter(t.a > 1)))
 
 
-def _serve(table: xo.Table) -> xo.Expr:
+def _serve(table: xo.Table, **makers: Callable) -> xo.Expr:
     unbound = xo.table(_table().schema(), name="unbound")
     return FlightExpr.from_exprs(
-        table, unbound.mutate(c=unbound.a + 1), name="plus_one"
+        table, unbound.mutate(c=unbound.a + 1), name="plus_one", **makers
     ).to_expr()
+
+
+# FlightExpr.from_exprs makes a missing server or connection maker
+# FlightServer or xo_connect, so a load that drops the pickled ones still
+# yields callables: these name what the build wrote
+def _make_server(*args: Any, **kwargs: Any) -> FlightServer:
+    return FlightServer(*args, **kwargs)
+
+
+def _make_connection(*args: Any, **kwargs: Any) -> Any:
+    return xo_connect(*args, **kwargs)
 
 
 def _flight_expr_twice() -> xo.Expr:
@@ -230,9 +244,9 @@ def test_a_build_with_pickles_records_a_format_that_reads_them(
 
 
 def test_a_flight_expr_build_loads_its_callables(tmp_path: Path) -> None:
-    # a FlightExpr does not run live here (see REPEATING), so its load is
-    # checked by the callables it resolves
-    build_path = build_expr(_serve(_table()), builds_dir=tmp_path / "b")
-    op = load_expr(build_path).op()
-    assert callable(op.make_server)
-    assert callable(op.make_connection)
+    # its rows would come back the same through the default makers too, so
+    # the load is checked by the makers it resolves
+    expr = _serve(_table(), make_server=_make_server, make_connection=_make_connection)
+    op = load_expr(build_expr(expr, builds_dir=tmp_path / "b")).op()
+    assert op.make_server.__qualname__ == _make_server.__qualname__
+    assert op.make_connection.__qualname__ == _make_connection.__qualname__
