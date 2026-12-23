@@ -20,6 +20,9 @@ from xorq.ibis_yaml.enums import DumpFiles
 # node_hash format predates the field.
 # Version 2 records the window frame kind and typed, directed bounds.
 BUILD_FORMAT_VERSION = 2
+# the first format to record a window's frame kind and typed bounds: an older
+# build spelled each bound as its bare offset, and hashed it so
+TYPED_WINDOW_FRAMES_VERSION = 2
 LEGACY_BUILD_FORMAT_VERSION = "0.0.0"
 
 

@@ -40,6 +40,7 @@ from xorq.expr.relations import (
     into_backend,
     snapshot_pin,
 )
+from xorq.ibis_yaml.build_format import TYPED_WINDOW_FRAMES_VERSION
 from xorq.ibis_yaml.common import (
     TranslationContext,
     _translate_type,
@@ -464,9 +465,12 @@ def _window_function_to_yaml(
     if op.order_by:
         result["order_by"] = [context.translate_to_yaml(expr) for expr in op.order_by]
 
-    if context.build_format_version is not None and context.build_format_version < 2:
-        # format 1 spelled each bound as its bare offset, with no frame kind
-        # or direction: the node_hash such a build recorded
+    if (
+        context.build_format_version is not None
+        and context.build_format_version < TYPED_WINDOW_FRAMES_VERSION
+    ):
+        # an older format spelled each bound as its bare offset, with no
+        # frame kind or direction: the node_hash such a build recorded
         for key in ("start", "end"):
             if (bound := getattr(op, key)) is not None:
                 result[key] = context.translate_to_yaml(bound.value)["value"]
