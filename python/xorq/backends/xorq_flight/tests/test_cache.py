@@ -105,17 +105,17 @@ def test_flight_udxf_inner_name_doesnt_matter_build_hash():
 
 
 def test_flight_udxf_inner_name_doesnt_matter_snapshot_key():
+    # one session: two live sessions holding "diamonds" may not produce one
+    # snapshot key, and the point here is the inner name
     name = "diamonds"
-    (con, other_con) = (xo.connect(), xo.connect())
+    con = xo.connect()
     path = pathlib.Path(xo.options.pins.get_path(name))
+    table = con.read_parquet(path, name)
     expr0, expr1 = (
-        c.read_parquet(path, name)
-        .pipe(echo_udxf, name="echo", inner_name=inner_name)
-        .cache(ParquetSnapshotCache.from_kwargs(source=c))
-        for (c, inner_name) in (
-            (con, "inner_name-a"),
-            (other_con, "inner_name-b"),
+        table.pipe(echo_udxf, name="echo", inner_name=inner_name).cache(
+            ParquetSnapshotCache.from_kwargs(source=con)
         )
+        for inner_name in ("inner_name-a", "inner_name-b")
     )
     assert expr0.ls.get_key() == expr1.ls.get_key()
 

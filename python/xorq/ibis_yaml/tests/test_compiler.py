@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import itertools
@@ -8,6 +10,7 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -591,6 +594,153 @@ def test_roundtrip_database_table_behind_cache(
     assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
 
 
+@pytest.mark.parametrize(
+    "backend",
+    (
+        pytest.param("sqlite", id="sqlite-memory"),
+        pytest.param("duckdb", id="duckdb-memory"),
+    ),
+)
+def test_roundtrip_session_held_table(builds_dir, users_df, backend):
+    con = getattr(xo, backend).connect()
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
+def test_file_sqlite_table_is_not_bundled(builds_dir, tmp_path, users_df):
+    con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    con.insert("users", pd.DataFrame({"user_id": [6], "age": [50], "name": ["Finn"]}))
+
+    loaded = load_expr(build_path).execute()
+    assert sorted(loaded.user_id) == [2, 4, 5, 6]
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+def test_attached_sqlite_file_is_not_bundled(builds_dir, tmp_path, users_df):
+    file_con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    file_con.create_table("users", users_df)
+    con = xo.sqlite.connect()
+    con.attach("other", str(tmp_path / "users.db"))
+    t = con.table("users")
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    file_con.insert(
+        "users", pd.DataFrame({"user_id": [6], "age": [50], "name": ["Finn"]})
+    )
+
+    loaded = load_expr(build_path).execute()
+    assert sorted(loaded.user_id) == [2, 4, 5, 6]
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+def test_qualified_attached_sqlite_table_is_not_bundled(builds_dir, tmp_path, users_df):
+    file_con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    file_con.create_table("users", users_df)
+    con = xo.sqlite.connect()
+    con.create_table("users", users_df.head(1))
+    con.attach("other", str(tmp_path / "users.db"))
+    t = con.table("users", database="other")
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    file_con.insert(
+        "users", pd.DataFrame({"user_id": [6], "age": [50], "name": ["Finn"]})
+    )
+
+    loaded = load_expr(build_path).execute()
+    assert sorted(loaded.user_id) == [2, 4, 5, 6]
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+def test_temp_sqlite_table_on_file_is_not_bundled(builds_dir, tmp_path, users_df):
+    db_path = tmp_path / "users.db"
+    con = xo.sqlite.connect(str(db_path))
+    con.create_table("users", users_df.head(1))
+    con.create_table("users", users_df, temp=True)
+    t = con.table("users")
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    load_expr(build_path)
+
+    with contextlib.closing(sqlite3.connect(db_path)) as raw:
+        ((n_main,),) = raw.execute("SELECT count(*) FROM main.users").fetchall()
+    assert n_main == 1
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+@pytest.mark.parametrize(
+    "database",
+    (
+        pytest.param("temp", id="qualified"),
+        pytest.param(None, id="unqualified"),
+    ),
+)
+def test_temp_memory_sqlite_table_is_bundled(builds_dir, users_df, database):
+    con = xo.sqlite.connect()
+    con.create_table("users", users_df, temp=True)
+    t = con.table("users", database=database)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
+def test_file_sqlite_table_builds_off_connecting_thread(builds_dir, tmp_path, users_df):
+    con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        build_path = pool.submit(build_expr, expr, builds_dir=builds_dir).result()
+
+    assert sorted(load_expr(build_path).execute().user_id) == [2, 4, 5]
+
+
+@pytest.mark.parametrize(
+    ("name", "database"),
+    (
+        pytest.param("USERS", None, id="name-case"),
+        pytest.param("users", "MAIN", id="qualifier-case"),
+    ),
+)
+def test_memory_sqlite_table_read_in_another_case_is_bundled(
+    builds_dir, users_df, name, database
+):
+    con = xo.sqlite.connect()
+    con.create_table("users", users_df)
+    t = con.table(name, database=database)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
+def test_file_duckdb_table_is_bundled(builds_dir, tmp_path, users_df):
+    con = xo.duckdb.connect(str(tmp_path / "users.duckdb"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
 def test_build_pandas_backend(builds_dir, users_df):
     xo_con = xo.connect()
     pandas_con = xo.pandas.connect()
@@ -808,10 +958,17 @@ def test_roundtrip_parquet_snapshot_cache(builds_dir, tmp_path, users_df):
 
     cache = ParquetSnapshotCache.from_kwargs(source=ddb, relative_path=tmp_path)
 
-    t = original.register(users_df, table_name="users")
+    # a name of its own: a loaded build's session outlives the test (it is
+    # pinned by translate_from_yaml's cache), and these keys are otherwise one
+    t = original.register(users_df, table_name="users_parquet")
     expr = t.filter(t.age > 30).select(t.user_id, t.name, t.age * 2).cache(cache=cache)
+    expected = xo.execute(expr)
     roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
-    assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
+    # the loaded build rehydrates the table into a session of its own, and a
+    # snapshot key names it by name, not session: one process may hold only
+    # one live session's table under that key
+    del original, t, expr
+    assert_frame_equal(expected, roundtrip_expr.execute())
 
 
 def test_roundtrip_parquet_ttl_snapshot_cache(builds_dir, tmp_path, users_df):
@@ -822,10 +979,17 @@ def test_roundtrip_parquet_ttl_snapshot_cache(builds_dir, tmp_path, users_df):
         source=ddb, relative_path=tmp_path, ttl=datetime.timedelta(hours=2)
     )
 
-    t = original.register(users_df, table_name="users")
+    # a name of its own: a loaded build's session outlives the test (it is
+    # pinned by translate_from_yaml's cache), and these keys are otherwise one
+    t = original.register(users_df, table_name="users_ttl")
     expr = t.filter(t.age > 30).select(t.user_id, t.name, t.age * 2).cache(cache=cache)
+    expected = xo.execute(expr)
     roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
-    assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
+    # the loaded build rehydrates the table into a session of its own, and a
+    # snapshot key names it by name, not session: one process may hold only
+    # one live session's table under that key
+    del original, t, expr
+    assert_frame_equal(expected, roundtrip_expr.execute())
 
 
 def test_roundtrip_source_snapshot_cache(builds_dir, users_df):
@@ -833,10 +997,17 @@ def test_roundtrip_source_snapshot_cache(builds_dir, users_df):
 
     cache = SourceSnapshotCache.from_kwargs(source=xo.connect())
 
-    t = original.register(users_df, table_name="users")
+    # a name of its own: a loaded build's session outlives the test (it is
+    # pinned by translate_from_yaml's cache), and these keys are otherwise one
+    t = original.register(users_df, table_name="users_source")
     expr = t.filter(t.age > 30).select(t.user_id, t.name, t.age * 2).cache(cache=cache)
+    expected = xo.execute(expr)
     roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
-    assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
+    # the loaded build rehydrates the table into a session of its own, and a
+    # snapshot key names it by name, not session: one process may hold only
+    # one live session's table under that key
+    del original, t, expr
+    assert_frame_equal(expected, roundtrip_expr.execute())
 
 
 def test_generated_name_sanitization_parquet(
