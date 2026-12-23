@@ -202,7 +202,7 @@ def _rebuild_catalog_tag(tag, *, rebuild_subexpr, to_catalog, ctx):
             raise RuntimeError(f"rebuild: unknown catalog tag {other!r}")
 
 
-def _rebuild_subexpr(expr, *, to_catalog, ctx):
+def _rebuild_subexpr(expr, *, to_catalog, ctx, rebuilt=None):
     """Rebuild every outermost rebuildable tag in *expr* under current code.
 
     Walks tags outermost-first and collects all outermost rebuildable
@@ -218,6 +218,9 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx):
       rebuilds its own inputs via the ``rebuild_subexpr`` closure
       passed in; outer processing does not re-enter its subtree.
 
+    *rebuilt* maps each tag rebuilt so far, under this call and the calls
+    it makes, to its rebuild; a tag is rebuilt once however often it occurs.
+
     Returns *expr* unchanged when no rebuildable tag is found.
     """
     from xorq.common.utils.graph_utils import walk_nodes  # noqa: PLC0415
@@ -228,16 +231,27 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx):
     from xorq.expr.relations import HashingTag, Tag  # noqa: PLC0415
 
     catalog_tags = frozenset(CatalogTag)
+    rebuilt = {} if rebuilt is None else rebuilt
     rebuild_subexpr = partial(
         _rebuild_subexpr,
         to_catalog=to_catalog,
         ctx=ctx,
+        rebuilt=rebuilt,
     )
 
     def _is_catalog_tag(node):
         return isinstance(node, HashingTag) and node.metadata.get("tag") in catalog_tags
 
     def _rebuild_tag(tag):
+        if tag not in rebuilt:
+            fresh = _rebuild_tag_once(tag)
+            # None only from a dispatch that returns None; no test has one.
+            if fresh is not None:
+                _assert_schema_preserved(tag, fresh)
+            rebuilt[tag] = None if fresh is None else fresh.op()
+        return rebuilt[tag]
+
+    def _rebuild_tag_once(tag):
         if _is_catalog_tag(tag):
             return _rebuild_catalog_tag(
                 tag, rebuild_subexpr=rebuild_subexpr, to_catalog=to_catalog, ctx=ctx
@@ -254,9 +268,8 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx):
     # Sibling order is unspecified but irrelevant: siblings can never be
     # in each other's subtrees.
     #
-    # Rebuilding each tag once depends on parent-before-descendant order:
-    # if a descendant were yielded first, both it and its ancestor would
-    # land in `outermost`, and the descendant would be rebuilt twice.
+    # Selection depends on parent-before-descendant order: if a descendant
+    # were yielded first, both it and its ancestor would land in `outermost`.
     outermost = []
     claimed = set()
     for tag in walk_nodes((Tag, HashingTag), expr):
@@ -287,18 +300,14 @@ def _rebuild_subexpr(expr, *, to_catalog, ctx):
         "parent-before-descendant order invariant violated"
     )
 
-    replacements = {}
-    for tag in outermost:
-        fresh = _rebuild_tag(tag)
-        if fresh is None:
-            continue
-        _assert_schema_preserved(tag, fresh)
-        replacements[id(tag)] = (tag, fresh.op())
-
-    # One splice for all of them: a splice recreates the opaque nodes it
-    # passes through, so a sibling that shares one with an earlier sibling
-    # (two steps over one loaded source) would no longer be found by identity.
-    return _splice(expr, replacements) if replacements else expr
+    fresh = [_rebuild_tag(tag) for tag in outermost]
+    if all(new is None for new in fresh):
+        return expr
+    # One splice, matching by equality, with every tag rebuilt so far: a loaded
+    # entry holds equal but distinct copies of a tag (one per opaque
+    # sub-expression), and walk_nodes yields only one of them, possibly one
+    # inside a step whose own rebuild then hides it from this level.
+    return _splice(expr, {old: new for old, new in rebuilt.items() if new is not None})
 
 
 def _assert_schema_preserved(tag_node, fresh):
@@ -322,8 +331,9 @@ def _assert_schema_preserved(tag_node, fresh):
 def _splice(expr, replacements):
     """Return expr with each node in *replacements* replaced, rebuilding parents.
 
-    *replacements* maps ``id(old)`` to ``(old, new)``; *old* is matched by
-    identity, in one ``replace_nodes`` walk.
+    *replacements* maps each old node to its new one; a node is matched by
+    equality, so every copy of an old node is replaced, in one
+    ``replace_nodes`` walk.
 
     PRECONDITION: each `new` must have the same schema and node type as its
     `old`. `replace_nodes` rebuilds every parent of `old` with `new` as its
@@ -334,15 +344,13 @@ def _splice(expr, replacements):
     """
     from xorq.common.utils.graph_utils import replace_nodes  # noqa: PLC0415
 
-    def _replacement(node):
-        old, new = replacements.get(id(node), (None, None))
-        return new if old is node else None
-
-    if (root := _replacement(expr.op())) is not None:
+    # replace_nodes would replace the root through the replacer as well; this
+    # only skips the walk, and no test tells the two apart.
+    if (root := replacements.get(expr.op())) is not None:
         return root.to_expr()
 
     def replacer(node, kwargs):
-        if (new := _replacement(node)) is not None:
+        if (new := replacements.get(node)) is not None:
             return new
         if kwargs:
             return node.__recreate__(kwargs)

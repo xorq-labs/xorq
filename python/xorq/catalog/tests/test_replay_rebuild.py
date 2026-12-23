@@ -613,9 +613,41 @@ def test_rebuild_keeps_the_alias_a_source_was_loaded_under(signed_catalog, targe
     assert target.get_catalog_entry("c", maybe_alias=True).name == entry.name
 
 
-def test_rebuild_rebuilds_every_step_over_a_shared_source(tmp_path, saved_registry):
-    """Two steps over one loaded source, whose own rebuild drops a row: each
-    step must take the rebuilt source, or the left join keeps the dropped row."""
+def _two_steps(loaded, transform):
+    return bind(loaded, transform), bind(_negate_amount(loaded), transform)
+
+
+def _source_and_a_step(loaded, transform):
+    return loaded, bind(_negate_amount(loaded), transform)
+
+
+def _two_into_backends(loaded, _transform):
+    con = xo.connect()
+    return loaded.into_backend(con), _negate_amount(loaded).into_backend(con)
+
+
+def _two_caches(loaded, _transform):
+    return loaded.cache(), _negate_amount(loaded).cache()
+
+
+def _a_step_and_a_step_over_it(loaded, transform):
+    step = bind(loaded, transform)
+    return step, bind(_negate_amount(step), transform)
+
+
+@pytest.mark.parametrize(
+    "split",
+    (
+        _two_steps,
+        _source_and_a_step,
+        _two_into_backends,
+        _two_caches,
+        _a_step_and_a_step_over_it,
+    ),
+)
+def test_rebuild_rebuilds_every_use_of_a_shared_source(tmp_path, saved_registry, split):
+    """One loaded source reached twice, whose own rebuild drops a row: every
+    use must take the rebuilt source, or the left join keeps the dropped row."""
     _register_threshold_handler(0)
     catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
     source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
@@ -625,14 +657,14 @@ def test_rebuild_rebuilds_every_step_over_a_shared_source(tmp_path, saved_regist
         unbound.filter(unbound.user_id > 0).select("user_id", "amount"),
         aliases=("t",),
     )
-    loaded = catalog.load("s")
-    negated = bind(_negate_amount(loaded), transform)
-    plain = bind(loaded, transform).rename(amount2="amount")
+    plain, negated = split(catalog.load("s"), transform)
+    plain = plain.rename(amount2="amount")
     catalog.add(plain.join(negated, "user_id", how="left"), aliases=("c",))
 
     _register_threshold_handler(15, override=True)
     target = _replay_rebuild(catalog, tmp_path / "tgt")
     rebuilt = target.get_catalog_entry("c", maybe_alias=True)
+    assert _catalog_entry_names(rebuilt.lazy_expr) <= set(target.list())
     assert {c["entry_name"] for c in rebuilt.composed_from} <= set(target.list())
     assert sorted(rebuilt.load_expr().execute()["user_id"]) == [2, 3]
 
