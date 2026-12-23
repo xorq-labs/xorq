@@ -1215,7 +1215,12 @@ def _resolve_bind_op_params(expr: ir.Expr, params: dict) -> dict:
     Raises the same TypeError/ValueError as ``bind_params`` on extra names,
     incompatible values, or missing required params.
     """
-    named = {node.label: node for node in walk_nodes(NamedScalarParameter, expr)}
+    # Params are bound by name, and one name can label several nodes: two
+    # ``xo.param("rp", ...)`` calls with different defaults are different nodes,
+    # and every one of them has to be bound or it reaches the compiler unbound.
+    named = toolz.groupby(
+        lambda node: node.label, toolz.unique(walk_nodes(NamedScalarParameter, expr))
+    )
 
     errors = []
 
@@ -1224,28 +1229,50 @@ def _resolve_bind_op_params(expr: ir.Expr, params: dict) -> dict:
         errors.append(f"Got unexpected extra parameter: {', '.join(inapplicable)}")
 
     for name, value in params.items():
-        if name in named and not dt.infer(value).castable(named[name].dtype):
-            errors.append(
-                f"Parameter {name!r}: value {value!r} (inferred {dt.infer(value)}) "
-                f"is not compatible with declared dtype {named[name].dtype}"
-            )
+        for dtype in toolz.unique(node.dtype for node in named.get(name, ())):
+            if not dt.infer(value).castable(dtype):
+                errors.append(
+                    f"Parameter {name!r}: value {value!r} (inferred {dt.infer(value)}) "
+                    f"is not compatible with declared dtype {dtype}"
+                )
 
     if errors:
         raise TypeError("\n".join(errors))
 
+    def defaults_of(nodes):
+        return tuple(
+            toolz.unique(
+                (node.default for node in nodes if node.default is not _MISSING),
+                key=repr,
+            )
+        )
+
     missing = tuple(
-        f"{name} ({node.dtype})"
-        for name, node in named.items()
-        if name not in params and node.default is _MISSING
+        f"{name} ({nodes[0].dtype})"
+        for name, nodes in named.items()
+        if name not in params and not defaults_of(nodes)
     )
     if missing:
         raise ValueError(f"Missing required parameters: {', '.join(missing)}")
 
-    return {
-        node: params.get(name, node.default)
-        for name, node in named.items()
-        if params.get(name, node.default) is not _MISSING
+    conflicting = tuple(
+        f"{name} (defaults {', '.join(sorted(repr(d) for d in defaults_of(nodes)))})"
+        for name, nodes in named.items()
+        if name not in params and len(defaults_of(nodes)) > 1
+    )
+    if conflicting:
+        raise ValueError(
+            "Parameters declared with conflicting defaults need an explicit "
+            f"value: {', '.join(conflicting)}"
+        )
+
+    # one declared default is the parameter's default, also for a node of the
+    # same name declared without one
+    values = {
+        name: params[name] if name in params else defaults_of(nodes)[0]
+        for name, nodes in named.items()
     }
+    return {node: values[name] for name, nodes in named.items() for node in nodes}
 
 
 def _make_bind_params_replacer(op_params: dict) -> Replacer:
