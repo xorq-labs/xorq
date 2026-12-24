@@ -1578,6 +1578,56 @@ def test_catalog_compose_forwards_no_relocate_reads_to_the_inner_compose(
     assert "--no-relocate-reads" in captured["args"]
 
 
+@pytest.mark.parametrize(
+    "command",
+    (_COMBINE_COMMANDS["join"], _COMBINE_COMMANDS["union"]),
+    ids=("join", "union"),
+)
+def test_no_relocate_reads_refuses_a_bundled_and_a_lean_read_of_one_table(
+    runner: CliRunner, catalog_path: str, tmp_path: Path, command: tuple[str, ...]
+) -> None:
+    """One entry bundled its read of the file and the other did not: kept as
+    they are, they are two tables under one name, which no run can read."""
+    orders = tmp_path / "orders.parquet"
+    _write_orders(orders, 1)
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = deferred_read_parquet(orders, xo.connect(), table_name="orders")
+    catalog.add(t.filter(t.amount < 1000), aliases=("small",))
+    catalog.add(t.filter(t.amount < 2000), aliases=("medium",), relocate_reads=False)
+
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, *command, "--no-relocate-reads", "-a", "combined"],
+    )
+    assert result.exit_code == 1, result.output
+    assert "registered under the name 'orders'" in result.output
+    assert "drop the flag" in result.output
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    assert not catalog.catalog_yaml.contains_alias("combined")
+
+    result = runner.invoke(cli, ["--path", catalog_path, *command, "-a", "combined"])
+    assert result.exit_code == 0, result.output
+    assert _amounts(runner, catalog_path, "combined") == {1}
+
+
+def test_catalog_compose_says_an_older_pinned_xorq_lacks_no_relocate_reads(
+    catalog_with_source_and_transform, monkeypatch
+):
+    def _old_xorq(*args, **kwargs):
+        raise subprocess.CalledProcessError(
+            2, args, output="", stderr="Error: No such option: --no-relocate-reads\n"
+        )
+
+    monkeypatch.setattr("xorq.ibis_yaml.packager.uv_tool_run", _old_xorq)
+    catalog_path, _, _ = catalog_with_source_and_transform
+    result = CliRunner().invoke(
+        cli, ["--path", catalog_path, "compose", "src", "trn", "--no-relocate-reads"]
+    )
+    assert result.exit_code == 1, result.output
+    assert "predates --no-relocate-reads" in result.output
+    assert "--use-this-venv" in result.output
+
+
 @pytest.mark.slow(level=1)
 @pytest.mark.installs_entry_wheel
 @git_storage_only
