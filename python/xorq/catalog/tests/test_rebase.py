@@ -3529,6 +3529,123 @@ def test_a_remapped_entry_keeps_reading_the_correction(
     assert "the live column 'a' would take its place" in gone.output
 
 
+def test_a_remap_beside_a_chained_rename_keeps_both(
+    runner: CliRunner, world: SimpleNamespace
+) -> None:
+    """`a` now holds what `b` did, and `x` corrects the old `a`: the live `a`
+    feeds `b` and is replaced as `a` by `x`."""
+    name = world.catalog.add(world.con.table("t")).name
+    replace_t(
+        world,
+        pa.table({"a": ["x", "y"], "x": pa.array([10, 20], pa.int64())}),
+    )
+
+    result = rebase(
+        runner,
+        world,
+        name,
+        *("--remap", "t", "a", "x", "--rename", "t", "b", "a", "--no-sync"),
+    )
+    assert result.exit_code == 0, result.output
+    assert "Output: x int64 added\n" in result.stderr
+    frame = reopen(world).get_catalog_entry(result.stdout.strip()).load_expr()
+    frame = frame.execute()
+    assert list(frame["a"]) == [10, 20]
+    assert list(frame["b"]) == ["x", "y"]
+
+
+def test_a_remapped_entry_follows_a_later_rename_of_the_correction(
+    runner: CliRunner, world: SimpleNamespace
+) -> None:
+    """An op reads both `a` and `x`; then `x` is renamed `z` upstream."""
+    replace_t(world, CORRECTED)
+    t = world.con.table("t")
+    name = world.catalog.add(t.mutate(d=t.x - t.a)).name
+    first = rebase(runner, world, name, "--remap", "t", "a", "x", "--no-sync")
+    assert first.exit_code == 0, first.output
+
+    replace_t(world, CORRECTED.rename_columns(["a", "b", "z"]))
+    second = rebase(
+        runner, world, first.stdout.strip(), "--rename", "t", "x", "z", "--no-sync"
+    )
+    assert second.exit_code == 0, second.output
+    assert "Output: unchanged\n" in second.stderr
+    frame = reopen(world).get_catalog_entry(second.stdout.strip()).load_expr()
+    frame = frame.execute()
+    assert list(frame["a"]) == list(frame["x"]) == [10, 20]
+    assert list(frame["d"]) == [0, 0]
+
+
+def test_rerunning_a_remap_rebuilds_the_same_entry(
+    runner: CliRunner, world: SimpleNamespace
+) -> None:
+    replace_t(world, CORRECTED)
+    name = remap_entry(world)
+    first = rebase(runner, world, name, "--remap", "t", "a", "x", "--no-sync")
+    assert first.exit_code == 0, first.output
+
+    again = rebase(
+        runner, world, first.stdout.strip(), "--remap", "t", "a", "x", "--no-sync"
+    )
+    assert again.exit_code == 0, again.output
+    assert again.stdout.strip() == first.stdout.strip()
+
+
+def test_two_remaps_may_read_one_correction(
+    runner: CliRunner, world: SimpleNamespace
+) -> None:
+    both = pa.table(
+        {
+            "a": pa.array([1, 2], pa.int64()),
+            "b": pa.array([3, 4], pa.int64()),
+            "x": pa.array([10, 20], pa.int64()),
+        }
+    )
+    replace_t(world, both)
+    name = world.catalog.add(world.con.table("t")).name
+
+    result = rebase(
+        runner,
+        world,
+        name,
+        *("--remap", "t", "a", "x", "--remap", "t", "b", "x", "--no-sync"),
+    )
+    assert result.exit_code == 0, result.output
+    first = result.stdout.strip()
+    frame = reopen(world).get_catalog_entry(first).load_expr().execute()
+    assert list(frame["a"]) == list(frame["b"]) == list(frame["x"]) == [10, 20]
+
+    # One at a time: the second leaves the first in place.
+    one = rebase(runner, world, name, "--remap", "t", "a", "x", "--no-sync")
+    assert one.exit_code == 0, one.output
+    two = rebase(
+        runner, world, one.stdout.strip(), "--remap", "t", "b", "x", "--no-sync"
+    )
+    assert two.exit_code == 0, two.output
+    assert two.stdout.strip() == first
+
+
+def test_a_remap_of_a_renamed_column_is_refused(
+    runner: CliRunner, world: SimpleNamespace
+) -> None:
+    """`a` reads the live `x` through a rename; remapping `x` would leave the
+    live `x` in the output."""
+    name = remap_entry(world)
+    replace_t(world, RENAMED)
+    renamed = rebase(runner, world, name, "--rename", "t", "a", "x", "--no-sync")
+    assert renamed.exit_code == 0, renamed.output
+    replace_t(world, RENAMED.append_column("y", pa.array([10, 20], pa.int64())))
+
+    result = rebase(
+        runner, world, renamed.stdout.strip(), "--remap", "t", "x", "y", "--no-sync"
+    )
+    assert result.exit_code == 1, result.output
+    assert (
+        "t: 'x' is read as 'a' through an earlier rename; a remap of a renamed "
+        "column is not supported"
+    ) in result.output
+
+
 def test_a_remap_refuses_a_binding_pinned_without_the_correction(
     world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:

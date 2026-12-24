@@ -347,10 +347,20 @@ def with_renames(
         by_live = {column: name for name, column in moves.items()}
         renamed = table.select(
             [
-                table[copies[column]].name(column)
-                if column in copies
-                else table[column].name(by_live.get(column, column))
+                # A live column a remap replaces may still feed a move (a chain,
+                # `--remap t a x --rename t b a`): both are emitted.
+                expr
                 for column in table.columns
+                for expr in (
+                    (table[copies[column]].name(column),)
+                    + (
+                        (table[column].name(by_live[column]),)
+                        if column in by_live
+                        else ()
+                    )
+                    if column in copies
+                    else (table[column].name(by_live.get(column, column)),)
+                )
             ]
             + [
                 # A remapped name no live column has (dropped upstream).
@@ -376,6 +386,22 @@ def marked_renames(node: Node) -> dict[str, str] | None:
     return None
 
 
+def held_with_remaps(
+    held: Mapping[str, str], remapped: Iterable[str]
+) -> dict[str, str]:
+    """``held`` with each remapped name's column also held as itself: a
+    remap copies its live column, which keeps its own name in the expression,
+    so a later rename of that column renames it there too."""
+    return {
+        **{
+            held[name]: held[name]
+            for name in remapped
+            if name in held and held[name] not in held
+        },
+        **held,
+    }
+
+
 def marked_remaps(node: Node) -> frozenset[str]:
     """The names a ``with_renames`` mark copies for a ``--remap``."""
     if marked_renames(node) is None:
@@ -384,13 +410,22 @@ def marked_remaps(node: Node) -> frozenset[str]:
 
 
 def kept_and_composed(
-    held: Mapping[str, str], declared: Mapping[str, str], live: set[str]
+    held: Mapping[str, str],
+    declared: Mapping[str, str],
+    live: set[str],
+    remapped: Iterable[str] = (),
 ) -> tuple[dict[str, str], dict[str, str]]:
     """The held names ``compose_renames`` keeps, and the composition,
-    identities included, before it checks either."""
+    identities included, before it checks either. ``remapped`` are the
+    declared names that are ``--remap``s: a copy consumes nothing."""
     # A declared rename this binding already holds (another binding's `old`
     # recorded under the name this mark gives it) consumes nothing here.
-    consumed = {new for old, new in declared.items() if held.get(old) != new}
+    remapped = set(remapped)
+    consumed = {
+        new
+        for old, new in declared.items()
+        if held.get(old) != new and old not in remapped
+    }
     kept = {
         name: column
         for name, column in held.items()
@@ -421,7 +456,12 @@ def skipped_onto_exposed(
     return [
         (old, new)
         for old, new in declared.items()
-        if old in held and old not in covered and new in exposed and new not in renamed
+        if old in held
+        and old not in covered
+        and new in exposed
+        and new not in renamed
+        # Already held as declared: re-running the same rename or remap.
+        and held[old] != new
     ]
 
 
@@ -437,6 +477,7 @@ def compose_renames(
     declared: Mapping[str, str],
     live: Iterable[str],
     exposed: Iterable[str] = (),
+    remapped: Iterable[str] = (),
 ) -> dict[str, str]:
     """``held`` (expression name -> recorded column), then ``declared``
     (recorded column -> live column): expression name -> live column.
@@ -459,7 +500,7 @@ def compose_renames(
     place.
     """
     live = set(live)
-    (kept, composed) = kept_and_composed(held, declared, live)
+    (kept, composed) = kept_and_composed(held, declared, live, remapped)
     # A name kept as itself stays in what is returned: `with_renames` counts it.
     renamed = {name: column for name, column in composed.items() if name != column}
     if ambiguous := skipped_onto_exposed(held, declared, exposed, renamed):
@@ -499,11 +540,16 @@ def ambiguous_renames(
     live: Mapping[LeafKey, Schema],
     renames: Mapping[LeafKey, Mapping[str, str]],
     names: Mapping[LeafKey, str] = MappingProxyType({}),
+    remapped: Mapping[LeafKey, Iterable[str]] = MappingProxyType({}),
 ) -> tuple[str, ...]:
     """Why each declared rename a marked binding of ``expr`` would skip, while
     it reads the declared live column as its own, is ambiguous: what
     ``compose_renames`` refuses, for a caller to refuse as a bad rename before
-    ``refresh_schemas``. ``names`` names a swapped source as it was recorded."""
+    ``refresh_schemas``. ``names`` names a swapped source as it was recorded.
+
+    Also why each ``--remap`` (``remapped``: ``leaf_key`` -> recorded names)
+    of a column a held rename gives another name is refused: the mark would
+    have to drop that renamed live column, which it does not record."""
     # Screen before `op_key`: resolving a profile connects a lazy backend.
     candidates = {(kind, *identity) for (kind, _, *identity) in renames}
     details = []
@@ -518,7 +564,17 @@ def ambiguous_renames(
         if (key := op_key(source)) not in renames or key not in live:
             continue
         declared = renames[key]
-        (_, composed) = kept_and_composed(held, declared, set(live[key]))
+        (name, remaps) = (names.get(key, key[2]), set(remapped.get(key, ())))
+        held = held_with_remaps(held, marked_remaps(mark))
+        details += [
+            f"{name}: {old!r} is read as {held_name!r} through an earlier "
+            "rename; a remap of a renamed column is not supported, so nothing "
+            "was remapped"
+            for old in sorted(remaps)
+            for held_name, column in held.items()
+            if column == old and held_name != old
+        ]
+        (_, composed) = kept_and_composed(held, declared, set(live[key]), remaps)
         renamed = {name: column for name, column in composed.items() if name != column}
         details += [
             f"{names.get(key, key[2])}: {ambiguity(old, new, held[old])}"
@@ -567,6 +623,7 @@ def refresh_schemas(
         # A mark over a source stands for it, with the rename it holds.
         if (held := marked_renames(node)) is not None and node.parent in projects:
             (source, kept_remaps) = (node.parent.parent, marked_remaps(node))
+            held = held_with_remaps(held, kept_remaps)
         else:
             (source, held, kept_remaps) = (node, {}, frozenset())
         if (key := refreshed_key(source)) is not None:
@@ -576,6 +633,7 @@ def refresh_schemas(
                 renames.get(key, {}),
                 live[key],
                 exposed=node.schema.names,
+                remapped=remapped.get(key, ()),
             )
             return rebuild(
                 node,

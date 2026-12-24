@@ -256,10 +256,13 @@ def repeated_renames(renames: tuple[Rename, ...]) -> Iterator[str]:
                 if earlier == new
                 else f"{source}: {old!r} is mapped to both {earlier!r} and {new!r}"
             )
-        elif (earlier := by_new.get((source, new))) is not None:
+        elif not rename.remap and (earlier := by_new.get((source, new))) is not None:
             yield f"{source}: {earlier!r} and {old!r} are both mapped to {new!r}"
         else:
-            (by_old[source, old], by_new[source, new]) = (new, old)
+            by_old[source, old] = new
+            # A remap copies `new`, so any number may read it; a rename moves it.
+            if not rename.remap:
+                by_new[source, new] = old
 
 
 def rename_refusal(details: Iterable[str]) -> str | None:
@@ -1901,7 +1904,7 @@ def rebase_entry(
                     # `planned` does.
                     refuse_renames(
                         catalog_entry,
-                        ambiguous_renames(repointed, live, planned, names),
+                        ambiguous_renames(repointed, live, planned, names, hidden),
                     )
                     # Before the rebuild: a consumed column an op still reads
                     # is what makes it conflict.
