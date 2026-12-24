@@ -25,6 +25,7 @@ way a rebase of a resolved entry can end, buffered and emitted once::
       "unpushed": null,            # on a failure: whether there is a commit to push
       "output_changes": null,      # once derived: [{"name", "before", "after"}]
       "renames": null,             # once derived: [{"source", "old", "new"}]
+      "remaps": null,              # once derived: [{"source", "old", "new"}]
       "swaps": null,               # once derived: [{"old": {"name", "profile"}, "new": {...}}]
       "build_path": null,          # where `--no-add` wrote the build
       "failing_op": "Field",       # null unless an op could not be rebuilt
@@ -55,7 +56,9 @@ once a rebase is derived (``rebased``, ``push-failed``, ``preview``,
 ``built``): each output column it retyped, added or removed, ``before`` or
 ``after`` ``null`` where the column is absent, and empty when the output schema
 did not change. ``renames`` is set when ``output_changes`` is: each
-``--rename`` the rebase put above its source, empty when none was given.
+``--rename`` the rebase put above its source, empty when none was given;
+``remaps`` likewise each ``--remap``, kept apart so a remap is never read as
+a rename.
 ``swaps`` is set when ``output_changes`` is: each source a ``--swap``
 re-pointed, by name and profile as recorded (``old``) and as now read
 (``new``), empty when none was given; the new entry's
@@ -191,6 +194,9 @@ class Rename:
     source = field(validator=instance_of(str))
     old = field(validator=instance_of(str))
     new = field(validator=instance_of(str))
+    # ``--remap``: ``old`` is still live, and now reads ``new``'s data
+    # instead; ``new`` keeps its own name too.
+    remap = field(default=False, kw_only=True, validator=instance_of(bool))
     # ``new`` was itself a recorded column, and no other rename of the source
     # (a chain, ``a <- x, b <- a``, or a swap) maps it onward: it now feeds
     # ``old``, and the expression no longer sees it under its own name. Set
@@ -199,6 +205,10 @@ class Rename:
 
     def __str__(self) -> str:
         return f"{self.source}: {self.old} <- {self.new}"
+
+    @property
+    def verb(self) -> str:
+        return "Remapped" if self.remap else "Renamed"
 
     @property
     def warning(self) -> str | None:
@@ -635,7 +645,10 @@ def make_rebase_document(
         else [asdict(change) for change in output_changes],
         "renames": None
         if renames is None
-        else [rename.to_dict() for rename in renames],
+        else [rename.to_dict() for rename in renames if not rename.remap],
+        "remaps": None
+        if renames is None
+        else [rename.to_dict() for rename in renames if rename.remap],
         "swaps": None if swaps is None else [swap.to_dict() for swap in swaps],
         "failing_op": failing_op,
         "drift": drift,
@@ -1359,9 +1372,16 @@ def plan_renames(
     renames: tuple[Rename, ...],
     unprobed: tuple[str, ...],
     leaves: tuple[SourceLeaf, ...],
-) -> tuple[dict[LeafKey, dict[str, str]], tuple[Rename, ...], list[str]]:
+) -> tuple[
+    dict[LeafKey, dict[str, str]],
+    dict[LeafKey, set[str]],
+    tuple[Rename, ...],
+    list[str],
+]:
     """``leaf_key`` -> recorded name -> live name for each rename the record
-    allows, ``renames`` with ``consumes`` set, and why each other one fails
+    allows, ``leaf_key`` -> the recorded names a ``--remap`` among them hides
+    the live column of (a remap copies ``new``, so consumes nothing),
+    ``renames`` with ``consumes`` set, and why each other one fails
     against the record. A ``new`` the source also recorded is allowed and
     warned about: from the schemas alone, a column that looks unchanged can't
     be told apart from one that was dropped and replaced by the renamed one.
@@ -1378,6 +1398,7 @@ def plan_renames(
     if renames and unprobed:
         return (
             {},
+            {},
             (),
             [f"needs a live schema, and no source can be probed ({quoted(unprobed)})"],
         )
@@ -1391,6 +1412,7 @@ def plan_renames(
         for source in resolved
     }
     planned: dict[LeafKey, dict[str, str]] = {}
+    hidden: dict[LeafKey, set[str]] = {}
     checked = []
     details = []
     for rename in renames:
@@ -1412,13 +1434,27 @@ def plan_renames(
         # from a binding that never recorded `b` too.
         for key in by_key:
             planned.setdefault(key, {})[old] = new
+            if rename.remap:
+                hidden.setdefault(key, set()).add(old)
         # A `new` another rename of this source maps onward (a chain or a
         # swap) is still a column of the expression.
-        consumes = any(new in leaf.recorded for leaf in by_key.values()) and (
-            new not in moved_on[source]
+        consumes = (
+            not rename.remap
+            and any(new in leaf.recorded for leaf in by_key.values())
+            and new not in moved_on[source]
         )
         checked.append(evolve(rename, consumes=consumes))
-    return planned, tuple(checked), details
+    return planned, hidden, tuple(checked), details
+
+
+def still_live(name: str, old: str, new: str, live: Iterable[str]) -> str:
+    """A ``--rename`` refused because ``old`` is still live; with ``new`` live
+    too, a ``--remap`` is what reads ``old`` from it. Not offered otherwise:
+    a mistyped ``new`` is no reason to remap."""
+    detail = f"{name}: {old!r} is still a live column, so nothing was renamed"
+    if new in live:
+        detail += f"; --remap {name} {old} {new} reads it from {new!r} anyway"
+    return detail
 
 
 def check_live_renames(
@@ -1428,12 +1464,21 @@ def check_live_renames(
     planned: dict[LeafKey, dict[str, str]],
     failed: Iterable[str] = (),
     names: Mapping[LeafKey, str] = MappingProxyType({}),
-) -> dict[LeafKey, dict[str, str]]:
+    hidden: Mapping[LeafKey, Iterable[str]] = MappingProxyType({}),
+) -> tuple[dict[LeafKey, dict[str, str]], dict[LeafKey, Schema]]:
     """``planned`` for the changed bindings, the ones ``refresh_schemas``
-    rebuilds. Refuses, all at once and with ``failed`` (what failed against
+    rebuilds, and the live schema of each unchanged binding a ``--remap``
+    takes on. Refuses, all at once and with ``failed`` (what failed against
     the record), each rename whose new column isn't live, or whose old one
     still is and no other rename of that source moves it away (a chain,
-    ``a <- x, b <- a``, or a swap).
+    ``a <- x, b <- a``, or a swap). ``hidden`` (``leaf_key`` -> recorded
+    names) are the ``--remap``s, whose old column may still be live.
+
+    A ``--remap`` rebuilds an unchanged binding that records its old column:
+    nothing else would, as the old column never left. It is refused when its
+    old column is not live (that is a ``--rename``), or when any binding
+    recording it lacks the new one, such as a snapshot pinned from before it
+    existed: one entry would read both meanings of the column.
 
     An unchanged binding is never renamed or checked: a pinned snapshot keeps
     its schema while the current table moves on. A column only unchanged
@@ -1444,6 +1489,7 @@ def check_live_renames(
     """
     details = [*failed]
     changed = {}
+    taken_on: dict[LeafKey, Schema] = {}
     # (source, old) that some changed binding renames, or only unchanged ones record.
     renamed = set()
     unchanged = []
@@ -1455,30 +1501,49 @@ def check_live_renames(
         if not (by_old := planned.get(key)):
             continue
         (name, live) = (names.get(key, report.leaf.name), report.live)
+        remapped = {old for old in hidden.get(key, ()) if old in report.leaf.recorded}
+        details += [
+            f"{name}: {by_old[old]!r} is not a live column, so nothing was remapped"
+            for old in remapped
+            if by_old[old] not in live
+        ]
         if report.verdict == Verdict.EQUAL:
-            unchanged += [(name, old) for old in by_old if old in report.leaf.recorded]
-            continue
+            if remapped:
+                taken_on[key] = live
+            else:
+                unchanged += [
+                    (name, old, by_old[old], live)
+                    for old in by_old
+                    if old in report.leaf.recorded
+                ]
+                continue
         changed[key] = by_old
+        remapped = set(hidden.get(key, ()))
         # Only what this binding records: every binding gets the source's whole
         # mapping, for chains, so the rest is no rename of its own.
         renamed |= {(name, old) for old in by_old if old in report.leaf.recorded}
         claimed = set(by_old.values())
         for old, new in by_old.items():
+            if old in remapped:
+                if old in report.leaf.recorded and old not in live:
+                    details.append(
+                        f"{name}: {old!r} is not a live column, so it was renamed "
+                        f"rather than remapped: --rename {name} {old} {new}"
+                    )
+                continue
             if new not in live:
                 details.append(
                     f"{name}: {new!r} is not a live column (live: {quoted(live)})"
                 )
             if old in live and old not in claimed:
-                details.append(
-                    f"{name}: {old!r} is still a live column, so nothing was renamed"
-                )
+                details.append(still_live(name, old, new, live))
     details += [
-        f"{name}: {old!r} is still a live column, so nothing was renamed"
-        for (name, old) in dict.fromkeys(unchanged)
+        still_live(name, old, new, live)
+        for (name, old, new, live) in unchanged
         if (name, old) not in renamed
     ]
     refuse_renames(catalog_entry, details)
-    return changed
+    return changed, taken_on
 
 
 def rename_hints(
@@ -1724,7 +1789,7 @@ def rebase_entry(
             # Inside: a source whose profile is unreadable is refused with the
             # sweep, as it is without --rename.
             # A bundled read is renamed only where swapped: elsewhere it can't drift.
-            planned, checked_renames, failed = plan_renames(
+            planned, hidden, checked_renames, failed = plan_renames(
                 catalog_entry,
                 record,
                 options.renames,
@@ -1735,15 +1800,17 @@ def rebase_entry(
             # the rebuild finds it, where it now points. Reported by its old name.
             moved = {key: leaf_key(leaf, record) for key, leaf in swapped.items()}
             planned = {moved.get(key, key): by_old for key, by_old in planned.items()}
+            hidden = {moved.get(key, key): olds for key, olds in hidden.items()}
             names = {new: old[2] for old, new in moved.items()}
             # Before the no-op: a rename of an unchanged source is refused, not
             # ignored.
-            planned = check_live_renames(
-                catalog_entry, record, reports, planned, failed, names
+            planned, taken_on = check_live_renames(
+                catalog_entry, record, reports, planned, failed, names, hidden
             )
             # Only a sweep that probed every source can prove a no-op on its own,
-            # and a swap re-points a source even where its schema is unchanged.
-            if not (unprobed or swapped) and all(
+            # and a swap re-points a source even where its schema is unchanged;
+            # a --remap rebuilds an unchanged one.
+            if not (unprobed or swapped or taken_on) and all(
                 report.verdict == Verdict.EQUAL for report in reports
             ):
                 # The new entry is this one, so each of `only_aliases` must be on it;
@@ -1784,6 +1851,7 @@ def rebase_entry(
             live = live_or_conflict(catalog_entry, record, reports)
             if isinstance(live, RebaseConflict):
                 return conflicted(live)
+            live = live | taken_on
             gone = left_behind(record, swapped)
             check_databases_exist(catalog_entry, record, gone)
             left = left_cons(record, gone)
@@ -1838,7 +1906,7 @@ def rebase_entry(
                     # Before the rebuild: a consumed column an op still reads
                     # is what makes it conflict.
                     warn_consumed(checked_renames)
-                    expr = refresh_schemas(repointed, live, planned)
+                    expr = refresh_schemas(repointed, live, planned, hidden)
                 except UnmatchedSourceError as e:
                     raise RebaseError(
                         f"{catalog_entry.name}: {e.cause}", RebaseFailure.REFUSED

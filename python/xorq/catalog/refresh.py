@@ -295,7 +295,9 @@ def refuse(
     raise error_type(op_name, LookupError(separator.join(details)))
 
 
-def with_renames(node: Node, renames: Mapping[str, str]) -> Node:
+def with_renames(
+    node: Node, renames: Mapping[str, str], remapped: Iterable[str] = ()
+) -> Node:
     """``node`` under a marked rename that gives each live column its
     expression name; ``node`` itself when there is none.
 
@@ -304,18 +306,26 @@ def with_renames(node: Node, renames: Mapping[str, str]) -> Node:
     rename is a Project listing every column of ``node``, so the
     ``RebaseTag.RENAME`` mark above it holds the mapping: a later refresh
     rebuilds the rename from it instead of recreating a stale column list.
+
+    ``remapped`` (``--remap``) are expression names ``renames`` maps that
+    read their live column as a copy: the column keeps its own name too, and
+    a live column of the remapped name is replaced, not refused. The mark
+    holds them as ``remapped``, so every later refresh copies again.
     """
+    remapped = frozenset(name for name in remapped if renames.get(name, name) != name)
+    copies = {name: renames[name] for name in remapped}
+    moves = {name: column for name, column in renames.items() if name not in copies}
     # `Table.rename` over a live column no rename moves away would keep that
     # column and silently drop the renamed one: refuse it. A chain or swap
     # (`a <- x, b <- a`) moves it, and is fine. One live column under two
     # names is refused too, where `Table.rename` raises a bare `ValueError`.
-    moved = Counter(renames.values())
+    moved = Counter(moves.values())
     if offenders := [
         (
             type(node).__name__,
             f"{name!r} is still a live column, and no rename moves it away",
         )
-        for name in renames
+        for name in moves
         if name in node.schema and name not in moved
     ] + [
         (type(node).__name__, f"{column!r} is renamed to more than one name")
@@ -323,13 +333,38 @@ def with_renames(node: Node, renames: Mapping[str, str]) -> Node:
         if count > 1
     ]:
         refuse(offenders)
-    if not (
-        renames := {name: column for name, column in renames.items() if name != column}
+    if (
+        not (
+            moves := {name: column for name, column in moves.items() if name != column}
+        )
+        and not copies
     ):
         return node
-    renamed = node.to_expr().rename(renames)
+    table = node.to_expr()
+    if not copies:
+        renamed = table.rename(moves)
+    else:
+        by_live = {column: name for name, column in moves.items()}
+        renamed = table.select(
+            [
+                table[copies[column]].name(column)
+                if column in copies
+                else table[column].name(by_live.get(column, column))
+                for column in table.columns
+            ]
+            + [
+                # A remapped name no live column has (dropped upstream).
+                table[column].name(name)
+                for name, column in copies.items()
+                if name not in table.columns
+            ]
+        )
+    # Only a remap's mark holds `remapped`, so a plain rename's hash is unchanged.
+    extra = {"remapped": tuple(sorted(copies))} if copies else {}
     marked = renamed.hashing_tag(
-        RebaseTag.RENAME, renames=tuple(sorted(renames.items()))
+        RebaseTag.RENAME,
+        renames=tuple(sorted({**moves, **copies}.items())),
+        **extra,
     )
     return to_node(marked)
 
@@ -339,6 +374,13 @@ def marked_renames(node: Node) -> dict[str, str] | None:
     if isinstance(node, HashingTag) and node.tag == RebaseTag.RENAME:
         return dict(node.metadata["renames"])
     return None
+
+
+def marked_remaps(node: Node) -> frozenset[str]:
+    """The names a ``with_renames`` mark copies for a ``--remap``."""
+    if marked_renames(node) is None:
+        return frozenset()
+    return frozenset(node.metadata.get("remapped", ()))
 
 
 def kept_and_composed(
@@ -411,6 +453,10 @@ def compose_renames(
     still exposes the declared live column under its own name: the user said
     that column is another binding's ``old`` now, so the ops reading it here
     would silently read that.
+
+    A ``--remap`` is held as a rename: one whose live column is gone is
+    refused the same way, as the live column of its own name would take its
+    place.
     """
     live = set(live)
     (kept, composed) = kept_and_composed(held, declared, live)
@@ -487,15 +533,18 @@ def refresh_schemas(
     expr: Any,
     live: Mapping[LeafKey, Schema],
     renames: Mapping[LeafKey, Mapping[str, str]] = MappingProxyType({}),
+    remapped: Mapping[LeafKey, Iterable[str]] = MappingProxyType({}),
 ) -> Any:
     """``expr`` rebuilt over ``live`` (``leaf_key`` -> live schema).
 
     ``renames`` (``leaf_key`` -> recorded name -> live name) puts a marked
     rename above a refreshed source, so every op over it still sees its
     recorded names. A source already under a mark gets that rename rebuilt
-    over its live columns, composed with any new ``renames``. Raises if a key
-    matches no source, or is renamed but not refreshed: that source would
-    stay stale silently.
+    over its live columns, composed with any new ``renames``. ``remapped``
+    (``leaf_key`` -> recorded names) are ``--remap``s: each reads its live
+    column as a copy, as the mark's own do. Raises if
+    a key matches no source, or is renamed but not refreshed: that source
+    would stay stale silently.
     """
     if stray := [key for key in renames if key not in live]:
         refuse(
@@ -517,17 +566,24 @@ def refresh_schemas(
     def replacer(node: Node, kwargs: dict | None) -> Node:
         # A mark over a source stands for it, with the rename it holds.
         if (held := marked_renames(node)) is not None and node.parent in projects:
-            source = node.parent.parent
+            (source, kept_remaps) = (node.parent.parent, marked_remaps(node))
         else:
-            (source, held) = (node, {})
+            (source, held, kept_remaps) = (node, {}, frozenset())
         if (key := refreshed_key(source)) is not None:
             matched.add(key)
             composed = compose_renames(
-                held, renames.get(key, {}), live[key], exposed=node.schema.names
+                held,
+                renames.get(key, {}),
+                live[key],
+                exposed=node.schema.names,
             )
             return rebuild(
                 node,
-                lambda: with_renames(with_live_schema(source, live[key]), composed),
+                lambda: with_renames(
+                    with_live_schema(source, live[key]),
+                    composed,
+                    kept_remaps | set(remapped.get(key, ())),
+                ),
             )
         # A mark over an unchanged source has no rewritten edge, so it stands as
         # recorded. An opaque op is rebuilt by `recreate_changed`, over its

@@ -65,9 +65,10 @@ from xorq.common.utils.defer_utils import (
     make_read_kwargs,
     normalize_read_path_stat,
 )
-from xorq.common.utils.graph_utils import find_all_sources
+from xorq.common.utils.graph_utils import find_all_sources, walk_nodes
 from xorq.expr import udf
-from xorq.expr.relations import Read, pin_cache
+from xorq.expr.operations import NamedScalarParameter
+from xorq.expr.relations import HashingTag, Read, pin_cache
 from xorq.ibis_yaml.compiler import ExprDumper, build_expr
 from xorq.ibis_yaml.enums import DumpFiles
 from xorq.vendor.ibis.backends.profiles import Profile
@@ -2190,6 +2191,7 @@ ROOT_KEYS = {
     "unpushed",
     "output_changes",
     "renames",
+    "remaps",
     "swaps",
     "failing_op",
     "drift",
@@ -3360,6 +3362,195 @@ def test_rebase_entry_refuses_a_bare_string_of_renames(
 ) -> None:
     with pytest.raises(TypeError, match="not a string"):
         rebase_old(world, renames="t a x")
+
+
+# `--remap`: a recorded column read from another live one while it is still live.
+# `x` is a corrected `a`, beside it.
+CORRECTED = RECORDED.append_column("x", pa.array([10, 20], pa.int64()))
+
+
+def remap_entry(world: SimpleNamespace) -> str:
+    """An entry over `t` with a parameter and a tag, every column kept."""
+    t = world.con.table("t")
+    floor = xo.param("floor", "int64", default=0)
+    expr = t.filter(t.a > floor).hashing_tag("about", text="a, filtered")
+    return world.catalog.add(expr).name
+
+
+def params_and_tags(entry: object) -> tuple:
+    expr = entry.load_expr()
+    params = tuple(
+        (node.label, node.default) for node in walk_nodes(NamedScalarParameter, expr)
+    )
+    tags = tuple(
+        (node.tag, dict(node.metadata))
+        for node in walk_nodes(HashingTag, expr)
+        if node.tag == "about"
+    )
+    return params, tags
+
+
+@pytest.mark.parametrize("when", ("changed", "unchanged"))
+def test_a_remap_reads_a_live_column_from_its_correction(
+    runner: CliRunner, world: SimpleNamespace, when: str
+) -> None:
+    """`changed`: `x` appeared after the entry was built. `unchanged`: the
+    entry was built with `x` there, so only the remap rebuilds it."""
+    if when == "unchanged":
+        replace_t(world, CORRECTED)
+    name = remap_entry(world)
+    old = reopen(world).get_catalog_entry(name)
+    replace_t(world, CORRECTED)
+
+    result = rebase(runner, world, name, "--remap", "t", "a", "x", "--no-sync")
+    assert result.exit_code == 0, result.output
+    assert "Remapped t: a <- x\n" in result.stderr
+    new = reopen(world).get_catalog_entry(result.stdout.strip())
+    frame = new.load_expr().execute()
+    assert list(frame["a"]) == [10, 20]
+    # `x` keeps its own name: the output loses nothing it had.
+    if when == "unchanged":
+        assert "Output: unchanged\n" in result.stderr
+        assert new.columns == old.columns == ("a", "b", "x")
+        assert list(frame["x"]) == [10, 20]
+    else:
+        assert "Output: x int64 added\n" in result.stderr
+    assert params_and_tags(new) == params_and_tags(old)
+    # The parameter still binds against the remapped column.
+    run = runner.invoke(
+        cli,
+        ["--path", world.catalog_path, "run", new.name, "-p", "floor=15"]
+        + ["-o", "-", "-f", "csv"],
+    )
+    assert run.exit_code == 0, run.output
+    assert run.stdout.splitlines()[1:] == ['20,"y",20']
+
+
+def test_json_lists_a_remap_apart_from_the_renames(
+    runner: CliRunner, world: SimpleNamespace
+) -> None:
+    name = remap_entry(world)
+    replace_t(world, CORRECTED)
+    _, document = rebase_json(
+        runner, world, name, "--remap", "t", "a", "x", "--no-sync"
+    )
+    assert document["state"] == "rebased", document
+    assert document["renames"] == []
+    assert document["remaps"] == [{"source": "t", "old": "a", "new": "x"}]
+    assert document["warnings"] == []
+
+
+def test_a_rename_of_a_live_column_is_still_refused_and_points_at_remap(
+    runner: CliRunner, world: SimpleNamespace
+) -> None:
+    name = remap_entry(world)
+    replace_t(world, CORRECTED)
+
+    result = rebase(runner, world, name, "--rename", "t", "a", "x", "--no-sync")
+    assert result.exit_code == 1, result.output
+    assert (
+        "--rename t: 'a' is still a live column, so nothing was renamed; "
+        "--remap t a x reads it from 'x' anyway"
+    ) in result.output
+    # A mistyped NEW is not offered a remap.
+    result = rebase(runner, world, name, "--rename", "t", "a", "y", "--no-sync")
+    assert result.exit_code == 1, result.output
+    assert "--remap" not in result.output
+
+
+def test_a_remap_of_a_gone_column_is_refused_as_a_rename(
+    runner: CliRunner, world: SimpleNamespace
+) -> None:
+    name = remap_entry(world)
+    replace_t(world, RENAMED)
+
+    result = rebase(runner, world, name, "--remap", "t", "a", "x", "--no-sync")
+    assert result.exit_code == 1, result.output
+    assert (
+        "t: 'a' is not a live column, so it was renamed rather than remapped: "
+        "--rename t a x"
+    ) in result.output
+
+
+def test_a_remap_onto_no_live_column_is_refused(
+    runner: CliRunner, world: SimpleNamespace
+) -> None:
+    replace_t(world, CORRECTED)
+    name = remap_entry(world)
+
+    result = rebase(runner, world, name, "--remap", "t", "a", "y", "--no-sync")
+    assert result.exit_code == 1, result.output
+    assert "t: 'y' is not a live column, so nothing was remapped" in result.output
+
+
+def test_a_remap_and_a_rename_of_one_column_are_an_invalid_option(
+    runner: CliRunner, world: SimpleNamespace
+) -> None:
+    result = rebase(
+        runner,
+        world,
+        world.name,
+        *("--rename", "t", "a", "x", "--remap", "t", "a", "y"),
+    )
+    assert result.exit_code == 2, result.output
+    assert "'a' is mapped to both 'x' and 'y'" in result.output
+
+
+def test_a_remapped_entry_keeps_reading_the_correction(
+    runner: CliRunner, world: SimpleNamespace
+) -> None:
+    """Later rebases rebuild the remap from its mark: while `a` is live, once
+    `a` is dropped, and refused once `x` is gone while `a` is live, since `a`
+    would silently read its old data again."""
+    replace_t(world, CORRECTED)
+    name = remap_entry(world)
+    first = rebase(runner, world, name, "--remap", "t", "a", "x", "--no-sync")
+    assert first.exit_code == 0, first.output
+
+    grown = CORRECTED.append_column("c", pa.array([1.5, 2.5], pa.float64()))
+    replace_t(world, grown)
+    second = rebase(runner, world, first.stdout.strip(), "--no-sync")
+    assert second.exit_code == 0, second.output
+    assert "Output: c float64 added\n" in second.stderr
+    new = reopen(world).get_catalog_entry(second.stdout.strip())
+    assert list(new.load_expr().execute()["a"]) == [10, 20]
+
+    replace_t(world, grown.drop_columns(["a"]))
+    dropped = rebase(runner, world, second.stdout.strip(), "--no-sync")
+    assert dropped.exit_code == 0, dropped.output
+    new = reopen(world).get_catalog_entry(dropped.stdout.strip())
+    frame = new.load_expr().execute()
+    assert list(frame["a"]) == [10, 20]
+    assert list(frame["x"]) == [10, 20]
+
+    replace_t(world, grown.drop_columns(["x"]))
+    gone = rebase(runner, world, second.stdout.strip(), "--no-sync")
+    assert gone.exit_code == 4, gone.output
+    assert "the live column 'a' would take its place" in gone.output
+
+
+def test_a_remap_refuses_a_binding_pinned_without_the_correction(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One entry must not read both meanings of `a`. sqlite has no snapshots:
+    the sweep reports the binding made before `x` existed as a pin's would."""
+    before = world.con.table("t")
+    replace_t(world, CORRECTED)
+    after = world.con.table("t")
+    entry = world.catalog.add(before.select("a").union(after.select("a")))
+    sweep = rebase_module.iter_leaf_reports
+
+    def pinned_first(record: object, **kwargs: object) -> Iterator:
+        for report in sweep(record, **kwargs):
+            yield (
+                evolve(report, verdict=Verdict.EQUAL, live=report.leaf.recorded)
+                if tuple(report.leaf.recorded) == ("a", "b")
+                else report
+            )
+
+    monkeypatch.setattr(rebase_module, "iter_leaf_reports", pinned_first)
+    with pytest.raises(RebaseError, match="'x' is not a live column, so nothing"):
+        rebase_entry(entry, renames=[Rename("t", "a", "x", remap=True)], sync=False)
 
 
 ELSEWHERE = pa.table({"a": pa.array([5, 6], pa.int64()), "b": ["p", "q"]})
