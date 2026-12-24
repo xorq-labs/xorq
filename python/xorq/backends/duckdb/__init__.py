@@ -15,6 +15,7 @@ import xorq.vendor.ibis.expr.datatypes as dt
 from xorq.common.exceptions import XorqError
 from xorq.expr.remote_table_exec import bind_scope_to_reader
 from xorq.vendor.ibis.backends.duckdb import Backend as IbisDuckDBBackend
+from xorq.vendor.ibis.backends.duckdb import to_arrow_reader
 from xorq.vendor.ibis.common.annotations import SignatureValidationError
 from xorq.vendor.ibis.expr import types as ir
 from xorq.vendor.ibis.util import gen_name
@@ -88,7 +89,11 @@ class Backend(IbisDuckDBBackend):
         limit: str | None = "default",
         **_: Any,
     ) -> Any:
-        batch_reader = self.to_pyarrow_batches(expr, params=params, limit=limit)
+        # drained before returning, so no statement lands while it is open
+        self._check_no_connection_stream()
+        batch_reader = to_arrow_reader(
+            self._to_duckdb_relation(expr, params=params, limit=limit), 10_000
+        )
         return expr.__pandas_result__(
             batch_reader.read_pandas(timestamp_as_object=True)
         )
@@ -103,6 +108,9 @@ class Backend(IbisDuckDBBackend):
         # replayable, so casting to the logical schema happens upstream, before
         # the StreamCache, in the remote pass (REMOTE_PASS / _make_remote_replacer).
         table_name = table_name or gen_name("read_record_batches")
+        # registering is a statement on the connection: duckdb 2.0 refuses it
+        # while a stream there is open, 1.5 empties that stream (GH #1733)
+        self._check_no_connection_stream()
         self.con.register(table_name, source)
         return self.table(table_name)
 
@@ -115,10 +123,11 @@ class Backend(IbisDuckDBBackend):
         chunk_size: int = 10_000,
         **_: Any,
     ) -> pa.ipc.RecordBatchReader:
-        self._check_no_connection_stream()
-        return self._to_duckdb_relation(
-            expr, params=params, limit=limit
-        ).fetch_arrow_reader(chunk_size)
+        # a reader the caller holds open blocks the connection: duckdb 2.0
+        # refuses the next statement there, 1.5 empties the reader (GH #1733)
+        return self._to_isolated_pyarrow_batches(
+            expr, params=params, limit=limit, chunk_size=chunk_size
+        )
 
     def _to_isolated_pyarrow_batches(
         self,
@@ -136,10 +145,10 @@ class Backend(IbisDuckDBBackend):
         sql = self._to_duckdb_sql(expr, params=params, limit=limit)
         if not (self._reads_persistent_relations(sql) and not self._in_transaction()):
             self._connection_stream = ConnectionStream()
-            reader = self.con.sql(sql).fetch_arrow_reader(chunk_size)
+            reader = to_arrow_reader(self.con.sql(sql), chunk_size)
             return bind_scope_to_reader(self._connection_stream, reader)
         cursor = self._settled_cursor()
-        reader = cursor.sql(sql).fetch_arrow_reader(chunk_size)
+        reader = to_arrow_reader(cursor.sql(sql), chunk_size)
         return bind_scope_to_reader(cursor, reader)
 
     def _settled_cursor(self):

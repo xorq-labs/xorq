@@ -57,6 +57,27 @@ except ImportError:
     from duckdb import functional as _duckdb_func
 
 
+# duckdb 1.5 adds to_arrow_reader/to_arrow_table and deprecates the fetch_*
+# names; 2.0 drops fetch_arrow_table/fetch_record_batch on connections
+_HAS_TO_ARROW = vparse(duckdb.__version__) >= vparse("1.5")
+
+
+def to_arrow_reader(result, batch_size: int) -> pa.RecordBatchReader:
+    """Stream a duckdb relation or executed connection as arrow batches."""
+    if _HAS_TO_ARROW:
+        return result.to_arrow_reader(batch_size=batch_size)
+    if isinstance(result, duckdb.DuckDBPyRelation):
+        return result.fetch_arrow_reader(batch_size)
+    return result.fetch_record_batch(rows_per_batch=batch_size)
+
+
+def to_arrow_table(result) -> pa.Table:
+    """Fetch a duckdb relation or executed connection as an arrow table."""
+    if _HAS_TO_ARROW:
+        return result.to_arrow_table()
+    return result.fetch_arrow_table()
+
+
 _UDF_INPUT_TYPE_MAPPING = {
     InputType.PYARROW: _duckdb_func.ARROW,
     InputType.PYTHON: _duckdb_func.NATIVE,
@@ -328,7 +349,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
         except duckdb.CatalogException:
             raise exc.XorqError(f"Table not found: {table_name!r}")
         else:
-            meta = result.fetch_arrow_table()
+            meta = result.to_arrow_table()
 
         names = meta["column_name"].to_pylist()
         types = meta["column_type"].to_pylist()
@@ -352,7 +373,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
             sg.table("schemata", db="information_schema")
         )
         with self._safe_raw_sql(query) as cur:
-            result = cur.fetch_arrow_table()
+            result = to_arrow_table(cur)
         dbs = result[col]
         return self._filter_with_like(dbs.to_pylist(), like)
 
@@ -368,7 +389,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
             query = query.where(sg.column("catalog_name").eq(sge.convert(catalog)))
 
         with self._safe_raw_sql(query) as cur:
-            out = cur.fetch_arrow_table()
+            out = to_arrow_table(cur)
         return self._filter_with_like(out[col].to_pylist(), like=like)
 
     @staticmethod
@@ -430,7 +451,21 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
         ):
             database = Path(database).absolute()
         self.con = duckdb.connect(str(database), config=config, read_only=read_only)
+        if "async_threads" not in config:
+            self._match_async_threads_to_threads()
         self._post_connect(extensions)
+
+    def _match_async_threads_to_threads(self) -> None:
+        """Size duckdb 2's I/O pool like its worker pool.
+
+        duckdb 2.0 gives each database an ``async_threads`` pool of four
+        threads per core beside its ``threads`` workers, so an idle in-memory
+        connection holds ~5x the threads 1.5 did. duckdb 1.5 has no such
+        setting. A caller's own ``async_threads`` is left alone."""
+        if vparse(duckdb.__version__) < vparse("2"):
+            return
+        (threads,) = self.con.execute("SELECT current_setting('threads')").fetchone()
+        self.con.execute(f"SET async_threads = {int(threads)}")
 
     @util.experimental
     @classmethod
@@ -964,7 +999,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
             )
             .sql(self.dialect)
         )
-        out = self.con.execute(sql).fetch_arrow_table()
+        out = to_arrow_table(self.con.execute(sql))
 
         return self._filter_with_like(out[col].to_pylist(), like)
 
@@ -1455,7 +1490,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
         sql = self.compile(table, limit=limit, params=params)
 
         def batch_producer(cur):
-            yield from cur.fetch_record_batch(rows_per_batch=chunk_size)
+            yield from to_arrow_reader(cur, chunk_size)
 
         result = self.raw_sql(sql)
         return pa.ipc.RecordBatchReader.from_batches(
@@ -1794,7 +1829,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
 
     def _get_schema_using_query(self, query: str) -> sch.Schema:
         with self._safe_raw_sql(f"DESCRIBE {query}") as cur:
-            rows = cur.fetch_arrow_table()
+            rows = to_arrow_table(cur)
 
         rows = rows.to_pydict()
 

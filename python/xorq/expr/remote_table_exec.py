@@ -400,6 +400,38 @@ class RemoteTableScope:
         self.close()
 
 
+# a wrapping reader's close() does not reach the reader it wraps (pyarrow 21),
+# so each wrapper here registers a closer that does
+_READER_CLOSERS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def close_reader(reader: pa.RecordBatchReader) -> None:
+    """Close ``reader`` and every reader it wraps, innermost last.
+
+    duckdb 2.0 refuses a statement on a connection while a result there is
+    open, so a scope must close the readers it wraps before it drops their
+    placeholders; 1.5 let the drop through."""
+    match _READER_CLOSERS.pop(reader, None):
+        case None:
+            reader.close()
+        case closer:
+            closer()
+
+
+def chain_reader(
+    schema: pa.Schema, batches, inner: pa.RecordBatchReader
+) -> pa.RecordBatchReader:
+    """``pa.RecordBatchReader.from_batches`` whose close reaches ``inner``."""
+    out = pa.RecordBatchReader.from_batches(schema, batches)
+
+    def _close() -> None:
+        getattr(batches, "close", lambda: None)()
+        close_reader(inner)
+
+    _READER_CLOSERS[out] = _close
+    return out
+
+
 def bind_scope_to_reader(
     scope: RemoteTableScope,
     reader: pa.RecordBatchReader,
@@ -425,6 +457,8 @@ def bind_scope_to_reader(
             # drain join here also races the write-through generator still in
             # the reader chain. Always swallow-and-log; the eager call sites
             # (remote_table_scope) surface drain failures instead.
+            # The reader first: its open result would block the scope's drops.
+            close_reader(reader)
             scope.close()
 
     g = gen()
@@ -432,8 +466,11 @@ def bind_scope_to_reader(
 
     def _cleanup() -> None:
         g.close()
+        # a never-started generator skips its finally
+        close_reader(reader)
         scope.close()
 
+    _READER_CLOSERS[out] = _cleanup
     weakref.finalize(out, _cleanup)
     return out
 

@@ -1,9 +1,11 @@
 import random
 
+import duckdb
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from packaging.version import parse as parse_version
 
 import xorq.api as xo
 import xorq.expr.datatypes as dt
@@ -259,3 +261,20 @@ def test_create_table_from_arrow_large_types(duckdb_con, column):
     t = duckdb_con.create_table("large_types", pa.table({"c": column}), overwrite=True)
 
     assert t.to_pyarrow().column("c").to_pylist() == column.to_pylist()
+
+
+@pytest.mark.skipif(
+    parse_version(duckdb.__version__) < parse_version("2"),
+    reason="async_threads arrived in duckdb 2.0",
+)
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    (
+        pytest.param({"threads": 3}, 3, id="matches-threads"),
+        pytest.param({"threads": 3, "async_threads": 5}, 5, id="caller-wins"),
+    ),
+)
+def test_async_threads_match_threads_on_duckdb_2(kwargs, expected):
+    con = xo.duckdb.connect(**kwargs)
+    (actual,) = con.con.execute("SELECT current_setting('async_threads')").fetchone()
+    assert int(actual) == expected

@@ -15,6 +15,7 @@ from pathlib import Path
 import pandas as pd
 import pyarrow as pa
 import pytest
+from packaging.version import Version
 
 import xorq.api as xo
 import xorq.expr.remote_table_exec as remote_table_exec
@@ -36,7 +37,7 @@ from xorq.vendor.ibis.backends import BaseBackend
 from xorq.writes import DrainingIterator, ParquetWriteThrough
 
 
-pytest.importorskip("duckdb")
+duckdb = pytest.importorskip("duckdb")
 
 
 @pytest.fixture
@@ -346,7 +347,10 @@ def test_stream_abandoned_reader_gc_closes(recording_caches: list) -> None:
     reader = to_pyarrow_batches(expr)
     (cache,) = recording_caches
     assert cache.close_count == 0
-    assert target.list_tables() != []
+    # a statement beside the open stream: duckdb 2.0 refuses it, 1.5 runs it
+    # (and may empty the stream, GH #1733, which this test never reads)
+    if Version(duckdb.__version__) < Version("2"):
+        assert target.list_tables() != []
     # never read a single batch: the weakref.finalize backstop must fire
     del reader
     gc.collect()

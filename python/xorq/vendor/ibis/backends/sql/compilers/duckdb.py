@@ -172,7 +172,7 @@ class DuckDBCompiler(SQLGlotCompiler):
         return self.f.list_extract(arg, index + self.cast(index >= 0, op.index.dtype))
 
     def visit_ArrayRepeat(self, op, *, arg, times):
-        func = sge.Lambda(this=arg, expressions=[sg.to_identifier("_")])
+        func = sge.Lambda(this=arg, expressions=[sg.to_identifier("_")], colon=True)
         return self.f.flatten(self.f.list_apply(self.f.range(times), func))
 
     # TODO(kszucs): this could be moved to the base SQLGlotCompiler
@@ -203,24 +203,30 @@ class DuckDBCompiler(SQLGlotCompiler):
         return self.f.list_slice(arg, start + 1, stop)
 
     def visit_ArrayMap(self, op, *, arg, body, param):
-        lamduh = sge.Lambda(this=body, expressions=[sg.to_identifier(param)])
+        lamduh = sge.Lambda(
+            this=body, expressions=[sg.to_identifier(param)], colon=True
+        )
         return self.f.list_apply(arg, lamduh)
 
     def visit_ArrayFilter(self, op, *, arg, body, param):
-        lamduh = sge.Lambda(this=body, expressions=[sg.to_identifier(param)])
+        lamduh = sge.Lambda(
+            this=body, expressions=[sg.to_identifier(param)], colon=True
+        )
         return self.f.list_filter(arg, lamduh)
 
     def visit_ArrayIntersect(self, op, *, left, right):
         param = sg.to_identifier("x")
         body = self.f.list_contains(right, param)
-        lamduh = sge.Lambda(this=body, expressions=[param])
+        lamduh = sge.Lambda(this=body, expressions=[param], colon=True)
         return self.f.list_filter(left, lamduh)
 
     def visit_ArrayRemove(self, op, *, arg, other):
         x = sg.to_identifier(util.gen_name("x"))
         should_keep_null = sg.and_(x.is_(NULL), other.is_(sg.not_(NULL)))
         cond = sg.or_(x.neq(other), should_keep_null)
-        return self.f.list_filter(arg, sge.Lambda(this=cond, expressions=[x]))
+        return self.f.list_filter(
+            arg, sge.Lambda(this=cond, expressions=[x], colon=True)
+        )
 
     def visit_ArrayUnion(self, op, *, left, right):
         arg = self.f.list_concat(left, right)
@@ -243,7 +249,7 @@ class DuckDBCompiler(SQLGlotCompiler):
                 for k, v in zip(map(sge.convert, op.dtype.value_type.names), arg)
             ]
         )
-        func = sge.Lambda(this=body, expressions=[i])
+        func = sge.Lambda(this=body, expressions=[i], colon=True)
         zipped_arrays = self.f.list_apply(
             self.f.range(
                 1,
