@@ -2823,6 +2823,7 @@ def _combine_and_catalog(
     make_expr: Callable[[], "Expr"],
     *,
     cache_dir: str | Path | None,
+    relocate_reads: bool,
     sync: bool,
     alias: str | None,
     ignore_mismatch: bool,
@@ -2840,7 +2841,7 @@ def _combine_and_catalog(
     with _entry_run_bundle(catalog, entries, ignore_mismatch=ignore_mismatch) as bundle:
         expr = make_expr()
         build_kwargs = {} if cache_dir is None else {"cache_dir": Path(cache_dir)}
-        build_path = build_expr(expr, **build_kwargs)
+        build_path = build_expr(expr, relocate_reads=relocate_reads, **build_kwargs)
         _stage_bundle_into_build(bundle, build_path)
 
     entry_name = build_path.name
@@ -3005,6 +3006,7 @@ def _compose_via_reinvoke(ctx, catalog, entries):
 @code_option
 @one_alias_option(help="Also register this alias for the cataloged entry.")
 @cache_dir_option
+@relocate_reads_option(noun="entry")
 @click.option(
     "--dry-run",
     is_flag=True,
@@ -3041,6 +3043,7 @@ def compose(
     code,
     alias,
     cache_dir,
+    relocate_reads,
     dry_run,
     raw_rename_params,
     use_this_venv,
@@ -3108,7 +3111,9 @@ def compose(
                 build_kwargs = (
                     {} if cache_dir is None else {"cache_dir": Path(cache_dir)}
                 )
-                build_path = build_expr(expr, **build_kwargs)
+                build_path = build_expr(
+                    expr, relocate_reads=relocate_reads, **build_kwargs
+                )
 
                 if emit_build_path_to:
                     Path(emit_build_path_to).write_text(str(build_path))
@@ -3148,6 +3153,7 @@ def compose(
 @sync_option
 @one_alias_option(help="Also register this alias for the cataloged entry.")
 @cache_dir_option
+@relocate_reads_option(noun="entry")
 @ignore_venv_mismatch_option
 @rebind_backends_option
 @click.pass_context
@@ -3164,6 +3170,7 @@ def join(
     sync: bool,
     alias: str | None,
     cache_dir: str | None,
+    relocate_reads: bool,
     ignore_venv_mismatch: bool,
     rebind_backends: bool,
 ) -> None:
@@ -3220,6 +3227,7 @@ def join(
                     (left_entry, right_entry),
                     make_expr,
                     cache_dir=cache_dir,
+                    relocate_reads=relocate_reads,
                     sync=sync,
                     alias=alias,
                     ignore_mismatch=ignore_venv_mismatch,
@@ -3238,6 +3246,7 @@ def join(
 @sync_option
 @one_alias_option(help="Also register this alias for the cataloged entry.")
 @cache_dir_option
+@relocate_reads_option(noun="entry")
 @ignore_venv_mismatch_option
 @rebind_backends_option
 @click.pass_context
@@ -3248,6 +3257,7 @@ def union(
     sync: bool,
     alias: str | None,
     cache_dir: str | None,
+    relocate_reads: bool,
     ignore_venv_mismatch: bool,
     rebind_backends: bool,
 ) -> None:
@@ -3291,6 +3301,7 @@ def union(
                     entries,
                     make_expr,
                     cache_dir=cache_dir,
+                    relocate_reads=relocate_reads,
                     sync=sync,
                     alias=alias,
                     ignore_mismatch=ignore_venv_mismatch,
