@@ -1379,6 +1379,16 @@ def test_deep_chain_hashes_the_same_at_any_call_depth(make_chain):
     assert tokens == {expected}
 
 
+def test_a_cached_node_with_a_node_parent_hashes_like_an_expr_parent():
+    """``CachedNode.parent`` may hold a node: it hashes as its expression does."""
+    t = xo.memtable({"shop": [1, 2], "price": [1.0, 2.0]}).mutate(price=xo._.price + 1)
+    cached = t.cache(ParquetCache.from_kwargs()).op()
+    fields = dict(zip(cached.__argnames__, cached.__args__))
+    with_node_parent = rel.CachedNode(**fields | {"parent": t.op()})
+
+    assert tokenize(with_node_parent.to_expr()) == tokenize(cached.to_expr())
+
+
 # --- expr_metadata / compute_expr_token ------------------------------------
 
 
