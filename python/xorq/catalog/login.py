@@ -17,7 +17,8 @@ import tempfile
 import threading
 import time
 import webbrowser
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -27,6 +28,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import attr
 from attr import field, frozen
+from filelock import FileLock
+from filelock import Timeout as FileLockTimeout
 
 from xorq.catalog.content_store import _is_loopback_host, _service_url_identity
 from xorq.catalog.exceptions import LoginError, LoginRequiredError, LoginTimeoutError
@@ -41,6 +44,7 @@ CALLBACK_READ_TIMEOUT_SECONDS = 5
 # how often the callback wait checks whether the launcher gave up
 CALLBACK_POLL_SECONDS = 1
 SLOW_DOWN_SECONDS = 5
+REFRESH_LOCK_SECONDS = 3 * HTTP_TIMEOUT_SECONDS
 JSON_HEADERS = {"Accept": "application/json"}
 CALLBACK_PAGE = b"Signed in to xorq. You can close this window.\n"
 
@@ -309,32 +313,61 @@ class Login:
         }
 
     def refresh(self) -> Login:
-        """Exchange the refresh token, store the rotated one, and save."""
+        """Return a login with a fresh token: exchange the refresh token, save
+        the rotated one, and return it.
+
+        Refreshes of one service are serialised across processes by a lock
+        file beside the cache. Under it the cache is read again: if another
+        process has already rotated the refresh token, its newer login is
+        used rather than spending a token the provider has retired.
+        """
         again = f"run `xorq catalog login {self.service_url}` again"
-        if self.refresh_token is None:
-            raise LoginRequiredError(f"the sign-in has expired; {again}")
-        response = _post_form(
-            self.token_endpoint,
-            {
-                "grant_type": "refresh_token",
-                "refresh_token": self.refresh_token,
-                "client_id": self.settings.client_id,
-            },
-        )
-        if response.get("error") == "invalid_grant":
-            # forget the rejected token unless another process already rotated it
-            if (cached := Login.load(self.service_url)) and (
-                cached.refresh_token == self.refresh_token
-            ):
-                attr.evolve(cached, refresh_token=None).save()
-            raise LoginRequiredError(f"the sign-in was revoked or expired; {again}")
-        return Login.from_token_response(
-            response,
-            service_url=self.service_url,
-            settings=self.settings,
-            token_endpoint=self.token_endpoint,
-            refresh_token=self.refresh_token,
-        ).save()
+        with _refresh_lock(self.service_url):
+            cached = Login.load(self.service_url)
+            if cached is None:
+                raise LoginRequiredError(f"not signed in; {again}")
+            current = self if cached.refresh_token == self.refresh_token else cached
+            if current is cached and not cached.expired:
+                return cached  # another process refreshed while we waited
+            if current.refresh_token is None:
+                raise LoginRequiredError(f"the sign-in has expired; {again}")
+            response = _post_form(
+                current.token_endpoint,
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": current.refresh_token,
+                    "client_id": current.settings.client_id,
+                },
+            )
+            if response.get("error") == "invalid_grant":
+                attr.evolve(current, refresh_token=None).save()
+                raise LoginRequiredError(f"the sign-in was revoked or expired; {again}")
+            return Login.from_token_response(
+                response,
+                service_url=current.service_url,
+                settings=current.settings,
+                token_endpoint=current.token_endpoint,
+                refresh_token=current.refresh_token,
+            ).save()
+
+
+@contextmanager
+def _refresh_lock(service_url: str) -> Iterator[None]:
+    path = login_path(service_url)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # long enough for a holder's token request to time out on its own
+    lock = FileLock(path.with_suffix(".lock"), timeout=REFRESH_LOCK_SECONDS)
+    try:
+        lock.acquire()
+    except FileLockTimeout as error:
+        raise LoginTimeoutError(
+            f"another process has held the sign-in lock for {service_url} "
+            f"for over {REFRESH_LOCK_SECONDS} s"
+        ) from error
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):

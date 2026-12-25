@@ -5,6 +5,8 @@ import hashlib
 import json
 import socket
 import stat
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -67,6 +69,7 @@ class FakeProvider:
         self.forged_state = None
         self.refresh_tokens = {"refresh-0"}
         self.issued = 0
+        self.refresh_delay = 0
         handler = type("Handler", (_Handler,), {"provider": self})
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -117,6 +120,7 @@ class FakeProvider:
                     return 400, {"error": poll}
                 return 200, self.tokens()
             case {"grant_type": "refresh_token", "refresh_token": refresh}:
+                threading.Event().wait(self.refresh_delay)
                 if refresh not in self.refresh_tokens:
                     return 400, {"error": "invalid_grant"}
                 if form.get("scope", self.granted_scope) != self.granted_scope:
@@ -500,8 +504,81 @@ def test_refresh_rotates_and_revoked_refresh_requires_login(
     assert Login.load(provider.url) == second
 
     with pytest.raises(LoginRequiredError, match="xorq catalog login"):
-        first.refresh()  # the rotated-out refresh token is rejected
-    assert Login.load(provider.url) == second  # the newer login is kept
+        attr.evolve(second, refresh_token="refresh-0").save().refresh()
+    assert Login.load(provider.url).refresh_token is None  # nothing usable is kept
+
+
+def _refreshes(provider: FakeProvider) -> list:
+    return [
+        form
+        for (path, form) in provider.requests
+        if path == "/token" and form.get("grant_type") == "refresh_token"
+    ]
+
+
+def test_stale_login_refresh_uses_the_newer_cached_login(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    stale = sign_in(provider.url, device=True, emit=lambda event: None)
+    newer = stale.refresh()  # as another process would have
+
+    assert stale.refresh() == newer  # no exchange of the retired token
+    assert len(_refreshes(provider)) == 1
+
+
+def test_stale_login_refresh_spends_the_newer_refresh_token(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    stale = sign_in(provider.url, device=True, emit=lambda event: None)
+    newer = attr.evolve(stale.refresh(), expires_at=0).save()
+
+    refreshed = stale.refresh()
+
+    assert _refreshes(provider)[-1]["refresh_token"] == newer.refresh_token
+    assert refreshed.refresh_token in provider.refresh_tokens
+    assert Login.load(provider.url) == refreshed
+
+
+def test_refresh_after_logout_requires_login(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    signed_in = sign_in(provider.url, device=True, emit=lambda event: None)
+    login_module.sign_out(provider.url)
+
+    with pytest.raises(LoginRequiredError, match="not signed in"):
+        signed_in.refresh()
+    assert Login.load(provider.url) is None
+
+
+def test_parallel_refreshes_keep_the_rotated_token(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    attr.evolve(
+        sign_in(provider.url, device=True, emit=lambda event: None), expires_at=0
+    ).save()
+    provider.refresh_delay = 0.5  # the requests would overlap without the lock
+    script = (
+        "import sys; from xorq.catalog.login import Login; "
+        "print(Login.load(sys.argv[1]).refresh().refresh_token)"
+    )
+    children = [
+        subprocess.Popen(
+            # inherits XDG_CONFIG_HOME from the config_home fixture
+            [sys.executable, "-c", script, provider.url],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    results = [child.communicate(timeout=60) for child in children]
+
+    assert [child.returncode for child in children] == [0, 0], results
+    assert len(_refreshes(provider)) == 1
+    (rotated,) = {out.strip() for (out, _) in results}
+    cached = Login.load(provider.url)
+    assert cached.refresh_token == rotated
+    assert rotated in provider.refresh_tokens and not cached.expired
 
 
 def test_revoked_refresh_token_leaves_nothing_usable(
