@@ -182,6 +182,21 @@ def test_legacy_scalar_window_bounds(compiler, t):
     assert compiler.from_yaml(doc).equals(expr)
 
 
+def test_legacy_float_window_bounds_reload_as_range(compiler, t):
+    # a build made before the frame kind was recorded: float offsets could
+    # only have come from a RANGE frame, so they reload as one
+    win = ibis.range_window(preceding=2.5, following=0.5, order_by=t.a, group_by=t.b)
+    expr = t.select(total=t.c.sum().over(win))
+    doc = compiler.to_yaml(expr)
+    root = doc["definitions"][RegistryEnum.nodes][doc["expression"][RefEnum.node_ref]]
+    window = root["values"]["total"]
+    window.pop("how")
+    window.update(start=2.5, end=0.5)
+    reloaded = compiler.from_yaml(doc)
+    assert reloaded.op().values["total"].how == "range"
+    assert reloaded.equals(expr)
+
+
 def test_sparse_range_window_after_build(tmp_path):
     t = xo.memtable({"period": [1, 2, 3, 5, 6, 7, 8]})
     bounds = {"preceding": 3, "following": 0, "order_by": t.period}
