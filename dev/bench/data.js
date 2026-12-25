@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798064289797,
+  "lastUpdate": 1798226332414,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -119150,6 +119150,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.23127647319349004",
             "extra": "mean: 1.6876931393999939 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5bae2131f5df7f83e56f6c93317cd321b00706a0",
+          "message": "fix(ibis_yaml): keep window frame kind and typed bounds in expr.yaml (#2838)\n\n## Problem\n\n`expr.yaml` dropped a window's frame kind (`how`) and stored each bound\nas a bare offset, with no direction or type. On reload an\ninteger-bounded RANGE window became a ROWS window, so a four-quarter\nRANGE window turned into a four-row window: with quarters 1, 2, 3 and 5\nreported, the reloaded expression treated those four observations as\nconsecutive and counted quarter 5 together with quarters 1 to 3. Frames\nentirely before or after the row lost a direction on reload as well,\nROWS frames included. A float-bounded RANGE frame did reload as RANGE.\n\nReloading on `origin/main` (203e01fa1), `build_expr` then `load_expr`,\nframe as `(how, (start, preceding), (end, preceding))`:\n\n```\nrows(-4,-2): built ('rows', (4, True), (2, True)) loaded ('rows', (4, True), (2, False))\nrows(1,3): built ('rows', (1, False), (3, False)) loaded ('rows', (1, True), (3, False))\nrange(-2.5,0.5): built ('range', (2.5, True), (0.5, False)) loaded ('range', (2.5, True), (0.5, False))\nrange(-3,0): built ('range', (3, True), (0, False)) loaded ('rows', (3, True), (0, False))\n```\n\n## Fix\n\n- Serialize `how` on `WindowFunction`, and each bound as a full\n`WindowBoundary` (value, direction, dtype). One-sided frames and\ninterval bounds (`ibis.interval(days=3)`) now round-trip as well.\n- Documents without `how` (older builds) load with their historical\ninterpretation.\n- Bump `BUILD_FORMAT_VERSION` to 3: #2832 took 2 for storing each pickle\nonce. `build_format.py` lists what each version means, and a test\nasserts the number, so a bump that does not update the test fails. Two\nchanges bumping to the same number would make the same edit to the\nconstant and the test and merge clean; only their lines in the version\nlist can conflict.\n\n## Compatibility\n\n- **Breaking: a `node_hash` an older build recorded for a window, or for\nany node above one, no longer finds its node.** The new spelling changes\nthe `node_hash` of every window node and every node above it, so such a\nhash copied from a format 1 or 2 build's `expr.yaml` or lineage\n(`--to-unbind-hash`, `serve-unbound`) reports \"found no node\". Rebuild\nto get current hashes. No old-spelling lookup is kept: it would\nrecompute every older format's hashes on each miss. Hashes of nodes with\nno window beneath them are unchanged, and tag lookups are unaffected.\n- **Existing builds are not repaired.** A build saved before this change\nhas no record of a window's frame kind or bound directions, and still\nreloads with the readings above. Every window node in such a build lacks\nthe `how` key, so its absence marks the build's age, not a wrong frame;\nrebuild a build whose windows are RANGE frames or one-sided frames.\n- **Only `node_hash` changes.** The build hash (the build directory's\nname) and the cache keys are unchanged, so a rebuild lands in the same\nbuild directory, and no cache entry is invalidated. Measured on the same\nexpression, `origin/main` (203e01fa1) vs this branch, before #2832 was\nmerged in:\n\n  ```\norigin/main: rows expr_hash 4268f682b625 content_hash\nef150283cf2c8224602634df4dc13904\nParquetCache key xorq_cache-e3ecee942a3fe28123f1b8139e95b872\nParquetSnapshotCache key\nxorq_cache-snapshot-8d255745e2359b7ed6825eab080692a8\nrange expr_hash 939f833e0b1c content_hash\nef150283cf2c8224602634df4dc13904\nbranch: rows expr_hash 4268f682b625 content_hash\n338e4b7d3ec27bb28d67e4043c1caef6\nParquetCache key xorq_cache-e3ecee942a3fe28123f1b8139e95b872\nParquetSnapshotCache key\nxorq_cache-snapshot-8d255745e2359b7ed6825eab080692a8\nrange expr_hash 939f833e0b1c content_hash\ne782d705eba41ecaf3dd903ff22238ba\n  ```\n\nOn `origin/main` the ROWS and RANGE windows shared one `content_hash`;\nhere they differ.\n- Xorq 0.5.3 and 0.5.4, which check the build format version, refuse\nformat 3 builds. Earlier releases do not check it.\n\n## Tests\n\n- `test_window_frame_roundtrip`: ROWS/RANGE with bounds on both sides,\none-sided, unbounded, and float bounds.\n- `test_interval_window_frame_roundtrip`: interval RANGE bound.\n- `test_legacy_scalar_window_bounds`: old scalar-bound documents still\nload.\n- `test_legacy_window_with_an_unbounded_side`: older documents with no\nstart, and with no end, load (an unbounded side has no key).\n- `test_legacy_float_window_bounds_reload_as_range`: an older document\nwith float bounds reloads as a RANGE frame.\n- `test_sparse_range_window_after_build`: executes a RANGE and a ROWS\ncount over sparse periods before and after `build_expr`/`load_expr`.\n- `test_build_format_versions_are_pinned`: `BUILD_FORMAT_VERSION` is 3.\n- The two `WindowFunction` `node_token` goldens are updated to the new\nspelling.\n\nRevert probes, each on this branch's head with one change, over\n`test_window_functions.py`, `test_node_token_goldens.py` and\n`test_build_format_version.py` (138 tests, all passing unprobed):\n\n- `translate.py` replaced by `origin/main`'s: 13 fail, namely\n`test_aggregation_window`, the six integer RANGE cases of\n`test_window_frame_roundtrip` (`[range-bounds1]` to `[range-bounds6]`),\n`test_interval_window_frame_roundtrip`, both legacy tests,\n`test_sparse_range_window_after_build`, and the two `WindowFunction`\ngoldens. `[rows-bounds0]` and the float case `[range-bounds7]` pass\nthere too.\n- The legacy arm returning a constant `\"rows\"`: only\n`test_legacy_float_window_bounds_reload_as_range` fails.\n- `BUILD_FORMAT_VERSION = 2`: only\n`test_build_format_versions_are_pinned` fails.\n- The legacy arm's `if \"start\" in yaml_dict` guard deleted: only\n`test_legacy_window_with_an_unbounded_side[no-start]` fails.\n- The legacy arm's `if \"end\" in yaml_dict` guard deleted: only\n`test_legacy_window_with_an_unbounded_side[no-end]` fails.\n\n`test_cli.py`, `test_run_unbound_hash.py` and\n`test_run_unbound_lineage_hash.py` give 26 failures locally, each a\nrefused postgres connection (no server running locally); the same 26\ntest IDs fail with the old-spelling lookup still in place. A separate\nreviewer re-ran the baseline and the first three revert probes one\ncommit earlier, before the unbounded-side test was added (136 tests\nthen), and reproduced them, and reproduced the 26 postgres failures by\ncount, not by test ID; the two guard probes are the author's and were\nnot independently re-run.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2026-12-25T14:13:22-05:00",
+          "tree_id": "54c562b372a2a1eda99a7e0dcd6bffe3f79be84e",
+          "url": "https://github.com/xorq-labs/xorq/commit/5bae2131f5df7f83e56f6c93317cd321b00706a0"
+        },
+        "date": 1798226326499,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 10.264621417582722,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00527229264081893",
+            "extra": "mean: 97.42200509090924 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.420526650894843,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03427251890839585",
+            "extra": "mean: 292.3526410000022 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.1383737350508525,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11588981947358187",
+            "extra": "mean: 878.4461282000052 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.134566082484223,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05430148456982821",
+            "extra": "mean: 319.02342260000296 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.9118278355815255,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004602822853331411",
+            "extra": "mean: 255.63497219998226 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.3654754230308725,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03927690307177382",
+            "extra": "mean: 297.13483959999394 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 313.0566048601883,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003985895603135357",
+            "extra": "mean: 3.1943105000023944 msec\nrounds: 432"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 6.822608965722812,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08701174175355554",
+            "extra": "mean: 146.57149560000562 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 40.53335388523146,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007784780509155254",
+            "extra": "mean: 24.671040122449753 msec\nrounds: 49"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 17.324190058926288,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007979704056603275",
+            "extra": "mean: 57.722756249995655 msec\nrounds: 20"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 27.245508186493662,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009584331598617444",
+            "extra": "mean: 36.70329777499717 msec\nrounds: 40"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 15.776736543548232,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00886195371361698",
+            "extra": "mean: 63.3844646666767 msec\nrounds: 18"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 13.114951135911753,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0033214838794318555",
+            "extra": "mean: 76.24885442857428 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 9.195924872608021,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0034335005456157053",
+            "extra": "mean: 108.74382009999977 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 6.32722231341137,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009147201796614286",
+            "extra": "mean: 158.04723628571895 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 6.1271634254541665,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007967900051895054",
+            "extra": "mean: 163.20765916666838 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.060406912082701,
+            "unit": "iter/sec",
+            "range": "stddev: 0.041849684052778884",
+            "extra": "mean: 326.75393459998077 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.8764918047811348,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04622030686247523",
+            "extra": "mean: 257.96520420000206 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.181200687234871,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07709916544822083",
+            "extra": "mean: 458.463086800009 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.3454531951813746,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06746722543065868",
+            "extra": "mean: 426.35683460000564 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.8722870845668298,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06447025839257255",
+            "extra": "mean: 534.1061252000031 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 2.00196151388346,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08633323213594912",
+            "extra": "mean: 499.5101019999993 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.6103118797233757,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12605007698591894",
+            "extra": "mean: 620.9977163999952 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.5358400914554076,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08269215070394312",
+            "extra": "mean: 651.109451800005 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.2902386834990873,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11608240572832867",
+            "extra": "mean: 775.050393999993 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.7725112175554332,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1596096734527014",
+            "extra": "mean: 1.2944795846000035 sec\nrounds: 5"
           }
         ]
       }
