@@ -175,6 +175,32 @@ def test_legacy_scalar_window_bounds(compiler, t):
     assert compiler.from_yaml(doc).equals(expr)
 
 
+@pytest.mark.parametrize(
+    ("bounds", "legacy"),
+    [
+        pytest.param((None, 0), {"end": 0}, id="no-start"),
+        pytest.param((-3, None), {"start": 3}, id="no-end"),
+    ],
+)
+def test_legacy_window_with_an_unbounded_side(
+    compiler: YamlExpressionTranslator,
+    t: ir.Table,
+    bounds: tuple[int | None, int | None],
+    legacy: dict[str, int],
+) -> None:
+    # an older build wrote no key for an unbounded side (cumsum, row_number
+    # over order_by): the legacy arm must not look the absent key up
+    win = ibis.window(order_by=t.a, group_by=t.b, rows=bounds)
+    expr = t.select(total=t.c.sum().over(win))
+    doc = compiler.to_yaml(expr)
+    root = doc["definitions"][RegistryEnum.nodes][doc["expression"][RefEnum.node_ref]]
+    window = root["values"]["total"]
+    for key in ("how", "start", "end"):
+        window.pop(key, None)
+    window.update(legacy)
+    assert compiler.from_yaml(doc).equals(expr)
+
+
 def test_legacy_float_window_bounds_reload_as_range(compiler, t):
     # a build made before the frame kind was recorded: the legacy arm reads
     # float offsets as ibis.window does, as a RANGE frame

@@ -27,8 +27,9 @@ def write_build_metadata(build_path: Path, metadata: dict[str, Any]) -> None:
 
 
 def test_build_format_versions_are_pinned() -> None:
-    # build_format.py lists each version; a second change claiming the same
-    # number (two PRs bumping 2 to 3 for different schemas) fails here
+    # a bump that does not update this test fails here. Two changes bumping to
+    # the same number make the same edit to both lines and merge clean: only
+    # their lines in build_format.py's version list can conflict
     assert BUILD_FORMAT_VERSION == 3
 
 
