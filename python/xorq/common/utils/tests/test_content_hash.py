@@ -781,15 +781,3 @@ def test_dtype_and_schema_refs_are_pinned(t: ibis.Expr) -> None:
         "schema_cac1a37a6320",
         "schema_e14435594ed7",
     ]
-
-
-def test_a_context_and_a_build_format_version_are_refused_together() -> None:
-    # the context carries its own build_format_version; one passed beside it
-    # would otherwise be ignored
-    t = xo.memtable({"a": [1]})
-    with pytest.raises(ValueError, match="only without a context"):
-        content_hash(
-            t.op(),
-            context=TranslationContext(),
-            build_format_version=1,
-        )

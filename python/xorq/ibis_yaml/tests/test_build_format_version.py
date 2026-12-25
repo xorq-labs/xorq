@@ -8,7 +8,6 @@ import pytest
 
 import xorq.api as xo
 from xorq.common.exceptions import BuildFormatVersionError
-from xorq.ibis_yaml.build_format import TYPED_WINDOW_FRAMES_VERSION
 from xorq.ibis_yaml.compiler import BUILD_FORMAT_VERSION, build_expr, load_expr
 from xorq.ibis_yaml.enums import DumpFiles
 
@@ -31,7 +30,6 @@ def test_build_format_versions_are_pinned() -> None:
     # build_format.py lists each version; a second change claiming the same
     # number (two PRs bumping 2 to 3 for different schemas) fails here
     assert BUILD_FORMAT_VERSION == 3
-    assert TYPED_WINDOW_FRAMES_VERSION == 3
 
 
 def test_build_writes_current_format_version(build_path: Path) -> None:

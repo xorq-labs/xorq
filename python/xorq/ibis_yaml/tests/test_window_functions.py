@@ -1,20 +1,13 @@
 from __future__ import annotations
 
-from pathlib import Path
-
-import pandas as pd
 import pytest
 
 import xorq.api as xo
 import xorq.vendor.ibis as ibis
-import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.types as ir
-from xorq.caching.strategy import SnapshotStrategy
-from xorq.common.utils.node_utils import find_by_expr_hash
 from xorq.ibis_yaml.compiler import (
     YamlExpressionTranslator,
     build_expr,
-    load_build,
     load_expr,
 )
 from xorq.ibis_yaml.enums import RefEnum, RegistryEnum
@@ -208,104 +201,3 @@ def test_sparse_range_window_after_build(tmp_path):
     for result in (expr.execute(), loaded.execute()):
         assert result.by_value.tolist() == [1, 2, 3, 3, 3, 3, 4]
         assert result.by_row.tolist() == [1, 2, 3, 4, 4, 4, 4]
-
-
-@pytest.mark.parametrize(
-    ("how", "op_type", "node_hash"),
-    [
-        # the node_hash values build format 1 (before the frame kind was
-        # recorded) wrote for these nodes, read from such a build's expr.yaml;
-        # a format 2 build (pickles stored once) writes the same values
-        pytest.param(
-            "rows", ops.Project, "d5c406a5106bedabed46830b9b22f5bb", id="rows-Project"
-        ),
-        pytest.param(
-            "rows", ops.Filter, "5d0669f343e86fa0ca788aea854e32ef", id="rows-Filter"
-        ),
-        pytest.param(
-            "range", ops.Project, "d5c406a5106bedabed46830b9b22f5bb", id="range-Project"
-        ),
-        pytest.param(
-            "range", ops.Filter, "5d0669f343e86fa0ca788aea854e32ef", id="range-Filter"
-        ),
-        # the hashes origin/main gives these nodes as built, over the memtable
-        # (SnapshotStrategy): what a version 4 sidecar recorded
-        pytest.param(
-            "rows",
-            ops.Project,
-            "44eedf5be82a8be604cccbcb260e897a",
-            id="as-built-rows-Project",
-        ),
-        pytest.param(
-            "rows",
-            ops.Filter,
-            "a20b7b4b4274f3ee199972a77464df57",
-            id="as-built-rows-Filter",
-        ),
-        pytest.param(
-            "range",
-            ops.Project,
-            "44eedf5be82a8be604cccbcb260e897a",
-            id="as-built-range-Project",
-        ),
-        pytest.param(
-            "range",
-            ops.Filter,
-            "a20b7b4b4274f3ee199972a77464df57",
-            id="as-built-range-Filter",
-        ),
-    ],
-)
-def test_format_1_node_hash_finds_window_node(
-    tmp_path: Path, how: str, op_type: type, node_hash: str
-) -> None:
-    t = xo.memtable(
-        pd.DataFrame({"a": [1, 2, 3, 5, 6], "c": [1.0, 2.0, 3.0, 4.0, 5.0]}), name="t"
-    )
-    win = ibis.window(order_by=t.a, **{how: (-3, 0)})
-    expr = t.mutate(x=t.c.sum().over(win)).filter(xo._.x > 2)
-    loaded = load_build(build_expr(expr, builds_dir=tmp_path))
-    found = find_by_expr_hash(
-        loaded.expr,
-        node_hash,
-        typs=(ops.Relation,),
-        strategy=SnapshotStrategy(),
-        as_stored=loaded.stored_nodes,
-    )
-    assert isinstance(found, op_type)
-
-
-def test_a_missed_hash_over_an_interval_window_finds_no_node(tmp_path: Path) -> None:
-    # an interval bound has no format 1 spelling, so the format 1 retry skips
-    # the window rather than failing the lookup
-    t = xo.memtable(
-        pd.DataFrame(
-            {"d": pd.to_datetime(["2024-01-01", "2024-01-03"]), "c": [1.0, 2.0]}
-        ),
-        name="t",
-    )
-    win = ibis.range_window(preceding=ibis.interval(days=3), following=0, order_by=t.d)
-    expr = t.mutate(x=t.c.sum().over(win)).filter(xo._.x > 0)
-    loaded = load_build(build_expr(expr, builds_dir=tmp_path))
-    with pytest.raises(ValueError, match="found no node with hash"):
-        find_by_expr_hash(
-            loaded.expr,
-            "0" * 32,
-            typs=(ops.Relation,),
-            strategy=SnapshotStrategy(),
-            as_stored=loaded.stored_nodes,
-        )
-
-
-def test_a_format_1_node_hash_is_no_strategy_token() -> None:
-    # without SnapshotStrategy the finder matches the strategy's own token:
-    # the format 1 spelling of this Filter, a20b7b..., names no node under it
-    t = xo.memtable(
-        pd.DataFrame({"a": [1, 2, 3, 5, 6], "c": [1.0, 2.0, 3.0, 4.0, 5.0]}), name="t"
-    )
-    win = ibis.window(order_by=t.a, rows=(-3, 0))
-    expr = t.mutate(x=t.c.sum().over(win)).filter(xo._.x > 2)
-    with pytest.raises(ValueError, match="found no node with hash"):
-        find_by_expr_hash(
-            expr, "a20b7b4b4274f3ee199972a77464df57", typs=(ops.Relation,)
-        )

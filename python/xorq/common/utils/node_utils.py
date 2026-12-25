@@ -14,7 +14,6 @@ from xorq.common.utils.graph_utils import (
     replace_nodes,
     walk_nodes,
 )
-from xorq.vendor.ibis.common.graph import Node
 from xorq.vendor.ibis.expr.operations import UnboundTable
 
 
@@ -103,14 +102,6 @@ def only_match(matches, description):
             raise ValueError(f"found multiple nodes with {description}")
 
 
-def _format_1_hash(node: Node) -> str | None:
-    # compute_expr_hash's SnapshotStrategy arm, spelled as build format 1
-    try:
-        return content_hash(node.to_expr().ls.untagged.op(), build_format_version=1)
-    except NotImplementedError:
-        return None
-
-
 def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None, as_stored=None):
     """Return the one node of *expr* among *typs* whose hash is *to_replace_hash*.
 
@@ -148,15 +139,6 @@ def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None, as_stored
         # node above one, hashes as itself. A loaded duckdb table does not,
         # so its version 4 hash still misses, as on main.
         matches = matching(lambda node: compute_expr_hash(node, strategy))
-    if not matches and isinstance(strategy, SnapshotStrategy):
-        # a node_hash a format 1 or 2 build recorded: it spelled a window
-        # frame as bare offsets, so a window, and every node above one, hashed
-        # otherwise than the current format hashes it
-        matches = matching(lambda node: _format_1_hash(stored.get(node, node)))
-    if not matches and stored:
-        # the same spelling, of the expression as built: a version 4 sidecar's
-        # hash (above) of a window over a loaded memtable
-        matches = matching(lambda node: _format_1_hash(node))
     if not matches and isinstance(strategy, SnapshotStrategy):
         # a hash from a build made before node_hash: the strategy's own
         # token, which this finder matched then and pinned hashes carry. A

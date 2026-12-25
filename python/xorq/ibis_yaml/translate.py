@@ -40,7 +40,6 @@ from xorq.expr.relations import (
     into_backend,
     snapshot_pin,
 )
-from xorq.ibis_yaml.build_format import TYPED_WINDOW_FRAMES_VERSION
 from xorq.ibis_yaml.common import (
     TranslationContext,
     _translate_type,
@@ -464,25 +463,6 @@ def _window_function_to_yaml(
 
     if op.order_by:
         result["order_by"] = [context.translate_to_yaml(expr) for expr in op.order_by]
-
-    if (
-        context.build_format_version is not None
-        and context.build_format_version < TYPED_WINDOW_FRAMES_VERSION
-    ):
-        # an older format spelled each bound as its bare offset, with no
-        # frame kind or direction: the node_hash such a build recorded
-        for key in ("start", "end"):
-            if (bound := getattr(op, key)) is not None:
-                if not isinstance(bound.value, ops.Literal):
-                    # an interval, cast or expression bound: origin/main's
-                    # writer read a bound's literal "value" and raised on
-                    # one, so a format 2 build holds no node_hash for it
-                    raise NotImplementedError(
-                        f"build format {context.build_format_version} spells a "
-                        f"window bound only as a literal offset, not {bound.value!r}"
-                    )
-                result[key] = context.translate_to_yaml(bound.value)["value"]
-        return freeze(result)
 
     # The same integer bounds can describe either ROWS or RANGE. Preserve
     # typed boundaries too, including frames entirely before or after this row.

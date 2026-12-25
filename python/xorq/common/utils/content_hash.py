@@ -46,10 +46,7 @@ from xorq.vendor.ibis.expr.schema import Schema
 
 
 def content_hash(
-    node: Node | Schema,
-    context: Any = None,
-    warmed: set[Node] | None = None,
-    build_format_version: int | None = None,
+    node: Node | Schema, context: Any = None, warmed: set[Node] | None = None
 ) -> str:
     """Return the content hash of *node*.
 
@@ -68,23 +65,12 @@ def content_hash(
     warmed
         Nodes already translated into *context*, shared with the other
         calls on the same context so each node is warmed once. Mutated.
-    build_format_version
-        Hash *node* as a build of that format recorded it (see
-        ``TranslationContext.build_format_version``); None is the current
-        format. Only without *context*: a context carries its own
-        ``build_format_version``, so passing both is refused.
 
     Contract
     --------
-    Raises ``ValueError`` for both *context* and *build_format_version*.
     Raises what the node's yaml handler raises (``NotImplementedError`` for a
     type with no translation rule) and warns what it warns.
     """
-    if context is not None and build_format_version is not None:
-        raise ValueError(
-            "pass build_format_version only without a context; set the "
-            "context's own build_format_version instead"
-        )
     if isinstance(node, Schema):
         return tokenize(node)
     # ibis_yaml imports this module; resolve the cycle at call time
@@ -97,7 +83,7 @@ def content_hash(
 
     with ExitStack() as stack:
         if context is None:
-            context = TranslationContext(build_format_version=build_format_version)
+            context = TranslationContext()
             stack.enter_context(SnapshotStrategy().normalization_context(node))
         # children first, so the handlers' recursion stays one level deep
         warm_translate_to_yaml(node, context, warmed)

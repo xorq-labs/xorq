@@ -23,11 +23,11 @@ from xorq.ibis_yaml.enums import DumpFiles
 #      cannot resolve. node_hash is unchanged: a pickle's ref keeps its
 #      content_hash.
 #   3: records a window's frame kind and typed, directed bounds; an older
-#      build spelled each bound as its bare offset, and hashed it so.
+#      build spelled each bound as its bare offset, and hashed it so. An
+#      older build still loads, but the node_hash it recorded for a window,
+#      and for every node above one, finds no node: rebuild for current hashes.
 # A new format takes the next number and a line here; the tests pin both.
 BUILD_FORMAT_VERSION = 3
-# the first format to record a window's frame kind and typed bounds
-TYPED_WINDOW_FRAMES_VERSION = 3
 LEGACY_BUILD_FORMAT_VERSION = "0.0.0"
 
 
