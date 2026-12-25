@@ -40,9 +40,30 @@ service_url: https://catalog.example/
 
 Tokens, object-store locations, signed URLs, and cloud credentials are not part of the committed configuration.
 
-## Authenticate at runtime
+## Sign in to the service
 
-For private reads and all writes, provide the short-lived bearer token issued by the service:
+Sign in once per service with its URL:
+
+```bash
+xorq catalog login https://catalog.example/
+```
+
+Xorq reads the service's sign-in settings from `https://catalog.example/.well-known/xorq-catalog`, opens your browser at the service's identity provider, and caches the result. On a machine without a browser, or when the local callback ports are taken, it prints a URL and a code to enter on another device instead; pass `--device` to ask for that directly.
+
+The sign-in is stored in `~/.config/xorq/catalog/logins/` (under `$XDG_CONFIG_HOME` when set), one file per service, readable only by you. It holds a refresh token, so you don't sign in again until the provider revokes it or it expires.
+
+```bash
+xorq catalog login https://catalog.example/ --status   # issuer and expiry; no tokens printed
+xorq catalog logout https://catalog.example/           # delete the cached sign-in
+```
+
+`--status` exits with status 1 when nothing usable is cached. Both `login` and `login --status` take `--json` for scripts: each line is one JSON object, and tokens are never printed.
+
+Once signed in, nothing else needs copying. For each private read and each write, Xorq asks the service for a short-lived catalog token, read or write as the operation needs. It reuses that token until shortly before it expires, and asks for a new one if the service refuses it. `xorq catalog clone` of a catalog under a signed-in service also configures Git, so `clone`, `push`, `pull` and plain `git` commands in the catalog authenticate the same way. The token reaches Git through a credential helper and is never written to the Git config or the remote URL.
+
+## Authenticate with a token instead
+
+Where signing in is not possible, as in CI, provide a short-lived bearer token issued by the service. When `XORQ_CATALOG_TOKEN` is set it is used as given, and nothing is minted from a sign-in:
 
 ```bash
 export XORQ_CATALOG_TOKEN='your-short-lived-token'
@@ -51,7 +72,7 @@ export XORQ_CATALOG_TOKEN_SERVICE_URL=https://catalog.example/
 
 Xorq reads `XORQ_CATALOG_TOKEN` for each hosted blob request, so a refreshed token takes effect without changing or recreating the catalog. `XORQ_CATALOG_TOKEN_SERVICE_URL` scopes that credential to one hosted service; Xorq will not send it to a catalog on another origin or base path. The token is never written to Git and is not sent to the signed object-storage URL. Public downloads can work without a token when the service permits anonymous access.
 
-`XORQ_CATALOG_TOKEN` is not passed to Git. Configure Git separately to use the catalog token as the HTTP Basic password, for example with `x-access-token` as the username, through a credential helper or prompt. Never embed it in the remote URL.
+In a catalog cloned while you were signed in, Xorq's Git credential helper answers with `XORQ_CATALOG_TOKEN` under the same scoping. Otherwise `XORQ_CATALOG_TOKEN` is not passed to Git: configure Git separately to use the catalog token as the HTTP Basic password, for example with `x-access-token` as the username, through a credential helper or prompt. Never embed it in the remote URL.
 
 ## Clone and use the catalog
 

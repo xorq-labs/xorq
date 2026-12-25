@@ -117,6 +117,10 @@ CATALOG_GROUPS = (
         ("pin", "unpin"),
     ),
     (
+        "Hosted service",
+        ("login", "logout"),
+    ),
+    (
         "Sync, audit, replay",
         (
             "push",

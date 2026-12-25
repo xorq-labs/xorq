@@ -391,9 +391,18 @@ def _set_catalog_remote(
     The effective URL can differ from *remote_url* (``insteadOf`` rewrites),
     so the hosted binding is checked again once the remote exists.
     """
+    from xorq.catalog.catalog_token import (  # noqa: PLC0415
+        helper_service,
+        register_credential_helper,
+        same_service,
+    )
+
     remote = catalog.set_remote(catalog_constants.DEFAULT_REMOTE, remote_url)
     if hosted is not None:
         _ = catalog.backend.content_store
+        service_url = helper_service(remote_url)
+        if service_url is not None and same_service(service_url, hosted.service_url):
+            register_credential_helper(catalog.repo_path, service_url)
     return remote
 
 
@@ -3900,6 +3909,178 @@ def serve_unbound(
     # Span covers startup only; server.wait() runs outside to avoid a never-exported span.
     logger.info(f"Serving entry {entry!r} on {flight_url.to_location()}")
     server.wait()
+
+
+@cli.command()
+@click.argument("service_url")
+@click.option(
+    "--device",
+    is_flag=True,
+    help="Sign in with a code on another device (for machines without a browser).",
+)
+@click.option(
+    "--status",
+    is_flag=True,
+    help="Show the cached sign-in instead of signing in; exits 1 if none is usable.",
+)
+@click.option(
+    "--json", "as_json", is_flag=True, help="Print JSON lines and nothing else."
+)
+@click.option(
+    "--settings-file",
+    hidden=True,
+    type=click.Path(dir_okay=False, exists=True),
+    help="Read the service's sign-in settings from a file (development only).",
+)
+def login(
+    service_url: str,
+    device: bool,
+    status: bool,
+    as_json: bool,
+    settings_file: str | None,
+) -> None:
+    """Sign in to the hosted catalog service at SERVICE_URL.
+
+    Opens a browser for the identity provider, or prints a code to enter on
+    another device, and caches the tokens under the xorq config directory.
+    """
+    from xorq.catalog.exceptions import LoginError  # noqa: PLC0415
+    from xorq.catalog.login import Login, sign_in  # noqa: PLC0415
+
+    def emit(event: dict) -> None:
+        if as_json:
+            click.echo(json.dumps(event))
+        else:
+            uri = event.get("verification_uri_complete") or event["verification_uri"]
+            click.echo(f"Open {uri} and enter the code {event['user_code']}.")
+
+    try:
+        if status:
+            cached = Login.load(service_url)
+            if cached is not None:
+                payload = cached.status()
+                click.echo(
+                    json.dumps(payload)
+                    if as_json
+                    else "\n".join(f"{key}: {value}" for key, value in payload.items())
+                )
+            if cached is None or not cached.usable:
+                if not as_json:
+                    click.echo(f"Not signed in to {service_url}.", err=True)
+                raise SystemExit(1)
+            return
+        result = sign_in(
+            service_url, device=device, settings_file=settings_file, emit=emit
+        )
+    except (LoginError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    status_payload = result.status()
+    click.echo(
+        json.dumps(
+            {"event": "result"}
+            | {key: status_payload[key] for key in ("service", "expires_at")}
+        )
+        if as_json
+        else f"Signed in to {service_url} until {status_payload['expires_at']}."
+    )
+
+
+@cli.command(hidden=True)
+@click.argument("operation")
+def credential(operation: str) -> None:
+    """Git credential helper for hosted catalogs (`git help credential`).
+
+    Answers `get` with a catalog token minted from the cached sign-in for the
+    service the repository URL lies under, and drops that token on `erase`,
+    which git sends when it was refused. When XORQ_CATALOG_TOKEN is set it
+    answers with that token instead, scoped by XORQ_CATALOG_TOKEN_SERVICE_URL
+    as for blob requests. Prints nothing for other URLs or when not signed in.
+    """
+    from xorq.catalog.catalog_token import (  # noqa: PLC0415
+        READ,
+        WRITE,
+        catalog_id_for,
+        catalog_token,
+        explicit_token_for,
+        forget,
+        forget_catalog_id,
+        signed_in_service,
+    )
+    from xorq.catalog.content_store import _CATALOG_TOKEN_ENV  # noqa: PLC0415
+    from xorq.catalog.exceptions import (  # noqa: PLC0415
+        LoginError,
+        ServiceRefusedError,
+    )
+
+    def answer(token: str | None) -> None:
+        if token is not None:
+            click.echo(f"username=x-access-token\npassword={token}")
+
+    fields = dict(
+        line.rstrip("\n").split("=", 1)
+        for line in click.get_text_stream("stdin")
+        if "=" in line
+    )
+    if operation not in ("get", "erase"):
+        return
+    if not {"protocol", "host", "path"} <= fields.keys():
+        return  # without useHttpPath the catalog cannot be named
+    url = f"{fields['protocol']}://{fields['host']}/{fields['path']}"
+    explicit_token = _CATALOG_TOKEN_ENV in os.environ  # xorq-style: disable=os-environ
+    if explicit_token:
+        if operation == "get":
+            answer(explicit_token_for(url))
+        return
+    if (service_url := signed_in_service(url)) is None:
+        return
+
+    def mint(catalog_id: str) -> str | None:
+        # git does not say whether it will fetch or push: ask for write, and
+        # settle for read where the caller's role allows only that
+        try:
+            return catalog_token(service_url, catalog_id, WRITE)
+        except ServiceRefusedError as error:
+            if error.code != "forbidden":
+                raise
+            return catalog_token(service_url, catalog_id, READ)
+
+    try:
+        if (catalog_id := catalog_id_for(service_url, url)) is None:
+            return
+        if operation == "erase":
+            for scope in (WRITE, READ):
+                forget(service_url, catalog_id, scope)
+            forget_catalog_id(service_url, url)
+            return
+        try:
+            answer(mint(catalog_id))
+        except ServiceRefusedError as error:
+            if error.code != "not_found":
+                raise
+            # the cached id is stale: the catalog was recreated at this URL
+            forget_catalog_id(service_url, url)
+            if (catalog_id := catalog_id_for(service_url, url)) is not None:
+                answer(mint(catalog_id))
+    except (LoginError, OSError) as error:
+        click.echo(f"xorq catalog credential: {error}", err=True)
+
+
+@cli.command()
+@click.argument("service_url")
+def logout(service_url: str) -> None:
+    """Forget the cached sign-in for the hosted catalog service at SERVICE_URL."""
+    from xorq.catalog.exceptions import LoginError  # noqa: PLC0415
+    from xorq.catalog.login import sign_out  # noqa: PLC0415
+
+    try:
+        removed = sign_out(service_url)
+    except (LoginError, OSError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(
+        f"Signed out of {service_url}."
+        if removed
+        else f"Not signed in to {service_url}."
+    )
 
 
 if __name__ == "__main__":
