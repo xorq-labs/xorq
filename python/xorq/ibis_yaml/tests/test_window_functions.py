@@ -3,9 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.compute as pc
 import pytest
 
 import xorq.api as xo
+import xorq.expr.datatypes as dt
 import xorq.vendor.ibis as ibis
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.types as ir
@@ -238,6 +240,43 @@ def test_format_1_node_hash_finds_window_node(
     win = ibis.window(order_by=t.a, **{how: (-3, 0)})
     expr = t.mutate(x=t.c.sum().over(win)).filter(xo._.x > 2)
     loaded = load_build(build_expr(expr, builds_dir=tmp_path))
+    found = find_by_expr_hash(
+        loaded.expr,
+        node_hash,
+        typs=(ops.Relation,),
+        strategy=SnapshotStrategy(),
+        as_stored=loaded.stored_nodes,
+    )
+    assert isinstance(found, op_type)
+
+
+@xo.udf.scalar.pyarrow
+def _double(x: dt.float64) -> dt.float64:
+    return pc.multiply(x, 2.0)
+
+
+def _window_over_udf_expr() -> ir.Table:
+    t = xo.memtable(
+        pd.DataFrame({"a": [1, 2, 3, 5, 6], "c": [1.0, 2.0, 3.0, 4.0, 5.0]}), name="t"
+    )
+    win = ibis.window(order_by=t.a, rows=(-3, 0))
+    return t.mutate(x=_double(t.c).sum().over(win)).filter(xo._.x > 4)
+
+
+@pytest.mark.parametrize(
+    ("op_type", "node_hash"),
+    [
+        # the node_hash values build format 2 (pickles stored once, frame
+        # kind not yet recorded) wrote for _window_over_udf_expr's nodes,
+        # read from such a build's expr.yaml
+        pytest.param(ops.Project, "16c3d2e0806c74695afb0fd0fc282362", id="Project"),
+        pytest.param(ops.Filter, "45edc0e96c1050166cffee12db1578e8", id="Filter"),
+    ],
+)
+def test_format_2_node_hash_finds_window_node(
+    tmp_path: Path, op_type: type, node_hash: str
+) -> None:
+    loaded = load_build(build_expr(_window_over_udf_expr(), builds_dir=tmp_path))
     found = find_by_expr_hash(
         loaded.expr,
         node_hash,
