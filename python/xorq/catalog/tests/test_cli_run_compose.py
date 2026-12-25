@@ -1469,6 +1469,150 @@ def test_catalog_union_command_schema_mismatch(
     assert "schemas must be equal" in result.output.lower()
 
 
+# --- -p on compose / join / union: saved as the parameter's default ---
+
+
+@pytest.fixture
+def param_entries(catalog_path: str, tmp_path: Path) -> str:
+    """Two entries sharing the parameter last_week (default 9) over one file:
+    shops a (week 3) and b (week 8)."""
+    orders = tmp_path / "orders.parquet"
+    pd.DataFrame({"shop": ["a", "b"], "week": [3, 8]}).to_parquet(orders)
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = deferred_read_parquet(orders, xo.connect(), table_name="orders")
+    last_week = xo.param("last_week", "int64", default=9)
+    catalog.add(t.filter(t.week <= last_week), aliases=("recent",))
+    catalog.add(t.filter(t.week <= last_week, t.week > 0), aliases=("early",))
+    return catalog_path
+
+
+_PARAM_COMMANDS = {
+    "compose": ("compose", "recent"),
+    "join": ("join", "recent", "early", "--on", "shop"),
+    "union": ("union", "recent", "early"),
+}
+
+
+def _rows(runner: CliRunner, catalog_path: str, name: str, *params: str) -> list:
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, "run", name, *params, "-o", "-", "-f", "csv"],
+    )
+    assert result.exit_code == 0, result.output
+    return sorted(result.stdout.splitlines()[1:])
+
+
+@pytest.mark.parametrize("command", _PARAM_COMMANDS.values(), ids=_PARAM_COMMANDS)
+def test_combining_with_p_saves_it_as_the_default(
+    runner: CliRunner, param_entries: str, command: tuple[str, ...]
+) -> None:
+    catalog_path = param_entries
+    for args in (
+        (*command, "-a", "plain"),
+        (*command, "-p", "last_week=5", "-a", "set"),
+    ):
+        result = runner.invoke(cli, ["--path", catalog_path, *args])
+        assert result.exit_code == 0, result.output
+
+    expected = _rows(runner, catalog_path, "plain", "-p", "last_week=5")
+    assert expected != _rows(runner, catalog_path, "plain")
+    assert _rows(runner, catalog_path, "set") == expected
+    # Still a parameter: a run overrides the saved default either way.
+    assert _rows(runner, catalog_path, "set", "-p", "last_week=9") == _rows(
+        runner, catalog_path, "plain"
+    )
+    assert _rows(runner, catalog_path, "set", "-p", "last_week=1") == []
+
+
+@pytest.mark.parametrize("command", _PARAM_COMMANDS.values(), ids=_PARAM_COMMANDS)
+@pytest.mark.parametrize(
+    ("param", "error"),
+    (
+        pytest.param("nope=1", "Unknown parameter 'nope'", id="unknown"),
+        pytest.param("last_week=soon", "is not a valid integer", id="wrong-type"),
+        pytest.param("last_week", "Expected key=value", id="no-value"),
+    ),
+)
+def test_combining_refuses_a_bad_p_and_catalogs_nothing(
+    runner: CliRunner,
+    param_entries: str,
+    command: tuple[str, ...],
+    param: str,
+    error: str,
+) -> None:
+    catalog_path = param_entries
+    before = set(Catalog.from_kwargs(path=catalog_path, init=False).list())
+    result = runner.invoke(
+        cli, ["--path", catalog_path, *command, "-p", param, "-a", "bad"]
+    )
+    assert result.exit_code == 2, result.output
+    assert error in result.output
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    assert set(catalog.list()) == before
+    assert not catalog.catalog_yaml.contains_alias("bad")
+
+
+def test_compose_p_settles_two_defaults_of_one_name(
+    runner: CliRunner, catalog_path: str, tmp_path: Path
+) -> None:
+    """Two entries declaring last_week with different defaults: -p gives the
+    name one default, so the composition binds."""
+    orders = tmp_path / "orders.parquet"
+    pd.DataFrame({"shop": ["a", "b"], "week": [3, 8]}).to_parquet(orders)
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = deferred_read_parquet(orders, xo.connect(), table_name="orders")
+    catalog.add(
+        t.filter(t.week <= xo.param("last_week", "int64", default=9)),
+        aliases=("src",),
+    )
+    u = xo.table(t.schema(), name="u")
+    catalog.add(
+        u.filter(u.week <= xo.param("last_week", "int64", default=1)),
+        aliases=("trn",),
+    )
+
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, "compose", "src", "trn", "-p", "last_week=5"]
+        + ["-a", "both"],
+    )
+    assert result.exit_code == 0, result.output
+    assert _rows(runner, catalog_path, "both") == ['"a",3']
+
+
+def test_catalog_compose_forwards_p_to_the_inner_compose(
+    catalog_with_source_and_transform, monkeypatch, tmp_path
+):
+    pre_built = tmp_path / "fake-build"
+    pre_built.mkdir()
+    (pre_built / DumpFiles.expr).write_text("# placeholder\n")
+    (pre_built / DumpFiles.requirements).write_text("")
+    captured = {}
+
+    def _write_build_path(*args, **kwargs):
+        idx = args.index("--emit-build-path-to")
+        Path(args[idx + 1]).write_text(str(pre_built))
+
+    monkeypatch.setattr(
+        "xorq.ibis_yaml.packager.uv_tool_run",
+        _fake_uv_tool_run(captured, side_effect=_write_build_path),
+    )
+    monkeypatch.setattr(cli_mod, "_stage_bundle_into_build", lambda *_: None)
+    monkeypatch.setattr(Catalog, "add", lambda *_, **__: MagicMock())
+
+    catalog_path, _, _ = catalog_with_source_and_transform
+    result = CliRunner().invoke(
+        cli,
+        ["--path", catalog_path, "compose", "src", "trn", "-p", "a=1", "-p", "b=2"],
+    )
+    assert result.exit_code == 0, result.output
+    args = captured["args"]
+    assert [args[i + 1] for i, a in enumerate(args) if a == "--params"] == [
+        "a=1",
+        "b=2",
+    ]
+
+
 def test_join_or_union_bundle_ignore_mismatch_skips_requirements_check(
     catalog_with_source_and_transform: tuple[str, str, str],
 ) -> None:

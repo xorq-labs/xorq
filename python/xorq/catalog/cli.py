@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 from xorq.cli import (
     CLICK_PASSTHROUGH,
+    _apply_cli_defaults,
     _get_cache_dir,
     _lazy_span,
     apply_pin_transform,
@@ -62,6 +63,7 @@ from xorq.cli_options import (
     json_option,
     limit_option,
     output_options,
+    params_default_option,
     params_option,
     rebind_backends_option,
     relocate_reads_option,
@@ -3012,6 +3014,7 @@ def _compose_via_reinvoke(ctx, catalog, entries):
     help="Show composition plan without building.",
 )
 @rename_params_option
+@params_default_option
 @click.option(
     "--use-this-venv/--no-use-this-venv",
     default=False,
@@ -3043,6 +3046,7 @@ def compose(
     cache_dir,
     dry_run,
     raw_rename_params,
+    raw_params,
     use_this_venv,
     emit_build_path_to,
 ):
@@ -3068,6 +3072,12 @@ def compose(
       xorq catalog compose source-table transform-step --dry-run
       # Rename a parameter on one entry of the composition
       xorq catalog compose src trn --rename-params trn,threshold,cutoff
+      # Save the composition with a new default for a parameter
+      xorq catalog compose src trn -p threshold=5
+
+    -p sets the default of every parameter of that name, after
+    --rename-params, so rename one first to set it apart. The parameter
+    stays open: `xorq catalog run -p` still overrides it.
     """
     from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
 
@@ -3090,7 +3100,10 @@ def compose(
                     if raw_rename_params
                     else None
                 )
-                expr = _compose_expr(catalog, entries, code, rename_map=rename_map)
+                expr = _apply_cli_defaults(
+                    _compose_expr(catalog, entries, code, rename_map=rename_map),
+                    raw_params,
+                )
 
                 if dry_run:
                     click.echo("Dry run — composition plan:")
@@ -3148,6 +3161,7 @@ def compose(
 @sync_option
 @one_alias_option(help="Also register this alias for the cataloged entry.")
 @cache_dir_option
+@params_default_option
 @ignore_venv_mismatch_option
 @rebind_backends_option
 @click.pass_context
@@ -3164,6 +3178,7 @@ def join(
     sync: bool,
     alias: str | None,
     cache_dir: str | None,
+    raw_params: tuple[str, ...],
     ignore_venv_mismatch: bool,
     rebind_backends: bool,
 ) -> None:
@@ -3181,6 +3196,9 @@ def join(
     Examples:
       # Inner-join two entries on a shared column and alias the result
       xorq catalog join orders customers --on customer_id --alias enriched-orders
+
+    -p sets the default of every parameter of that name, on both sides; a
+    later `xorq catalog run -p` still overrides it.
     """
     from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
     from xorq.ibis_yaml.combine import combine_errors, join_exprs  # noqa: PLC0415
@@ -3198,7 +3216,7 @@ def join(
         right_expr = _get_catalog_entry(catalog, right_entry).load_expr(
             cache_dir=cache_dir, con_cache=con_cache
         )
-        return join_exprs(
+        joined = join_exprs(
             left_expr,
             right_expr,
             on=on,
@@ -3209,6 +3227,7 @@ def join(
             rname=rname,
             rebind_backends=rebind_backends,
         )
+        return _apply_cli_defaults(joined, raw_params)
 
     with tracer.start_as_current_span("catalog.join") as span:
         span.set_attributes({"left_entry": left_entry, "right_entry": right_entry})
@@ -3238,6 +3257,7 @@ def join(
 @sync_option
 @one_alias_option(help="Also register this alias for the cataloged entry.")
 @cache_dir_option
+@params_default_option
 @ignore_venv_mismatch_option
 @rebind_backends_option
 @click.pass_context
@@ -3248,6 +3268,7 @@ def union(
     sync: bool,
     alias: str | None,
     cache_dir: str | None,
+    raw_params: tuple[str, ...],
     ignore_venv_mismatch: bool,
     rebind_backends: bool,
 ) -> None:
@@ -3264,6 +3285,9 @@ def union(
     Examples:
       # Union-all (the default) two entries and alias the result
       xorq catalog union orders-jan orders-feb --alias orders-q1
+
+    -p sets the default of every parameter of that name, on every entry; a
+    later `xorq catalog run -p` still overrides it.
     """
     if len(entries) < 2:
         raise click.UsageError("At least two entries are required.")
@@ -3279,7 +3303,10 @@ def union(
             )
             for name in entries
         ]
-        return union_exprs(*exprs, distinct=distinct, rebind_backends=rebind_backends)
+        unioned = union_exprs(
+            *exprs, distinct=distinct, rebind_backends=rebind_backends
+        )
+        return _apply_cli_defaults(unioned, raw_params)
 
     with tracer.start_as_current_span("catalog.union") as span:
         span.set_attribute("entries", entries)

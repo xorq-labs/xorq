@@ -159,6 +159,18 @@ def _apply_cli_params(expr, raw_params: tuple):
     return bind_params(expr, param_dict)
 
 
+def _apply_cli_defaults(expr, raw_params: tuple):
+    """Parse --params CLI strings as ``run`` does and make each value its
+    parameter's default; no-op if empty. Unlike :func:`_apply_cli_params`, the
+    parameter stays open: a later run can still pass a value."""
+    param_dict = _parse_cli_params(expr, raw_params)
+    if not param_dict:
+        return expr
+    from xorq.common.utils.graph_utils import set_param_defaults  # noqa: PLC0415
+
+    return set_param_defaults(expr, param_dict)
+
+
 def ensure_build_dir(expr_path):
     build_dir = Path(expr_path)
     if not build_dir.exists() or not build_dir.is_dir():
