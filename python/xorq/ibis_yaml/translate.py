@@ -473,6 +473,13 @@ def _window_function_to_yaml(
         # frame kind or direction: the node_hash such a build recorded
         for key in ("start", "end"):
             if (bound := getattr(op, key)) is not None:
+                if not isinstance(bound.value, ops.Literal):
+                    # an interval, cast or expression bound: no older build
+                    # could serialize it, so it has no older node_hash
+                    raise NotImplementedError(
+                        f"build format {context.build_format_version} spells a "
+                        f"window bound only as a literal offset, not {bound.value!r}"
+                    )
                 result[key] = context.translate_to_yaml(bound.value)["value"]
         return freeze(result)
 

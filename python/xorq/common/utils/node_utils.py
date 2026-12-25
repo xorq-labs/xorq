@@ -153,6 +153,10 @@ def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None, as_stored
         # frame as bare offsets, so a window, and every node above one, hashed
         # otherwise than the current format hashes it
         matches = matching(lambda node: _format_1_hash(stored.get(node, node)))
+    if not matches and stored:
+        # the same spelling, of the expression as built: a version 4 sidecar's
+        # hash (above) of a window over a loaded memtable
+        matches = matching(lambda node: _format_1_hash(node))
     if not matches and isinstance(strategy, SnapshotStrategy):
         # a hash from a build made before node_hash: the strategy's own
         # token, which this finder matched then and pinned hashes carry. A
