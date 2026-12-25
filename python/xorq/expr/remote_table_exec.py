@@ -460,9 +460,10 @@ def tees_stream_scans(con: BaseBackend) -> bool:
     return tee_provider_class(con) is not None
 
 
-# Once more than this share of the recursion limit is in use, a hop is opened
-# on a fresh thread. Every hop opened on the caller's thread so keeps at least
-# the rest to work in: compiling and parsing its SQL can take over a hundred.
+# Once more than this share of the recursion limit is in use, counting the
+# caller's own frames, a hop is opened on a fresh thread. Every hop opened on
+# the caller's thread so keeps at least the rest to work in: compiling and
+# parsing its SQL can take over a hundred frames.
 FRESH_STACK_AFTER = 0.5
 
 # Set when a caller waiting on a fresh thread is interrupted; the threads of
@@ -497,6 +498,10 @@ def raise_if_interrupted() -> None:
         raise KeyboardInterrupt("the caller waiting on this chain was interrupted")
 
 
+def wait_for(done: threading.Event) -> None:
+    done.wait()
+
+
 def open_on_fresh_stack(node: RemoteTable) -> pa.RecordBatchReader:
     """Open ``node``'s stream on a new thread and wait for it.
 
@@ -505,16 +510,24 @@ def open_on_fresh_stack(node: RemoteTable) -> pa.RecordBatchReader:
     must be usable from the thread: the sqlite backend connects so where the
     library allows it, but a sqlite connection made with
     ``check_same_thread=True`` (``sqlite3``'s own default, as with
-    ``from_connection``) serves only chains that stay on its thread.
+    ``from_connection``) serves only chains that stay on its thread: the
+    caller's frames and the chain's together within ``FRESH_STACK_AFTER`` of
+    the limit.
 
     If the caller is interrupted while it waits, the chain's threads stop at
-    their next hop; the caller waits for that, so none is left running, then
-    re-raises. A second interrupt stops the wait at once.
+    their next hop; the caller waits for that, so none is left running on its
+    connections, then re-raises. A thread past its last hop first finishes
+    what it is doing (an ingest, say), so the interrupt reaches the caller only
+    then; a second interrupt stops the wait at once.
+
+    The wait is on an event the thread sets as it ends, not on ``join``: on
+    Python before 3.13 a ``join`` interrupted once returns at once ever after.
     """
     context = contextvars.copy_context()
     interrupted = _INTERRUPTED.get() or threading.Event()
     context.run(_INTERRUPTED.set, interrupted)
     outcome = []
+    done = threading.Event()
 
     def run() -> None:
         try:
@@ -522,14 +535,16 @@ def open_on_fresh_stack(node: RemoteTable) -> pa.RecordBatchReader:
             outcome.append((True, opened))
         except BaseException as error:  # re-raised on the caller's thread
             outcome.append((False, error))
+        finally:
+            done.set()
 
     thread = threading.Thread(target=run, name="xorq-remote-hop", daemon=True)
     thread.start()
     try:
-        thread.join()
+        wait_for(done)
     except BaseException:
         interrupted.set()
-        thread.join()
+        wait_for(done)
         for ok, value in outcome:
             if ok:
                 value.close()
