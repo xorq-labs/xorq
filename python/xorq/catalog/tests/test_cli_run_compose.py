@@ -1580,6 +1580,82 @@ def test_compose_p_settles_two_defaults_of_one_name(
     assert _rows(runner, catalog_path, "both") == ['"a",3']
 
 
+@pytest.mark.parametrize(
+    ("dtype", "value", "expected"),
+    (
+        pytest.param("date", "2024-02-01", ['"a",2024-01-01'], id="date"),
+        pytest.param(
+            "timestamp",
+            "2024-02-01 00:00:00",
+            ['"a",2024-01-01 00:00:00.000000000'],
+            id="timestamp",
+        ),
+    ),
+)
+def test_compose_p_saves_a_temporal_default(
+    runner: CliRunner,
+    catalog_path: str,
+    tmp_path: Path,
+    dtype: str,
+    value: str,
+    expected: list,
+) -> None:
+    """The entry's metadata holds the default as its iso string, as
+    expr.yaml does; the loaded parameter is a date or timestamp again."""
+    orders = tmp_path / "orders.parquet"
+    days = pd.to_datetime(["2024-01-01", "2024-03-01"])
+    pd.DataFrame(
+        {"shop": ["a", "b"], "d": days.date if dtype == "date" else days}
+    ).to_parquet(orders)
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = deferred_read_parquet(orders, xo.connect(), table_name="orders")
+    catalog.add(t.filter(t.d <= xo.param("d", dtype)), aliases=("upto",))
+
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, "compose", "upto", "-p", f"d={value}", "-a", "set"],
+    )
+    assert result.exit_code == 0, result.output
+    assert _rows(runner, catalog_path, "set") == expected
+    assert len(_rows(runner, catalog_path, "set", "-p", "d=2024-04-01")) == 2
+
+
+def test_compose_p_refuses_a_value_its_dtype_cannot_hold(
+    runner: CliRunner, catalog_path: str
+) -> None:
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = xo.memtable({"n": [1, 2]}, name="t")
+    catalog.add(t.filter(t.n <= xo.param("cap", "int8", default=1)), aliases=("small",))
+
+    result = runner.invoke(
+        cli, ["--path", catalog_path, "compose", "small", "-p", "cap=1000"]
+    )
+    assert result.exit_code == 2, result.output
+    assert "not compatible with dtype int8" in result.output
+
+
+def test_join_p_names_a_parameter_declared_with_two_dtypes(
+    runner: CliRunner, param_entries: str, tmp_path: Path
+) -> None:
+    catalog_path = param_entries
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = deferred_read_parquet(
+        tmp_path / "orders.parquet", xo.connect(), table_name="orders"
+    )
+    catalog.add(
+        t.filter(t.shop != xo.param("last_week", "string", default="z")),
+        aliases=("tags",),
+    )
+
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, "join", "recent", "tags", "--on", "shop"]
+        + ["-p", "last_week=5"],
+    )
+    assert result.exit_code == 2, result.output
+    assert "Parameter label 'last_week' used with conflicting dtypes" in result.output
+
+
 def test_catalog_compose_forwards_p_to_the_inner_compose(
     catalog_with_source_and_transform, monkeypatch, tmp_path
 ):
