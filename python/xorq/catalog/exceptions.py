@@ -156,3 +156,15 @@ class RebaseError(XorqError):
             "new_hash": self.new_hash,
         }
         return type(self)(str(self), self.failure, **(kept | fields))
+
+
+class LoginError(XorqError):
+    """Signing in to a hosted catalog service failed."""
+
+
+class LoginTimeoutError(LoginError):
+    """An identity provider or catalog service did not answer in time."""
+
+
+class LoginRequiredError(LoginError):
+    """The cached sign-in can no longer be refreshed; sign in again."""
