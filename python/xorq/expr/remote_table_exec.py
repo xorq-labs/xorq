@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import weakref
 from collections import Counter
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
 import pyarrow as pa
@@ -456,6 +457,71 @@ def tees_stream_scans(con: BaseBackend) -> bool:
     return tee_provider_class(con) is not None
 
 
+# The readers the outermost RemoteTable opened for the hops nested under it, by
+# node; ``None`` outside such an opening. See ``open_remote_reader``.
+_OPENED_HOPS: ContextVar[dict[RemoteTable, list[pa.RecordBatchReader]] | None] = (
+    ContextVar("opened_remote_hops", default=None)
+)
+
+
+def nested_hops(node: RemoteTable) -> list[RemoteTable]:
+    """The RemoteTables nested under ``node``, innermost first.
+
+    A hop's inner RemoteTables are the ones its ``remote_expr``'s own remote
+    pass reaches (``op.find``, which does not enter another RemoteTable's
+    ``remote_expr``). Each is listed once per hop that reads it, because each
+    such hop opens a reader of its own. ``node`` itself is not listed.
+    """
+    order = []
+    stack = [
+        (inner, False) for inner in reversed(node.remote_expr.op().find(RemoteTable))
+    ]
+    while stack:
+        hop, expanded = stack.pop()
+        if expanded:
+            order.append(hop)
+            continue
+        stack.append((hop, True))
+        stack.extend(
+            (inner, False) for inner in reversed(hop.remote_expr.op().find(RemoteTable))
+        )
+    return order
+
+
+def open_remote_reader(node: RemoteTable) -> pa.RecordBatchReader:
+    """Open the stream of ``node``'s ``remote_expr``.
+
+    Opening a hop runs the whole transform for its ``remote_expr``, whose remote
+    pass opens the next hop in. Done by recursion, each hop costs a dozen Python
+    frames, so a chain of about 80 ``into_backend`` hops hit the recursion
+    limit. Instead the outermost RemoteTable opens every nested hop from a work
+    list, innermost first, and each inner remote pass takes the reader already
+    opened for its hop. The stack stays a few hops deep whatever the chain's
+    length. The readers are opened in the order the recursion opened them, and
+    each is still adopted by the scope of the hop that reads it.
+
+    A hop the work list did not foresee (an earlier pass rewrote it) is opened
+    directly, as before; a reader opened and not taken is closed.
+    """
+    opened = _OPENED_HOPS.get()
+    if opened is not None:
+        if readers := opened.get(node):
+            return readers.pop()
+        return node.remote_expr.to_pyarrow_batches(isolated=True)
+    opened = {}
+    token = _OPENED_HOPS.set(opened)
+    try:
+        for hop in nested_hops(node):
+            opened.setdefault(hop, []).append(
+                hop.remote_expr.to_pyarrow_batches(isolated=True)
+            )
+        return node.remote_expr.to_pyarrow_batches(isolated=True)
+    finally:
+        _OPENED_HOPS.reset(token)
+        for reader in (reader for readers in opened.values() for reader in readers):
+            reader.close()
+
+
 def _make_remote_replacer(
     expr: Expr, scope: RemoteTableScope, read_record_batches_kwargs: dict
 ) -> Replacer:
@@ -496,10 +562,7 @@ def _make_remote_replacer(
 
     def replacer(node, kwargs):
         if isinstance(node, RemoteTable):
-            remote_expr = node.remote_expr
-            raw_reader = scope.adopt_reader(
-                remote_expr.to_pyarrow_batches(isolated=True)
-            )
+            raw_reader = scope.adopt_reader(open_remote_reader(node))
             logical_schema = node.schema.to_pyarrow()
             casting_reader = project_and_cast_reader(raw_reader, logical_schema)
             cache = scope.adopt_cache(
