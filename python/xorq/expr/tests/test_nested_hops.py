@@ -44,16 +44,23 @@ def fresh_stack_threads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    "connect",
+    "backend",
     (
-        pytest.param(xo.connect, id="datafusion"),
-        pytest.param(xo.duckdb.connect, id="duckdb"),
-        pytest.param(xo.sqlite.connect, id="sqlite", marks=needs_serialized_sqlite),
+        pytest.param(None, id="datafusion"),
+        # named, not looked up here: an install without duckdb must still
+        # collect this module
+        pytest.param("duckdb", id="duckdb", marks=pytest.mark.duckdb),
+        pytest.param(
+            "sqlite",
+            id="sqlite",
+            marks=(pytest.mark.sqlite, needs_serialized_sqlite),
+        ),
     ),
 )
 def test_hops_opened_on_fresh_stacks_give_the_same_rows(
-    fresh_stack_threads: list[str], connect: Callable[[], BaseBackend]
+    fresh_stack_threads: list[str], backend: str | None
 ) -> None:
+    connect = xo.connect if backend is None else getattr(xo, backend).connect
     result = chain(3, connect).execute().sort_values("shop")
 
     assert result["price"].tolist() == [4.0, 5.0]
