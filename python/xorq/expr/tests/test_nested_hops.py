@@ -1,29 +1,56 @@
 from __future__ import annotations
 
+import sys
+import threading
+
+import pytest
+
 import xorq.api as xo
-from xorq.expr.remote_table_exec import chain_below
+import xorq.expr.remote_table_exec as remote_table_exec
 
 
-def test_chain_below_lists_a_straight_chain_innermost_first() -> None:
-    con = xo.connect()
-    base = xo.memtable({"a": [1, 2]}, name="base")
-    first = base.into_backend(con, name="first")
-    second = first.mutate(b=xo._.a + 1).into_backend(con, name="second")
-    top = second.into_backend(con, name="top")
-
-    assert [hop.name for hop in chain_below(top.op())] == ["first", "second"]
+def chain(hops: int) -> xo.Table:
+    t = xo.memtable({"shop": [1, 2], "price": [1.0, 2.0]}, name="prices")
+    for i in range(hops):
+        t = t.into_backend(xo.connect(), name=f"hop_{i}").mutate(price=xo._.price + 1)
+    return t
 
 
-def test_chain_below_stops_at_a_hop_that_reads_several() -> None:
-    con = xo.connect()
-    base = xo.memtable({"a": [1, 2]}, name="base")
-    left = base.into_backend(con, name="left")
-    right = base.mutate(b=xo._.a).into_backend(con, name="right")
-    joined = left.join(right, "a").into_backend(con, name="joined")
-    top = joined.into_backend(con, name="top")
+@pytest.fixture
+def every_hop_on_a_fresh_stack(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    # leave no margin, so each hop is opened on a fresh thread
+    monkeypatch.setattr(
+        remote_table_exec, "FRESH_STACK_MARGIN", sys.getrecursionlimit() + 1
+    )
+    threads = []
+    original = remote_table_exec._on_fresh_stack
 
-    # joined's own remote pass opens left and right, one after the other
-    assert [hop.name for hop in chain_below(top.op())] == ["joined"]
+    def recording(fn, /, *args, **kwargs):
+        def run(*args, **kwargs):
+            threads.append(threading.current_thread().name)
+            return fn(*args, **kwargs)
+
+        return original(run, *args, **kwargs)
+
+    monkeypatch.setattr(remote_table_exec, "_on_fresh_stack", recording)
+    return threads
+
+
+def test_hops_opened_on_a_fresh_stack_give_the_same_rows(
+    every_hop_on_a_fresh_stack: list[str],
+) -> None:
+    result = chain(3).execute().sort_values("shop")
+
+    assert result["price"].tolist() == [4.0, 5.0]
+    assert every_hop_on_a_fresh_stack == ["xorq-remote-hop"] * 3
+
+
+def test_an_error_on_a_fresh_stack_reaches_the_caller() -> None:
+    def failing() -> None:
+        raise RuntimeError("inner hop failed")
+
+    with pytest.raises(RuntimeError, match="inner hop failed"):
+        remote_table_exec._on_fresh_stack(failing)
 
 
 def test_sibling_hops_are_registered_one_at_a_time() -> None:

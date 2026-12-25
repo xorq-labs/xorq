@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import contextvars
 import functools
+import inspect
+import sys
+import threading
 import weakref
 from collections import Counter
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
 import pyarrow as pa
@@ -457,73 +460,59 @@ def tees_stream_scans(con: BaseBackend) -> bool:
     return tee_provider_class(con) is not None
 
 
-# The readers opened ahead for the hops of the chain being opened, by node;
-# ``None`` outside such an opening. See ``open_remote_reader``.
-_OPENED_HOPS: ContextVar[dict[RemoteTable, list[pa.RecordBatchReader]] | None] = (
-    ContextVar("opened_remote_hops", default=None)
-)
+# A hop opened with fewer free Python frames than this continues on a fresh
+# thread. Each hop costs about a dozen frames, so this is a few hops of room.
+FRESH_STACK_MARGIN = 100
 
 
-def _inner_hops(node: RemoteTable) -> list[RemoteTable]:
-    # the RemoteTables the remote pass of ``node``'s ``remote_expr`` reaches;
-    # ``op.find`` does not enter another RemoteTable's ``remote_expr``
-    return node.remote_expr.op().find(RemoteTable)
-
-
-def chain_below(node: RemoteTable) -> list[RemoteTable]:
-    """The hops ``node`` reads through a straight chain, innermost first.
-
-    Follows hops that each read exactly one hop, and stops at the first hop
-    that reads none or several. That last hop is listed; the hops it reads
-    are not, so its own remote pass opens and registers them one after
-    another, as the recursion did. ``node`` itself is not listed.
-    """
-    chain = []
-    inner = _inner_hops(node)
-    while len(inner) == 1:
-        (hop,) = inner
-        chain.append(hop)
-        inner = _inner_hops(hop)
-    return chain[::-1]
+def _frames_in_use() -> int:
+    frame, depth = inspect.currentframe(), 0
+    while frame is not None:
+        frame, depth = frame.f_back, depth + 1
+    return depth
 
 
 def open_remote_reader(node: RemoteTable) -> pa.RecordBatchReader:
     """Open the stream of ``node``'s ``remote_expr``.
 
     Opening a hop runs the whole transform for its ``remote_expr``, whose remote
-    pass opens the next hop in. Done by recursion, each hop costs a dozen Python
-    frames, so a chain of about 80 ``into_backend`` hops hit the recursion
-    limit. Instead the hops of the straight chain below ``node`` are opened
-    ahead from a work list, innermost first, and each one's remote pass takes
-    the reader already opened for the hop it reads. The stack grows with the
-    number of hops that read several hops, not with the chain's length.
+    pass opens the next hop in, so each nested ``into_backend`` hop costs about
+    a dozen Python frames and a chain of about 80 hit the recursion limit. When
+    fewer than ``FRESH_STACK_MARGIN`` frames are left, the hop is opened on a
+    fresh thread, which starts with an empty stack; the caller waits for it.
+    Python counts recursion depth per thread, so a chain of any shape and
+    length runs, and every step happens in the order it always did.
 
-    Readers open in the order the recursion opened them: along a chain each
-    hop's reader opens just before the hop that reads it, and the hops one hop
-    reads side by side are opened, and registered, one at a time. Each reader is
-    still adopted by the scope of the hop that reads it.
-
-    A hop with no reader opened ahead (one the chain stops at, or one reached
-    by an execution started inside the opening, such as a cache miss) starts a
-    work list of its own. A reader opened and not taken is closed.
+    The thread runs in a copy of the caller's context, so tracing spans nest as
+    before, and an error it raises is re-raised here. A chain short enough to
+    run without it never leaves the caller's thread, so a connection that may
+    be used only on the thread that made it (sqlite's default) is unaffected
+    there.
     """
-    opened = _OPENED_HOPS.get()
-    if opened is not None and (readers := opened.get(node)):
-        return readers.pop()
-    opened = {}
-    token = _OPENED_HOPS.set(opened)
-    try:
-        for hop in chain_below(node):
-            opened.setdefault(hop, []).append(
-                hop.remote_expr.to_pyarrow_batches(isolated=True)
-            )
+    if sys.getrecursionlimit() - _frames_in_use() >= FRESH_STACK_MARGIN:
         return node.remote_expr.to_pyarrow_batches(isolated=True)
-    finally:
-        _OPENED_HOPS.reset(token)
-        untaken = [reader for readers in opened.values() for reader in readers]
-        opened.clear()
-        for reader in untaken:
-            reader.close()
+    return _on_fresh_stack(node.remote_expr.to_pyarrow_batches, isolated=True)
+
+
+def _on_fresh_stack(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """Call ``fn`` on a new thread, in a copy of this context, and wait for it."""
+    context = contextvars.copy_context()
+    outcome = []
+
+    def run() -> None:
+        try:
+            outcome.append((True, context.run(fn, *args, **kwargs)))
+        except BaseException as error:  # re-raised on the caller's thread
+            outcome.append((False, error))
+
+    thread = threading.Thread(target=run, name="xorq-remote-hop", daemon=True)
+    thread.start()
+    thread.join()
+    ((ok, value),) = outcome
+    outcome.clear()
+    if not ok:
+        raise value
+    return value
 
 
 def _make_remote_replacer(

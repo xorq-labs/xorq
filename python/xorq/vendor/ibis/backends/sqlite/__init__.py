@@ -134,6 +134,13 @@ class Backend(SQLBackend, UrlFromPath):
         _init_sqlite3()
 
         self.uri = ":memory:" if database is None else database
+        # A hop of a deep ``into_backend`` chain may be opened on a fresh thread
+        # (``remote_table_exec.open_remote_reader``) while its caller waits, so
+        # the connection is used by one thread at a time but not always the one
+        # that made it. Where the library is serialized (``threadsafety == 3``)
+        # sqlite3's same-thread check guards nothing, so it is off by default.
+        if sqlite3.threadsafety == 3:
+            kwargs = {"check_same_thread": False} | kwargs
         self.con = sqlite3.connect(self.uri, **kwargs)
         for name, path in attached:
             self._attach(name, path)
