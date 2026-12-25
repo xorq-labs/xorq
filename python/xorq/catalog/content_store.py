@@ -639,6 +639,55 @@ class _RejectRedirects(HTTPRedirectHandler):
         return None
 
 
+def explicit_token(service_url: str) -> tuple[str | None, str | None]:
+    """XORQ_CATALOG_TOKEN if it may be sent to `service_url`, or why not.
+
+    The first item is the token, or None; the second explains why a token
+    that is configured is withheld, and is None when it is unset or sent.
+    Blob requests and the git credential helper both apply these rules.
+    """
+    token = os.environ.get(_CATALOG_TOKEN_ENV)  # xorq-style: disable=os-environ
+    if token is None:
+        return None, None
+    if not token.strip():
+        # Sent as nothing, like an unset variable, but named if it matters:
+        # an export of a command that printed only whitespace is a mistake.
+        return None, f"{_CATALOG_TOKEN_ENV} is set but blank"
+    token_service_url = os.environ.get(  # xorq-style: disable=os-environ
+        _CATALOG_TOKEN_SERVICE_ENV
+    )
+    if token_service_url is None:
+        return None, (
+            f"{_CATALOG_TOKEN_ENV} is set but not sent: "
+            f"{_CATALOG_TOKEN_SERVICE_ENV} is required to scope it to one "
+            "hosted service"
+        )
+    try:
+        token_service = _service_url_identity(
+            token_service_url,
+            label=_CATALOG_TOKEN_SERVICE_ENV,
+        )
+    except ValueError as exc:
+        return None, f"{_CATALOG_TOKEN_ENV} is set but not sent: {exc}"
+    if token_service != _service_url_identity(
+        service_url,
+        label="service_url",
+    ):
+        return None, (
+            f"{_CATALOG_TOKEN_ENV} is set but not sent: it is scoped to a "
+            "different hosted service"
+        )
+    if (
+        len(token) > 16 * 1024
+        or token != token.strip()
+        or any(ord(character) < 0x21 or ord(character) > 0x7E for character in token)
+    ):
+        return None, (
+            f"{_CATALOG_TOKEN_ENV} is set but not sent: it must contain one HTTP token"
+        )
+    return token, None
+
+
 @frozen
 class PresignedContentStore(ContentStore):
     """Hosted blob client using service-issued presigned URLs."""
@@ -684,46 +733,7 @@ class PresignedContentStore(ContentStore):
         token = os.environ.get(_CATALOG_TOKEN_ENV)  # xorq-style: disable=os-environ
         if token is None:
             return self._minted_token(scope, fresh=fresh)
-        if not token.strip():
-            # Sent as nothing, like an unset variable, but named if it matters:
-            # an export of a command that printed only whitespace is a mistake.
-            return None, f"{_CATALOG_TOKEN_ENV} is set but blank"
-        token_service_url = os.environ.get(  # xorq-style: disable=os-environ
-            _CATALOG_TOKEN_SERVICE_ENV
-        )
-        if token_service_url is None:
-            return None, (
-                f"{_CATALOG_TOKEN_ENV} is set but not sent: "
-                f"{_CATALOG_TOKEN_SERVICE_ENV} is required to scope it to one "
-                "hosted service"
-            )
-        try:
-            token_service = _service_url_identity(
-                token_service_url,
-                label=_CATALOG_TOKEN_SERVICE_ENV,
-            )
-        except ValueError as exc:
-            return None, f"{_CATALOG_TOKEN_ENV} is set but not sent: {exc}"
-        if token_service != _service_url_identity(
-            self.service_url,
-            label="service_url",
-        ):
-            return None, (
-                f"{_CATALOG_TOKEN_ENV} is set but not sent: it is scoped to a "
-                "different hosted service"
-            )
-        if (
-            len(token) > 16 * 1024
-            or token != token.strip()
-            or any(
-                ord(character) < 0x21 or ord(character) > 0x7E for character in token
-            )
-        ):
-            return None, (
-                f"{_CATALOG_TOKEN_ENV} is set but not sent: it must contain one "
-                "HTTP token"
-            )
-        return token, None
+        return explicit_token(self.service_url)
 
     @property
     def _mints_tokens(self) -> bool:

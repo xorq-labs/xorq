@@ -1203,8 +1203,10 @@ def test_tokens_stay_out_of_repr(provider: FakeProvider, sleeps: list) -> None:
 @pytest.mark.parametrize(
     "remote",
     (
-        "{scheme}://{HOST}:{port}/acme/analytics.git",
-        "{scheme}://user@{host}:{port}/acme/analytics.git",
+        pytest.param("{scheme}://{HOST}:{port}/acme/analytics.git", id="upper-host"),
+        pytest.param(
+            "{scheme}://user@{host}:{port}/acme/analytics.git", id="with-user"
+        ),
     ),
 )
 def test_signed_in_service_matches_normalised_urls(
@@ -1241,7 +1243,7 @@ def test_nothing_is_registered_for_git_while_an_explicit_token_is_set(
 ) -> None:
     _signed_in(provider)
     monkeypatch.setenv("XORQ_CATALOG_TOKEN", "explicit")
-    # the helper would answer nothing, so registering it would only clear
+    # the explicit token is the credential: registering would also clear
     # the user's own git credential helpers for this URL
     assert catalog_mod._hosted_clone_options(f"{provider.url}/acme/x.git") == {}
 
@@ -1314,7 +1316,11 @@ def test_catalog_id_lookup_matches_normalised_urls(
 
 @pytest.mark.parametrize(
     "fields",
-    ({"settings": "x"}, {"settings": None}, {"expires_at": "soon"}),
+    (
+        pytest.param({"settings": "x"}, id="settings-str"),
+        pytest.param({"settings": None}, id="settings-null"),
+        pytest.param({"expires_at": "soon"}, id="expiry-str"),
+    ),
 )
 def test_malformed_sign_ins_are_login_errors(
     provider: FakeProvider, sleeps: list, fields: dict
@@ -1352,3 +1358,120 @@ def test_device_authorization_missing_fields_is_a_login_error(
 
     with pytest.raises(LoginError, match="expires_in"):
         sign_in(provider.url, device=True, emit=lambda event: None)
+
+
+@pytest.mark.parametrize(
+    "token, scope_suffix, sent",
+    (
+        pytest.param("explicit", "", True, id="sent"),
+        pytest.param("tok en", "", False, id="not-one-http-token"),
+        pytest.param("töken", "", False, id="not-ascii"),
+        pytest.param("x" * 17_000, "", False, id="over-16-kib"),
+        pytest.param("explicit", "/team", False, id="other-service-path"),
+    ),
+)
+def test_helper_sends_an_explicit_token_exactly_when_the_store_would(
+    provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    token: str,
+    scope_suffix: str,
+    sent: bool,
+) -> None:
+    monkeypatch.setenv("XORQ_CATALOG_TOKEN", token)
+    monkeypatch.setenv("XORQ_CATALOG_TOKEN_SERVICE_URL", provider.url + scope_suffix)
+    store_token, _ = _store(provider)._resolve_token("read")
+    helper_answer = _credential("get", f"{provider.url}/acme/analytics.git")
+
+    assert (store_token == token) is sent
+    assert (helper_answer == f"username=x-access-token\npassword={token}\n") is sent
+
+
+def test_a_refused_remint_drops_the_token_held_in_memory(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    _signed_in(provider)
+    store = _store(provider)
+    _post(store, required=True)  # caches a write token in memory
+
+    provider.forbidden_scopes = {"write"}  # role downgraded, token revoked
+    provider.catalog_tokens.clear()
+    for _ in range(3):
+        with pytest.raises(ContentStoreError):
+            _post(store, required=True)
+
+    assert provider.mints == ["write", "forbidden-write"]  # refusal remembered
+
+
+@pytest.mark.parametrize(
+    "extra",
+    (
+        pytest.param({"interval": "5", "expires_in": "600"}, id="strings"),
+        pytest.param({"interval": None}, id="null-interval"),
+    ),
+)
+def test_device_authorization_numbers_may_arrive_as_strings_or_null(
+    provider: FakeProvider, sleeps: list, extra: dict
+) -> None:
+    provider.device_grant_extra = extra
+    assert sign_in(provider.url, device=True, emit=lambda event: None).usable
+
+
+def test_device_authorization_accepts_the_older_verification_url(
+    provider: FakeProvider, sleeps: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = []
+    real = login_module._post_form
+
+    def renamed(url: str, form: dict) -> dict:
+        response = real(url, form)
+        if url.endswith("/device"):
+            response["verification_url"] = response.pop("verification_uri")
+        return response
+
+    monkeypatch.setattr(login_module, "_post_form", renamed)
+    sign_in(provider.url, device=True, emit=events.append)
+    assert events[0]["verification_uri"].endswith("/activate")
+
+
+def test_device_authorization_without_a_device_code_is_a_login_error(
+    provider: FakeProvider, sleeps: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = login_module._post_form
+
+    def without_code(url: str, form: dict) -> dict:
+        response = real(url, form)
+        if url.endswith("/device"):
+            del response["device_code"]
+        return response
+
+    monkeypatch.setattr(login_module, "_post_form", without_code)
+    with pytest.raises(LoginError, match="device_code"):
+        sign_in(provider.url, device=True, emit=lambda event: None)
+
+
+def test_token_responses_with_odd_expiry_or_null_refresh_token() -> None:
+    settings = Settings.from_dict(
+        {
+            "issuer": "https://idp.example",
+            "client_id": CLIENT_ID,
+            "audience": AUDIENCE,
+            "scopes": ["openid"],
+        }
+    )
+    common = {
+        "service_url": "https://catalog.example",
+        "settings": settings,
+        "token_endpoint": "https://idp.example/token",
+    }
+    no_exp = {"access_token": _jwt(aud=AUDIENCE), "expires_in": "3600"}
+    assert Login.from_token_response(no_exp, **common).expires_at > time.time()
+
+    kept = Login.from_token_response(
+        no_exp | {"refresh_token": None}, refresh_token="refresh-0", **common
+    )
+    assert kept.refresh_token == "refresh-0"
+
+    with pytest.raises(LoginError, match="expiry"):
+        Login.from_token_response(
+            {"access_token": _jwt(aud=AUDIENCE, exp="soon")}, **common
+        )

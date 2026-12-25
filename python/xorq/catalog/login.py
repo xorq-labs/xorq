@@ -275,15 +275,23 @@ class Login:
                 f"neither the access token nor the ID token is for audience "
                 f"{settings.audience!r}; the identity provider is misconfigured"
             )
+        try:
+            expires_at = int(
+                claims.get("exp")
+                or time.time() + float(response.get("expires_in") or 0)
+            )
+        except (TypeError, ValueError):
+            raise LoginError(
+                "the identity provider returned a token without a usable expiry"
+            ) from None
         return cls(
             service_url=service_url,
             settings=settings,
             token_endpoint=token_endpoint,
             token=token,
-            expires_at=int(
-                claims.get("exp") or time.time() + response.get("expires_in", 0)
-            ),
-            refresh_token=response.get("refresh_token", refresh_token),
+            expires_at=expires_at,
+            # a refresh response may omit the refresh token, or send null
+            refresh_token=response.get("refresh_token") or refresh_token,
         )
 
     @classmethod
@@ -532,13 +540,20 @@ def _device_code(
     )
     if "error" in grant:
         raise _failure(grant)
+    if "verification_uri" not in grant and "verification_url" in grant:
+        grant["verification_uri"] = grant["verification_url"]  # an older spelling
     missing = {"device_code", "user_code", "verification_uri", "expires_in"} - set(
         grant
     )
-    if missing or not isinstance(grant["expires_in"], int):
+    try:
+        grant["expires_in"] = int(grant["expires_in"])
+        grant["interval"] = int(grant.get("interval") or 5)
+    except (KeyError, TypeError, ValueError):
+        missing |= {"a numeric expires_in and interval"}
+    if missing:
         raise LoginError(
             "the identity provider's device authorization response is missing "
-            + ", ".join(sorted(missing) or ["a numeric expires_in"])
+            + ", ".join(sorted(missing))
         )
     emit(
         {"event": "device_authorization"}

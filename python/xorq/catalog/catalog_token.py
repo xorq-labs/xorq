@@ -34,6 +34,8 @@ from xorq.catalog.content_store import (
     _RejectRedirects,
     _service_url_identity,
     _split_http_url,
+    _validate_remote_binding,
+    explicit_token,
 )
 from xorq.catalog.exceptions import (
     LoginError,
@@ -135,7 +137,8 @@ def _cached(
         ):
             raise ServiceRefusedError(
                 f"{service_url} refused a {scope} token for catalog {catalog_id} "
-                f"({code}) within the last {REFUSED_SECONDS} s",
+                f"({code}) within the last {REFUSED_SECONDS} s; to retry sooner, "
+                f"run `xorq catalog login {service_url}` again",
                 code,
             )
     return None
@@ -205,11 +208,12 @@ def catalog_token(
     if not fresh and (cached := _cached(service_url, catalog_id, scope, identity)):
         return cached.token
     try:
-        _, response = _service_call(
+        signed_in, response = _service_call(
             signed_in, "POST", f"/v1/catalogs/{catalog_id}/tokens", {"scope": scope}
         )
-    except ServiceRefusedError as error:
-        if error.code == "forbidden":
+    except LoginError as error:
+        _memory.pop(key, None)  # whatever was cached is no good either
+        if isinstance(error, ServiceRefusedError) and error.code == "forbidden":
             _store_entry(
                 service_url,
                 f"{catalog_id}:{scope}",
@@ -223,6 +227,9 @@ def catalog_token(
     token = response.get("access_token")
     if not isinstance(token, str) or not token:
         raise LoginError("the catalog service returned no catalog token")
+    # the call may have refreshed the sign-in, which changes the fallback
+    # fingerprint (no sub claim): file the token under the one now cached
+    identity = _identity(signed_in)
     minted = MintedToken(token, _epoch(response.get("expires_at")), identity)
     _memory[key] = minted
     _store_entry(service_url, f"{catalog_id}:{scope}", attr.asdict(minted))
@@ -291,26 +298,29 @@ def same_service(left: str, right: str) -> bool:
 
 
 def explicit_token_for(url: str) -> str | None:
-    """XORQ_CATALOG_TOKEN, if it is set and scoped to a service `url` is under.
+    """XORQ_CATALOG_TOKEN for a git URL, if blob requests would send it there.
 
-    The same scoping the content store applies: the token is sent only below
-    XORQ_CATALOG_TOKEN_SERVICE_URL.
+    The token is scoped to XORQ_CATALOG_TOKEN_SERVICE_URL; `url` must be a
+    catalog remote directly under that service (owner/slug.git), and the
+    token must pass the content store's own checks.
     """
-    token = os.environ.get(_CATALOG_TOKEN_ENV)  # xorq-style: disable=os-environ
     scope = os.environ.get(_CATALOG_TOKEN_SERVICE_ENV)  # xorq-style: disable=os-environ
-    if not token or not scope or token != token.strip() or not token.isprintable():
+    if scope is None:
         return None
-    target, service = _location(url), _location(scope)
-    if target is None or service is None or not _under(target, service):
+    try:
+        _validate_remote_binding(scope, url)
+    except ValueError:
         return None
+    token, _withheld = explicit_token(scope)
     return token
 
 
 def helper_service(url: str) -> str | None:
     """The service whose sign-in should answer git for `url`, if any.
 
-    None while XORQ_CATALOG_TOKEN is set: the helper then answers nothing,
-    so registering it would only disable the user's own git credentials.
+    None while XORQ_CATALOG_TOKEN is set, which is then the credential:
+    registering the helper would also clear the user's own git credential
+    helpers for the URL, which may be what supplies that token to git.
     """
     if _CATALOG_TOKEN_ENV in os.environ:  # xorq-style: disable=os-environ
         return None

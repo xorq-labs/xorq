@@ -72,7 +72,7 @@ export XORQ_CATALOG_TOKEN_SERVICE_URL=https://catalog.example/
 
 Xorq reads `XORQ_CATALOG_TOKEN` for each hosted blob request, so a refreshed token takes effect without changing or recreating the catalog. `XORQ_CATALOG_TOKEN_SERVICE_URL` scopes that credential to one hosted service; Xorq will not send it to a catalog on another origin or base path. The token is never written to Git and is not sent to the signed object-storage URL. Public downloads can work without a token when the service permits anonymous access.
 
-`XORQ_CATALOG_TOKEN` is not passed to Git. Without a sign-in, configure Git separately to use the catalog token as the HTTP Basic password, for example with `x-access-token` as the username, through a credential helper or prompt. Never embed it in the remote URL.
+In a catalog cloned while you were signed in, Xorq's Git credential helper answers with `XORQ_CATALOG_TOKEN` under the same scoping. Otherwise `XORQ_CATALOG_TOKEN` is not passed to Git: configure Git separately to use the catalog token as the HTTP Basic password, for example with `x-access-token` as the username, through a credential helper or prompt. Never embed it in the remote URL.
 
 ## Clone and use the catalog
 
