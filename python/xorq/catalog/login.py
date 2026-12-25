@@ -24,7 +24,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import (
+    HTTPRedirectHandler,
+    OpenerDirector,
+    Request,
+    build_opener,
+)
 
 import attr
 from attr import field, frozen
@@ -81,11 +86,11 @@ class _NoDowngradeRedirect(HTTPRedirectHandler):
 _opener = build_opener(_NoDowngradeRedirect)
 
 
-def _read_json(request: Request) -> dict:
+def _read_json(request: Request, opener: OpenerDirector = _opener) -> dict:
     # OAuth endpoints answer errors with a 4xx and a JSON body naming the
     # error; those bodies are returned so callers can match on "error".
     try:
-        with _opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+        with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             body = json.load(response)
     except HTTPError as error:
         with error:
@@ -237,9 +242,9 @@ class Login:
         )
     )
     token_endpoint: str
-    token: str
-    expires_at: int
-    refresh_token: str | None = None
+    token: str = field(repr=False)  # never in a traceback or a log line
+    expires_at: int = field()
+    refresh_token: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_token_response(
@@ -280,7 +285,16 @@ class Login:
     @classmethod
     def load(cls, service_url: str) -> Login | None:
         path = login_path(service_url)
-        return cls(**json.loads(path.read_text())) if path.exists() else None
+        if not path.exists():
+            return None
+        try:
+            return cls(**json.loads(path.read_text()))
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            # e.g. a file written by another xorq version
+            raise LoginError(
+                f"the cached sign-in for {service_url} cannot be read ({error}); "
+                f"run `xorq catalog login {service_url}` again"
+            ) from None
 
     def save(self) -> Login:
         # Written to a 0600 temporary file and renamed into place, so an
@@ -496,6 +510,16 @@ def _authorization_code(
 def _device_code(
     settings: Settings, provider: Provider, emit: Callable[[dict], None]
 ) -> dict:
+    # an empty grant_types publishes no restriction
+    if settings.grant_types and DEVICE_CODE_GRANT not in settings.grant_types:
+        raise LoginError(
+            "the catalog service does not allow sign-in with a device code"
+            + (
+                "; sign in from a machine with a browser"
+                if "authorization_code" in settings.grant_types
+                else ""
+            )
+        )
     if provider.device_authorization_endpoint is None:
         raise LoginError("the identity provider does not offer device sign-in")
     grant = _post_form(
@@ -568,16 +592,33 @@ def sign_in(
     response = (
         browser and _authorization_code(settings, provider, open_browser)
     ) or _device_code(settings, provider, emit)
-    return Login.from_token_response(
+    login = Login.from_token_response(
         response,
         service_url=service_url,
         settings=settings,
         token_endpoint=provider.token_endpoint,
-    ).save()
+    )
+    with _refresh_lock(service_url):
+        # catalog tokens minted for an earlier sign-in, perhaps another user's
+        tokens_path(service_url).unlink(missing_ok=True)
+        return login.save()
+
+
+def tokens_path(service_url: str) -> Path:
+    """Where catalog tokens minted from this service's sign-in are cached."""
+    path = login_path(service_url)
+    return path.with_name(f"{path.stem}.tokens.json")
 
 
 def sign_out(service_url: str) -> bool:
+    """Forget the sign-in and every catalog token minted from it.
+
+    Tokens already handed out stay valid at the service until they expire
+    (at most an hour); nothing here revokes them.
+    """
     path = login_path(service_url)
-    existed = path.exists()
-    path.unlink(missing_ok=True)
+    with _refresh_lock(service_url):
+        existed = path.exists()
+        path.unlink(missing_ok=True)
+        tokens_path(service_url).unlink(missing_ok=True)
     return existed

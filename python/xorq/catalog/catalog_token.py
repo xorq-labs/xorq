@@ -19,14 +19,20 @@ import tempfile
 import time
 from calendar import timegm
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
-from urllib.request import Request
+from urllib.parse import urlencode
+from urllib.request import Request, build_opener
 
 import attr
 from attr import frozen
 
 from xorq.catalog import login
-from xorq.catalog.content_store import _service_url_identity
+from xorq.catalog.content_store import (
+    _CATALOG_TOKEN_ENV,
+    _origin,
+    _RejectRedirects,
+    _service_url_identity,
+    _split_http_url,
+)
 from xorq.catalog.exceptions import LoginError, LoginRequiredError
 from xorq.catalog.login import JSON_HEADERS, Login, _read_json
 
@@ -37,6 +43,11 @@ WRITE = "write"
 EXPIRY_MARGIN_SECONDS = 60
 _REJECTED_CREDENTIALS = "invalid_credentials"
 _RFC3339 = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?Z")
+
+_CATALOG_IDS = "catalog_ids"
+# The sign-in's access token rides on these requests: a redirect is refused
+# rather than followed, since urllib would carry the header to the new host.
+_service_opener = build_opener(_RejectRedirects())
 
 _memory: dict[tuple, MintedToken] = {}
 
@@ -59,14 +70,9 @@ def _epoch(value: object) -> int:
     return timegm(tuple(int(part) for part in match.groups()))
 
 
-def _tokens_path(service_url: str) -> Path:
-    path = login.login_path(service_url)
-    return path.with_name(f"{path.stem}.tokens.json")
-
-
 def _load_tokens(service_url: str) -> dict:
     try:
-        stored = json.loads(_tokens_path(service_url).read_text())
+        stored = json.loads(login.tokens_path(service_url).read_text())
     except (OSError, ValueError):
         return {}
     return stored if isinstance(stored, dict) else {}
@@ -75,7 +81,7 @@ def _load_tokens(service_url: str) -> dict:
 def _save_tokens(service_url: str, stored: dict) -> None:
     # Atomic, 0600 like the login. Two processes writing at once can each
     # drop the other's new entry; the loser re-mints, which costs a request.
-    path = _tokens_path(service_url)
+    path = login.tokens_path(service_url)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
@@ -92,6 +98,10 @@ def _key(service_url: str, catalog_id: str, scope: str) -> tuple:
 
 
 def _cached(service_url: str, catalog_id: str, scope: str) -> MintedToken | None:
+    if not login.login_path(service_url).exists():
+        # signed out: what was minted from that sign-in is not handed out
+        _memory.pop(_key(service_url, catalog_id, scope), None)
+        return None
     if (memo := _memory.get(_key(service_url, catalog_id, scope))) and memo.fresh:
         return memo
     match _load_tokens(service_url).get(f"{catalog_id}:{scope}"):
@@ -116,7 +126,10 @@ def _service_call(
         if payload is not None:
             data = json.dumps(payload).encode()
             headers["Content-Type"] = "application/json"
-        response = _read_json(Request(url, data=data, headers=headers, method=method))
+        response = _read_json(
+            Request(url, data=data, headers=headers, method=method),
+            opener=_service_opener,
+        )
         match response.get("error"):
             case None:
                 return signed_in, response
@@ -156,10 +169,12 @@ def catalog_token(
         raise LoginError("the catalog service returned no catalog token")
     minted = MintedToken(token, _epoch(response.get("expires_at")))
     _memory[_key(service_url, catalog_id, scope)] = minted
+    loaded = _load_tokens(service_url)
     stored = {
         name: entry
-        for name, entry in _load_tokens(service_url).items()
-        if isinstance(entry, dict) and entry.get("expires_at", 0) > time.time()
+        for name, entry in loaded.items()
+        if name == _CATALOG_IDS
+        or (isinstance(entry, dict) and entry.get("expires_at", 0) > time.time())
     }
     _save_tokens(service_url, stored | {f"{catalog_id}:{scope}": attr.asdict(minted)})
     return minted.token
@@ -173,14 +188,28 @@ def forget(service_url: str, catalog_id: str, scope: str) -> None:
         _save_tokens(service_url, stored)
 
 
-def signed_in_service(url: str) -> str | None:
-    """The service URL of a cached login that `url` lies under, if any."""
-    logins = login.logins_dir()
+def _location(url: str) -> tuple[tuple, str] | None:
+    """Normalised origin and path of an HTTP(S) URL, credentials ignored."""
     try:
-        candidates = sorted(logins.glob("*.json"))
+        parsed = _split_http_url(url, label="URL", allow_username=True)
+    except ValueError:
+        return None
+    return _origin(parsed), parsed.path.rstrip("/")
+
+
+def signed_in_service(url: str) -> str | None:
+    """The service URL of a cached login that `url` lies under, if any.
+
+    Origins compare normalised (scheme, lowercased host, effective port);
+    when logins are nested, the one with the longest path wins.
+    """
+    if (target := _location(url)) is None:
+        return None
+    try:
+        candidates = sorted(login.logins_dir().glob("*.json"))
     except OSError:
         return None
-    parts = urlsplit(url)
+    matches = []
     for path in candidates:
         if path.name.endswith(".tokens.json"):
             continue
@@ -188,13 +217,27 @@ def signed_in_service(url: str) -> str | None:
             service_url = json.loads(path.read_text())["service_url"]
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        service = urlsplit(service_url)
-        prefix = service.path.rstrip("/") + "/"
-        if (service.scheme, service.netloc) == (parts.scheme, parts.netloc) and (
-            parts.path.startswith(prefix)
-        ):
-            return service_url
-    return None
+        if (service := _location(service_url)) is None:
+            continue
+        (origin, prefix), (target_origin, target_path) = service, target
+        if origin == target_origin and f"{target_path}/".startswith(f"{prefix}/"):
+            matches.append((len(prefix), service_url))
+    return max(matches)[1] if matches else None
+
+
+def same_service(left: str, right: str) -> bool:
+    return _location(left) == _location(right)
+
+
+def helper_service(url: str) -> str | None:
+    """The service whose sign-in should answer git for `url`, if any.
+
+    None while XORQ_CATALOG_TOKEN is set: the helper then answers nothing,
+    so registering it would only disable the user's own git credentials.
+    """
+    if _CATALOG_TOKEN_ENV in os.environ:  # xorq-style: disable=os-environ
+        return None
+    return signed_in_service(url)
 
 
 def catalog_id_for(service_url: str, git_url: str) -> str | None:
@@ -202,6 +245,9 @@ def catalog_id_for(service_url: str, git_url: str) -> str | None:
     if (signed_in := Login.load(service_url)) is None:
         return None
     wanted = git_url.rstrip("/").removesuffix(".git")
+    known = _load_tokens(service_url).get(_CATALOG_IDS)
+    if isinstance(known, dict) and isinstance(known.get(wanted), str):
+        return known[wanted]  # a catalog's id never changes
     after = None
     while True:
         query = urlencode({"after": after} if after else {})
@@ -214,7 +260,14 @@ def catalog_id_for(service_url: str, git_url: str) -> str | None:
                 and str(catalog.get("git_url", "")).rstrip("/").removesuffix(".git")
                 == wanted
             ):
-                return str(catalog.get("id"))
+                catalog_id = str(catalog.get("id"))
+                stored = _load_tokens(service_url)
+                ids = stored.get(_CATALOG_IDS)
+                ids = ids if isinstance(ids, dict) else {}
+                _save_tokens(
+                    service_url, stored | {_CATALOG_IDS: ids | {wanted: catalog_id}}
+                )
+                return catalog_id
         if not (after := response.get("next_cursor")):
             return None
 

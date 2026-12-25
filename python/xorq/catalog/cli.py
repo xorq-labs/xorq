@@ -392,15 +392,17 @@ def _set_catalog_remote(
     so the hosted binding is checked again once the remote exists.
     """
     from xorq.catalog.catalog_token import (  # noqa: PLC0415
+        helper_service,
         register_credential_helper,
-        signed_in_service,
+        same_service,
     )
 
     remote = catalog.set_remote(catalog_constants.DEFAULT_REMOTE, remote_url)
     if hosted is not None:
         _ = catalog.backend.content_store
-        if signed_in_service(remote_url) == hosted.service_url:
-            register_credential_helper(catalog.repo_path, hosted.service_url)
+        service_url = helper_service(remote_url)
+        if service_url is not None and same_service(service_url, hosted.service_url):
+            register_credential_helper(catalog.repo_path, service_url)
     return remote
 
 

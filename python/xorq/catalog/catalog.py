@@ -96,10 +96,10 @@ def _hosted_clone_options(url: str) -> dict:
     """
     from xorq.catalog.catalog_token import (  # noqa: PLC0415
         credential_helper_config,
-        signed_in_service,
+        helper_service,
     )
 
-    if (service_url := signed_in_service(url)) is None:
+    if (service_url := helper_service(url)) is None:
         return {}
     return {
         "multi_options": [

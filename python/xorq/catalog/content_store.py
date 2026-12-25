@@ -1028,10 +1028,12 @@ class PresignedContentStore(ContentStore):
                 # fails too, however it fails, the token's rejection is the
                 # actionable part (an expired token, most often), so report
                 # both.
-                message = (
-                    f"{anonymous}; the configured {_CATALOG_TOKEN_ENV} was "
-                    f"rejected first: {exc}"
+                rejected = (
+                    "the catalog token minted from the sign-in"
+                    if self._mints_tokens
+                    else f"the configured {_CATALOG_TOKEN_ENV}"
                 )
+                message = f"{anonymous}; {rejected} was rejected first: {exc}"
                 if isinstance(anonymous, CatalogServiceHTTPError):
                     raise CatalogServiceHTTPError(
                         message,

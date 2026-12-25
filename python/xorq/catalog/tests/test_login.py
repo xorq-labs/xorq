@@ -1094,3 +1094,159 @@ def test_credential_helper_is_registered_for_the_service(
     assert helpers[0] == ""  # clears helpers from other config files
     assert helpers[1].endswith("-m xorq.cli catalog credential")
     assert len(helpers) == 2 and len(options) == 3
+
+
+def test_service_redirects_are_refused_not_followed(provider: FakeProvider) -> None:
+    # urllib would carry the sign-in's Authorization header to the new host
+    seen = []
+
+    class Elsewhere(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+
+        do_POST = do_GET
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    elsewhere = ThreadingHTTPServer(("127.0.0.1", 0), Elsewhere)
+    threading.Thread(target=elsewhere.serve_forever, daemon=True).start()
+
+    class Redirect(Elsewhere):
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header(
+                "Location", f"http://localhost:{elsewhere.server_port}{self.path}"
+            )
+            self.end_headers()
+
+        do_POST = do_GET
+
+    service = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    threading.Thread(target=service.serve_forever, daemon=True).start()
+    service_url = f"http://127.0.0.1:{service.server_port}"
+    attr.evolve(_signed_in(provider), service_url=service_url, expires_at=2**31).save()
+    try:
+        with pytest.raises(LoginError, match="302"):
+            catalog_token.catalog_token(service_url, CATALOG_ID, "read")
+        with pytest.raises(LoginError, match="302"):
+            catalog_token.catalog_id_for(service_url, f"{service_url}/acme/x.git")
+    finally:
+        for server in (service, elsewhere):
+            server.shutdown()
+            server.server_close()
+    assert seen == []
+
+
+def test_logout_and_a_new_sign_in_drop_minted_tokens(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    _signed_in(provider)
+    first = catalog_token.catalog_token(provider.url, CATALOG_ID, "read")
+
+    login_module.sign_out(provider.url)
+    assert catalog_token.catalog_token(provider.url, CATALOG_ID, "read") is None
+    assert not login_module.tokens_path(provider.url).exists()
+
+    _signed_in(provider)  # perhaps another user
+    assert catalog_token.catalog_token(provider.url, CATALOG_ID, "read") != first
+
+
+def test_device_grant_is_refused_when_the_service_does_not_publish_it(
+    provider: FakeProvider, sleeps: list, tmp_path: Path
+) -> None:
+    settings = provider.settings() | {"grant_types": ["authorization_code"]}
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(json.dumps(settings))
+
+    with pytest.raises(LoginError, match="device code"):
+        sign_in(provider.url, device=True, settings_file=str(settings_file))
+    assert not any(path == "/device" for (path, _) in provider.requests)
+
+
+def test_unreadable_sign_in_keeps_anonymous_reads_working(
+    provider: FakeProvider,
+) -> None:
+    path = login_path(provider.url)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"service_url": provider.url, "future_field": 1}))
+
+    token, withheld = _store(provider)._resolve_token("read")
+    assert token is None and "xorq catalog login" in withheld
+    status = CliRunner().invoke(cli, ["login", provider.url, "--status"])
+    assert status.exit_code == 1 and "cannot be read" in status.output
+
+
+def test_tokens_stay_out_of_repr(provider: FakeProvider, sleeps: list) -> None:
+    signed_in = _signed_in(provider)
+    assert signed_in.token not in repr(signed_in)
+    assert signed_in.refresh_token not in repr(signed_in)
+
+
+@pytest.mark.parametrize(
+    "remote",
+    (
+        "{scheme}://{HOST}:{port}/acme/analytics.git",
+        "{scheme}://user@{host}:{port}/acme/analytics.git",
+    ),
+)
+def test_signed_in_service_matches_normalised_urls(
+    provider: FakeProvider, sleeps: list, remote: str
+) -> None:
+    _signed_in(provider)
+    parts = urlsplit(provider.url)
+    url = remote.format(
+        scheme=parts.scheme,
+        host=parts.hostname,
+        HOST=parts.hostname.upper(),
+        port=parts.port,
+    )
+    assert catalog_token.signed_in_service(url) == provider.url
+    assert catalog_token.signed_in_service(f"{provider.url}2/acme/x.git") is None
+    assert catalog_token.same_service(provider.url + "/", provider.url)
+
+
+def test_nested_sign_ins_pick_the_longest_service_path(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    signed_in = _signed_in(provider)
+    attr.evolve(signed_in, service_url=f"{provider.url}/team").save()
+
+    assert (
+        catalog_token.signed_in_service(f"{provider.url}/team/acme/x.git")
+        == f"{provider.url}/team"
+    )
+    assert catalog_token.signed_in_service(f"{provider.url}/acme/x.git") == provider.url
+
+
+def test_nothing_is_registered_for_git_while_an_explicit_token_is_set(
+    provider: FakeProvider, sleeps: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _signed_in(provider)
+    monkeypatch.setenv("XORQ_CATALOG_TOKEN", "explicit")
+    # the helper would answer nothing, so registering it would only clear
+    # the user's own git credential helpers for this URL
+    assert catalog_mod._hosted_clone_options(f"{provider.url}/acme/x.git") == {}
+
+
+def test_credential_helper_caches_the_catalog_id_and_falls_back_to_read(
+    provider: FakeProvider, sleeps: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _signed_in(provider)
+    git_url = f"{provider.url}/acme/analytics.git"
+    _credential("get", git_url)
+    _credential("get", git_url)
+    lists = [path for (path, _) in provider.requests if path == "/v1/catalogs"]
+    assert len(lists) == 1
+
+    real = catalog_token.catalog_token
+
+    def read_only(service_url: str, catalog_id: str, scope: str, **kw: object) -> str:
+        if scope == "write":
+            raise LoginError("refused the request (forbidden)")
+        return real(service_url, catalog_id, scope, **kw)
+
+    monkeypatch.setattr(catalog_token, "catalog_token", read_only)
+    assert _credential("get", git_url).endswith("password=catalog-read-1\n")
