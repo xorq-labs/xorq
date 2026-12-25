@@ -474,8 +474,9 @@ def _window_function_to_yaml(
         for key in ("start", "end"):
             if (bound := getattr(op, key)) is not None:
                 if not isinstance(bound.value, ops.Literal):
-                    # an interval, cast or expression bound: no older build
-                    # could serialize it, so it has no older node_hash
+                    # an interval, cast or expression bound: origin/main's
+                    # writer read a bound's literal "value" and raised on
+                    # one, so a format 2 build holds no node_hash for it
                     raise NotImplementedError(
                         f"build format {context.build_format_version} spells a "
                         f"window bound only as a literal offset, not {bound.value!r}"

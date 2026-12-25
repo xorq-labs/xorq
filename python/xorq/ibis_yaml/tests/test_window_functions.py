@@ -183,8 +183,8 @@ def test_legacy_scalar_window_bounds(compiler, t):
 
 
 def test_legacy_float_window_bounds_reload_as_range(compiler, t):
-    # a build made before the frame kind was recorded: float offsets could
-    # only have come from a RANGE frame, so they reload as one
+    # a build made before the frame kind was recorded: the legacy arm reads
+    # float offsets as ibis.window does, as a RANGE frame
     win = ibis.range_window(preceding=2.5, following=0.5, order_by=t.a, group_by=t.b)
     expr = t.select(total=t.c.sum().over(win))
     doc = compiler.to_yaml(expr)
@@ -276,8 +276,8 @@ def test_format_1_node_hash_finds_window_node(
 
 
 def test_a_missed_hash_over_an_interval_window_finds_no_node(tmp_path: Path) -> None:
-    # no older build could serialize an interval bound, so the format 1 retry
-    # skips the window rather than failing the lookup
+    # an interval bound has no format 1 spelling, so the format 1 retry skips
+    # the window rather than failing the lookup
     t = xo.memtable(
         pd.DataFrame(
             {"d": pd.to_datetime(["2024-01-01", "2024-01-03"]), "c": [1.0, 2.0]}
