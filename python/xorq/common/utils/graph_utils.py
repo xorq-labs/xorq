@@ -835,6 +835,39 @@ def rename_params(expr, rename_map: dict[str, str]):
     return replace_nodes(replacer, expr).to_expr()
 
 
+def set_param_defaults(expr, defaults: dict):
+    """Give NamedScalarParameters new defaults, by label.
+
+    Parameters
+    ----------
+    expr : Expr
+        The expression to rewrite.
+    defaults : dict
+        ``{label: default, ...}``. Every parameter with that label gets it,
+        so a name declared on several pieces of a composition keeps one
+        default. The parameter stays a parameter: a run can still pass a
+        value.
+
+    Returns
+    -------
+    Expr
+        A new expression with matching parameter defaults replaced.
+    """
+
+    def replacer(node, kwargs):
+        if kwargs:
+            node = node.__recreate__(kwargs)
+        if isinstance(node, NamedScalarParameter) and node.label in defaults:
+            return NamedScalarParameter(
+                dtype=node.dtype,
+                label=node.label,
+                default=defaults[node.label],
+            )
+        return node
+
+    return replace_nodes(replacer, expr).to_expr()
+
+
 def validate_params(expr):
     """Raise TypeError if two NamedScalarParameter nodes share a label but have different dtypes."""
 

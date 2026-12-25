@@ -159,6 +159,28 @@ def _apply_cli_params(expr, raw_params: tuple):
     return bind_params(expr, param_dict)
 
 
+def _apply_cli_defaults(expr, raw_params: tuple):
+    """Parse --params CLI strings as ``run`` does and make each value its
+    parameter's default; no-op if empty. Unlike :func:`_apply_cli_params`, the
+    parameter stays open: a later run can still pass a value."""
+    if not raw_params:
+        return expr
+    from xorq.common.utils.graph_utils import (  # noqa: PLC0415
+        set_param_defaults,
+        validate_params,
+    )
+
+    try:
+        # Before parsing, which keeps one node per name and would check the
+        # value against whichever dtype it kept.
+        validate_params(expr)
+        return set_param_defaults(expr, _parse_cli_params(expr, raw_params))
+    except TypeError as e:
+        # A dtype conflict, or a parsed value the dtype can't hold (1000 for an
+        # int8): refused as a bad option, as an unparsable value is.
+        raise click.BadParameter(str(e), param_hint="'-p' / '--params'") from e
+
+
 def ensure_build_dir(expr_path):
     build_dir = Path(expr_path)
     if not build_dir.exists() or not build_dir.is_dir():
