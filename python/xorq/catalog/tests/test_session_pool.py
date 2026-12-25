@@ -43,6 +43,14 @@ from xorq.vendor.ibis.backends.profiles import Profile
 N_TABLES = 24
 
 
+def _pool_env(
+    env_overrides: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    """The session-pool choice among a re-invoke's environment overrides, which
+    also carry the run's ID for the child's run record."""
+    return tuple(pair for pair in env_overrides if pair[0] == "XORQ_SESSION_POOL")
+
+
 def importable(name: str) -> bool:
     """Whether ``name`` imports: a minimal wheel ships without duckdb."""
     try:
@@ -714,7 +722,9 @@ def test_a_pooled_single_entry_run_reinvokes_instead_of_the_archive_path(
             assert "warning" not in result.stderr
             assert ran == []
             ((inner_args, uv_kwargs),) = reinvoked
-            assert uv_kwargs["env_overrides"] == (("XORQ_SESSION_POOL", "1"),)
+            assert _pool_env(uv_kwargs["env_overrides"]) == (
+                ("XORQ_SESSION_POOL", "1"),
+            )
             assert "--share-sessions" not in inner_args
             assert "--use-this-venv" in inner_args
             pairs = set(zip(inner_args, inner_args[1:]))
@@ -982,7 +992,7 @@ def test_a_reinvoked_run_cached_pools_by_the_environment_alone(
     (ran,) = inner
     assert ran.result.exit_code == 0, ran.result.output
     assert not {"--share-sessions", "--no-share-sessions"} & set(ran.args)
-    assert ran.env == expected
+    assert _pool_env(ran.env) == expected
     pooled = expected == (("XORQ_SESSION_POOL", "1"),)
     assert len(ran.connects) == (1 if pooled else N_TABLES)
 
