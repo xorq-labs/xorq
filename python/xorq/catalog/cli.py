@@ -2817,12 +2817,41 @@ def _entry_run_bundle(
             )
 
 
+def _build_combined(expr: "Expr", *, relocate_reads: bool, cache_dir) -> Path:
+    """Build a combined expression, refusing one no run could read.
+
+    Under --no-relocate-reads each read keeps the location its entry gave it.
+    An entry that bundled its reads and one that did not, reading the same
+    table, then stay two tables under one name, which every run of the new
+    entry refuses; relocating both would have made them one bundled copy. So
+    that is refused here, before anything is cataloged.
+    """
+    from xorq.common.exceptions import RegisteredNameCollisionError  # noqa: PLC0415
+    from xorq.expr.api import (  # noqa: PLC0415
+        _execution_units,
+        _raise_on_registered_name_collision,
+    )
+    from xorq.ibis_yaml.compiler import build_expr  # noqa: PLC0415
+
+    if not relocate_reads:
+        try:
+            _raise_on_registered_name_collision(_execution_units(expr))
+        except RegisteredNameCollisionError as e:
+            raise click.ClickException(
+                f"{e} With --no-relocate-reads each read keeps its entry's "
+                "location; drop the flag to bundle them into one copy."
+            ) from e
+    build_kwargs = {} if cache_dir is None else {"cache_dir": Path(cache_dir)}
+    return build_expr(expr, relocate_reads=relocate_reads, **build_kwargs)
+
+
 def _combine_and_catalog(
     catalog: "Catalog",
     entries: tuple[str, ...],
     make_expr: Callable[[], "Expr"],
     *,
     cache_dir: str | Path | None,
+    relocate_reads: bool,
     sync: bool,
     alias: str | None,
     ignore_mismatch: bool,
@@ -2835,12 +2864,11 @@ def _combine_and_catalog(
     `make_expr`/`build_expr`, so a mismatch fails before the expensive
     load/build work runs rather than after.
     """
-    from xorq.ibis_yaml.compiler import build_expr  # noqa: PLC0415
-
     with _entry_run_bundle(catalog, entries, ignore_mismatch=ignore_mismatch) as bundle:
         expr = make_expr()
-        build_kwargs = {} if cache_dir is None else {"cache_dir": Path(cache_dir)}
-        build_path = build_expr(expr, **build_kwargs)
+        build_path = _build_combined(
+            expr, relocate_reads=relocate_reads, cache_dir=cache_dir
+        )
         _stage_bundle_into_build(bundle, build_path)
 
     entry_name = build_path.name
@@ -2991,9 +3019,16 @@ def _compose_via_reinvoke(ctx, catalog, entries):
                 _stage_bundle_into_build(bundle, build_path)
                 return build_path
         except subprocess.CalledProcessError as e:
+            # an entry pinned to a xorq older than the option exits on it
+            hint = (
+                "\nThe entries' pinned xorq predates --no-relocate-reads; "
+                "pass --use-this-venv to compose in this environment."
+                if "No such option: --no-relocate-reads" in (e.stderr or "")
+                else ""
+            )
             raise click.ClickException(
                 f"inner compose failed (exit {e.returncode});\n"
-                f"stdout:\n{e.stdout}\nstderr:\n{e.stderr}"
+                f"stdout:\n{e.stdout}\nstderr:\n{e.stderr}{hint}"
             ) from e
     finally:
         Path(build_path_out).unlink(missing_ok=True)
@@ -3005,6 +3040,7 @@ def _compose_via_reinvoke(ctx, catalog, entries):
 @code_option
 @one_alias_option(help="Also register this alias for the cataloged entry.")
 @cache_dir_option
+@relocate_reads_option(noun="entry")
 @click.option(
     "--dry-run",
     is_flag=True,
@@ -3041,6 +3077,7 @@ def compose(
     code,
     alias,
     cache_dir,
+    relocate_reads,
     dry_run,
     raw_rename_params,
     use_this_venv,
@@ -3103,12 +3140,9 @@ def compose(
                         click.echo(f"    {col:<24} {dtype}")
                     return
 
-                from xorq.ibis_yaml.compiler import build_expr  # noqa: PLC0415
-
-                build_kwargs = (
-                    {} if cache_dir is None else {"cache_dir": Path(cache_dir)}
+                build_path = _build_combined(
+                    expr, relocate_reads=relocate_reads, cache_dir=cache_dir
                 )
-                build_path = build_expr(expr, **build_kwargs)
 
                 if emit_build_path_to:
                     Path(emit_build_path_to).write_text(str(build_path))
@@ -3148,6 +3182,7 @@ def compose(
 @sync_option
 @one_alias_option(help="Also register this alias for the cataloged entry.")
 @cache_dir_option
+@relocate_reads_option(noun="entry")
 @ignore_venv_mismatch_option
 @rebind_backends_option
 @click.pass_context
@@ -3164,6 +3199,7 @@ def join(
     sync: bool,
     alias: str | None,
     cache_dir: str | None,
+    relocate_reads: bool,
     ignore_venv_mismatch: bool,
     rebind_backends: bool,
 ) -> None:
@@ -3220,6 +3256,7 @@ def join(
                     (left_entry, right_entry),
                     make_expr,
                     cache_dir=cache_dir,
+                    relocate_reads=relocate_reads,
                     sync=sync,
                     alias=alias,
                     ignore_mismatch=ignore_venv_mismatch,
@@ -3238,6 +3275,7 @@ def join(
 @sync_option
 @one_alias_option(help="Also register this alias for the cataloged entry.")
 @cache_dir_option
+@relocate_reads_option(noun="entry")
 @ignore_venv_mismatch_option
 @rebind_backends_option
 @click.pass_context
@@ -3248,6 +3286,7 @@ def union(
     sync: bool,
     alias: str | None,
     cache_dir: str | None,
+    relocate_reads: bool,
     ignore_venv_mismatch: bool,
     rebind_backends: bool,
 ) -> None:
@@ -3291,6 +3330,7 @@ def union(
                     entries,
                     make_expr,
                     cache_dir=cache_dir,
+                    relocate_reads=relocate_reads,
                     sync=sync,
                     alias=alias,
                     ignore_mismatch=ignore_venv_mismatch,

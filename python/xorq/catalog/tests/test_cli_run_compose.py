@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import subprocess
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -27,6 +29,7 @@ from xorq.catalog.tests.conftest import git_storage_only
 from xorq.cli import cli as top_cli
 from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.ibis_yaml.enums import DumpFiles
+from xorq.vendor.ibis.expr import operations as ops
 
 
 # The uv end-to-end tests below are git_storage_only: they exercise uv
@@ -1467,6 +1470,194 @@ def test_catalog_union_command_schema_mismatch(
         f"expected a clean ClickException exit, got {result.exception!r}"
     )
     assert "schemas must be equal" in result.output.lower()
+
+
+# --- relocating reads in compose / join / union ---
+
+
+def _write_orders(path: Path, amount: int) -> None:
+    pd.DataFrame({"shop": ["a"], "amount": [amount]}).to_parquet(path)
+
+
+@pytest.fixture
+def lean_file_entries(catalog_path: str, tmp_path: Path) -> tuple[str, Path]:
+    """Entries built without relocating their read of one local parquet file:
+    two bound sources, and an unbound transform that applies to either."""
+    orders = tmp_path / "orders.parquet"
+    _write_orders(orders, 1)
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = deferred_read_parquet(orders, xo.connect(), table_name="orders")
+    catalog.add(t.filter(t.amount < 1000), aliases=("small",), relocate_reads=False)
+    catalog.add(t.filter(t.amount < 2000), aliases=("medium",), relocate_reads=False)
+    unbound = ops.UnboundTable(name="t", schema=t.schema()).to_expr()
+    catalog.add(
+        unbound.mutate(double=unbound.amount * 2),
+        aliases=("double",),
+        relocate_reads=False,
+    )
+    return catalog_path, orders
+
+
+_COMBINE_COMMANDS = {
+    "compose": ("compose", "small", "double"),
+    "join": ("join", "small", "medium", "--on", "shop"),
+    "union": ("union", "small", "medium"),
+}
+
+
+def _bundled_parquets(catalog_path: str, name: str) -> list[str]:
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    entry = catalog.get_catalog_entry(name, maybe_alias=True)
+    with zipfile.ZipFile(entry.catalog_path) as zf:
+        return [m for m in zf.namelist() if m.endswith(".parquet")]
+
+
+def _amounts(runner: CliRunner, catalog_path: str, name: str) -> set[int]:
+    result = runner.invoke(
+        cli, ["--path", catalog_path, "run", name, "-o", "-", "-f", "csv"]
+    )
+    assert result.exit_code == 0, result.output
+    frame = pd.read_csv(io.StringIO(result.stdout))
+    return set(frame.filter(like="amount").stack())
+
+
+@pytest.mark.parametrize("command", _COMBINE_COMMANDS.values(), ids=_COMBINE_COMMANDS)
+def test_combining_with_no_relocate_reads_reads_the_current_file(
+    runner: CliRunner, lean_file_entries: tuple[str, Path], command: tuple[str, ...]
+) -> None:
+    catalog_path, orders = lean_file_entries
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, *command, "--no-relocate-reads", "-a", "combined"],
+    )
+    assert result.exit_code == 0, result.output
+    assert _bundled_parquets(catalog_path, "combined") == []
+
+    _write_orders(orders, 100)
+    assert _amounts(runner, catalog_path, "combined") == {100}
+
+
+@pytest.mark.parametrize("command", _COMBINE_COMMANDS.values(), ids=_COMBINE_COMMANDS)
+def test_combining_relocates_reads_by_default(
+    runner: CliRunner, lean_file_entries: tuple[str, Path], command: tuple[str, ...]
+) -> None:
+    catalog_path, orders = lean_file_entries
+    result = runner.invoke(cli, ["--path", catalog_path, *command, "-a", "combined"])
+    assert result.exit_code == 0, result.output
+    assert _bundled_parquets(catalog_path, "combined")
+
+    _write_orders(orders, 100)
+    assert _amounts(runner, catalog_path, "combined") == {1}
+
+
+def test_catalog_compose_forwards_no_relocate_reads_to_the_inner_compose(
+    catalog_with_source_and_transform, monkeypatch, tmp_path
+):
+    pre_built = tmp_path / "fake-build"
+    pre_built.mkdir()
+    (pre_built / DumpFiles.expr).write_text("# placeholder\n")
+    (pre_built / DumpFiles.requirements).write_text("")
+    captured = {}
+
+    def _write_build_path(*args, **kwargs):
+        idx = args.index("--emit-build-path-to")
+        Path(args[idx + 1]).write_text(str(pre_built))
+
+    monkeypatch.setattr(
+        "xorq.ibis_yaml.packager.uv_tool_run",
+        _fake_uv_tool_run(captured, side_effect=_write_build_path),
+    )
+    monkeypatch.setattr(cli_mod, "_stage_bundle_into_build", lambda *_: None)
+    monkeypatch.setattr(Catalog, "add", lambda *_, **__: MagicMock())
+
+    catalog_path, _, _ = catalog_with_source_and_transform
+    result = CliRunner().invoke(
+        cli, ["--path", catalog_path, "compose", "src", "trn", "--no-relocate-reads"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "--no-relocate-reads" in captured["args"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    (_COMBINE_COMMANDS["join"], _COMBINE_COMMANDS["union"]),
+    ids=("join", "union"),
+)
+def test_no_relocate_reads_refuses_a_bundled_and_a_lean_read_of_one_table(
+    runner: CliRunner, catalog_path: str, tmp_path: Path, command: tuple[str, ...]
+) -> None:
+    """One entry bundled its read of the file and the other did not: kept as
+    they are, they are two tables under one name, which no run can read."""
+    orders = tmp_path / "orders.parquet"
+    _write_orders(orders, 1)
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = deferred_read_parquet(orders, xo.connect(), table_name="orders")
+    catalog.add(t.filter(t.amount < 1000), aliases=("small",))
+    catalog.add(t.filter(t.amount < 2000), aliases=("medium",), relocate_reads=False)
+
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, *command, "--no-relocate-reads", "-a", "combined"],
+    )
+    assert result.exit_code == 1, result.output
+    assert "registered under the name 'orders'" in result.output
+    assert "drop the flag" in result.output
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    assert not catalog.catalog_yaml.contains_alias("combined")
+
+    result = runner.invoke(cli, ["--path", catalog_path, *command, "-a", "combined"])
+    assert result.exit_code == 0, result.output
+    assert _amounts(runner, catalog_path, "combined") == {1}
+
+
+def test_catalog_compose_says_an_older_pinned_xorq_lacks_no_relocate_reads(
+    catalog_with_source_and_transform, monkeypatch
+):
+    def _old_xorq(*args, **kwargs):
+        raise subprocess.CalledProcessError(
+            2, args, output="", stderr="Error: No such option: --no-relocate-reads\n"
+        )
+
+    monkeypatch.setattr("xorq.ibis_yaml.packager.uv_tool_run", _old_xorq)
+    catalog_path, _, _ = catalog_with_source_and_transform
+    result = CliRunner().invoke(
+        cli, ["--path", catalog_path, "compose", "src", "trn", "--no-relocate-reads"]
+    )
+    assert result.exit_code == 1, result.output
+    assert "predates --no-relocate-reads" in result.output
+    assert "--use-this-venv" in result.output
+
+
+@pytest.mark.slow(level=1)
+@pytest.mark.installs_entry_wheel
+@git_storage_only
+def test_catalog_compose_uv_path_no_relocate_reads_reads_the_current_file(
+    runner: CliRunner, lean_file_entries: tuple[str, Path]
+) -> None:
+    """The uv path end to end: the inner compose, run in the entries' own
+    environment, builds without relocating."""
+    catalog_path, orders = lean_file_entries
+    result = subprocess.run(
+        [
+            "xorq",
+            "catalog",
+            "--path",
+            catalog_path,
+            "compose",
+            "small",
+            "double",
+            "--no-relocate-reads",
+            "-a",
+            "combined",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert _bundled_parquets(catalog_path, "combined") == []
+
+    _write_orders(orders, 100)
+    assert _amounts(runner, catalog_path, "combined") == {100}
 
 
 def test_join_or_union_bundle_ignore_mismatch_skips_requirements_check(
