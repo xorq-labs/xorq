@@ -53,11 +53,13 @@ Xorq reads the service's sign-in settings from `https://catalog.example/.well-kn
 The sign-in is stored in `~/.config/xorq/catalog/logins/` (under `$XDG_CONFIG_HOME` when set), one file per service, readable only by you. It holds a refresh token, so you don't sign in again until the provider revokes it or it expires.
 
 ```bash
-xorq catalog login https://catalog.example/ --status   # who, until when; no tokens printed
+xorq catalog login https://catalog.example/ --status   # issuer and expiry; no tokens printed
 xorq catalog logout https://catalog.example/           # delete the cached sign-in
 ```
 
 `--status` exits with status 1 when nothing usable is cached. Both `login` and `login --status` take `--json` for scripts: each line is one JSON object, and tokens are never printed.
+
+Signing in does not yet authenticate catalog reads and writes: those still take the token described in the next section.
 
 ## Authenticate at runtime
 
