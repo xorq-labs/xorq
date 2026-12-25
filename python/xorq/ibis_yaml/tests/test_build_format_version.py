@@ -26,6 +26,13 @@ def write_build_metadata(build_path: Path, metadata: dict[str, Any]) -> None:
     (build_path / DumpFiles.build_metadata).write_text(json.dumps(metadata, indent=2))
 
 
+def test_build_format_versions_are_pinned() -> None:
+    # a bump that does not update this test fails here. Two changes bumping to
+    # the same number make the same edit to both lines and merge clean: only
+    # their lines in build_format.py's version list can conflict
+    assert BUILD_FORMAT_VERSION == 3
+
+
 def test_build_writes_current_format_version(build_path: Path) -> None:
     version = read_build_metadata(build_path)["metadata_version"]
 

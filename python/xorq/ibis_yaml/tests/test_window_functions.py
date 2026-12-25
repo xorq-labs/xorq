@@ -5,7 +5,11 @@ import pytest
 import xorq.api as xo
 import xorq.vendor.ibis as ibis
 import xorq.vendor.ibis.expr.types as ir
-from xorq.ibis_yaml.compiler import YamlExpressionTranslator
+from xorq.ibis_yaml.compiler import (
+    YamlExpressionTranslator,
+    build_expr,
+    load_expr,
+)
 from xorq.ibis_yaml.enums import RefEnum, RegistryEnum
 
 
@@ -58,12 +62,12 @@ def test_aggregation_window(compiler, t):
         if preceding is None:
             assert "start" not in window_func
         else:
-            assert window_func["start"] == preceding
+            assert window_func["start"]["value"]["value"] == preceding
 
         if following is None:
             assert "end" not in window_func
         else:
-            assert window_func["end"] == following
+            assert window_func["end"]["value"]["value"] == following
 
 
 def test_row_number_simple_roundtrip(compiler, t):
@@ -133,3 +137,93 @@ def test_unordered_window_inside_op_roundtrip(compiler, t, make_expr):
     # come back from yaml as an unbound Deferred and fail with InputTypeError
     expr = make_expr(t)
     assert expr.equals(compiler.from_yaml(compiler.to_yaml(expr)))
+
+
+@pytest.mark.parametrize(
+    ("how", "bounds"),
+    [
+        ("rows", (-3, 0)),
+        ("range", (-3, 0)),
+        ("range", (-4, -2)),
+        ("range", (1, 3)),
+        ("range", (None, 0)),
+        ("range", (0, None)),
+        ("range", (None, None)),
+        ("range", (-2.5, 0.5)),
+    ],
+)
+def test_window_frame_roundtrip(compiler, t, how, bounds):
+    win = ibis.window(group_by=t.b, order_by=t.a.desc(), **{how: bounds})
+    expr = t.mutate(total=t.c.sum().over(win))
+    assert compiler.from_yaml(compiler.to_yaml(expr)).equals(expr)
+
+
+def test_interval_window_frame_roundtrip(compiler, t):
+    win = ibis.range_window(preceding=ibis.interval(days=3), following=0, order_by=t.d)
+    expr = t.mutate(total=t.c.sum().over(win))
+    assert compiler.from_yaml(compiler.to_yaml(expr)).equals(expr)
+
+
+def test_legacy_scalar_window_bounds(compiler, t):
+    win = ibis.rows_window(preceding=3, following=0, order_by=t.a, group_by=t.b)
+    expr = t.select(total=t.c.sum().over(win))
+    doc = compiler.to_yaml(expr)
+    root = doc["definitions"][RegistryEnum.nodes][doc["expression"][RefEnum.node_ref]]
+    window = root["values"]["total"]
+    window.pop("how")
+    window.update(start=3, end=0)
+    assert compiler.from_yaml(doc).equals(expr)
+
+
+@pytest.mark.parametrize(
+    ("bounds", "legacy"),
+    [
+        pytest.param((None, 0), {"end": 0}, id="no-start"),
+        pytest.param((-3, None), {"start": 3}, id="no-end"),
+    ],
+)
+def test_legacy_window_with_an_unbounded_side(
+    compiler: YamlExpressionTranslator,
+    t: ir.Table,
+    bounds: tuple[int | None, int | None],
+    legacy: dict[str, int],
+) -> None:
+    # an older build wrote no key for an unbounded side (cumsum, row_number
+    # over order_by): the legacy arm must not look the absent key up
+    win = ibis.window(order_by=t.a, group_by=t.b, rows=bounds)
+    expr = t.select(total=t.c.sum().over(win))
+    doc = compiler.to_yaml(expr)
+    root = doc["definitions"][RegistryEnum.nodes][doc["expression"][RefEnum.node_ref]]
+    window = root["values"]["total"]
+    for key in ("how", "start", "end"):
+        window.pop(key, None)
+    window.update(legacy)
+    assert compiler.from_yaml(doc).equals(expr)
+
+
+def test_legacy_float_window_bounds_reload_as_range(compiler, t):
+    # a build made before the frame kind was recorded: the legacy arm reads
+    # float offsets as ibis.window does, as a RANGE frame
+    win = ibis.range_window(preceding=2.5, following=0.5, order_by=t.a, group_by=t.b)
+    expr = t.select(total=t.c.sum().over(win))
+    doc = compiler.to_yaml(expr)
+    root = doc["definitions"][RegistryEnum.nodes][doc["expression"][RefEnum.node_ref]]
+    window = root["values"]["total"]
+    window.pop("how")
+    window.update(start=2.5, end=0.5)
+    reloaded = compiler.from_yaml(doc)
+    assert reloaded.op().values["total"].how == "range"
+    assert reloaded.equals(expr)
+
+
+def test_sparse_range_window_after_build(tmp_path):
+    t = xo.memtable({"period": [1, 2, 3, 5, 6, 7, 8]})
+    bounds = {"preceding": 3, "following": 0, "order_by": t.period}
+    expr = t.mutate(
+        by_value=t.count().over(xo.range_window(**bounds)),
+        by_row=t.count().over(xo.rows_window(**bounds)),
+    ).order_by("period")
+    loaded = load_expr(build_expr(expr, builds_dir=tmp_path))
+    for result in (expr.execute(), loaded.execute()):
+        assert result.by_value.tolist() == [1, 2, 3, 3, 3, 3, 4]
+        assert result.by_row.tolist() == [1, 2, 3, 4, 4, 4, 4]

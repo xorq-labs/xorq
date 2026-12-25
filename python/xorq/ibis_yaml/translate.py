@@ -464,19 +464,13 @@ def _window_function_to_yaml(
     if op.order_by:
         result["order_by"] = [context.translate_to_yaml(expr) for expr in op.order_by]
 
+    # The same integer bounds can describe either ROWS or RANGE. Preserve
+    # typed boundaries too, including frames entirely before or after this row.
+    result["how"] = op.how
     if op.start is not None:
-        result["start"] = (
-            context.translate_to_yaml(op.start.value)["value"]
-            if isinstance(op.start, ops.WindowBoundary)
-            else op.start
-        )
-
+        result["start"] = context.translate_to_yaml(op.start)
     if op.end is not None:
-        result["end"] = (
-            context.translate_to_yaml(op.end.value)["value"]
-            if isinstance(op.end, ops.WindowBoundary)
-            else op.end
-        )
+        result["end"] = context.translate_to_yaml(op.end)
 
     return freeze(result)
 
@@ -486,20 +480,30 @@ def _window_function_from_yaml(yaml_dict: dict, context: TranslationContext) -> 
     func = context.translate_from_yaml(yaml_dict["args"][0])
     group_by = [context.translate_from_yaml(g) for g in yaml_dict.get("group_by", [])]
     order_by = [context.translate_from_yaml(o) for o in yaml_dict.get("order_by", [])]
-    start = ibis.literal(yaml_dict["start"]) if "start" in yaml_dict else None
-    end = ibis.literal(yaml_dict["end"]) if "end" in yaml_dict else None
-    window = ibis.window(
-        group_by=group_by, order_by=order_by, preceding=start, following=end
-    )
+    if "how" in yaml_dict:
+        how = yaml_dict["how"]
+        start = context.translate_from_yaml(yaml_dict.get("start"))
+        end = context.translate_from_yaml(yaml_dict.get("end"))
+    else:
+        # Older builds stored only scalar offsets. Keep their historical
+        # interpretation since the original frame kind cannot be recovered.
+        window = ibis.window(
+            preceding=ibis.literal(yaml_dict["start"])
+            if "start" in yaml_dict
+            else None,
+            following=ibis.literal(yaml_dict["end"]) if "end" in yaml_dict else None,
+        )
+        how, start, end = window.how, window.start, window.end
+
     # not func.over(window): with no group_by/order_by and a func without
     # relations (RowNumber, Rank) it returns an unbound Deferred (gh-2395)
     return ops.WindowFunction(
         func.op(),
-        how=window.how,
-        start=window.start,
-        end=window.end,
-        group_by=window.groupings,
-        order_by=window.orderings,
+        how=how,
+        start=start,
+        end=end,
+        group_by=tuple(g.op() for g in group_by),
+        order_by=tuple(o.op() for o in order_by),
     ).to_expr()
 
 
@@ -518,9 +522,11 @@ def _window_boundary_to_yaml(
 
 
 @register_from_yaml_handler("WindowBoundary")
-def _window_boundary_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
+def _window_boundary_from_yaml(
+    yaml_dict: dict, context: TranslationContext
+) -> ops.WindowBoundary:
     value = context.translate_from_yaml(yaml_dict["value"])
-    return ops.WindowBoundary(value, preceding=yaml_dict["preceding"])
+    return ops.WindowBoundary(value.op(), preceding=yaml_dict["preceding"])
 
 
 @translate_to_yaml.register(ops.UnboundTable)
