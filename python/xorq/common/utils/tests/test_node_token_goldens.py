@@ -525,7 +525,7 @@ def test_node_token_golden(
     snapshot.assert_match("\n".join(tokens) + "\n", filename)
 
 
-# the goldens the window cases had before build format 2 recorded a window's
+# the goldens the window cases had before build format 3 recorded a window's
 # frame kind: the node_hash a format 1 build recorded for each
 FORMAT_1_WINDOWS: tuple[tuple[str, Callable[[], ibis.Expr], str], ...] = (
     ("WindowFunction", _window, "271f2f51f863327f256dcd813bde111e"),

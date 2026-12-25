@@ -15,14 +15,19 @@ from xorq.ibis_yaml.enums import DumpFiles
 
 # The build-directory format: what expr.yaml's schema and the hash scheme it
 # records must agree on with the code that loads it. Bump it with any change to
-# either. 1 is the node_hash format. Builds written before this field carry
-# "0.0.0" or no field, and read as 0 whichever hash scheme they used: the
-# node_hash format predates the field.
-# Version 2 records the window frame kind and typed, directed bounds.
-BUILD_FORMAT_VERSION = 2
-# the first format to record a window's frame kind and typed bounds: an older
-# build spelled each bound as its bare offset, and hashed it so
-TYPED_WINDOW_FRAMES_VERSION = 2
+# either. Each version, and what a reader of the one before cannot read:
+#   1: the node_hash format. Builds written before this field carry "0.0.0"
+#      or no field, and read as 0 whichever hash scheme they used: the
+#      node_hash format predates the field.
+#   2: stores each pickle once, in definitions.pickles, which a reader of 1
+#      cannot resolve. node_hash is unchanged: a pickle's ref keeps its
+#      content_hash.
+#   3: records a window's frame kind and typed, directed bounds; an older
+#      build spelled each bound as its bare offset, and hashed it so.
+# A new format takes the next number and a line here; the tests pin both.
+BUILD_FORMAT_VERSION = 3
+# the first format to record a window's frame kind and typed bounds
+TYPED_WINDOW_FRAMES_VERSION = 3
 LEGACY_BUILD_FORMAT_VERSION = "0.0.0"
 
 

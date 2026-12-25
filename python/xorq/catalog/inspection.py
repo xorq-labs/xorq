@@ -72,8 +72,9 @@ if TYPE_CHECKING:
 
 # See `LeafKind` for why these stay string comparisons against the `op` field.
 LEAF_OPS = frozenset(LeafKind)
-# The registry sections `get_schema` can reach. `nodes` is deliberately absent:
-# it holds the UDF pickle blobs this module never touches, and the translator's
+# The registry sections `get_schema` can reach. `nodes` and `pickles` are
+# deliberately absent: they hold the UDF pickle blobs this module never touches
+# (inline in `nodes` before build format 2, in `pickles` from it), and the translator's
 # unbounded cache would pin whatever registry it is handed. `dtypes` is here for
 # an archive that used dtype refs; `_datatype_to_yaml` inlines them when
 # `context is None`, which is how `register_schema` writes them today.
@@ -498,8 +499,9 @@ class BuildRecord:
     traversal here reads it unchanged.
 
     That freeze is the one place the module pays for the whole document: it
-    rebuilds and eagerly hashes every mapping, so ``definitions.nodes``, where
-    the UDF pickle blobs live, is copied and hashed though no blob is ever read.
+    rebuilds and eagerly hashes every mapping, so the UDF pickle blobs
+    (``definitions.pickles``, or inline in ``definitions.nodes`` in a build
+    before format 2) are copied and hashed though no blob is ever read.
     Peak cost is ~2x the parsed doc, once per record, which a ``check-sources``
     sweep pays per entry. It buys a record that cannot go stale and can be used
     as a key. Profile a sweep with that in mind rather than expecting the

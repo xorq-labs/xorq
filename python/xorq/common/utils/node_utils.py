@@ -149,8 +149,8 @@ def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None, as_stored
         # so its version 4 hash still misses, as on main.
         matches = matching(lambda node: compute_expr_hash(node, strategy))
     if not matches and isinstance(strategy, SnapshotStrategy):
-        # a node_hash a format 1 build recorded: it spelled a window frame as
-        # bare offsets, so a window, and every node above one, hashed
+        # a node_hash a format 1 or 2 build recorded: it spelled a window
+        # frame as bare offsets, so a window, and every node above one, hashed
         # otherwise than the current format hashes it
         matches = matching(lambda node: _format_1_hash(stored.get(node, node)))
     if not matches and isinstance(strategy, SnapshotStrategy):

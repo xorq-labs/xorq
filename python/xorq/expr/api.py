@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Generator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
@@ -677,6 +677,14 @@ def _own_leaves(unit: ir.Expr) -> tuple[ops.PhysicalTable, ...]:
     )
 
 
+def _unique_units(units: Iterable[ir.Expr]) -> Iterator[ir.Expr]:
+    # Expression equality may build a deferred predicate. Deduplicate by the
+    # operation, as the nested-unit memo does, and keep the first expression.
+    # Accepted: which of two equal expressions is kept is untested; no caller
+    # reads anything of the kept one beyond its operation.
+    return toolz.unique(units, key=lambda unit: unit.op())
+
+
 def _nested_units(
     unit: ir.Expr, memo: dict[ops.Node, tuple[ir.Expr, ...]]
 ) -> tuple[ir.Expr, ...]:
@@ -690,7 +698,7 @@ def _nested_units(
     if (node := unit.op()) in memo:
         return memo[node]
     memo[node] = nested = tuple(
-        dict.fromkeys(
+        _unique_units(
             each
             for udf_node in node.find(expr_udf.ExprScalarUDF, filter=_is_searched)
             for training in _execution_units(udf_node.computed_kwargs_expr)
@@ -764,9 +772,11 @@ def _raise_on_registered_name_collision(units: tuple[ir.Expr, ...]) -> None:
     memo = {}
     # a leaf can sit in several groups; it is tokenized once
     token_of = functools.cache(lambda node: tokenize(node.to_expr()))
+    # Accepted: no test pins dropping an equal unit here. Checking it twice
+    # gives the same verdict, as its groups are computed from unit.op().
     collisions = tuple(
         (name, distinct)
-        for unit in dict.fromkeys((*units, *tee_parents))
+        for unit in _unique_units((*units, *tee_parents))
         for group in _registration_groups(unit, memo)
         for name, nodes in toolz.groupby(lambda node: node.name, group).items()
         if len(nodes) > 1
@@ -920,6 +930,7 @@ def _widen_reader(
 
 
 @tracer.start_as_current_span("to_pyarrow_batches")
+@expr_udf.share_trainings()
 def to_pyarrow_batches(
     expr: ir.Expr,
     *,

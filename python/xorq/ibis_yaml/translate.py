@@ -44,10 +44,10 @@ from xorq.ibis_yaml.build_format import TYPED_WINDOW_FRAMES_VERSION
 from xorq.ibis_yaml.common import (
     TranslationContext,
     _translate_type,
-    deserialize_callable,
     pickled_callable,
     register_from_yaml_handler,
     translate_to_yaml,
+    unpickled_callable,
 )
 from xorq.ibis_yaml.enums import (
     NamespaceKey,
@@ -122,14 +122,14 @@ def _callable_to_yaml(obj: Callable, context: TranslationContext) -> dict:
     return freeze(
         {
             "op": "Callable",
-            "pickled_fn": pickled_callable(obj),
+            "pickled_fn": pickled_callable(obj, context),
         }
     )
 
 
 @register_from_yaml_handler("Callable")
 def _callable_from_yaml(yaml_dict: dict, compiler: Any) -> Callable:
-    return deserialize_callable(yaml_dict["pickled_fn"])
+    return unpickled_callable(yaml_dict["pickled_fn"], compiler)
 
 
 @translate_to_yaml.register(tuple)

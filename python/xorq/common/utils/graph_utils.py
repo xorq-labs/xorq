@@ -362,12 +362,13 @@ def walk_nodes(
     gen_children: Callable[[Node], Any] = gen_children_of,
 ) -> Tuple[Node, ...]:
     """DFS walk yielding matching nodes in parent-before-descendant order
-    for tree-shaped expressions; shared (DAG) nodes may appear before a
-    non-matching ancestor.
+    for tree-shaped expressions; a shared (DAG) node may appear before an
+    ancestor, matching or not.
 
-    Callers (e.g. ``_rebuild_subexpr``) depend on ancestors appearing before
-    their descendants.  Changing traversal strategy (BFS, reverse, etc.) will
-    break that invariant.
+    ``_rebuild_subexpr`` relies on this order to skip tags inside one it has
+    already selected (a shared tag yielded before its ancestor is selected
+    too, and rebuilt once). Changing traversal strategy (BFS, reverse, etc.)
+    breaks that skip.
 
     ``gen_children`` overrides how a node's children are enumerated (defaults
     to ``gen_children_of``); pass a variant to prune specific opaque edges

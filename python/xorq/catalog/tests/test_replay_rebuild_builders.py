@@ -6,7 +6,7 @@ delegates to registered ``TagHandler`` rebuild protocols:
   2. Domain-object ``reemit(tag_node, rebuild_subexpr)`` method
      (multi-output builders like ``FittedPipeline``).
   3. Domain-object ``with_inputs_translated`` + ``expr`` (single-output
-     builders like ``ExprComposer``).
+     builders).
 """
 
 from pathlib import Path
