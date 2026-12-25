@@ -738,7 +738,7 @@ class PresignedContentStore(ContentStore):
 
         try:
             token = catalog_token(self.service_url, self.catalog_id, scope, fresh=fresh)
-        except LoginError as exc:
+        except (LoginError, OSError) as exc:
             return None, f"no catalog token could be minted from the sign-in: {exc}"
         return token, None
 

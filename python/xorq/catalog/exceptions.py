@@ -168,3 +168,11 @@ class LoginTimeoutError(LoginError):
 
 class LoginRequiredError(LoginError):
     """The cached sign-in can no longer be refreshed; sign in again."""
+
+
+class ServiceRefusedError(LoginError):
+    """The catalog service refused a request; `code` is its error code."""
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code

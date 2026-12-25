@@ -33,6 +33,7 @@ from urllib.request import (
 
 import attr
 from attr import field, frozen
+from attr.validators import instance_of, optional
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
@@ -235,16 +236,19 @@ class Provider:
 class Login:
     """A cached sign-in: the service's settings and the tokens it accepts."""
 
-    service_url: str
+    service_url: str = field(validator=instance_of(str))
     settings: Settings = field(
         converter=lambda value: (
             value if isinstance(value, Settings) else Settings.from_dict(value)
         )
     )
-    token_endpoint: str
-    token: str = field(repr=False)  # never in a traceback or a log line
-    expires_at: int = field()
-    refresh_token: str | None = field(default=None, repr=False)
+    token_endpoint: str = field(validator=instance_of(str))
+    # never in a traceback or a log line
+    token: str = field(repr=False, validator=instance_of(str))
+    expires_at: int = field(validator=instance_of(int))
+    refresh_token: str | None = field(
+        default=None, repr=False, validator=optional(instance_of(str))
+    )
 
     @classmethod
     def from_token_response(
@@ -289,7 +293,7 @@ class Login:
             return None
         try:
             return cls(**json.loads(path.read_text()))
-        except (OSError, ValueError, TypeError, KeyError) as error:
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             # e.g. a file written by another xorq version
             raise LoginError(
                 f"the cached sign-in for {service_url} cannot be read ({error}); "
@@ -528,6 +532,14 @@ def _device_code(
     )
     if "error" in grant:
         raise _failure(grant)
+    missing = {"device_code", "user_code", "verification_uri", "expires_in"} - set(
+        grant
+    )
+    if missing or not isinstance(grant["expires_in"], int):
+        raise LoginError(
+            "the identity provider's device authorization response is missing "
+            + ", ".join(sorted(missing) or ["a numeric expires_in"])
+        )
     emit(
         {"event": "device_authorization"}
         | {

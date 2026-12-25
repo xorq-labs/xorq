@@ -90,6 +90,10 @@ class FakeProvider:
         self.catalog_tokens = set()
         self.mints = []
         self.refuse_catalog_tokens = 0  # how many blob requests to refuse
+        self.forbidden_scopes = set()  # scopes this caller's role may not mint
+        self.catalog_id = CATALOG_ID
+        self.subject = "alice"
+        self.device_grant_extra = {}
         handler = type("Handler", (_Handler,), {"provider": self})
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -110,7 +114,9 @@ class FakeProvider:
         refresh = f"refresh-{self.issued}"
         self.refresh_tokens = {refresh}
         exp = int(time.time()) + 900
-        access = _jwt(aud=AUDIENCE, exp=exp, cid=CLIENT_ID, n=self.issued)
+        access = _jwt(
+            aud=AUDIENCE, exp=exp, cid=CLIENT_ID, sub=self.subject, n=self.issued
+        )
         self.access_tokens.add(access)
         return {
             "access_token": access,
@@ -236,13 +242,21 @@ class _Handler(BaseHTTPRequestHandler):
                     self._reply(401, refused)
                 else:
                     git_url = f"{provider.url}/acme/analytics.git"
-                    catalogs = [{"id": CATALOG_ID, "git_url": git_url}]
+                    catalogs = [{"id": provider.catalog_id, "git_url": git_url}]
                     self._reply(200, {"catalogs": catalogs, "next_cursor": None})
-            case "POST", path if path == f"/v1/catalogs/{CATALOG_ID}/tokens":
+            case "POST", path if path.endswith("/tokens"):
                 if self._bearer() not in provider.access_tokens:
                     self._reply(401, refused)
                     return True
                 scope = json.loads(body)["scope"]
+                if path != f"/v1/catalogs/{provider.catalog_id}/tokens":
+                    provider.mints.append(f"missing-{scope}")
+                    self._reply(404, {"error": {"code": "not_found"}})
+                    return True
+                if scope in provider.forbidden_scopes:
+                    provider.mints.append(f"forbidden-{scope}")
+                    self._reply(403, {"error": {"code": "forbidden"}})
+                    return True
                 token = f"catalog-{scope}-{len(provider.mints)}"
                 provider.mints.append(scope)
                 provider.catalog_tokens.add(token)
@@ -288,7 +302,8 @@ class _Handler(BaseHTTPRequestHandler):
                         "verification_uri": f"{provider.url}/activate",
                         "expires_in": provider.device_expires_in,
                         "interval": 1,
-                    },
+                    }
+                    | provider.device_grant_extra,
                 )
             case "/token":
                 stall, provider.stall_next_body = provider.stall_next_body, False
@@ -1241,12 +1256,99 @@ def test_credential_helper_caches_the_catalog_id_and_falls_back_to_read(
     lists = [path for (path, _) in provider.requests if path == "/v1/catalogs"]
     assert len(lists) == 1
 
-    real = catalog_token.catalog_token
+    forget_all = _credential("erase", git_url)
+    assert forget_all == ""
+    provider.forbidden_scopes = {"write"}  # a read-only role
+    assert "password=catalog-read-" in _credential("get", git_url)
+    _credential("get", git_url)  # the refusal is remembered, not retried
+    assert provider.mints.count("forbidden-write") == 1
 
-    def read_only(service_url: str, catalog_id: str, scope: str, **kw: object) -> str:
-        if scope == "write":
-            raise LoginError("refused the request (forbidden)")
-        return real(service_url, catalog_id, scope, **kw)
 
-    monkeypatch.setattr(catalog_token, "catalog_token", read_only)
-    assert _credential("get", git_url).endswith("password=catalog-read-1\n")
+def test_credential_helper_relists_when_a_catalog_is_recreated(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    _signed_in(provider)
+    git_url = f"{provider.url}/acme/analytics.git"
+    _credential("get", git_url)
+
+    # deleted and recreated at the same owner/slug: same URL, new id
+    provider.catalog_id = "0a7d9a52-3b70-4c5e-8f1e-2a6b4c9d8e10"
+    catalog_token.forget(provider.url, CATALOG_ID, "write")
+    assert "password=catalog-write-" in _credential("get", git_url)
+    assert catalog_token.catalog_id_for(provider.url, git_url) == provider.catalog_id
+
+    _credential("erase", git_url)  # erase drops the cached id too
+    known = json.loads(login_module.tokens_path(provider.url).read_text())
+    assert known["catalog_ids"] == {}
+
+
+def test_credential_helper_answers_with_a_scoped_explicit_token(
+    provider: FakeProvider, sleeps: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a clone registered while signed in keeps working with an exported token
+    git_url = f"{provider.url}/acme/analytics.git"
+    monkeypatch.setenv("XORQ_CATALOG_TOKEN", "explicit")
+    assert _credential("get", git_url) == ""  # not scoped: never sent
+
+    monkeypatch.setenv("XORQ_CATALOG_TOKEN_SERVICE_URL", provider.url)
+    assert _credential("get", git_url) == (
+        "username=x-access-token\npassword=explicit\n"
+    )
+    assert _credential("get", "https://git.example/acme/analytics.git") == ""
+    assert provider.mints == []
+
+
+def test_catalog_id_lookup_matches_normalised_urls(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    _signed_in(provider)
+    parts = urlsplit(provider.url)
+    # git passes the host as the remote spells it, credentials included
+    spelled = f"http://someone@{parts.hostname}:{parts.port}/acme/analytics.git/"
+
+    assert catalog_token.catalog_id_for(provider.url, spelled) == CATALOG_ID
+    assert catalog_token._repo_key("https://Catalog.Example:443/a/b.git") == (
+        catalog_token._repo_key("https://catalog.example/a/b")
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    ({"settings": "x"}, {"settings": None}, {"expires_at": "soon"}),
+)
+def test_malformed_sign_ins_are_login_errors(
+    provider: FakeProvider, sleeps: list, fields: dict
+) -> None:
+    stored = attr.asdict(_signed_in(provider)) | fields
+    login_path(provider.url).write_text(json.dumps(stored))
+
+    with pytest.raises(LoginError, match="cannot be read"):
+        Login.load(provider.url)
+    token, withheld = _store(provider)._resolve_token("read")
+    assert token is None and "xorq catalog login" in withheld
+
+
+def test_minted_tokens_belong_to_the_account_that_minted_them(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    _signed_in(provider)
+    alices = catalog_token.catalog_token(provider.url, CATALOG_ID, "read")
+    stale_entry = login_module.tokens_path(provider.url).read_text()
+
+    provider.subject = "bob"
+    _signed_in(provider)  # no logout in between, same long-lived process
+    # a mint in flight for alice lands after bob's sign-in cleared the file
+    login_module.tokens_path(provider.url).write_text(stale_entry)
+
+    bobs = catalog_token.catalog_token(provider.url, CATALOG_ID, "read")
+    assert bobs != alices
+    assert provider.mints == ["read", "read"]
+
+
+def test_device_authorization_missing_fields_is_a_login_error(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    provider.device_grant_extra = {"expires_in": None}
+
+    with pytest.raises(LoginError, match="expires_in"):
+        sign_in(provider.url, device=True, emit=lambda event: None)

@@ -9,6 +9,7 @@ credential helper per operation) share it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -28,13 +29,18 @@ from attr import frozen
 from xorq.catalog import login
 from xorq.catalog.content_store import (
     _CATALOG_TOKEN_ENV,
+    _CATALOG_TOKEN_SERVICE_ENV,
     _origin,
     _RejectRedirects,
     _service_url_identity,
     _split_http_url,
 )
-from xorq.catalog.exceptions import LoginError, LoginRequiredError
-from xorq.catalog.login import JSON_HEADERS, Login, _read_json
+from xorq.catalog.exceptions import (
+    LoginError,
+    LoginRequiredError,
+    ServiceRefusedError,
+)
+from xorq.catalog.login import JSON_HEADERS, Login, _claims, _read_json
 
 
 READ = "read"
@@ -42,6 +48,9 @@ WRITE = "write"
 # a cached token is reused until this long before it expires
 EXPIRY_MARGIN_SECONDS = 60
 _REJECTED_CREDENTIALS = "invalid_credentials"
+# a mint the service refused for lack of permission is not retried for this long
+REFUSED_SECONDS = 300
+_MAX_CATALOG_PAGES = 1000
 _RFC3339 = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?Z")
 
 _CATALOG_IDS = "catalog_ids"
@@ -54,8 +63,10 @@ _memory: dict[tuple, MintedToken] = {}
 
 @frozen
 class MintedToken:
-    token: str
-    expires_at: int
+    token: str = attr.field(repr=False)
+    expires_at: int = attr.field()
+    # whose sign-in minted it: a token is only handed out to that account
+    identity: str = attr.field(default="")
 
     @property
     def fresh(self) -> bool:
@@ -97,20 +108,48 @@ def _key(service_url: str, catalog_id: str, scope: str) -> tuple:
     return (_service_url_identity(service_url, label="service URL"), catalog_id, scope)
 
 
-def _cached(service_url: str, catalog_id: str, scope: str) -> MintedToken | None:
-    if not login.login_path(service_url).exists():
-        # signed out: what was minted from that sign-in is not handed out
-        _memory.pop(_key(service_url, catalog_id, scope), None)
-        return None
-    if (memo := _memory.get(_key(service_url, catalog_id, scope))) and memo.fresh:
+def _identity(signed_in: Login) -> str:
+    """A fingerprint of the account a sign-in belongs to."""
+    claims = _claims(signed_in.token)
+    who = claims.get("sub") or signed_in.refresh_token or signed_in.token
+    return hashlib.sha256(f"{signed_in.settings.issuer}\0{who}".encode()).hexdigest()
+
+
+def _cached(
+    service_url: str, catalog_id: str, scope: str, identity: str
+) -> MintedToken | None:
+    key = _key(service_url, catalog_id, scope)
+    memo = _memory.get(key)
+    if memo is not None and memo.identity == identity and memo.fresh:
         return memo
     match _load_tokens(service_url).get(f"{catalog_id}:{scope}"):
-        case {"token": str(token), "expires_at": int(expires_at)}:
-            stored = MintedToken(token, expires_at)
+        case {"token": str(token), "expires_at": int(expires_at), "identity": who} if (
+            who == identity
+        ):
+            stored = MintedToken(token, expires_at, identity)
             if stored.fresh:
-                _memory[_key(service_url, catalog_id, scope)] = stored
+                _memory[key] = stored
                 return stored
+        case {"refused": str(code), "expires_at": int(until), "identity": who} if (
+            who == identity and until > time.time()
+        ):
+            raise ServiceRefusedError(
+                f"{service_url} refused a {scope} token for catalog {catalog_id} "
+                f"({code}) within the last {REFUSED_SECONDS} s",
+                code,
+            )
     return None
+
+
+def _store_entry(service_url: str, name: str, entry: dict) -> None:
+    now = time.time()
+    stored = {
+        key: value
+        for key, value in _load_tokens(service_url).items()
+        if key == _CATALOG_IDS
+        or (isinstance(value, dict) and value.get("expires_at", 0) > now)
+    }
+    _save_tokens(service_url, stored | {name: entry})
 
 
 def _service_call(
@@ -141,9 +180,9 @@ def _service_call(
                     f"run `xorq catalog login {signed_in.service_url}` again"
                 )
             case {"code": str(code)}:
-                raise LoginError(f"{url} refused the request ({code})")
+                raise ServiceRefusedError(f"{url} refused the request ({code})", code)
             case error:
-                raise LoginError(f"{url} refused the request ({error})")
+                raise ServiceRefusedError(f"{url} refused the request ({error})")
     raise AssertionError("unreachable: the second attempt returns or raises")
 
 
@@ -152,31 +191,41 @@ def catalog_token(
 ) -> str | None:
     """A catalog token for `scope` on one catalog, or None when not signed in.
 
-    A cached token is returned until shortly before it expires; `fresh`
-    mints a new one, for a caller whose cached token was just refused.
+    A cached token is returned until shortly before it expires, and only to
+    the account whose sign-in minted it; `fresh` mints a new one, for a
+    caller whose cached token was just refused.
     """
     if scope not in (READ, WRITE):
         raise ValueError(f"scope must be {READ!r} or {WRITE!r}: {scope!r}")
-    if not fresh and (cached := _cached(service_url, catalog_id, scope)):
-        return cached.token
+    key = _key(service_url, catalog_id, scope)
     if (signed_in := Login.load(service_url)) is None:
+        _memory.pop(key, None)  # signed out: nothing minted is handed out
         return None
-    _, response = _service_call(
-        signed_in, "POST", f"/v1/catalogs/{catalog_id}/tokens", {"scope": scope}
-    )
+    identity = _identity(signed_in)
+    if not fresh and (cached := _cached(service_url, catalog_id, scope, identity)):
+        return cached.token
+    try:
+        _, response = _service_call(
+            signed_in, "POST", f"/v1/catalogs/{catalog_id}/tokens", {"scope": scope}
+        )
+    except ServiceRefusedError as error:
+        if error.code == "forbidden":
+            _store_entry(
+                service_url,
+                f"{catalog_id}:{scope}",
+                {
+                    "refused": error.code,
+                    "expires_at": int(time.time()) + REFUSED_SECONDS,
+                    "identity": identity,
+                },
+            )
+        raise
     token = response.get("access_token")
     if not isinstance(token, str) or not token:
         raise LoginError("the catalog service returned no catalog token")
-    minted = MintedToken(token, _epoch(response.get("expires_at")))
-    _memory[_key(service_url, catalog_id, scope)] = minted
-    loaded = _load_tokens(service_url)
-    stored = {
-        name: entry
-        for name, entry in loaded.items()
-        if name == _CATALOG_IDS
-        or (isinstance(entry, dict) and entry.get("expires_at", 0) > time.time())
-    }
-    _save_tokens(service_url, stored | {f"{catalog_id}:{scope}": attr.asdict(minted)})
+    minted = MintedToken(token, _epoch(response.get("expires_at")), identity)
+    _memory[key] = minted
+    _store_entry(service_url, f"{catalog_id}:{scope}", attr.asdict(minted))
     return minted.token
 
 
@@ -195,6 +244,19 @@ def _location(url: str) -> tuple[tuple, str] | None:
     except ValueError:
         return None
     return _origin(parsed), parsed.path.rstrip("/")
+
+
+def _under(target: tuple[tuple, str], service: tuple[tuple, str]) -> bool:
+    (origin, prefix), (target_origin, target_path) = service, target
+    return origin == target_origin and f"{target_path}/".startswith(f"{prefix}/")
+
+
+def _repo_key(git_url: str) -> str | None:
+    """A git URL normalised as git_url values are compared: origin and path."""
+    if (location := _location(git_url)) is None:
+        return None
+    (scheme, host, port), path = location
+    return f"{scheme}://{host}:{port}{path.removesuffix('.git')}"
 
 
 def signed_in_service(url: str) -> str | None:
@@ -219,14 +281,29 @@ def signed_in_service(url: str) -> str | None:
             continue
         if (service := _location(service_url)) is None:
             continue
-        (origin, prefix), (target_origin, target_path) = service, target
-        if origin == target_origin and f"{target_path}/".startswith(f"{prefix}/"):
-            matches.append((len(prefix), service_url))
+        if _under(target, service):
+            matches.append((len(service[1]), service_url))
     return max(matches)[1] if matches else None
 
 
 def same_service(left: str, right: str) -> bool:
     return _location(left) == _location(right)
+
+
+def explicit_token_for(url: str) -> str | None:
+    """XORQ_CATALOG_TOKEN, if it is set and scoped to a service `url` is under.
+
+    The same scoping the content store applies: the token is sent only below
+    XORQ_CATALOG_TOKEN_SERVICE_URL.
+    """
+    token = os.environ.get(_CATALOG_TOKEN_ENV)  # xorq-style: disable=os-environ
+    scope = os.environ.get(_CATALOG_TOKEN_SERVICE_ENV)  # xorq-style: disable=os-environ
+    if not token or not scope or token != token.strip() or not token.isprintable():
+        return None
+    target, service = _location(url), _location(scope)
+    if target is None or service is None or not _under(target, service):
+        return None
+    return token
 
 
 def helper_service(url: str) -> str | None:
@@ -241,35 +318,46 @@ def helper_service(url: str) -> str | None:
 
 
 def catalog_id_for(service_url: str, git_url: str) -> str | None:
-    """The id of the catalog whose git URL is `git_url`, from the service."""
+    """The id of the catalog whose git URL is `git_url`, from the service.
+
+    Cached beside the tokens; `forget_catalog_id` drops an entry the service
+    no longer recognises (a catalog deleted and recreated at the same slug).
+    """
     if (signed_in := Login.load(service_url)) is None:
         return None
-    wanted = git_url.rstrip("/").removesuffix(".git")
+    if (wanted := _repo_key(git_url)) is None:
+        return None
     known = _load_tokens(service_url).get(_CATALOG_IDS)
     if isinstance(known, dict) and isinstance(known.get(wanted), str):
-        return known[wanted]  # a catalog's id never changes
+        return known[wanted]
     after = None
-    while True:
+    for _page in range(_MAX_CATALOG_PAGES):
         query = urlencode({"after": after} if after else {})
         signed_in, response = _service_call(
             signed_in, "GET", "/v1/catalogs" + (f"?{query}" if query else "")
         )
         for catalog in response.get("catalogs") or ():
-            if (
-                isinstance(catalog, dict)
-                and str(catalog.get("git_url", "")).rstrip("/").removesuffix(".git")
-                == wanted
-            ):
-                catalog_id = str(catalog.get("id"))
+            if not isinstance(catalog, dict) or not isinstance(catalog.get("id"), str):
+                continue
+            if _repo_key(str(catalog.get("git_url", ""))) == wanted:
                 stored = _load_tokens(service_url)
                 ids = stored.get(_CATALOG_IDS)
                 ids = ids if isinstance(ids, dict) else {}
                 _save_tokens(
-                    service_url, stored | {_CATALOG_IDS: ids | {wanted: catalog_id}}
+                    service_url,
+                    stored | {_CATALOG_IDS: ids | {wanted: catalog["id"]}},
                 )
-                return catalog_id
+                return catalog["id"]
         if not (after := response.get("next_cursor")):
             return None
+    raise LoginError(f"{service_url} listed more than {_MAX_CATALOG_PAGES} pages")
+
+
+def forget_catalog_id(service_url: str, git_url: str) -> None:
+    stored = _load_tokens(service_url)
+    ids = stored.get(_CATALOG_IDS)
+    if isinstance(ids, dict) and ids.pop(_repo_key(git_url), None) is not None:
+        _save_tokens(service_url, stored)
 
 
 def credential_helper_config(service_url: str) -> tuple[tuple[str, str], ...]:
