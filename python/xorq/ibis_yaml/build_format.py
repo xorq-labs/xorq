@@ -20,8 +20,8 @@ from xorq.ibis_yaml.enums import DumpFiles
 #      or no field, and read as 0 whichever hash scheme they used: the
 #      node_hash format predates the field.
 #   2: stores each pickle once, in definitions.pickles, which a reader of 1
-#      cannot resolve. node_hash is unchanged: a pickle's ref keeps its
-#      content_hash.
+#      cannot resolve. A pickle's ref keeps its content_hash, and the change
+#      left every node_token golden as it was.
 #   3: records a window's frame kind and typed, directed bounds; an older
 #      build spelled each bound as its bare offset, and hashed it so. An
 #      older build still loads, but the node_hash it recorded for a window,
