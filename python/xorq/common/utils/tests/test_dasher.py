@@ -23,16 +23,19 @@ still apply to the dasher-backed cache-key subsystem:
 
 from __future__ import annotations
 
+import contextlib
 import decimal
 import functools
 import hashlib
 import importlib
+import inspect
 import numbers
 import operator
 import pathlib
 import pickle
 import re
 import socket
+import sys
 import tempfile
 import threading
 import traceback
@@ -1306,42 +1309,74 @@ def test_normalize_pandas_dataframe_returns_pa_table():
     assert isinstance(result[3], pa.Table)
 
 
-# --- _parent_token fallback ------------------------------------------------
+# --- _parent_token on deep chains -------------------------------------------
 
 
-def test_parent_token_fallback_is_reproducible(monkeypatch):
-    """The RecursionError fallback in _parent_token must produce the same
-    token for semantically identical objects regardless of memory address.
-    """
+def test_parent_token_raises_rather_than_substituting_a_hash(monkeypatch):
+    """A hash is the full one or an error: no substitute whose value depends on
+    how much stack the caller left."""
     monkeypatch.setattr(dasher, "HASHER", BombHasher())
 
-    tok1 = _parent_token(MockOp())
-    tok2 = _parent_token(MockOp())
-
-    assert tok1 == tok2
-    assert isinstance(tok1, str) and len(tok1) > 0
+    with pytest.raises(RecursionError, match="synthetic"):
+        _parent_token(MockOp())
 
 
-@pytest.mark.xfail(
-    reason="fallback hashes only type+schema — same-type, same-schema ops collide",
-    strict=True,
+def _frames_in_use() -> int:
+    frame, count = inspect.currentframe(), 0
+    while frame is not None:
+        count, frame = count + 1, frame.f_back
+    return count
+
+
+def _tokenize_from(expr: Expr, frames: int) -> str:
+    """``tokenize(expr)``, called *frames* calls further down the stack."""
+    return _tokenize_from(expr, frames - 1) if frames else tokenize(expr)
+
+
+@contextlib.contextmanager
+def _stack_room(frames: int):
+    """Lower the recursion limit to *frames* above the caller's stack."""
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(_frames_in_use() + frames)
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(limit)
+
+
+def _hop_chain(hops: int) -> Expr:
+    t = xo.connect().create_table("prices", {"shop": [1, 2], "price": [1.0, 2.0]})
+    for i in range(hops):
+        t = t.into_backend(xo.connect(), name=f"hop_{i}").mutate(price=xo._.price + 1)
+    return t
+
+
+def _cache_chain(levels: int) -> Expr:
+    t = xo.memtable({"shop": [1, 2], "price": [1.0, 2.0]})
+    for _ in range(levels):
+        t = t.mutate(price=xo._.price + 1).cache(ParquetCache.from_kwargs())
+    return t
+
+
+@pytest.mark.parametrize(
+    "make_chain",
+    (
+        pytest.param(_hop_chain, id="into_backend"),
+        pytest.param(_cache_chain, id="cache"),
+    ),
 )
-def test_parent_token_fallback_distinguishes_same_type_different_ops(monkeypatch):
-    """KNOWN LIMITATION: the RecursionError fallback hashes
-    ``{module}.{qualname}|{schema}``.  Two distinct ops of the *same* class
-    with the *same* schema produce identical fallback tokens.
-    """
-    monkeypatch.setattr(dasher, "HASHER", BombHasher())
+def test_deep_chain_hashes_the_same_at_any_call_depth(make_chain):
+    """Each level of a chain is hashed in a fixed number of frames, so the token
+    does not depend on the caller's depth. A lowered recursion limit stands in
+    for a long chain: 30 levels used to need about 450 frames, and now hash
+    within 100, so 300 frames of room, and then 200, are enough."""
+    expr = make_chain(30)
+    expected = tokenize(expr)
 
-    op_a = MockOp()
-    op_a.schema = "shared-schema"
-    op_b = MockOp()
-    op_b.schema = "shared-schema"
+    with _stack_room(300):
+        tokens = {_tokenize_from(expr, frames) for frames in (0, 100)}
 
-    tok_a = _parent_token(op_a)
-    tok_b = _parent_token(op_b)
-
-    assert tok_a != tok_b
+    assert tokens == {expected}
 
 
 # --- expr_metadata / compute_expr_token ------------------------------------
