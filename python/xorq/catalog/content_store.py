@@ -39,6 +39,7 @@ from xorq.catalog.exceptions import (
     ContentIntegrityError,
     ContentStoreCapabilityError,
     ContentStoreError,
+    LoginError,
 )
 from xorq.catalog.s3_utils import (
     S3_SECRET_FIELDS,
@@ -665,7 +666,9 @@ class PresignedContentStore(ContentStore):
             f"{self.catalog_id}/blobs/{suffix}"
         )
 
-    def _resolve_token(self) -> tuple[str | None, str | None]:
+    def _resolve_token(
+        self, scope: str = "read", *, fresh: bool = False
+    ) -> tuple[str | None, str | None]:
         """Return the catalog token to send, or why a configured one is withheld.
 
         The first item is the token, or None. The second explains why a token
@@ -680,7 +683,7 @@ class PresignedContentStore(ContentStore):
         # must take effect without rebuilding the store.
         token = os.environ.get(_CATALOG_TOKEN_ENV)  # xorq-style: disable=os-environ
         if token is None:
-            return None, None
+            return self._minted_token(scope, fresh=fresh)
         if not token.strip():
             # Sent as nothing, like an unset variable, but named if it matters:
             # an export of a command that printed only whitespace is a mistake.
@@ -722,19 +725,70 @@ class PresignedContentStore(ContentStore):
             )
         return token, None
 
+    @property
+    def _mints_tokens(self) -> bool:
+        # an explicit token wins, so CI and scripted callers behave as before
+        return _CATALOG_TOKEN_ENV not in os.environ  # xorq-style: disable=os-environ
+
+    def _minted_token(
+        self, scope: str, *, fresh: bool = False
+    ) -> tuple[str | None, str | None]:
+        """A catalog token minted from a cached `xorq catalog login`, if any."""
+        from xorq.catalog.catalog_token import catalog_token  # noqa: PLC0415
+
+        try:
+            token = catalog_token(self.service_url, self.catalog_id, scope, fresh=fresh)
+        except LoginError as exc:
+            return None, f"no catalog token could be minted from the sign-in: {exc}"
+        return token, None
+
     def preflight_write(self) -> None:
         # Uploads require a token; resolve it before the caller reads content.
         self._token(required=True)
 
-    def _token(self, *, required: bool) -> str | None:
-        token, withheld = self._resolve_token()
+    def _token(self, *, required: bool, fresh: bool = False) -> str | None:
+        # a required token is for an upload, which needs write scope
+        token, withheld = self._resolve_token(
+            "write" if required else "read", fresh=fresh
+        )
         if token is None and required:
             raise ContentStoreError(
                 withheld
                 or f"{_CATALOG_TOKEN_ENV} is required for authenticated hosted "
-                "catalog requests"
+                f"catalog requests; or sign in with `xorq catalog login "
+                f"{self.service_url}`"
             )
         return token
+
+    def _authorized_post(
+        self,
+        suffix: str,
+        payload: dict[str, Any] | None,
+        *,
+        token: str | None,
+        required: bool,
+    ) -> dict[str, Any]:
+        """POST with `token`; a minted token the service refuses is minted
+        once more, since it may have been revoked or outlived its expiry."""
+        try:
+            return self._control_post(suffix, payload, token=token)
+        except CatalogServiceHTTPError as exc:
+            if exc.status != 401 or token is None or not self._mints_tokens:
+                raise
+        try:
+            return self._control_post(
+                suffix, payload, token=self._token(required=required, fresh=True)
+            )
+        except CatalogServiceHTTPError as exc:
+            if exc.status != 401:
+                raise
+            raise CatalogServiceHTTPError(
+                f"{exc}; a freshly minted catalog token was refused too: run "
+                f"`xorq catalog login {self.service_url}` again",
+                status=exc.status,
+                error_code=exc.error_code,
+                retry_after=exc.retry_after,
+            ) from exc
 
     @staticmethod
     def _http_failure(error: HTTPError, operation: str) -> ContentStoreError:
@@ -937,10 +991,11 @@ class PresignedContentStore(ContentStore):
         }
         token = self._token(required=token_required)
         try:
-            payload = self._control_post(
+            payload = self._authorized_post(
                 suffix,
                 request_payload,
                 token=token,
+                required=token_required,
             )
         except CatalogServiceHTTPError as exc:
             rejected_credentials = (exc.status, exc.error_code) in {
@@ -1239,10 +1294,11 @@ class PresignedContentStore(ContentStore):
                     )
                 assert request_data is not None
                 self._put_presigned(spec, local_path, request_data)
-                completed = self._control_post(
+                completed = self._authorized_post(
                     f"uploads/{upload_id}/complete",
                     None,
                     token=self._token(required=True),
+                    required=True,
                 )
                 if self._response_identity(completed) != identity:
                     raise ContentStoreError(

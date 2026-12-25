@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -84,6 +85,29 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+
+
+def _hosted_clone_options(url: str) -> dict:
+    """Clone options that let git authenticate to a signed-in hosted service.
+
+    `git clone --config` takes effect before the fetch, so a private catalog
+    clones with a catalog token minted from the cached `xorq catalog login`,
+    and the helper stays configured for later pushes and pulls.
+    """
+    from xorq.catalog.catalog_token import (  # noqa: PLC0415
+        credential_helper_config,
+        signed_in_service,
+    )
+
+    if (service_url := signed_in_service(url)) is None:
+        return {}
+    return {
+        "multi_options": [
+            shlex.quote(f"--config={key}={value}")
+            for key, value in credential_helper_config(service_url)
+        ],
+        "allow_unsafe_options": True,  # --config, with values this module wrote
+    }
 
 
 def _check_backend_exclusive(
@@ -1008,7 +1032,7 @@ class Catalog:
         if repo_path is None:
             name = Path(urlparse(url).path).stem
             repo_path = cls.name_to_repo_path(name)
-        repo = Repo.clone_from(url, repo_path)
+        repo = Repo.clone_from(url, repo_path, **_hosted_clone_options(url))
 
         # pointer backend detection: content_store.yaml in cloned repo
         content_store_path = Path(repo_path) / CONTENT_STORE_YAML

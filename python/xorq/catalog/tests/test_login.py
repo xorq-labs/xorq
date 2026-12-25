@@ -19,13 +19,29 @@ import attr
 import pytest
 from click.testing import CliRunner
 
+import xorq.catalog.catalog as catalog_mod
+import xorq.catalog.catalog_token as catalog_token
 from xorq.catalog import login as login_module
 from xorq.catalog.cli import cli
-from xorq.catalog.exceptions import LoginError, LoginRequiredError
-from xorq.catalog.login import Login, Provider, Settings, login_path, sign_in
+from xorq.catalog.content_store import PresignedContentStore
+from xorq.catalog.exceptions import (
+    CatalogServiceHTTPError,
+    ContentStoreError,
+    LoginError,
+    LoginRequiredError,
+)
+from xorq.catalog.login import (
+    Login,
+    Provider,
+    Settings,
+    config_dir,
+    login_path,
+    sign_in,
+)
 
 
 AUDIENCE = "api://catalog"
+CATALOG_ID = "6f1c2c3e-58a5-4a52-9d55-0e5e4d1b6a11"
 CLIENT_ID = "xorq-cli"
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 # Every parameter the client may send; anything else would be provider-specific.
@@ -70,6 +86,10 @@ class FakeProvider:
         self.refresh_tokens = {"refresh-0"}
         self.issued = 0
         self.refresh_delay = 0
+        self.access_tokens = set()
+        self.catalog_tokens = set()
+        self.mints = []
+        self.refuse_catalog_tokens = 0  # how many blob requests to refuse
         handler = type("Handler", (_Handler,), {"provider": self})
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -90,8 +110,10 @@ class FakeProvider:
         refresh = f"refresh-{self.issued}"
         self.refresh_tokens = {refresh}
         exp = int(time.time()) + 900
+        access = _jwt(aud=AUDIENCE, exp=exp, cid=CLIENT_ID, n=self.issued)
+        self.access_tokens.add(access)
         return {
-            "access_token": _jwt(aud=AUDIENCE, exp=exp, cid=CLIENT_ID),
+            "access_token": access,
             "id_token": _jwt(aud=CLIENT_ID, exp=exp),
             "scope": self.granted_scope,
             "refresh_token": refresh,
@@ -175,6 +197,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         provider = self.provider
         provider.requests.append((self.path, {}))
+        if self._service(b""):
+            return
         match self.path:
             case path if path == provider.non_object:
                 self._reply(200, [])
@@ -198,10 +222,61 @@ class _Handler(BaseHTTPRequestHandler):
             case _:
                 self._reply(404, {})
 
+    def _bearer(self) -> str | None:
+        header = self.headers.get("Authorization", "")
+        return header.removeprefix("Bearer ") if header.startswith("Bearer ") else None
+
+    def _service(self, body: bytes) -> bool:
+        """The catalog service's routes; False for any other path."""
+        provider = self.provider
+        refused = {"error": {"code": "invalid_credentials", "message": "no"}}
+        match self.command, self.path.split("?")[0]:
+            case "GET", "/v1/catalogs":
+                if self._bearer() not in provider.access_tokens:
+                    self._reply(401, refused)
+                else:
+                    git_url = f"{provider.url}/acme/analytics.git"
+                    catalogs = [{"id": CATALOG_ID, "git_url": git_url}]
+                    self._reply(200, {"catalogs": catalogs, "next_cursor": None})
+            case "POST", path if path == f"/v1/catalogs/{CATALOG_ID}/tokens":
+                if self._bearer() not in provider.access_tokens:
+                    self._reply(401, refused)
+                    return True
+                scope = json.loads(body)["scope"]
+                token = f"catalog-{scope}-{len(provider.mints)}"
+                provider.mints.append(scope)
+                provider.catalog_tokens.add(token)
+                expires = time.gmtime(time.time() + 900)
+                self._reply(
+                    201,
+                    {
+                        "access_token": token,
+                        "expires_at": time.strftime("%Y-%m-%dT%H:%M:%S", expires)
+                        + ".123456789Z",
+                    },
+                )
+            case "POST", path if path.startswith(f"/v1/catalogs/{CATALOG_ID}/blobs/"):
+                provider.requests.append((path, {"token": self._bearer()}))
+                if provider.refuse_catalog_tokens or (
+                    self._bearer() not in provider.catalog_tokens
+                ):
+                    provider.refuse_catalog_tokens = max(
+                        0, provider.refuse_catalog_tokens - 1
+                    )
+                    self._reply(401, {"error": "unauthorized"})
+                else:
+                    self._reply(200, {})
+            case _:
+                return False
+        return True
+
     def do_POST(self) -> None:
         provider = self.provider
-        length = int(self.headers["Content-Length"])
-        form = dict(parse_qsl(self.rfile.read(length).decode()))
+        length = int(self.headers["Content-Length"] or 0)
+        body = self.rfile.read(length)
+        if self._service(body):
+            return
+        form = dict(parse_qsl(body.decode()))
         provider.requests.append((self.path, form))
         match self.path:
             case "/device":
@@ -234,6 +309,8 @@ def _free_port() -> int:
 @pytest.fixture
 def config_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    # undo the conftest's isolation: these tests check where XDG_CONFIG_HOME puts it
+    monkeypatch.setattr(login_module, "config_dir", config_dir)
     return tmp_path / "config"
 
 
@@ -859,3 +936,161 @@ def test_browser_that_fails_to_start_falls_back_to_device(
     )
     assert [event["event"] for event in events] == ["device_authorization"]
     assert time.monotonic() - started < 5
+
+
+def _signed_in(provider: FakeProvider) -> Login:
+    return sign_in(provider.url, device=True, emit=lambda event: None)
+
+
+def _store(provider: FakeProvider) -> PresignedContentStore:
+    return PresignedContentStore(
+        catalog_id=CATALOG_ID,
+        service_url=provider.url,
+        remote_url=f"{provider.url}/acme/analytics.git",
+    )
+
+
+def _blob_tokens(provider: FakeProvider) -> list:
+    return [form["token"] for (path, form) in provider.requests if "/blobs/" in path]
+
+
+def _post(store: PresignedContentStore, *, required: bool) -> dict:
+    return store._authorized_post(
+        "downloads:batch",
+        {"objects": []},
+        token=store._token(required=required),
+        required=required,
+    )
+
+
+def test_store_mints_before_its_first_request_and_reuses_the_token(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    _signed_in(provider)
+    store = _store(provider)
+
+    _post(store, required=False)
+    _post(store, required=False)
+    store.preflight_write()
+
+    assert provider.mints == ["read", "write"]  # one per scope, then cached
+    assert _blob_tokens(provider) == ["catalog-read-0", "catalog-read-0"]
+
+
+def test_minted_token_is_shared_through_the_file_and_renewed_near_expiry(
+    provider: FakeProvider, sleeps: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _signed_in(provider)
+    first = catalog_token.catalog_token(provider.url, CATALOG_ID, "read")
+    monkeypatch.setattr(catalog_token, "_memory", {})  # as a new process
+
+    assert catalog_token.catalog_token(provider.url, CATALOG_ID, "read") == first
+    assert provider.mints == ["read"]
+
+    monkeypatch.setattr(catalog_token, "EXPIRY_MARGIN_SECONDS", 900)
+    assert catalog_token.catalog_token(provider.url, CATALOG_ID, "read") != first
+    assert provider.mints == ["read", "read"]
+    tokens_file = login_path(provider.url).with_name(
+        f"{login_path(provider.url).stem}.tokens.json"
+    )
+    assert stat.S_IMODE(tokens_file.stat().st_mode) == 0o600
+
+
+def test_store_remints_once_on_401_and_fails_on_a_second(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    _signed_in(provider)
+    store = _store(provider)
+
+    provider.refuse_catalog_tokens = 1  # e.g. a revoked token
+    _post(store, required=True)
+    assert provider.mints == ["write", "write"]
+
+    provider.refuse_catalog_tokens = 2
+    with pytest.raises(CatalogServiceHTTPError, match="xorq catalog login"):
+        _post(store, required=True)
+    assert provider.mints == ["write", "write", "write"]  # never loops
+
+
+def test_mint_refreshes_an_expired_sign_in(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    attr.evolve(_signed_in(provider), expires_at=0).save()
+
+    assert catalog_token.catalog_token(provider.url, CATALOG_ID, "read")
+    assert len(_refreshes(provider)) == 1
+
+
+def test_explicit_token_is_used_unchanged_and_nothing_is_minted(
+    provider: FakeProvider, sleeps: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _signed_in(provider)
+    provider.catalog_tokens.add("explicit")
+    monkeypatch.setenv("XORQ_CATALOG_TOKEN", "explicit")
+    monkeypatch.setenv("XORQ_CATALOG_TOKEN_SERVICE_URL", provider.url)
+
+    _post(_store(provider), required=True)
+
+    assert provider.mints == []
+    assert _blob_tokens(provider) == ["explicit"]
+
+
+def test_store_without_a_sign_in_names_both_ways_to_authenticate(
+    provider: FakeProvider,
+) -> None:
+    with pytest.raises(ContentStoreError) as error:
+        _store(provider).preflight_write()
+    assert "XORQ_CATALOG_TOKEN is required" in str(error.value)
+    assert f"xorq catalog login {provider.url}" in str(error.value)
+
+
+def _credential(operation: str, url: str) -> str:
+    parts = urlsplit(url)
+    stdin = f"protocol={parts.scheme}\nhost={parts.netloc}\npath={parts.path[1:]}\n\n"
+    result = CliRunner().invoke(cli, ["credential", operation], input=stdin)
+    assert result.exit_code == 0, result.output
+    return result.stdout
+
+
+def test_credential_helper_answers_only_for_the_signed_in_service(
+    provider: FakeProvider, sleeps: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _signed_in(provider)
+    git_url = f"{provider.url}/acme/analytics.git"
+
+    assert _credential("get", git_url) == (
+        "username=x-access-token\npassword=catalog-write-0\n"
+    )
+    assert _credential("get", "https://git.example/acme/analytics.git") == ""
+    assert _credential("get", f"{provider.url}/acme/unknown.git") == ""
+
+    _credential("erase", git_url)  # git refused it: the next get mints anew
+    assert _credential("get", git_url).endswith("password=catalog-write-1\n")
+
+    monkeypatch.setenv("XORQ_CATALOG_TOKEN", "explicit")
+    assert _credential("get", git_url) == ""
+
+
+def test_credential_helper_is_registered_for_the_service(
+    provider: FakeProvider, sleeps: list, tmp_path: Path
+) -> None:
+    repo = tmp_path / "repo"
+    subprocess.run(("git", "init", "-q", str(repo)), check=True)
+    git_url = f"{provider.url}/acme/analytics.git"
+    assert catalog_mod._hosted_clone_options(git_url) == {}  # not signed in
+
+    _signed_in(provider)
+    options = catalog_mod._hosted_clone_options(git_url)["multi_options"]
+    catalog_token.register_credential_helper(repo, provider.url)
+    catalog_token.register_credential_helper(repo, provider.url)  # idempotent
+
+    helpers = subprocess.run(
+        ("git", "config", "--get-all", f"credential.{provider.url}.helper"),
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert helpers[0] == ""  # clears helpers from other config files
+    assert helpers[1].endswith("-m xorq.cli catalog credential")
+    assert len(helpers) == 2 and len(options) == 3

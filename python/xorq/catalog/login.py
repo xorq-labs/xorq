@@ -160,10 +160,14 @@ def config_dir() -> Path:
     return Path(os.getenv("XDG_CONFIG_HOME") or "~/.config").expanduser() / "xorq"
 
 
+def logins_dir() -> Path:
+    return config_dir() / "catalog" / "logins"
+
+
 def login_path(service_url: str) -> Path:
     scheme, host, port, path = _service_url_identity(service_url, label="service URL")
     digest = hashlib.sha256(f"{scheme}://{host}:{port}{path}".encode()).hexdigest()
-    return config_dir() / "catalog" / "logins" / f"{digest}.json"
+    return logins_dir() / f"{digest}.json"
 
 
 @frozen

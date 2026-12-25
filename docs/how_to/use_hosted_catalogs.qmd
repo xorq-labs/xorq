@@ -59,11 +59,11 @@ xorq catalog logout https://catalog.example/           # delete the cached sign-
 
 `--status` exits with status 1 when nothing usable is cached. Both `login` and `login --status` take `--json` for scripts: each line is one JSON object, and tokens are never printed.
 
-Signing in does not yet authenticate catalog reads and writes: those still take the token described in the next section.
+Once signed in, nothing else needs copying. For each private read and each write, Xorq asks the service for a short-lived catalog token, read or write as the operation needs. It reuses that token until shortly before it expires, and asks for a new one if the service refuses it. `xorq catalog clone` of a catalog under a signed-in service also configures Git, so `clone`, `push`, `pull` and plain `git` commands in the catalog authenticate the same way. The token reaches Git through a credential helper and is never written to the Git config or the remote URL.
 
-## Authenticate at runtime
+## Authenticate with a token instead
 
-For private reads and all writes, provide the short-lived bearer token issued by the service:
+Where signing in is not possible, as in CI, provide a short-lived bearer token issued by the service. When `XORQ_CATALOG_TOKEN` is set it is used as given, and nothing is minted from a sign-in:
 
 ```bash
 export XORQ_CATALOG_TOKEN='your-short-lived-token'
@@ -72,7 +72,7 @@ export XORQ_CATALOG_TOKEN_SERVICE_URL=https://catalog.example/
 
 Xorq reads `XORQ_CATALOG_TOKEN` for each hosted blob request, so a refreshed token takes effect without changing or recreating the catalog. `XORQ_CATALOG_TOKEN_SERVICE_URL` scopes that credential to one hosted service; Xorq will not send it to a catalog on another origin or base path. The token is never written to Git and is not sent to the signed object-storage URL. Public downloads can work without a token when the service permits anonymous access.
 
-`XORQ_CATALOG_TOKEN` is not passed to Git. Configure Git separately to use the catalog token as the HTTP Basic password, for example with `x-access-token` as the username, through a credential helper or prompt. Never embed it in the remote URL.
+`XORQ_CATALOG_TOKEN` is not passed to Git. Without a sign-in, configure Git separately to use the catalog token as the HTTP Basic password, for example with `x-access-token` as the username, through a credential helper or prompt. Never embed it in the remote URL.
 
 ## Clone and use the catalog
 

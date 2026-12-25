@@ -22,6 +22,8 @@ from git import (
 
 import xorq.api as xo
 import xorq.catalog.catalog as catalog_mod
+import xorq.catalog.catalog_token as catalog_token
+import xorq.catalog.login as catalog_login
 from xorq.backends.sqlite import Backend as SqliteBackend
 from xorq.catalog.annex import LOCAL_ANNEX, Annex, _do_inside
 from xorq.catalog.backend import GitAnnexBackend, GitBackend, GitPointerBackend
@@ -148,6 +150,14 @@ def _content_cache_dir(tmp_path, monkeypatch):
     # ContentCache.default() is ~/.cache/xorq/content, shared across xdist
     # workers and with the developer: each test gets an empty one of its own
     monkeypatch.setenv("XORQ_CONTENT_CACHE_DIR", str(tmp_path / "content-cache"))
+
+
+@pytest.fixture(autouse=True)
+def _no_cached_sign_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A developer's own `xorq catalog login` must not mint tokens for tests.
+    # Tests that sign in restore config_dir themselves (test_login.config_home).
+    monkeypatch.setattr(catalog_login, "config_dir", lambda: tmp_path / "xorq-config")
+    monkeypatch.setattr(catalog_token, "_memory", {})
 
 
 @pytest.fixture(autouse=True)

@@ -391,9 +391,16 @@ def _set_catalog_remote(
     The effective URL can differ from *remote_url* (``insteadOf`` rewrites),
     so the hosted binding is checked again once the remote exists.
     """
+    from xorq.catalog.catalog_token import (  # noqa: PLC0415
+        register_credential_helper,
+        signed_in_service,
+    )
+
     remote = catalog.set_remote(catalog_constants.DEFAULT_REMOTE, remote_url)
     if hosted is not None:
         _ = catalog.backend.content_store
+        if signed_in_service(remote_url) == hosted.service_url:
+            register_credential_helper(catalog.repo_path, hosted.service_url)
     return remote
 
 
@@ -3974,6 +3981,59 @@ def login(
         if as_json
         else f"Signed in to {service_url} until {status_payload['expires_at']}."
     )
+
+
+@cli.command(hidden=True)
+@click.argument("operation")
+def credential(operation: str) -> None:
+    """Git credential helper for hosted catalogs (`git help credential`).
+
+    Answers `get` with a catalog token minted from the cached sign-in for the
+    service the repository URL lies under, and drops that token on `erase`,
+    which git sends when it was refused. Prints nothing for other URLs, when
+    not signed in, or when XORQ_CATALOG_TOKEN is set.
+    """
+    from xorq.catalog.catalog_token import (  # noqa: PLC0415
+        READ,
+        WRITE,
+        catalog_id_for,
+        catalog_token,
+        forget,
+        signed_in_service,
+    )
+    from xorq.catalog.content_store import _CATALOG_TOKEN_ENV  # noqa: PLC0415
+    from xorq.catalog.exceptions import LoginError  # noqa: PLC0415
+
+    fields = dict(
+        line.split("=", 1) for line in click.get_text_stream("stdin") if "=" in line
+    )
+    fields = {key: value.rstrip("\n") for key, value in fields.items()}
+    explicit_token = _CATALOG_TOKEN_ENV in os.environ  # xorq-style: disable=os-environ
+    if operation not in ("get", "erase") or explicit_token:
+        return
+    if not {"protocol", "host", "path"} <= fields.keys():
+        return  # without useHttpPath the catalog cannot be named
+    url = f"{fields['protocol']}://{fields['host']}/{fields['path']}"
+    if (service_url := signed_in_service(url)) is None:
+        return
+    try:
+        if (catalog_id := catalog_id_for(service_url, url)) is None:
+            return
+        if operation == "erase":
+            for scope in (WRITE, READ):
+                forget(service_url, catalog_id, scope)
+            return
+        # git does not say whether it will fetch or push: ask for write, and
+        # settle for read where the caller's role allows only that
+        try:
+            token = catalog_token(service_url, catalog_id, WRITE)
+        except LoginError:
+            token = catalog_token(service_url, catalog_id, READ)
+    except LoginError as error:
+        click.echo(f"xorq catalog credential: {error}", err=True)
+        return
+    if token is not None:
+        click.echo(f"username=x-access-token\npassword={token}")
 
 
 @cli.command()
