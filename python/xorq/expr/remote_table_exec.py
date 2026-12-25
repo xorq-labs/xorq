@@ -460,9 +460,16 @@ def tees_stream_scans(con: BaseBackend) -> bool:
     return tee_provider_class(con) is not None
 
 
-# A hop opened with fewer free Python frames than this continues on a fresh
-# thread. Each hop costs about a dozen frames, so this is a few hops of room.
-FRESH_STACK_MARGIN = 100
+# Once more than this share of the recursion limit is in use, a hop is opened
+# on a fresh thread. Every hop opened on the caller's thread so keeps at least
+# the rest to work in: compiling and parsing its SQL can take over a hundred.
+FRESH_STACK_AFTER = 0.5
+
+# Set when a caller waiting on a fresh thread is interrupted; the threads of
+# that chain see it at their next hop and stop there.
+_INTERRUPTED: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "remote_hop_interrupted", default=None
+)
 
 
 def _frames_in_use() -> int:
@@ -472,42 +479,61 @@ def _frames_in_use() -> int:
     return depth
 
 
-def open_remote_reader(node: RemoteTable) -> pa.RecordBatchReader:
-    """Open the stream of ``node``'s ``remote_expr``.
+def has_stack_room() -> bool:
+    """Whether the next hop may be opened on this thread.
 
     Opening a hop runs the whole transform for its ``remote_expr``, whose remote
     pass opens the next hop in, so each nested ``into_backend`` hop costs about
-    a dozen Python frames and a chain of about 80 hit the recursion limit. When
-    fewer than ``FRESH_STACK_MARGIN`` frames are left, the hop is opened on a
-    fresh thread, which starts with an empty stack; the caller waits for it.
-    Python counts recursion depth per thread, so a chain of any shape and
-    length runs, and every step happens in the order it always did.
+    a dozen Python frames and a chain of about 80 hit the recursion limit. Past
+    ``FRESH_STACK_AFTER`` of the limit, the hop is opened on a fresh thread
+    instead (``open_on_fresh_stack``), and every step still happens in the order
+    it always did. Python counts recursion depth per thread.
+    """
+    return _frames_in_use() <= sys.getrecursionlimit() * FRESH_STACK_AFTER
+
+
+def raise_if_interrupted() -> None:
+    if (interrupted := _INTERRUPTED.get()) is not None and interrupted.is_set():
+        raise KeyboardInterrupt("the caller waiting on this chain was interrupted")
+
+
+def open_on_fresh_stack(node: RemoteTable) -> pa.RecordBatchReader:
+    """Open ``node``'s stream on a new thread and wait for it.
 
     The thread runs in a copy of the caller's context, so tracing spans nest as
-    before, and an error it raises is re-raised here. A chain short enough to
-    run without it never leaves the caller's thread, so a connection that may
-    be used only on the thread that made it (sqlite's default) is unaffected
-    there.
+    before, and an error it raises is re-raised here. A connection a hop reads
+    must be usable from the thread: the sqlite backend connects so where the
+    library allows it, but a sqlite connection made with
+    ``check_same_thread=True`` (``sqlite3``'s own default, as with
+    ``from_connection``) serves only chains that stay on its thread.
+
+    If the caller is interrupted while it waits, the chain's threads stop at
+    their next hop; the caller waits for that, so none is left running, then
+    re-raises. A second interrupt stops the wait at once.
     """
-    if sys.getrecursionlimit() - _frames_in_use() >= FRESH_STACK_MARGIN:
-        return node.remote_expr.to_pyarrow_batches(isolated=True)
-    return _on_fresh_stack(node.remote_expr.to_pyarrow_batches, isolated=True)
-
-
-def _on_fresh_stack(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-    """Call ``fn`` on a new thread, in a copy of this context, and wait for it."""
     context = contextvars.copy_context()
+    interrupted = _INTERRUPTED.get() or threading.Event()
+    context.run(_INTERRUPTED.set, interrupted)
     outcome = []
 
     def run() -> None:
         try:
-            outcome.append((True, context.run(fn, *args, **kwargs)))
+            opened = context.run(node.remote_expr.to_pyarrow_batches, isolated=True)
+            outcome.append((True, opened))
         except BaseException as error:  # re-raised on the caller's thread
             outcome.append((False, error))
 
     thread = threading.Thread(target=run, name="xorq-remote-hop", daemon=True)
     thread.start()
-    thread.join()
+    try:
+        thread.join()
+    except BaseException:
+        interrupted.set()
+        thread.join()
+        for ok, value in outcome:
+            if ok:
+                value.close()
+        raise
     ((ok, value),) = outcome
     outcome.clear()
     if not ok:
@@ -555,7 +581,14 @@ def _make_remote_replacer(
 
     def replacer(node, kwargs):
         if isinstance(node, RemoteTable):
-            raw_reader = scope.adopt_reader(open_remote_reader(node))
+            raise_if_interrupted()
+            # opened here, not in a helper, so the recursion is no deeper
+            # than it always was
+            raw_reader = scope.adopt_reader(
+                node.remote_expr.to_pyarrow_batches(isolated=True)
+                if has_stack_room()
+                else open_on_fresh_stack(node)
+            )
             logical_schema = node.schema.to_pyarrow()
             casting_reader = project_and_cast_reader(raw_reader, logical_schema)
             cache = scope.adopt_cache(

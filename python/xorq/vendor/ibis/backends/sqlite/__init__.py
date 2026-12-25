@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import sqlite3
+import sys
 from typing import TYPE_CHECKING, Any
 
 import sqlglot as sg
@@ -80,6 +81,19 @@ def _quote(name: str) -> str:
     return sg.to_identifier(name, quoted=True).sql("sqlite")
 
 
+@functools.cache
+def _library_is_serialized() -> bool:
+    """Whether the sqlite library sqlite3 uses is built serialized.
+
+    ``sqlite3.threadsafety`` says so from Python 3.11 (``3``); before, it is
+    always ``1``, so the library's compile options are read instead.
+    """
+    if sys.version_info >= (3, 11):
+        return sqlite3.threadsafety == 3
+    with contextlib.closing(sqlite3.connect(":memory:")) as con:
+        return ("THREADSAFE=1",) in con.execute("PRAGMA compile_options").fetchall()
+
+
 class Backend(SQLBackend, UrlFromPath):
     name = "sqlite"
     compiler = sc.sqlite.compiler
@@ -135,11 +149,11 @@ class Backend(SQLBackend, UrlFromPath):
 
         self.uri = ":memory:" if database is None else database
         # A hop of a deep ``into_backend`` chain may be opened on a fresh thread
-        # (``remote_table_exec.open_remote_reader``) while its caller waits, so
-        # the connection is used by one thread at a time but not always the one
-        # that made it. Where the library is serialized (``threadsafety == 3``)
-        # sqlite3's same-thread check guards nothing, so it is off by default.
-        if sqlite3.threadsafety == 3:
+        # (``remote_table_exec.open_on_fresh_stack``) while its caller waits,
+        # so the connection is used by one thread at a time but not always the
+        # one that made it. Where the library is serialized, sqlite3's
+        # same-thread check guards nothing, so it is off by default.
+        if _library_is_serialized():
             kwargs = {"check_same_thread": False} | kwargs
         self.con = sqlite3.connect(self.uri, **kwargs)
         for name, path in attached:
