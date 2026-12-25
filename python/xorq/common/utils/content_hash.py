@@ -71,13 +71,20 @@ def content_hash(
     build_format_version
         Hash *node* as a build of that format recorded it (see
         ``TranslationContext.build_format_version``); None is the current
-        format. Used only without *context*.
+        format. Only without *context*: a context carries its own
+        ``build_format_version``, so passing both is refused.
 
     Contract
     --------
+    Raises ``ValueError`` for both *context* and *build_format_version*.
     Raises what the node's yaml handler raises (``NotImplementedError`` for a
     type with no translation rule) and warns what it warns.
     """
+    if context is not None and build_format_version is not None:
+        raise ValueError(
+            "pass build_format_version only without a context; set the "
+            "context's own build_format_version instead"
+        )
     if isinstance(node, Schema):
         return tokenize(node)
     # ibis_yaml imports this module; resolve the cycle at call time
