@@ -1263,7 +1263,10 @@ def _resolve_bind_op_params(expr: ir.Expr, params: dict) -> dict:
     if conflicting:
         unresolved.append(
             "Parameters declared with conflicting defaults need an explicit "
-            f"value: {', '.join(conflicting)}"
+            f"value: {', '.join(conflicting)}. Pass one value for the name "
+            "(`-p name=value` on the CLI), or rename one of them to keep them "
+            "apart (`xorq.common.utils.graph_utils.rename_params`, or "
+            "`--rename-params` on the CLI)."
         )
     if unresolved:
         raise ValueError("\n".join(unresolved))

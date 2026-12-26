@@ -123,8 +123,11 @@ def test_bind_raises_on_conflicting_defaults_of_one_name():
     )
     with pytest.raises(
         ValueError, match=r"conflicting defaults.*rp \(defaults 10, 11\)"
-    ):
+    ) as excinfo:
         xo.bind_params(expr, {})
+    # The message names both ways out: one value, or a rename.
+    assert "-p name=value" in str(excinfo.value)
+    assert "--rename-params" in str(excinfo.value)
 
 
 def test_bind_raises_on_missing_param_sharing_a_name():
