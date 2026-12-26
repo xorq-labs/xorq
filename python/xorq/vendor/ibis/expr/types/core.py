@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import functools
 import os
 import webbrowser
@@ -920,6 +921,14 @@ def _normalize_sql_queries(value):
     )
 
 
+def _json_safe_default(value: Any) -> Any:
+    """A parameter default as the metadata JSON can hold it: a date, time or
+    timestamp as its iso string, as expr.yaml writes it; anything else as is."""
+    if isinstance(value, (datetime.date, datetime.time)):
+        return value.isoformat()
+    return value
+
+
 @frozen
 class ExprMetadata:
     kind: ExprKind = field(validator=instance_of(ExprKind))
@@ -1022,7 +1031,11 @@ class ExprMetadata:
             {
                 "param_name": node.label,
                 "type": str(node.dtype),
-                **({"default": node.default} if node.default is not _MISSING else {}),
+                **(
+                    {"default": _json_safe_default(node.default)}
+                    if node.default is not _MISSING
+                    else {}
+                ),
             }
             for node in walk_nodes(NamedScalarParameter, expr)
         )

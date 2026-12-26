@@ -82,6 +82,20 @@ params_option = click.option(
 )
 
 
+# For the commands that save an entry (catalog compose, join, union): the value
+# is stored as the default, where `params_option` binds it for one run.
+params_default_option = click.option(
+    "-p",
+    "--params",
+    "raw_params",
+    multiple=True,
+    help=(
+        "Save key=value as a parameter's default in the new entry, for every "
+        "parameter of that name (repeatable); a later run -p still overrides it."
+    ),
+)
+
+
 cache_dir_option = click.option(
     "--cache-dir",
     default=None,
