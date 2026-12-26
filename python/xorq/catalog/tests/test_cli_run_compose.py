@@ -1552,6 +1552,71 @@ def test_combining_refuses_a_bad_p_and_catalogs_nothing(
     assert not catalog.catalog_yaml.contains_alias("bad")
 
 
+_RENAME_EARLY = ("--rename-params", "early,last_week,cap")
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        pytest.param(_PARAM_COMMANDS["join"], id="join"),
+        pytest.param(_PARAM_COMMANDS["union"], id="union"),
+    ),
+)
+def test_join_and_union_rename_a_parameter_on_one_entry(
+    runner: CliRunner, param_entries: str, command: tuple[str, ...]
+) -> None:
+    catalog_path = param_entries
+    result = runner.invoke(
+        cli, ["--path", catalog_path, *command, *_RENAME_EARLY, "-a", "renamed"]
+    )
+    assert result.exit_code == 0, result.output
+    # Both names are parameters of the saved entry, each moving the result
+    # on its own (a run refuses a name the entry does not declare).
+    default = _rows(runner, catalog_path, "renamed")
+    assert _rows(runner, catalog_path, "renamed", "-p", "cap=9") == default
+    for param in ("cap=1", "last_week=1"):
+        assert _rows(runner, catalog_path, "renamed", "-p", param) != default
+
+
+def test_union_renamed_parameter_takes_its_own_p(
+    runner: CliRunner, param_entries: str
+) -> None:
+    """recent keeps last_week and early gets cap, so -p last_week=5 narrows
+    recent to shop a while early keeps both shops."""
+    catalog_path = param_entries
+    for args in (
+        ("union", "recent", "early", "-p", "last_week=5", "-a", "shared"),
+        ("union", "recent", "early", *_RENAME_EARLY, "-p", "last_week=5")
+        + ("-a", "apart"),
+    ):
+        result = runner.invoke(cli, ["--path", catalog_path, *args])
+        assert result.exit_code == 0, result.output
+
+    assert _rows(runner, catalog_path, "shared") == ['"a",3', '"a",3']
+    assert _rows(runner, catalog_path, "apart") == ['"a",3', '"a",3', '"b",8']
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        pytest.param(_PARAM_COMMANDS["join"], id="join"),
+        pytest.param(_PARAM_COMMANDS["union"], id="union"),
+    ),
+)
+def test_join_and_union_refuse_renames_for_an_entry_not_given(
+    runner: CliRunner, param_entries: str, command: tuple[str, ...]
+) -> None:
+    catalog_path = param_entries
+    before = set(Catalog.from_kwargs(path=catalog_path, init=False).list())
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, *command, "--rename-params", "elsewhere,a,b"],
+    )
+    assert result.exit_code == 2, result.output
+    assert "Unknown entry name(s) in --rename-params: elsewhere" in result.output
+    assert set(Catalog.from_kwargs(path=catalog_path, init=False).list()) == before
+
+
 def test_compose_p_settles_two_defaults_of_one_name(
     runner: CliRunner, catalog_path: str, tmp_path: Path
 ) -> None:

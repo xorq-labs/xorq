@@ -2614,6 +2614,37 @@ def _parse_rename_params(raw_rename_params):
     return result
 
 
+def _combine_renames(
+    entries: tuple[str, ...], raw_rename_params: tuple[str, ...]
+) -> dict[str, dict[str, str]]:
+    """``--rename-params`` for join and union, keyed by entry as typed.
+
+    Refuses a name that is not one of ``entries`` before anything loads.
+    """
+    rename_map = _parse_rename_params(raw_rename_params) if raw_rename_params else {}
+    unknown = set(rename_map) - set(entries)
+    if unknown:
+        raise click.BadParameter(
+            f"Unknown entry name(s) in --rename-params: {', '.join(sorted(unknown))}"
+        )
+    return rename_map
+
+
+def _load_renamed(
+    catalog: Catalog,
+    name: str,
+    rename_map: dict[str, dict[str, str]],
+    cache_dir: str | None,
+    con_cache: dict | None,
+) -> Expr:
+    from xorq.common.utils.graph_utils import rename_params  # noqa: PLC0415
+
+    expr = _get_catalog_entry(catalog, name).load_expr(
+        cache_dir=cache_dir, con_cache=con_cache
+    )
+    return rename_params(expr, rename_map[name]) if name in rename_map else expr
+
+
 def _compose_expr(
     catalog, entries, code, rename_map=None, cache_dir=None, con_cache=None
 ):
@@ -3161,6 +3192,7 @@ def compose(
 @sync_option
 @one_alias_option(help="Also register this alias for the cataloged entry.")
 @cache_dir_option
+@rename_params_option
 @params_default_option
 @ignore_venv_mismatch_option
 @rebind_backends_option
@@ -3178,6 +3210,7 @@ def join(
     sync: bool,
     alias: str | None,
     cache_dir: str | None,
+    raw_rename_params: tuple[str, ...],
     raw_params: tuple[str, ...],
     ignore_venv_mismatch: bool,
     rebind_backends: bool,
@@ -3196,12 +3229,18 @@ def join(
     Examples:
       # Inner-join two entries on a shared column and alias the result
       xorq catalog join orders customers --on customer_id --alias enriched-orders
+      # Keep each side's report period its own parameter
+      xorq catalog join orders refunds --on order_id \\
+        --rename-params refunds,period,refund_period
 
     -p sets the default of every parameter of that name, on both sides; a
-    later `xorq catalog run -p` still overrides it.
+    later `xorq catalog run -p` still overrides it. --rename-params applies
+    first, so a renamed parameter takes its own -p.
     """
     from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
     from xorq.ibis_yaml.combine import combine_errors, join_exprs  # noqa: PLC0415
+
+    rename_map = _combine_renames((left_entry, right_entry), raw_rename_params)
 
     def make_expr():
         # Shared so a same-profile connection between the two entries is one
@@ -3210,11 +3249,9 @@ def join(
         # Gated on rebind_backends so --no-rebind-backends still gets fully
         # isolated connections, matching join_builds/union_builds.
         con_cache = {} if rebind_backends else None
-        left_expr = _get_catalog_entry(catalog, left_entry).load_expr(
-            cache_dir=cache_dir, con_cache=con_cache
-        )
-        right_expr = _get_catalog_entry(catalog, right_entry).load_expr(
-            cache_dir=cache_dir, con_cache=con_cache
+        left_expr, right_expr = (
+            _load_renamed(catalog, name, rename_map, cache_dir, con_cache)
+            for name in (left_entry, right_entry)
         )
         joined = join_exprs(
             left_expr,
@@ -3257,6 +3294,7 @@ def join(
 @sync_option
 @one_alias_option(help="Also register this alias for the cataloged entry.")
 @cache_dir_option
+@rename_params_option
 @params_default_option
 @ignore_venv_mismatch_option
 @rebind_backends_option
@@ -3268,6 +3306,7 @@ def union(
     sync: bool,
     alias: str | None,
     cache_dir: str | None,
+    raw_rename_params: tuple[str, ...],
     raw_params: tuple[str, ...],
     ignore_venv_mismatch: bool,
     rebind_backends: bool,
@@ -3287,7 +3326,8 @@ def union(
       xorq catalog union orders-jan orders-feb --alias orders-q1
 
     -p sets the default of every parameter of that name, on every entry; a
-    later `xorq catalog run -p` still overrides it.
+    later `xorq catalog run -p` still overrides it. --rename-params applies
+    first, so a renamed parameter takes its own -p.
     """
     if len(entries) < 2:
         raise click.UsageError("At least two entries are required.")
@@ -3295,12 +3335,12 @@ def union(
     from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
     from xorq.ibis_yaml.combine import combine_errors, union_exprs  # noqa: PLC0415
 
+    rename_map = _combine_renames(entries, raw_rename_params)
+
     def make_expr():
         con_cache = {} if rebind_backends else None
         exprs = [
-            _get_catalog_entry(catalog, name).load_expr(
-                cache_dir=cache_dir, con_cache=con_cache
-            )
+            _load_renamed(catalog, name, rename_map, cache_dir, con_cache)
             for name in entries
         ]
         unioned = union_exprs(
