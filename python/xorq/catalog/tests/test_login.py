@@ -12,6 +12,7 @@ import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 from urllib.request import urlopen
 
@@ -21,6 +22,7 @@ from click.testing import CliRunner
 
 import xorq.catalog.catalog as catalog_mod
 import xorq.catalog.catalog_token as catalog_token
+import xorq.catalog.cli as cli_mod
 from xorq.catalog import login as login_module
 from xorq.catalog.cli import cli
 from xorq.catalog.content_store import PresignedContentStore
@@ -94,6 +96,9 @@ class FakeProvider:
         self.catalog_id = CATALOG_ID
         self.subject = "alice"
         self.device_grant_extra = {}
+        self.refuse_sign_in = False  # the service refuses every sign-in token
+        self.mint_override = {}  # fields replacing the mint response's
+        self.paginate = False  # list the catalog on a second page
         handler = type("Handler", (_Handler,), {"provider": self})
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -238,14 +243,21 @@ class _Handler(BaseHTTPRequestHandler):
         refused = {"error": {"code": "invalid_credentials", "message": "no"}}
         match self.command, self.path.split("?")[0]:
             case "GET", "/v1/catalogs":
-                if self._bearer() not in provider.access_tokens:
+                if provider.refuse_sign_in or (
+                    self._bearer() not in provider.access_tokens
+                ):
                     self._reply(401, refused)
+                elif provider.paginate and "after=page-2" not in self.path:
+                    other = {"id": "other", "git_url": f"{provider.url}/acme/x.git"}
+                    self._reply(200, {"catalogs": [other], "next_cursor": "page-2"})
                 else:
                     git_url = f"{provider.url}/acme/analytics.git"
                     catalogs = [{"id": provider.catalog_id, "git_url": git_url}]
                     self._reply(200, {"catalogs": catalogs, "next_cursor": None})
             case "POST", path if path.endswith("/tokens"):
-                if self._bearer() not in provider.access_tokens:
+                if provider.refuse_sign_in or (
+                    self._bearer() not in provider.access_tokens
+                ):
                     self._reply(401, refused)
                     return True
                 scope = json.loads(body)["scope"]
@@ -267,7 +279,8 @@ class _Handler(BaseHTTPRequestHandler):
                         "access_token": token,
                         "expires_at": time.strftime("%Y-%m-%dT%H:%M:%S", expires)
                         + ".123456789Z",
-                    },
+                    }
+                    | provider.mint_override,
                 )
             case "POST", path if path.startswith(f"/v1/catalogs/{CATALOG_ID}/blobs/"):
                 provider.requests.append((path, {"token": self._bearer()}))
@@ -787,7 +800,8 @@ def test_browser_sign_in_callback_forms(
         emit=events.append,
     )
 
-    assert events == []  # signed in through the browser, not the device grant
+    # signed in through the browser, not the device grant
+    assert [event["event"] for event in events] == ["browser_authorization"]
 
 
 @pytest.mark.parametrize(
@@ -886,7 +900,10 @@ def test_no_browser_falls_back_to_device(
         open_browser=lambda url: False,
         emit=events.append,
     )
-    assert [event["event"] for event in events] == ["device_authorization"]
+    assert [event["event"] for event in events] == [
+        "browser_authorization",
+        "device_authorization",
+    ]
 
 
 def test_device_only_client_skips_browser(
@@ -927,7 +944,10 @@ def test_late_browser_failure_falls_back_to_device(
         open_browser=slow_failure,
         emit=events.append,
     )
-    assert [event["event"] for event in events] == ["device_authorization"]
+    assert [event["event"] for event in events] == [
+        "browser_authorization",
+        "device_authorization",
+    ]
     assert time.monotonic() - started < 5
 
 
@@ -949,7 +969,10 @@ def test_browser_that_fails_to_start_falls_back_to_device(
         open_browser=broken,
         emit=events.append,
     )
-    assert [event["event"] for event in events] == ["device_authorization"]
+    assert [event["event"] for event in events] == [
+        "browser_authorization",
+        "device_authorization",
+    ]
     assert time.monotonic() - started < 5
 
 
@@ -1475,3 +1498,226 @@ def test_token_responses_with_odd_expiry_or_null_refresh_token() -> None:
         Login.from_token_response(
             {"access_token": _jwt(aud=AUDIENCE, exp="soon")}, **common
         )
+
+
+def test_browser_sign_in_and_refresh_send_no_provider_specific_params(
+    provider: FakeProvider, tmp_path: Path
+) -> None:
+    uri = f"http://127.0.0.1:{_free_port()}/callback"
+    settings_file = _settings_file(tmp_path, provider, (uri,))
+    sign_in(
+        provider.url,
+        settings_file=settings_file,
+        open_browser=provider.browser,
+        emit=lambda event: None,
+    ).refresh()
+
+    paths = {path for path, _ in provider.requests}
+    assert {"/authorize", "/token"} <= paths
+    assert len(_refreshes(provider)) == 1
+    sent = {key for _, params in provider.requests for key in params}
+    assert sent <= STANDARD_PARAMS
+
+
+def test_discovery_document_for_another_issuer_is_refused(
+    provider: FakeProvider,
+) -> None:
+    # the document is fetched from the same URL but names provider.url
+    with pytest.raises(LoginError, match="invalid discovery document"):
+        Provider.discover(f"{provider.url}/")
+
+
+def test_browser_sign_in_announces_its_url(
+    provider: FakeProvider, tmp_path: Path
+) -> None:
+    uri = f"http://127.0.0.1:{_free_port()}/callback"
+    settings_file = _settings_file(tmp_path, provider, (uri,))
+    events = []
+    sign_in(
+        provider.url,
+        settings_file=settings_file,
+        open_browser=provider.browser,
+        emit=events.append,
+    )
+
+    ((_, authorize),) = [r for r in provider.requests if r[0] == "/authorize"]
+    (event,) = events
+    assert event["event"] == "browser_authorization"
+    assert dict(parse_qsl(urlsplit(event["url"]).query)) == authorize
+
+
+def test_callback_page_does_not_claim_a_denied_sign_in_succeeded(
+    provider: FakeProvider, tmp_path: Path
+) -> None:
+    uri = f"http://127.0.0.1:{_free_port()}/callback"
+    settings_file = _settings_file(tmp_path, provider, (uri,))
+    pages = []
+    read = threading.Event()
+
+    def deny(url: str) -> bool:
+        state = dict(parse_qsl(urlsplit(url).query))["state"]
+        callback = f"{uri}?error=access_denied&state={state}"
+        pages.append(urlopen(callback, timeout=15).read())
+        read.set()
+        return True
+
+    with pytest.raises(LoginError, match="denied"):
+        sign_in(
+            provider.url,
+            settings_file=settings_file,
+            open_browser=deny,
+            emit=lambda event: None,
+        )
+    assert read.wait(15)
+    (page,) = pages
+    assert b"Signed in" not in page and b"Return to the terminal" in page
+
+
+def test_a_refused_sign_in_token_is_refreshed_once(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    _signed_in(provider)
+    provider.access_tokens.clear()  # unexpired, but the service refuses it
+
+    assert catalog_token.catalog_token(provider.url, CATALOG_ID, "read")
+    assert len(_refreshes(provider)) == 1
+    assert provider.mints == ["read"]
+
+
+def test_a_sign_in_refused_after_its_refresh_requires_login(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    _signed_in(provider)
+    provider.refuse_sign_in = True
+
+    with pytest.raises(LoginRequiredError, match="refused the sign-in"):
+        catalog_token.catalog_token(provider.url, CATALOG_ID, "read")
+    assert len(_refreshes(provider)) == 1  # refreshed once, not looped
+
+
+def test_a_failed_remint_reports_why_and_drops_the_stored_token(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    _signed_in(provider)
+    store = _store(provider)
+    _post(store, required=False)  # caches a read token in memory and the file
+    (stale,) = _blob_tokens(provider)
+
+    provider.catalog_tokens.clear()  # the token is revoked
+    provider.refuse_sign_in = True  # and the sign-in can no longer mint
+    with pytest.raises(CatalogServiceHTTPError) as error:
+        _post(store, required=False)
+    assert "freshly minted" not in str(error.value)
+    assert "no catalog token could be minted" in str(error.value)
+    assert provider.mints == ["read"]
+
+    del provider.requests[:]
+    catalog_token._memory.clear()  # a new process reads only the file
+    with pytest.raises(CatalogServiceHTTPError):
+        _post(store, required=False)
+    assert stale not in _blob_tokens(provider)
+
+
+def test_set_catalog_remote_registers_the_helper_only_for_the_hosted_service(
+    provider: FakeProvider, sleeps: list, tmp_path: Path
+) -> None:
+    _signed_in(provider)
+    git_url = f"{provider.url}/acme/analytics.git"
+
+    def helpers(repo: Path) -> list:
+        return subprocess.run(
+            ("git", "config", "--get-all", f"credential.{provider.url}.helper"),
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+
+    for service_url, registered in (
+        (provider.url, True),
+        ("https://other.example", False),
+    ):
+        repo = tmp_path / f"repo-{registered}"
+        subprocess.run(("git", "init", "-q", str(repo)), check=True)
+        fake = SimpleNamespace(
+            repo_path=repo,
+            backend=SimpleNamespace(content_store=None),
+            set_remote=lambda name, url: (name, url),
+        )
+        cli_mod._set_catalog_remote(
+            fake, git_url, SimpleNamespace(service_url=service_url)
+        )
+        assert bool(helpers(repo)) is registered
+
+
+def test_hosted_clone_options_configure_the_helper_in_a_real_clone(
+    provider: FakeProvider, sleeps: list, tmp_path: Path
+) -> None:
+    source = tmp_path / "source.git"
+    subprocess.run(("git", "init", "-q", "--bare", str(source)), check=True)
+    _signed_in(provider)
+    options = catalog_mod._hosted_clone_options(f"{provider.url}/acme/analytics.git")
+
+    clone = catalog_mod.Repo.clone_from(str(source), tmp_path / "clone", **options)
+
+    helpers = clone.git.config("--get-all", f"credential.{provider.url}.helper")
+    assert helpers.splitlines()[0] == ""
+    assert helpers.splitlines()[1].endswith("-m xorq.cli catalog credential")
+
+
+def test_device_sign_in_needs_the_providers_device_endpoint() -> None:
+    settings = Settings.from_dict(
+        {
+            "issuer": "https://idp.example",
+            "client_id": CLIENT_ID,
+            "audience": AUDIENCE,
+            "scopes": ["openid"],
+        }
+    )
+    provider = Provider(token_endpoint="https://idp.example/token")
+    with pytest.raises(LoginError, match="does not offer device sign-in"):
+        login_module._device_code(settings, provider, emit=lambda event: None)
+
+
+def test_credential_helper_ignores_other_operations_and_pathless_requests(
+    provider: FakeProvider, sleeps: list
+) -> None:
+    _signed_in(provider)
+    git_url = f"{provider.url}/acme/analytics.git"
+    assert _credential("store", git_url) == ""
+
+    parts = urlsplit(git_url)
+    stdin = f"protocol={parts.scheme}\nhost={parts.netloc}\n\n"
+    result = CliRunner().invoke(cli, ["credential", "get"], input=stdin)
+    assert (result.exit_code, result.stdout) == (0, "")
+    assert provider.mints == []
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    (
+        pytest.param({"access_token": ""}, "returned no catalog token", id="no-token"),
+        pytest.param({"expires_at": "soon"}, "invalid expiry", id="bad-expiry"),
+    ),
+)
+def test_malformed_mint_responses_are_login_errors(
+    provider: FakeProvider, sleeps: list, override: dict, message: str
+) -> None:
+    _signed_in(provider)
+    provider.mint_override = override
+    with pytest.raises(LoginError, match=message):
+        catalog_token.catalog_token(provider.url, CATALOG_ID, "read")
+
+
+def test_catalog_id_lookup_follows_the_next_cursor(
+    provider: FakeProvider, sleeps: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _signed_in(provider)
+    provider.paginate = True
+    git_url = f"{provider.url}/acme/analytics.git"
+
+    assert catalog_token.catalog_id_for(provider.url, git_url) == CATALOG_ID
+
+    catalog_token.forget_catalog_id(provider.url, git_url)
+    monkeypatch.setattr(catalog_token, "_MAX_CATALOG_PAGES", 1)
+    with pytest.raises(LoginError, match="listed more than 1 pages"):
+        catalog_token.catalog_id_for(provider.url, git_url)

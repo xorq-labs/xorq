@@ -3950,6 +3950,11 @@ def login(
     def emit(event: dict) -> None:
         if as_json:
             click.echo(json.dumps(event))
+        elif event["event"] == "browser_authorization":
+            click.echo(
+                f"Opening a browser to sign in. If no page opens, open {event['url']} "
+                "on this machine, or stop and run again with --device."
+            )
         else:
             uri = event.get("verification_uri_complete") or event["verification_uri"]
             click.echo(f"Open {uri} and enter the code {event['user_code']}.")

@@ -52,7 +52,10 @@ CALLBACK_POLL_SECONDS = 1
 SLOW_DOWN_SECONDS = 5
 REFRESH_LOCK_SECONDS = 3 * HTTP_TIMEOUT_SECONDS
 JSON_HEADERS = {"Accept": "application/json"}
-CALLBACK_PAGE = b"Signed in to xorq. You can close this window.\n"
+CALLBACK_PAGE = (
+    b"xorq received the sign-in response. Return to the terminal to see "
+    b"whether sign-in succeeded; you can close this window.\n"
+)
 
 
 def _https_url(value: str | None, label: str) -> str | None:
@@ -453,7 +456,10 @@ def _await_callback(
 
 
 def _authorization_code(
-    settings: Settings, provider: Provider, open_browser: Callable[[str], bool]
+    settings: Settings,
+    provider: Provider,
+    open_browser: Callable[[str], bool],
+    emit: Callable[[dict], None],
 ) -> dict | None:
     """Sign in through the browser; None when that is not possible here."""
     if provider.authorization_endpoint is None:
@@ -496,6 +502,8 @@ def _authorization_code(
             launched.append(opened)
 
         threading.Thread(target=launch, daemon=True).start()
+        # a launcher can report success without showing a page (SSH, a container)
+        emit({"event": "browser_authorization", "url": url})
         params = _await_callback(
             server,
             urlsplit(redirect_uri).path or "/",
@@ -617,7 +625,7 @@ def sign_in(
         not settings.grant_types or "authorization_code" in settings.grant_types
     )
     response = (
-        browser and _authorization_code(settings, provider, open_browser)
+        browser and _authorization_code(settings, provider, open_browser, emit)
     ) or _device_code(settings, provider, emit)
     login = Login.from_token_response(
         response,
@@ -638,10 +646,11 @@ def tokens_path(service_url: str) -> Path:
 
 
 def sign_out(service_url: str) -> bool:
-    """Forget the sign-in and every catalog token minted from it.
+    """Forget the sign-in and every catalog token minted from it, locally.
 
-    Tokens already handed out stay valid at the service until they expire
-    (at most an hour); nothing here revokes them.
+    Nothing here revokes anything: the provider's refresh token stays valid
+    at the provider, and catalog tokens already handed out stay valid at the
+    service until they expire (at most an hour).
     """
     path = login_path(service_url)
     with _refresh_lock(service_url):

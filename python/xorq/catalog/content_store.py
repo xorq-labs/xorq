@@ -785,10 +785,20 @@ class PresignedContentStore(ContentStore):
         except CatalogServiceHTTPError as exc:
             if exc.status != 401 or token is None or not self._mints_tokens:
                 raise
+            refused = exc
+        fresh, withheld = self._resolve_token(
+            "write" if required else "read", fresh=True
+        )
+        if fresh is None:
+            # the re-mint failed: report why, not a refusal of a token never sent
+            raise CatalogServiceHTTPError(
+                f"{refused}; {withheld or 'no catalog token could be minted'}",
+                status=refused.status,
+                error_code=refused.error_code,
+                retry_after=refused.retry_after,
+            ) from refused
         try:
-            return self._control_post(
-                suffix, payload, token=self._token(required=required, fresh=True)
-            )
+            return self._control_post(suffix, payload, token=fresh)
         except CatalogServiceHTTPError as exc:
             if exc.status != 401:
                 raise

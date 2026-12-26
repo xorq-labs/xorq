@@ -212,7 +212,7 @@ def catalog_token(
             signed_in, "POST", f"/v1/catalogs/{catalog_id}/tokens", {"scope": scope}
         )
     except LoginError as error:
-        _memory.pop(key, None)  # whatever was cached is no good either
+        forget(service_url, catalog_id, scope)  # whatever was cached is no good either
         if isinstance(error, ServiceRefusedError) and error.code == "forbidden":
             _store_entry(
                 service_url,
