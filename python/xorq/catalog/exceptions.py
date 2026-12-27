@@ -12,6 +12,14 @@ if TYPE_CHECKING:
     from xorq.catalog.inspection import BuildRecord
 
 
+class CatalogConsistencyError(XorqError, AssertionError):
+    """Raised when catalog.yaml, the committed tree and the alias files disagree.
+
+    An ``AssertionError`` too, which is what the consistency check raised
+    before it said what was wrong.
+    """
+
+
 class ContentIntegrityError(XorqError):
     """Raised when content does not match the expected checksum."""
 
