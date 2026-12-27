@@ -12,7 +12,7 @@ import shutil
 import sys
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Iterator
 
 import toolz
 import yaml12
@@ -1225,7 +1225,8 @@ class ExprDumper:
             extract_lineage_dag,
         )
 
-        metadata = ExprMetadata.from_expr(expr, key_expr=self._loaded_for_cache_key())
+        with self._loaded_for_cache_key() as key_expr:
+            metadata = ExprMetadata.from_expr(expr, key_expr=key_expr)
         try:
             sql_queries = _extract_sql_queries(expr, metadata.kind)
         except (ValueError, RuntimeError, KeyError, XorqError) as e:
@@ -1242,7 +1243,8 @@ class ExprDumper:
         metadata = evolve(metadata, sql_queries=sql_queries, lineage=lineage)
         return metadata.to_dict()
 
-    def _loaded_for_cache_key(self) -> ir.Expr | None:
+    @contextlib.contextmanager
+    def _loaded_for_cache_key(self) -> Iterator[ir.Expr | None]:
         """This build as a load returns it, for its recorded cache key.
 
         A run keys what it loads, and a load is not the expression the build
@@ -1250,31 +1252,52 @@ class ExprDumper:
         bundled session table comes back as a table of that name.
 
         The load reuses the build's own connections, so nothing reconnects to
-        a warehouse, except those holding tables in their session: rehydrating
-        a bundled session table creates it on the connection it loads with,
-        which must not be the caller's. None, with a warning, if the build
-        cannot be loaded here; the key is then the handed expression's.
+        a warehouse, except those holding a table the build bundles: the load
+        rehydrates a bundled table on the connection it loads with (as a view
+        of the bundle), which must not be the caller's. Each of those gets a
+        connection of its own, opened lazily and closed on exit so no file
+        stays held. The load leaves a bundled memtable's read
+        registered on the process default backend, as any load does. Yields
+        None, with a warning, if the build cannot be loaded here; the key is
+        then the handed expression's.
         """
-        profiles = (
+        bundling = {
+            id(node.source)
+            for node in walk_nodes(DatabaseTable, self.expr)
+            if not isinstance(node, table_like_ops) and _bundles_database_table(node)
+        }
+        profiles = tuple(
             (con, con._profile)  # xorq-style: disable=protected-access
             for con in find_all_sources(self.expr)
         )
+        opened = {
+            profile.hash_name: profile.get_con(lazy=True)
+            for con, profile in profiles
+            if id(con) in bundling
+        }
         cons = {
             profile.hash_name: con
             for con, profile in profiles
-            if not is_session_held(profile)
-        }
+            if id(con) not in bundling
+        } | opened
         try:
-            return ExprLoader(self.expr_path, cons=cons).load_expr(
-                raise_on_unbound=False
-            )
-        except Exception as e:  # noqa: BLE001
-            warnings.warn(
-                f"Recording the cache key of the expression as built, not as "
-                f"loaded ({type(e).__name__}: {e}); a run may key it differently.",
-                stacklevel=2,
-            )
-            return None
+            try:
+                loaded = ExprLoader(self.expr_path, cons=cons).load_expr(
+                    raise_on_unbound=False
+                )
+            except Exception as e:  # noqa: BLE001
+                warnings.warn(
+                    f"Recording the cache key of the expression as built, not as "
+                    f"loaded ({type(e).__name__}: {e}); a run may key it "
+                    "differently.",
+                    stacklevel=3,
+                )
+                loaded = None
+            yield loaded
+        finally:
+            for con in opened.values():
+                if con.is_connected:
+                    con.disconnect()
 
     def _prepare_expr_metadata_file(
         self,

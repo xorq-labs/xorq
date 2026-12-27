@@ -1018,6 +1018,7 @@ class ExprMetadata:
         from xorq.caching import (  # noqa: PLC0415
             ParquetDummySnapshotCache,
             ParquetSnapshotCache,
+            ParquetTTLSnapshotCache,
         )
         from xorq.common.utils.caching_utils import CacheKey  # noqa: PLC0415
         from xorq.common.utils.graph_utils import (  # noqa: PLC0415
@@ -1035,11 +1036,15 @@ class ExprMetadata:
         root_tag = tags[0].tag if tags else None
 
         keyed = expr if key_expr is None else key_expr
+        # the root caches `xorq catalog run-cached` keys an entry under
         cache = (
             keyed.op().cache
             if (
                 keyed.ls.is_cached
-                and isinstance(keyed.op().cache, ParquetSnapshotCache)
+                and isinstance(
+                    keyed.op().cache,
+                    (ParquetSnapshotCache, ParquetTTLSnapshotCache),
+                )
             )
             else ParquetDummySnapshotCache.from_kwargs()
         )

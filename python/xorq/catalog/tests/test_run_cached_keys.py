@@ -9,7 +9,9 @@ run's fuse choice or connection sharing.
 
 from __future__ import annotations
 
+import datetime
 import re
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -20,11 +22,17 @@ import pytest
 from click.testing import CliRunner, Result
 
 import xorq.api as xo
-from xorq.caching import ParquetSnapshotCache
+import xorq.catalog.cli as catalog_cli
+from xorq.caching import ParquetSnapshotCache, ParquetTTLSnapshotCache
+from xorq.caching.storage import ParquetStorage
 from xorq.catalog.catalog import Catalog
 from xorq.catalog.cli import cli
 from xorq.catalog.tests.conftest import git_storage_only
+from xorq.common.enums import ProvenanceField
 from xorq.common.utils.defer_utils import deferred_read_parquet
+from xorq.common.utils.graph_utils import walk_nodes
+from xorq.common.utils.provenance_utils import read_parquet_provenance
+from xorq.expr.relations import CachedNode, RemoteTable
 
 
 if TYPE_CHECKING:
@@ -85,12 +93,44 @@ def _defaulted_param(catalog: Catalog, tmp_path: Path) -> Expr:
     return t.filter(t.amount > xo.param("cut", "float64", default=15.0))
 
 
+def _composed(catalog: Catalog, tmp_path: Path) -> Expr:
+    """A source composed into an unbound transform, as `xorq catalog compose`
+    does: the one shape here whose load and fused form differ, so it keys
+    differently fused and not."""
+    t = _read(_orders(tmp_path))
+    catalog.add(t.filter(t.amount > 2), aliases=("src",))
+    u = xo.table(schema=t.schema(), name="u")
+    catalog.add(u.mutate(z=u.amount + 1), aliases=("trn",))
+    return catalog_cli._compose_expr(catalog, ("src", "trn"), None)
+
+
+def _duckdb_file_table(catalog: Catalog, tmp_path: Path) -> Expr:
+    # a file of its own, as the session table has a name of its own: a
+    # parallel run found the table already in the file it created
+    con = xo.duckdb.connect(str(tmp_path / f"shop_{uuid.uuid4().hex[:12]}.ddb"))
+    con.create_table("live", pd.DataFrame({"shop": ["a", "b"], "n": [1, 2]}))
+    t = con.table("live")
+    return t.filter(t.n > 0)
+
+
+def _own_ttl_cache(catalog: Catalog, tmp_path: Path) -> Expr:
+    t = _read(_orders(tmp_path))
+    return t.filter(t.amount > 2).cache(
+        ParquetTTLSnapshotCache.from_kwargs(
+            base_path=tmp_path / "built-with", ttl=datetime.timedelta(hours=1)
+        )
+    )
+
+
 SHAPES = {
     "fuses": _fuses,
+    "composed": _composed,
     "composed-same-file": _composed_same_file,
     "duckdb-session-table": _duckdb_session_table,
+    "duckdb-file-table": _duckdb_file_table,
     "named-memtable": _named_memtable,
     "defaulted-param": _defaulted_param,
+    "own-ttl-cache": _own_ttl_cache,
 }
 
 FLAGS = (
@@ -249,3 +289,174 @@ def test_a_build_records_the_basis_of_its_cache_key(
         "normalize_registry_fingerprint",
     }
     assert all(isinstance(value, str) and value for value in basis.values())
+
+
+def test_the_composed_shape_keys_differently_when_fused(
+    catalog_path: str, tmp_path: Path
+) -> None:
+    """Holds the shape to its purpose: were its fused form its load, keying
+    the fused form would pass every test above."""
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    entry = catalog.add(_composed(catalog, tmp_path), aliases=("subject",))
+    loaded = entry.load_expr()
+    cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "keys")
+
+    assert cache.project_key(loaded) != cache.project_key(loaded.ls.fused)
+
+
+def test_a_ttl_over_an_entrys_own_cache_applies_it_where_the_cache_writes(
+    runner: CliRunner, catalog_path: str, tmp_path: Path
+) -> None:
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = _read(_orders(tmp_path))
+    catalog.add(
+        t.filter(t.amount > 2).cache(
+            ParquetSnapshotCache.from_kwargs(relative_path="mine")
+        ),
+        aliases=("subject",),
+    )
+    cache_dir = tmp_path / "cache"
+
+    _run_cached(runner, catalog_path, "subject", cache_dir, "--ttl", "3600")
+
+    (path,) = cache_dir.rglob("*.parquet")
+    assert path.parent == cache_dir / "mine"
+    assert read_parquet_provenance(path)[ProvenanceField.cache_ttl_seconds] == "3600"
+
+
+def test_a_keyed_run_stamps_its_parquet_with_provenance(
+    runner: CliRunner, catalog_path: str, tmp_path: Path
+) -> None:
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    catalog.add(_fuses(catalog, tmp_path), aliases=("subject",))
+    cache_dir = tmp_path / "cache"
+
+    _run_cached(runner, catalog_path, "subject", cache_dir)
+
+    (path,) = cache_dir.rglob("*.parquet")
+    provenance = read_parquet_provenance(path)
+    assert provenance[ProvenanceField.cache_strategy] == "SnapshotStrategy"
+    assert ProvenanceField.expr_hash in provenance
+
+
+def test_a_keyed_run_renames_the_entrys_params(
+    runner: CliRunner, catalog_path: str, tmp_path: Path
+) -> None:
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    catalog.add(_defaulted_param(catalog, tmp_path), aliases=("subject",))
+    cache_dir = tmp_path / "cache"
+
+    result = _run_cached(
+        runner,
+        catalog_path,
+        "subject",
+        cache_dir,
+        "--rename-params",
+        "subject,cut,threshold",
+        "-p",
+        "threshold=0",
+    )
+
+    assert len(_csv_rows(result.stdout)[1]) == 3
+
+
+def test_an_entry_stacking_its_own_cache_twice_writes_once(
+    runner: CliRunner, catalog_path: str, tmp_path: Path
+) -> None:
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = _read(_orders(tmp_path))
+    cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "built-with")
+    entry = catalog.add(
+        t.filter(t.amount > 2).cache(cache).cache(cache), aliases=("subject",)
+    )
+    cache_dir = tmp_path / "cache"
+
+    _run_cached(runner, catalog_path, "subject", cache_dir)
+
+    assert _written(cache_dir) == [entry.projected_cache_key.key]
+
+
+def test_a_snapshot_miss_is_timed_in_the_run_log(
+    runner: CliRunner,
+    catalog_path: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    catalog.add(_fuses(catalog, tmp_path), aliases=("subject",))
+    put = ParquetStorage.put
+
+    def slow_put(self: ParquetStorage, *args: object, **kwargs: object) -> object:
+        time.sleep(0.5)
+        return put(self, *args, **kwargs)
+
+    elapsed = []
+    log = catalog_cli._log_run_metrics
+
+    def spy(
+        rl: object, span: object, prefix: str, seconds: float, *rest: object
+    ) -> None:
+        elapsed.append(seconds)
+        return log(rl, span, prefix, seconds, *rest)
+
+    monkeypatch.setattr(ParquetStorage, "put", slow_put)
+    monkeypatch.setattr(catalog_cli, "_log_run_metrics", spy)
+    _run_cached(runner, catalog_path, "subject", tmp_path / "cache")
+
+    assert elapsed and elapsed[-1] >= 0.5
+
+
+def _written_values(monkeypatch: pytest.MonkeyPatch) -> list:
+    """The values runs hand the cache to write, as they are handed."""
+    written = []
+    # every snapshot cache inherits it from the base class patched below
+    set_default_for_key = ParquetSnapshotCache.set_default_for_key
+
+    def spy(self: object, key: str, default: object, **kwargs: object) -> object:
+        written.append(default)
+        return set_default_for_key(self, key, default, **kwargs)
+
+    monkeypatch.setattr("xorq.caching.Cache.set_default_for_key", spy)
+    return written
+
+
+def test_a_keyed_run_writes_the_fused_form_unless_told_not_to(
+    runner: CliRunner,
+    catalog_path: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The key is the unfused load's either way; the rows are computed from
+    the fused form, whose composition boundaries are gone."""
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    catalog.add(_composed(catalog, tmp_path), aliases=("subject",))
+    written = _written_values(monkeypatch)
+
+    _run_cached(runner, catalog_path, "subject", tmp_path / "fused")
+    _run_cached(runner, catalog_path, "subject", tmp_path / "unfused", "--no-fuse")
+
+    fused, unfused = (walk_nodes(RemoteTable, value) for value in written)
+    assert not fused
+    assert unfused
+
+
+def test_a_keyed_run_writes_below_the_entrys_own_cache(
+    runner: CliRunner,
+    catalog_path: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not the cached node itself, which would write through the same cache
+    again."""
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = _read(_orders(tmp_path))
+    catalog.add(
+        t.filter(t.amount > 2).cache(ParquetSnapshotCache.from_kwargs()),
+        aliases=("subject",),
+    )
+    written = _written_values(monkeypatch)
+
+    _run_cached(runner, catalog_path, "subject", tmp_path / "cache")
+
+    (value,) = written
+    assert not walk_nodes(CachedNode, value)

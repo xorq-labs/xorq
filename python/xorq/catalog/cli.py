@@ -3336,7 +3336,8 @@ def _load_bare_entry(
 
     Unlike :func:`_resolve_single_entry` this adds no ``RemoteTable`` and
     source tag around the load, so it keys as the entry's recorded
-    ``cache_keys`` does.
+    ``cache_keys`` does. Nor does it warn, as that path does under
+    --share-sessions, that an in-memory duckdb entry's session is not shared.
     """
     catalog_entry = _get_catalog_entry(catalog, entry)
     if catalog_entry.kind is ExprKind.UnboundExpr:
@@ -3519,17 +3520,18 @@ def _resolve_and_execute(
 
         expr = _apply_cli_params(expr, raw_params)
 
-        if keyed_cache is not None:
-            expr = keyed_cache(expr, fuse)
-        else:
-            if fuse:
-                expr = expr.ls.fused
-            if expr_transform is not None:
-                expr = expr_transform(expr)
-        if limit is not None:
-            expr = expr.limit(limit)
-
+        # timed from here: a keyed snapshot computes and writes on a miss
+        # before the output is written
         with timed() as get_elapsed:
+            if keyed_cache is not None:
+                expr = keyed_cache(expr, fuse)
+            else:
+                if fuse:
+                    expr = expr.ls.fused
+                if expr_transform is not None:
+                    expr = expr_transform(expr)
+            if limit is not None:
+                expr = expr.limit(limit)
             arbitrate_output_format(expr, output_path, output_format)
 
     _log_run_metrics(rl, span, span_prefix, get_elapsed(), output_format, output_path)
@@ -3726,7 +3728,7 @@ def _snapshot_key_and_cache(
 
     match (expr.ls.cache, ttl):
         case (ParquetSnapshotCache() | ParquetTTLSnapshotCache() as own, None):
-            return _uncached_under(expr, own), own
+            return expr.ls.uncached_one, own
         case (ParquetSnapshotCache() | ParquetTTLSnapshotCache() as own, ttl):
             storage = own.storage
             cache = ParquetTTLSnapshotCache(
@@ -3738,20 +3740,13 @@ def _snapshot_key_and_cache(
                     ttl=ttl,
                 ),
             )
-            return _uncached_under(expr, own), cache
+            return expr.ls.uncached_one, cache
         case (_, None):
             return expr, ParquetSnapshotCache.from_kwargs(base_path=cache_dir)
         case (_, ttl):
             return expr, ParquetTTLSnapshotCache.from_kwargs(
                 base_path=cache_dir, ttl=ttl
             )
-
-
-def _uncached_under(expr: Expr, cache: Cache) -> Expr:
-    """*expr* below every level of a stack of *cache*, as the cache keys it."""
-    while expr.ls.is_cached and expr.ls.cache == cache:
-        expr = expr.ls.uncached_one
-    return expr
 
 
 def _run_keyed_snapshot(
