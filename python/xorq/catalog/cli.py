@@ -3715,7 +3715,7 @@ def _snapshot_key_and_cache(
     An entry that ends in its own parquet snapshot cache keeps it: the load
     relocated it to *cache_dir*, and keying under it writes the one parquet
     its recorded key names instead of stacking a second cache on top. Found
-    by type, since the loaded cache never equals a new one (its storage
+    by type, since the loaded cache does not equal a new one (its storage
     holds the entry's own backend). A ``--ttl`` gives that cache the run's
     time-to-live; the key does not change. Any other expression gets a new
     snapshot cache, or a TTL one, at *cache_dir*.

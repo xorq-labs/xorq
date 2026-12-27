@@ -1,7 +1,7 @@
 """A build loads itself to record the cache key a run of it computes.
 
-The load reuses the build's own connections but never one it would write to,
-and a build that cannot load itself records the key of the expression it was
+The load reuses the build's own connections, except one holding a table the
+build bundles, which the load would rehydrate that table on; and a build that cannot load itself records the key of the expression it was
 handed, with a warning.
 """
 
