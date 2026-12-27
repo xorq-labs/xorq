@@ -42,11 +42,20 @@ def _git_is_present(cwd=None):
     return any(p for p in (cwd, *cwd.parents) if p.joinpath(".git").exists())
 
 
-def get_git_state(hash_diffs):
-    commit, diff, diff_cached = (
+def _get_head_commit() -> str | None:
+    # --verify --quiet exits 1 silently when HEAD names no commit (an empty repo)
+    completed = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
+        capture_output=True,
+    )
+    return completed.stdout.decode().strip() if completed.returncode == 0 else None
+
+
+def get_git_state(hash_diffs: bool) -> dict[str, str | None]:
+    commit = _get_head_commit()
+    diff, diff_cached = (
         subprocess.check_output(lst).decode().strip()
         for lst in (
-            ["git", "rev-parse", "HEAD"],
             ["git", "diff"],
             ["git", "diff", "--cached"],
         )
