@@ -1525,6 +1525,15 @@ def check_sources(
     "the name OLD (repeatable).",
 )
 @click.option(
+    "--remap",
+    "remaps",
+    nargs=3,
+    multiple=True,
+    metavar="SOURCE OLD NEW",
+    help="Read SOURCE's column OLD from its live column NEW while OLD is still "
+    "live, keeping both names (repeatable).",
+)
+@click.option(
     "--swap",
     "swaps",
     nargs=2,
@@ -1555,6 +1564,7 @@ def rebase(
     add: bool,
     builds_dir: str | None,
     renames: tuple[tuple[str, str, str], ...],
+    remaps: tuple[tuple[str, str, str], ...],
     swaps: tuple[tuple[str, str], ...],
     profile: str | None,
     as_json: bool,
@@ -1625,6 +1635,19 @@ def rebase(
     twice, maps two to one, or renames one to itself is an invalid option. A
     NEW the source had recorded too is allowed, with a warning: rebase can't
     tell a mistyped NEW from a column dropped and replaced by the renamed one.
+
+    --remap is for a column that was not renamed but superseded: `--remap t
+    price net_price` makes every op over t read price's values from
+    net_price, while t still has price. net_price keeps its own name too, so
+    the output schema does not change, and a later rebase keeps reading price
+    from net_price, even once price is dropped. It applies to every binding of
+    t, both sides of a self-join included, and it is a choice, not a fact
+    about the source: no rebase undoes it, so to read price again rebuild the
+    entry from its expression. A source that did not change is rebuilt for
+    it. A --remap is refused as a --rename is, and also when OLD is not live
+    (that is a --rename), or when a binding that recorded OLD lacks NEW, such
+    as a snapshot pinned before NEW existed. `check-sources` does not mention
+    a remap; `--json` lists it under `remaps`, apart from `renames`.
 
     --swap points a table source somewhere else: `--swap t u` reads table u,
     in t's namespace on t's connection, wherever the entry read t. OLD is a
@@ -1728,10 +1751,16 @@ def rebase(
     )
     from xorq.catalog.rebase import (  # noqa: PLC0415
         RebaseOptions,
+        Rename,
         rebase_document,
         rebase_entry,
     )
 
+    # One list, so a remap and a rename of one column are refused as a repeat.
+    renames = (
+        *(Rename(*rename) for rename in renames),
+        *(Rename(*remap, remap=True) for remap in remaps),
+    )
     # Checked before the entry resolves, so a bad combination is a usage error.
     try:
         RebaseOptions(
@@ -1844,7 +1873,7 @@ def rebase(
                 click.echo(line, err=True)
     old, new = result.old_entry.name, result.new_entry.name
     for rename in result.renames or ():
-        click.echo(f"Renamed {rename}", err=True)
+        click.echo(f"{rename.verb} {rename}", err=True)
     if result.output_changes is not None:
         # The output's own columns: a source's new type can retype derived ones.
         changes = ", ".join(map(str, result.output_changes)) or "unchanged"
