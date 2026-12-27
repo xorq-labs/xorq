@@ -1,8 +1,9 @@
 """A build loads itself to record the cache key a run of it computes.
 
 The load reuses the build's own connections, except one holding a table the
-build bundles, which the load would rehydrate that table on; and a build that cannot load itself records the key of the expression it was
-handed, with a warning.
+build bundles, which the load would rehydrate that table on. A build that
+cannot load itself records the key of the expression it was handed, with a
+warning.
 """
 
 from __future__ import annotations
