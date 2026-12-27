@@ -1285,6 +1285,16 @@ class ExprDumper:
                 loaded = ExprLoader(self.expr_path, cons=cons).load_expr(
                     raise_on_unbound=False
                 )
+                # a table the load rehydrated through a lazy connection
+                # belongs to the backend inside it, its sibling reads to the
+                # wrapper: one source, as in a run, keys them alike
+                connected = {
+                    id(con): con.connected_backend
+                    for con in opened.values()
+                    if con.is_connected
+                }
+                if connected:
+                    loaded = replace_sources(connected, loaded)
             except Exception as e:  # noqa: BLE001
                 warnings.warn(
                     f"Recording the cache key of the expression as built, not as "

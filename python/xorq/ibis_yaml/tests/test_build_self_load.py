@@ -75,7 +75,8 @@ def test_a_build_that_cannot_load_itself_warns_and_records_no_basis(
 def test_a_build_loads_itself_on_its_own_connections(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Nothing reconnects: the self-load is handed the build's connections."""
+    """The self-load is handed connections rather than opening its own for every
+    source; this pins only that some are handed, not which ones."""
     con = xo.connect()
     t = deferred_read_parquet(_orders(tmp_path), con, table_name="orders")
     handed = []

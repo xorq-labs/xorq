@@ -122,6 +122,40 @@ def _own_ttl_cache(catalog: Catalog, tmp_path: Path) -> Expr:
     )
 
 
+def _shops(tmp_path: Path) -> Path:
+    path = tmp_path / "shops.parquet"
+    pd.DataFrame({"shop": ["a", "b"], "n": [1, 2]}).to_parquet(path)
+    return path
+
+
+def _read_beside_a_table(catalog: Catalog, tmp_path: Path) -> Expr:
+    """A deferred read and a table on one connection the build bundles: the
+    build's self-load must key both on one backend, as a run does."""
+    con = xo.connect()
+    shops = con.read_parquet(
+        _shops(tmp_path), table_name=f"shops_{uuid.uuid4().hex[:8]}"
+    )
+    orders = deferred_read_parquet(_orders(tmp_path), con, table_name="orders")
+    return orders.join(shops, "shop")
+
+
+def _read_beside_a_duckdb_file_table(catalog: Catalog, tmp_path: Path) -> Expr:
+    con = xo.duckdb.connect(str(tmp_path / f"shop_{uuid.uuid4().hex[:12]}.ddb"))
+    con.create_table("live", pd.DataFrame({"shop": ["a", "b"], "n": [1, 2]}))
+    orders = deferred_read_parquet(_orders(tmp_path), con, table_name="orders")
+    return orders.join(con.table("live"), "shop")
+
+
+def _remote_beside_a_duckdb_table(catalog: Catalog, tmp_path: Path) -> Expr:
+    con = xo.duckdb.connect()
+    name = f"sess_{uuid.uuid4().hex[:12]}"
+    con.create_table(name, pd.DataFrame({"shop": ["a", "b"], "n": [1, 2]}))
+    orders = deferred_read_parquet(
+        _orders(tmp_path), xo.connect(), table_name="orders"
+    ).into_backend(con, "moved")
+    return orders.join(con.table(name), "shop")
+
+
 SHAPES = {
     "fuses": _fuses,
     "composed": _composed,
@@ -131,6 +165,9 @@ SHAPES = {
     "named-memtable": _named_memtable,
     "defaulted-param": _defaulted_param,
     "own-ttl-cache": _own_ttl_cache,
+    "read-beside-a-table": _read_beside_a_table,
+    "read-beside-a-duckdb-file-table": _read_beside_a_duckdb_file_table,
+    "remote-beside-a-duckdb-table": _remote_beside_a_duckdb_table,
 }
 
 FLAGS = (
@@ -270,7 +307,12 @@ def test_a_snapshot_run_returns_the_rows_a_plain_run_does(
     # A second in-process run over a session table is refused: the first
     # run's session outlives it in this process. Separate runs are separate
     # processes.
-    runs = ("miss",) if shape is _duckdb_session_table else ("miss", "hit")
+    session_table = shape in (
+        _duckdb_session_table,
+        _read_beside_a_table,
+        _remote_beside_a_duckdb_table,
+    )
+    runs = ("miss",) if session_table else ("miss", "hit")
 
     for _ in runs:
         cached = _run_cached(runner, catalog_path, "subject", cache_dir)
