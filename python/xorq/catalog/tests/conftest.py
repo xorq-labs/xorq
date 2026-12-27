@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import errno
+import json
+import shlex
 import shutil
+import sys
 import uuid
 import zipfile
 from collections.abc import Callable
@@ -22,6 +25,7 @@ from git import (
 
 import xorq.api as xo
 import xorq.catalog.catalog as catalog_mod
+import xorq.catalog.credential_tool as credential_tool
 from xorq.backends.sqlite import Backend as SqliteBackend
 from xorq.catalog.annex import LOCAL_ANNEX, Annex, _do_inside
 from xorq.catalog.backend import GitAnnexBackend, GitBackend, GitPointerBackend
@@ -141,6 +145,87 @@ def entry_wheel_artifacts(entry_wheel: EntryWheel):
             catalog_mod, "_ensure_wheel_artifacts", entry_wheel.ensure_wheel_artifacts
         )
         yield
+
+
+def _no_real_credential_tool() -> tuple[str, ...]:
+    raise FileNotFoundError("tests never run the real credential tool")
+
+
+@pytest.fixture(autouse=True)
+def _credential_tool(monkeypatch):
+    # The default command would run `uv tool run` against PyPI: a test that
+    # sets neither XORQ_CATALOG_TOKEN nor the command reads the tool as
+    # unavailable instead, and one that needs it sets a stub command.
+    monkeypatch.delenv(credential_tool.CREDENTIAL_COMMAND_ENV, raising=False)
+    monkeypatch.setattr(credential_tool, "default_command", _no_real_credential_tool)
+    credential_tool.clear_token_cache()
+    yield
+    credential_tool.clear_token_cache()
+
+
+# A stand-in for xorq-catalog-auth: answer i of its plan answers call i (the
+# last answer repeats), and each call's argv is appended to calls.jsonl.
+_STUB_CREDENTIAL_TOOL = """\
+import json, subprocess, sys, time
+from pathlib import Path
+
+here = Path(__file__).parent
+calls = here / "calls.jsonl"
+with calls.open("a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+plan = json.loads((here / "plan.json").read_text())
+answer = plan[min(len(calls.read_text().splitlines()), len(plan)) - 1]
+sys.stderr.write(answer.get("stderr", ""))
+sys.stderr.flush()
+if answer.get("grandchild"):
+    # holds the pipes open, as the tool does under uv
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+time.sleep(answer.get("sleep", 0))
+sys.stdout.write(answer.get("stdout", ""))
+sys.exit(answer.get("exit", 0))
+"""
+
+
+@frozen
+class StubCredentialTool:
+    directory: Path = field(validator=instance_of(Path))
+
+    @property
+    def command(self) -> str:
+        return shlex.join((sys.executable, str(self.directory / "stub.py")))
+
+    def answer(self, *answers: dict) -> None:
+        (self.directory / "plan.json").write_text(json.dumps(answers))
+
+    def answer_token(self, *tokens: str, expires_at: int = 4102444800) -> None:
+        self.answer(
+            *(
+                {
+                    "stdout": json.dumps(
+                        {"version": 1, "token": token, "expires_at": expires_at}
+                    )
+                }
+                for token in tokens
+            )
+        )
+
+    def calls(self) -> list[list[str]]:
+        log = self.directory / "calls.jsonl"
+        if not log.exists():
+            return []
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+@pytest.fixture
+def stub_credential_tool(tmp_path, monkeypatch) -> StubCredentialTool:
+    """A stub credential command, set through XORQ_CATALOG_CREDENTIAL_COMMAND."""
+    directory = tmp_path / "stub-credential-tool"
+    directory.mkdir()
+    (directory / "stub.py").write_text(_STUB_CREDENTIAL_TOOL)
+    stub = StubCredentialTool(directory)
+    stub.answer({"exit": 1, "stderr": "no answer planned"})
+    monkeypatch.setenv(credential_tool.CREDENTIAL_COMMAND_ENV, stub.command)
+    return stub
 
 
 @pytest.fixture(autouse=True)

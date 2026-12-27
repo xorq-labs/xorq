@@ -24,6 +24,15 @@ class ContentStoreCapabilityError(ContentStoreError):
     """Raised when a content-store operation is unsupported."""
 
 
+class CredentialCommandError(ContentStoreError):
+    """Raised when the credential command gave no catalog token: a hard failure."""
+
+
+class CredentialUnavailableError(CredentialCommandError):
+    """Raised when there is no token to be had: the tool could not be started
+    or fetched, or nobody is signed in. A read may go on anonymously."""
+
+
 class CatalogServiceHTTPError(ContentStoreError):
     """Raised when the hosted catalog service returns an HTTP error status.
 

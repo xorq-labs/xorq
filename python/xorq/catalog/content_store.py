@@ -33,12 +33,14 @@ import yaml12
 from attr import field, frozen
 from attr.validators import in_, instance_of, matches_re, optional
 
+from xorq.catalog import credential_tool
 from xorq.catalog.enums import ContentStoreType
 from xorq.catalog.exceptions import (
     CatalogServiceHTTPError,
     ContentIntegrityError,
     ContentStoreCapabilityError,
     ContentStoreError,
+    CredentialUnavailableError,
 )
 from xorq.catalog.s3_utils import (
     S3_SECRET_FIELDS,
@@ -638,6 +640,73 @@ class _RejectRedirects(HTTPRedirectHandler):
         return None
 
 
+def explicit_token(service_url: str) -> tuple[str | None, str | None]:
+    """XORQ_CATALOG_TOKEN if it may be sent to `service_url`, or why not.
+
+    The first item is the token, or None; the second explains why a token
+    that is configured is withheld (including one set but blank), and is None
+    when it is unset or sent.
+    """
+    # Read straight from the environment on every request rather than
+    # through EnvConfigable: the token is short-lived, and a refreshed one
+    # must take effect without rebuilding the store.
+    token = os.environ.get(_CATALOG_TOKEN_ENV)  # xorq-style: disable=os-environ
+    if token is None:
+        return None, None
+    if not token.strip():
+        # Sent as nothing, like an unset variable, but named if it matters:
+        # an export of a command that printed only whitespace is a mistake.
+        return None, f"{_CATALOG_TOKEN_ENV} is set but blank"
+    token_service_url = os.environ.get(  # xorq-style: disable=os-environ
+        _CATALOG_TOKEN_SERVICE_ENV
+    )
+    if token_service_url is None:
+        return None, (
+            f"{_CATALOG_TOKEN_ENV} is set but not sent: "
+            f"{_CATALOG_TOKEN_SERVICE_ENV} is required to scope it to one "
+            "hosted service"
+        )
+    try:
+        token_service = _service_url_identity(
+            token_service_url,
+            label=_CATALOG_TOKEN_SERVICE_ENV,
+        )
+    except ValueError as exc:
+        return None, f"{_CATALOG_TOKEN_ENV} is set but not sent: {exc}"
+    if token_service != _service_url_identity(service_url, label="service_url"):
+        return None, (
+            f"{_CATALOG_TOKEN_ENV} is set but not sent: it is scoped to a "
+            "different hosted service"
+        )
+    if (
+        len(token) > 16 * 1024
+        or token != token.strip()
+        or any(ord(character) < 0x21 or ord(character) > 0x7E for character in token)
+    ):
+        return None, (
+            f"{_CATALOG_TOKEN_ENV} is set but not sent: it must contain one HTTP token"
+        )
+    return token, None
+
+
+def _token_scope(required: bool) -> str:
+    # a required token is for an upload, which needs write scope
+    return "write" if required else "read"
+
+
+def _mints_tokens() -> bool:
+    """Whether tokens come from the credential command (precedence, contract v1).
+
+    An explicitly set command beats XORQ_CATALOG_TOKEN; with it unset,
+    XORQ_CATALOG_TOKEN beats the default command, so CI is unchanged.
+    """
+    return (
+        credential_tool.CREDENTIAL_COMMAND_ENV
+        in os.environ  # xorq-style: disable=os-environ
+        or _CATALOG_TOKEN_ENV not in os.environ  # xorq-style: disable=os-environ
+    )
+
+
 @frozen
 class PresignedContentStore(ContentStore):
     """Hosted blob client using service-issued presigned URLs."""
@@ -665,61 +734,31 @@ class PresignedContentStore(ContentStore):
             f"{self.catalog_id}/blobs/{suffix}"
         )
 
-    def _resolve_token(self) -> tuple[str | None, str | None]:
-        """Return the catalog token to send, or why a configured one is withheld.
+    def _resolve_token(
+        self, scope: str, *, fresh: bool = False
+    ) -> tuple[str | None, str | None]:
+        """Return the catalog token to send, or why there is none.
 
-        The first item is the token, or None. The second explains why a token
-        that is configured is not being sent (including one set but blank),
-        and is None when there is nothing to explain: either a token is sent,
-        or the variable is unset. Callers decide whether a withheld token is
-        an error (an upload) or only context for a later failure (a download
-        that may still succeed anonymously).
+        The first item is the token, or None. The second explains why no
+        token is sent when there is something to explain: a configured
+        XORQ_CATALOG_TOKEN that is withheld, or a credential tool that is
+        unavailable or not signed in. Callers decide whether that is an error
+        (an upload) or only context for a later failure (a download that may
+        still succeed anonymously). Every other credential-command failure
+        raises.
         """
-        # Read straight from the environment on every request rather than
-        # through EnvConfigable: the token is short-lived, and a refreshed one
-        # must take effect without rebuilding the store.
-        token = os.environ.get(_CATALOG_TOKEN_ENV)  # xorq-style: disable=os-environ
-        if token is None:
-            return None, None
-        if not token.strip():
-            # Sent as nothing, like an unset variable, but named if it matters:
-            # an export of a command that printed only whitespace is a mistake.
-            return None, f"{_CATALOG_TOKEN_ENV} is set but blank"
-        token_service_url = os.environ.get(  # xorq-style: disable=os-environ
-            _CATALOG_TOKEN_SERVICE_ENV
-        )
-        if token_service_url is None:
-            return None, (
-                f"{_CATALOG_TOKEN_ENV} is set but not sent: "
-                f"{_CATALOG_TOKEN_SERVICE_ENV} is required to scope it to one "
-                "hosted service"
-            )
+        if not _mints_tokens():
+            return explicit_token(self.service_url)
         try:
-            token_service = _service_url_identity(
-                token_service_url,
-                label=_CATALOG_TOKEN_SERVICE_ENV,
+            token = credential_tool.catalog_token(
+                credential_tool.resolve_command(),
+                service_url=self.service_url,
+                catalog_id=self.catalog_id,
+                scope=scope,
+                fresh=fresh,
             )
-        except ValueError as exc:
-            return None, f"{_CATALOG_TOKEN_ENV} is set but not sent: {exc}"
-        if token_service != _service_url_identity(
-            self.service_url,
-            label="service_url",
-        ):
-            return None, (
-                f"{_CATALOG_TOKEN_ENV} is set but not sent: it is scoped to a "
-                "different hosted service"
-            )
-        if (
-            len(token) > 16 * 1024
-            or token != token.strip()
-            or any(
-                ord(character) < 0x21 or ord(character) > 0x7E for character in token
-            )
-        ):
-            return None, (
-                f"{_CATALOG_TOKEN_ENV} is set but not sent: it must contain one "
-                "HTTP token"
-            )
+        except CredentialUnavailableError as exc:
+            return None, str(exc)
         return token, None
 
     def preflight_write(self) -> None:
@@ -727,7 +766,7 @@ class PresignedContentStore(ContentStore):
         self._token(required=True)
 
     def _token(self, *, required: bool) -> str | None:
-        token, withheld = self._resolve_token()
+        token, withheld = self._resolve_token(_token_scope(required))
         if token is None and required:
             raise ContentStoreError(
                 withheld
@@ -735,6 +774,43 @@ class PresignedContentStore(ContentStore):
                 "catalog requests"
             )
         return token
+
+    def _authorized_post(
+        self,
+        suffix: str,
+        payload: dict[str, Any] | None,
+        *,
+        token: str | None,
+        scope: str,
+    ) -> dict[str, Any]:
+        """POST with `token`; a minted token the service refuses with a 401 is
+        minted once more with --fresh, since it may have been revoked."""
+        try:
+            return self._control_post(suffix, payload, token=token)
+        except CatalogServiceHTTPError as exc:
+            if exc.status != 401 or token is None or not _mints_tokens():
+                raise
+            refused = exc
+        fresh, withheld = self._resolve_token(scope, fresh=True)
+        if fresh is None:
+            # the re-mint failed: report why, not a refusal of a token never sent
+            raise CatalogServiceHTTPError(
+                f"{refused}; {withheld or 'no catalog token could be minted'}",
+                status=refused.status,
+                error_code=refused.error_code,
+                retry_after=refused.retry_after,
+            ) from refused
+        try:
+            return self._control_post(suffix, payload, token=fresh)
+        except CatalogServiceHTTPError as exc:
+            if exc.status != 401:
+                raise
+            raise CatalogServiceHTTPError(
+                f"{exc}; a freshly minted catalog token was refused too",
+                status=exc.status,
+                error_code=exc.error_code,
+                retry_after=exc.retry_after,
+            ) from exc
 
     @staticmethod
     def _http_failure(error: HTTPError, operation: str) -> ContentStoreError:
@@ -935,12 +1011,21 @@ class PresignedContentStore(ContentStore):
                 {"sha256": spec.sha256, "size": spec.size} for spec in specs.values()
             ]
         }
-        token = self._token(required=token_required)
+        scope = _token_scope(token_required)
+        minted = _mints_tokens()
+        token, withheld = self._resolve_token(scope)
+        if token is None and token_required:
+            raise ContentStoreError(
+                withheld
+                or f"{_CATALOG_TOKEN_ENV} is required for authenticated hosted "
+                "catalog requests"
+            )
         try:
-            payload = self._control_post(
+            payload = self._authorized_post(
                 suffix,
                 request_payload,
                 token=token,
+                scope=scope,
             )
         except CatalogServiceHTTPError as exc:
             rejected_credentials = (exc.status, exc.error_code) in {
@@ -950,10 +1035,10 @@ class PresignedContentStore(ContentStore):
             if token_required or not rejected_credentials:
                 raise
             if token is None:
-                # A configured token that was withheld is the likeliest reason
-                # for an authorization failure; say so rather than leaving a
-                # bare 401 that reads as "no token was configured".
-                _token, withheld = self._resolve_token()
+                # A token that was withheld, or a credential tool that gave
+                # none, is the likeliest reason for an authorization failure;
+                # say so rather than leaving a bare 401 that reads as "no
+                # token was configured".
                 if withheld is None:
                     raise
                 raise CatalogServiceHTTPError(
@@ -962,6 +1047,10 @@ class PresignedContentStore(ContentStore):
                     error_code=exc.error_code,
                     retry_after=exc.retry_after,
                 ) from exc
+            if minted:
+                # A minted token was refused even after --fresh, or forbidden:
+                # an anonymous retry would hide the permission problem.
+                raise
             try:
                 return self._control_post(
                     suffix,
@@ -1239,10 +1328,11 @@ class PresignedContentStore(ContentStore):
                     )
                 assert request_data is not None
                 self._put_presigned(spec, local_path, request_data)
-                completed = self._control_post(
+                completed = self._authorized_post(
                     f"uploads/{upload_id}/complete",
                     None,
                     token=self._token(required=True),
+                    scope=_token_scope(True),
                 )
                 if self._response_identity(completed) != identity:
                     raise ContentStoreError(
