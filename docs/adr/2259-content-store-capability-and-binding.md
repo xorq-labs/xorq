@@ -7,15 +7,15 @@
 
 ## Context
 
-The hosted (`presigned`) content store joins the existing `directory` and
-`s3` stores. Reviewing it surfaced sixteen findings, and sorting them by
-cause rather than by symptom produced two clusters that account for most of
-them.
+The hosted (`presigned`) content store joined the existing `directory` and
+`s3` stores on `main` in #2403 (squash
+`e4bd8dfbd36903cc1488dfdf26cd4b46bd3cf917`). Reviewing it surfaced sixteen
+findings, and sorting them by cause rather than by symptom produced two
+clusters that account for most of them.
 
-Everything below describes that store as it stands on the branch adding it,
-`hosted-presigned-catalogs`, which this ADR does not depend on and may
-outlive — so the counts are the ones a reader will find there, not
-necessarily on `main` today.
+The counts below are recounted on `main` at
+`5bae2131f5df7f83e56f6c93317cd321b00706a0`, from the code and, where marked,
+from a run against it.
 
 ### Cluster A — the `ContentStore` ABC models one store family
 
@@ -32,29 +32,42 @@ channel whose blob lifecycle belongs to the server. The mismatch shows up as:
 - `gc_content_store` checks *both* an `isinstance` against the hosted config
   *and* the boolean.
 - `backend.py` carries **seven** `isinstance(self._config,
-  PresignedContentStoreConfig)` checks.
+  PresignedContentStoreConfig)` checks, and no other `isinstance` against a
+  config class.
 
 Every one of those is the same fact — "this store is not administrable" —
 re-expressed at a different call site. A fourth store type multiplies them
 again.
+
+One store difference is already a method rather than a flag:
+`ContentStore.preflight_write()`, a no-op by default, which
+`PresignedContentStore` overrides to resolve its write token, so a caller can
+refuse before reading an archive. #2403 made it a method so as not to
+preempt this ADR's capability design. A write credential is not a lifecycle
+capability; S1's sketch below omits the method, and whether it stays on
+`ContentStore` is not decided here.
 
 ### Cluster B — validation is re-derived instead of carried
 
 Remote-binding validation returns `None` and raises on failure. It produces no
 value, so nothing downstream can tell whether it already ran. Consequences:
 
-- `xorq catalog init` validates the same remote URL **three** times: once in
-  the CLI, once in `Catalog.set_remote`, once when materialising the store.
-- `GitPointerBackend.content_store` costs **three** git subprocesses per access
-  (`Remote.urls`, then `git remote get-url` twice for fetch and push).
-  `fetch_content` touches it once per batch.
-- `Catalog._validated_git_remotes` re-validates on every property access, so
-  what reads as a cheap accessor spawns two subprocesses.
-- `CatalogBackend` grew five validation hooks, three of them empty defaults
+- `xorq catalog init --content-store presigned --remote-url …` validates the
+  same remote URL **four** times (counted in a run): once in the CLI, once in
+  `Catalog.set_remote`, and twice when it materialises the store — in
+  `GitPointerBackend._validated_remote_url` and again in
+  `PresignedContentStore`'s own post-init check.
+- `GitPointerBackend.content_store` costs **two** git subprocesses per access
+  (`git remote get-url` for fetch and for push), and validates the URL again
+  each time (counted in a run). `fetch_content` touches it once per batch.
+- `Catalog._validated_git_remotes` validates every remote on every call, so
+  each push, pull and fetch spends two more subprocesses on it (counted in a
+  run).
+- `CatalogBackend` has four validation hooks, three of them empty defaults
   needing `# noqa: B027`.
 - Two separate sites wrap failures with `hosted_remote_error`.
 
-Three independent parses of one string is not only waste — it is three chances
+Four independent parses of one string is not only waste — it is four chances
 for the checks to drift apart.
 
 ## Decision
@@ -148,7 +161,7 @@ and `preflight_content_write` toward a single `rebind()` on the backend.
 Findings retired by S1: the capability-error conflation, the dead key-only
 `get` path, seven isinstance checks, two lifecycle booleans.
 
-Findings retired by S2: triple validation on `init`, per-property-access
+Findings retired by S2: repeated validation on `init`, per-call
 revalidation, batch-multiplied revalidation, split error-annotation sites.
 
 Not addressed by either, and tracked separately: pointer-read TOCTOU, absence
