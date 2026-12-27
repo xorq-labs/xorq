@@ -88,8 +88,8 @@ class Backend(IbisSQLiteBackend):
         name, not where its data lives: a table in an attached database is
         reported not held even when that database is ``:memory:``, and a
         ``temp`` view is reported held even when it reads an attached file.
-        The lookup queries the connection, so on an in-memory database it
-        runs only on the thread that opened it.
+        The lookup queries this connection, since another connection cannot
+        reach an in-memory database.
         """
         if not self.is_in_memory():
             return False
