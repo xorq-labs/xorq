@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import errno
+import json
 import shutil
+import sys
 import uuid
 import zipfile
 from collections.abc import Callable
@@ -22,6 +24,7 @@ from git import (
 
 import xorq.api as xo
 import xorq.catalog.catalog as catalog_mod
+import xorq.catalog.git_credential as git_credential
 from xorq.backends.sqlite import Backend as SqliteBackend
 from xorq.catalog.annex import LOCAL_ANNEX, Annex, _do_inside
 from xorq.catalog.backend import GitAnnexBackend, GitBackend, GitPointerBackend
@@ -141,6 +144,67 @@ def entry_wheel_artifacts(entry_wheel: EntryWheel):
             catalog_mod, "_ensure_wheel_artifacts", entry_wheel.ensure_wheel_artifacts
         )
         yield
+
+
+# A stand-in for `uv` as the credential tool's callers run it:
+# `uv tool run --from <spec> xorq-catalog-auth <command> ...`. It appends each
+# argv (and a git-credential call's stdin) to $XORQ_TEST_UV_LOG as one JSON
+# line, and answers `status` and `git-credential get` as the test configures.
+_STUB_UV_SOURCE = """\
+import json, os, sys, time
+
+args = sys.argv[1:]
+record = {"argv": args}
+command = args[5] if len(args) > 5 else None
+if command == "git-credential":
+    record["stdin"] = sys.stdin.read()
+with open(os.environ["XORQ_TEST_UV_LOG"], "a") as log:
+    log.write(json.dumps(record) + "\\n")
+if command == "status":
+    time.sleep(float(os.environ.get("XORQ_TEST_STATUS_SLEEP", "0")))
+    sys.stdout.write(os.environ["XORQ_TEST_STATUS_STDOUT"])
+    sys.stderr.write(os.environ.get("XORQ_TEST_STATUS_STDERR", ""))
+    sys.exit(int(os.environ.get("XORQ_TEST_STATUS_EXIT", "0")))
+if command == "git-credential" and args[6:] == ["get"]:
+    sys.stdout.write("username=x-access-token\\npassword=stub-token\\n")
+"""
+
+
+@frozen
+class CatalogAuthStub:
+    """The stub uv every catalog test runs in place of the real one."""
+
+    uv_bin: Path
+    log_path: Path
+
+    def calls(self) -> tuple[dict, ...]:
+        if not self.log_path.exists():
+            return ()
+        return tuple(
+            json.loads(line) for line in self.log_path.read_text().splitlines()
+        )
+
+    def commands(self) -> tuple[str, ...]:
+        return tuple(call["argv"][5] for call in self.calls())
+
+
+@pytest.fixture(autouse=True)
+def catalog_auth_stub(tmp_path_factory, monkeypatch) -> CatalogAuthStub:
+    # autouse: registering git's helper for a hosted catalog asks the tool
+    # whether anyone is signed in, which must never reach PyPI from a test
+    stub_dir = tmp_path_factory.mktemp("stub-uv-bin")
+    uv_bin = stub_dir / "uv"
+    uv_bin.write_text(f"#!{sys.executable}\n{_STUB_UV_SOURCE}")
+    uv_bin.chmod(0o755)
+    stub = CatalogAuthStub(uv_bin=uv_bin, log_path=stub_dir / "calls.jsonl")
+    monkeypatch.setattr(git_credential, "_uv_bin", lambda: str(uv_bin))
+    monkeypatch.setenv("XORQ_TEST_UV_LOG", str(stub.log_path))
+    monkeypatch.setenv(
+        "XORQ_TEST_STATUS_STDOUT",
+        json.dumps({"version": 1, "url": "", "service_url": None, "signed_in": True}),
+    )
+    monkeypatch.delenv("XORQ_CATALOG_TOKEN", raising=False)
+    return stub
 
 
 @pytest.fixture(autouse=True)
