@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -14,11 +15,13 @@ from xorq.common.exceptions import SessionTableCollisionError
 from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.node_utils import compute_expr_hash
 from xorq.common.utils.session_utils import is_in_memory_duckdb, is_session_held
+from xorq.expr.relations import unpin_cache
 from xorq.ibis_yaml.common import Registry
 from xorq.ibis_yaml.compiler import YamlExpressionTranslator, build_expr, load_expr
 from xorq.ibis_yaml.enums import NodeKey
 from xorq.ibis_yaml.utils import freeze, to_profile_name
 from xorq.vendor.ibis.backends.profiles import Profile
+from xorq.writes import ParquetWriteThrough
 
 
 SESSION_HELD_NAME_ONLY = [
@@ -349,6 +352,14 @@ def test_another_session_on_a_plain_string_profile_raises() -> None:
         registry.register_node(t.op(), _table_node_dict(second))
 
 
+def _read_definitions(yaml_dict: dict) -> list[dict]:
+    return [
+        node
+        for node in yaml_dict["definitions"]["nodes"].values()
+        if node["op"] == "Read"
+    ]
+
+
 @pytest.mark.duckdb
 def test_one_file_read_into_two_sessions_serializes(tmp_path: Path) -> None:
     # a Read says how its data is made, so one definition serves both
@@ -362,12 +373,160 @@ def test_one_file_read_into_two_sessions_serializes(tmp_path: Path) -> None:
         for _ in range(2)
     )
     yaml_dict = YamlExpressionTranslator.to_yaml(first.union(second))
-    reads = [
-        node
-        for node in yaml_dict["definitions"]["nodes"].values()
-        if node["op"] == "Read"
+    assert len(_read_definitions(yaml_dict)) == 1
+
+
+def test_one_read_used_twice_on_one_connection_keeps_one_definition(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "t.parquet"
+    pd.DataFrame({"k": [1, 2], "a": [1.0, 2.0]}).to_parquet(path)
+    read = xo.deferred_read_parquet(str(path), xo.connect(), table_name="t")
+    expr = read.join(read.view().select("k", b="a"), "k")
+    assert len(_read_definitions(YamlExpressionTranslator.to_yaml(expr))) == 1
+
+
+def test_reads_of_one_file_on_two_same_config_connections_keep_their_own(
+    tmp_path: Path,
+) -> None:
+    # the second connection's reads add its ordinal to the profile in the ref,
+    # so neither read of the shared file is dropped for the other, and each
+    # stays on the connection of the read it joins; expr.yaml still spells
+    # each profile as its own hash_name
+    for name in ("shared", "a", "b"):
+        pd.DataFrame({"k": [1, 2], name: [1.0, 2.0]}).to_parquet(
+            tmp_path / f"{name}.parquet"
+        )
+
+    def side(name: str) -> xo.Expr:
+        con = xo.connect()
+
+        def read(table: str) -> xo.Expr:
+            return xo.deferred_read_parquet(
+                str(tmp_path / f"{table}.parquet"), con, table_name=table
+            )
+
+        return read("shared").join(read(name), "k").select("k", name).into_backend(into)
+
+    into = xo.connect()
+    expr = side("a").join(side("b"), "k")
+    reads = _read_definitions(YamlExpressionTranslator.to_yaml(expr))
+    assert len(reads) == 4
+    assert len({read[NodeKey.profile] for read in reads}) == 2
+    build_path = build_expr(expr, builds_dir=tmp_path / "builds")
+    assert load_expr(build_path).execute().sort_values("k")["b"].tolist() == [1, 2]
+
+
+def _write_keyed(tmp_path: Path, *names: str) -> None:
+    for name in names:
+        pd.DataFrame({"k": [1, 2], name: [1.0, 2.0]}).to_parquet(
+            tmp_path / f"{name}.parquet"
+        )
+
+
+def _read_on(tmp_path: Path, table: str, con: Any) -> xo.Expr:
+    return xo.deferred_read_parquet(
+        str(tmp_path / f"{table}.parquet"), con, table_name=table
+    )
+
+
+def test_a_lone_read_into_each_session_keeps_one_definition_beside_other_reads(
+    tmp_path: Path,
+) -> None:
+    # the second session also reads another file, in a scope of its own: each
+    # panel read is still alone where it runs, so one definition serves both
+    _write_keyed(tmp_path, "panel", "a")
+    first, second, into = xo.connect(), xo.connect(), xo.connect()
+    expr = xo.union(
+        _read_on(tmp_path, "panel", first).into_backend(into),
+        _read_on(tmp_path, "panel", second).into_backend(into),
+        _read_on(tmp_path, "a", second).rename(panel="a").into_backend(into),
+    )
+    names = [
+        read[NodeKey.name]
+        for read in _read_definitions(YamlExpressionTranslator.to_yaml(expr))
     ]
-    assert len(reads) == 1
+    assert sorted(names) == ["a", "panel"]
+
+
+def _moved_into(tmp_path, other, target):
+    return _read_on(tmp_path, "a", other).into_backend(target)
+
+
+def _cached_on(tmp_path, other, target):
+    return _read_on(tmp_path, "a", other).cache(
+        ParquetCache.from_kwargs(source=target, relative_path=tmp_path / "cache")
+    )
+
+
+@pytest.mark.parametrize(
+    "beside",
+    (
+        pytest.param(_moved_into, id="remote-table"),
+        pytest.param(_cached_on, id="cached-node"),
+    ),
+)
+def test_a_read_joined_with_a_table_brought_to_its_connection_keeps_it(
+    beside: Callable[..., xo.Expr], tmp_path: Path
+) -> None:
+    # the first connection reads panel alone; the second joins panel with a
+    # table moved or cached onto it, so its panel must stay on it
+    _write_keyed(tmp_path, "panel", "a")
+    first, second, other, into = (xo.connect() for _ in range(4))
+    left = _read_on(tmp_path, "panel", first).into_backend(into)
+    right = (
+        _read_on(tmp_path, "panel", second)
+        .join(beside(tmp_path, other, second), "k")
+        .select("k", "a")
+        .into_backend(into)
+    )
+    expr = left.join(right, "k")
+    build_path = build_expr(expr, builds_dir=tmp_path / "builds")
+    assert load_expr(build_path).execute().sort_values("k")["a"].tolist() == [1, 2]
+
+
+def test_a_teed_lone_read_into_each_session_keeps_one_definition(
+    tmp_path: Path,
+) -> None:
+    # a tee writes the read out; it is not a second source beside it
+    _write_keyed(tmp_path, "panel")
+    first, second, into = xo.connect(), xo.connect(), xo.connect()
+
+    def side(con: Any, column: str) -> xo.Expr:
+        return (
+            _read_on(tmp_path, "panel", con)
+            .tee(ParquetWriteThrough(path=tmp_path / "tee.parquet"))
+            .select("k", **{column: "panel"})
+            .into_backend(into)
+        )
+
+    expr = side(first, "x").join(side(second, "y"), "k")
+    assert len(_read_definitions(YamlExpressionTranslator.to_yaml(expr))) == 1
+
+
+def test_a_pinned_payload_keeps_each_read_on_its_connection(tmp_path: Path) -> None:
+    # a pin's uncached payload is serialized too: unpinned after the cache is
+    # gone, each side must still run on one connection
+    _write_keyed(tmp_path, "panel", "a", "b")
+    into = xo.connect()
+
+    def pinned_side(name: str) -> xo.Expr:
+        con = xo.connect()
+        side = (
+            _read_on(tmp_path, "panel", con)
+            .join(_read_on(tmp_path, name, con), "k")
+            .select("k", name)
+            .cache(
+                ParquetCache.from_kwargs(source=into, relative_path=tmp_path / "pins")
+            )
+        )
+        side.execute()
+        return side.ls.pin()
+
+    expr = pinned_side("a").join(pinned_side("b"), "k")
+    loaded = load_expr(build_expr(expr, builds_dir=tmp_path / "builds"))
+    shutil.rmtree(tmp_path / "pins")
+    assert unpin_cache(loaded).execute().sort_values("k")["b"].tolist() == [1, 2]
 
 
 @pytest.mark.parametrize(
