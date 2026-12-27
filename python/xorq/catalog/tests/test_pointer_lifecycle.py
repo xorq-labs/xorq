@@ -20,6 +20,7 @@ from xorq.catalog.tests.conftest import (
     add_expr_entry,
     directory_store_config,
     make_build_zip,
+    requires_annex,
 )
 
 
@@ -305,6 +306,7 @@ def special_remote_files(special_remote: Path) -> list[Path]:
 
 # Catalog.push on such a catalog is rejected after an add for a reason unrelated
 # to uploads (its git-annex branch push), so these call the upload step directly.
+@requires_annex
 def test_annex_no_sync_add_copies_nothing_until_upload(
     annex_catalog_with_origin: tuple[Catalog, Path],
 ) -> None:
@@ -318,6 +320,7 @@ def test_annex_no_sync_add_copies_nothing_until_upload(
     assert special_remote_files(special_remote)
 
 
+@requires_annex
 def test_annex_stage_content_uploads_by_default(
     annex_catalog_with_origin: tuple[Catalog, Path], tmp_path: Path
 ) -> None:
