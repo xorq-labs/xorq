@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import itertools
-import logging
 from pathlib import PurePath
 from typing import TYPE_CHECKING
 
@@ -49,9 +49,6 @@ if TYPE_CHECKING:
         version: Literal[4]
         structural_hash: str
         slots: list[SlotDict]
-
-
-logger = logging.getLogger(__name__)
 
 
 class _MissingSentinel:
@@ -208,30 +205,125 @@ def _parent_token(thing: Expr | Node | _MissingSentinel) -> str:
     from xorq.common.utils.dasher import HASHER, _current_hasher  # noqa: PLC0415
 
     memo = _parent_token_memo.get()
-    if hasattr(thing, "to_expr") and not hasattr(thing, "op"):
-        thing = thing.to_expr()
     hasher = _current_hasher.get() or HASHER
-    op = thing.op() if hasattr(thing, "op") else thing
-    key = (id(hasher), op)
+    thing, key = _parent_token_key(thing, hasher)
     if memo is not None and key in memo:
         return memo[key]
-    try:
-        tok = hasher.tokenize(thing)
-    except RecursionError:
-        logger.warning(
-            "RecursionError tokenizing %r in _parent_token; falling back "
-            "to type+schema hash.  Investigate the op graph for cycles "
-            "or unbounded nesting.",
-            type(thing).__name__,
-        )
-        typ = type(thing)
-        fallback_op = thing.op() if hasattr(thing, "op") else thing
-        schema = getattr(thing, "schema", getattr(fallback_op, "schema", ""))
-        payload = f"{typ.__module__}.{typ.__qualname__}|{schema}"
-        tok = xxhash.xxh128(payload.encode("utf-8")).hexdigest()
+    tok = hasher.tokenize(thing)
     if memo is not None:
         memo[key] = tok
     return tok
+
+
+def _parent_token_key(
+    thing: Expr | Node | _MissingSentinel, hasher: object
+) -> tuple[Expr | Node | _MissingSentinel, tuple]:
+    """*thing* as :func:`_parent_token` tokenizes it, and its memo key."""
+    if hasattr(thing, "to_expr") and not hasattr(thing, "op"):
+        thing = thing.to_expr()
+    op = thing.op() if hasattr(thing, "op") else thing
+    return thing, (id(hasher), op)
+
+
+def _placeholder_parents(node: Node) -> tuple[Expr, ...] | None:
+    """The expressions :func:`_xorq_opaque_to_placeholder` tokenizes in full,
+    through :func:`_parent_token`, to name *node*'s placeholder; ``None`` when
+    *node* gets no placeholder and the rewrite descends into its children.
+
+    A ``CacheTag`` or ``Read`` placeholder tokenizes no expression.
+    """
+    from xorq.expr.relations import (  # noqa: PLC0415
+        CachedNode,
+        CacheTag,
+        FlightExpr,
+        FlightUDXF,
+        Read,
+        RemoteTable,
+    )
+
+    match node:
+        case CacheTag() | Read():
+            return ()
+        case CachedNode():
+            return (node.parent,)
+        case RemoteTable():
+            return (node.remote_expr,)
+        case FlightExpr() | FlightUDXF():
+            return (node.input_expr,)
+        case _:
+            return None
+
+
+@functools.cache
+def _placeholder_parent_types() -> tuple[type, ...]:
+    """The op types whose placeholder :func:`_placeholder_parents` gives
+    parent expressions for."""
+    from xorq.expr.relations import (  # noqa: PLC0415
+        CachedNode,
+        FlightExpr,
+        FlightUDXF,
+        RemoteTable,
+    )
+
+    return (CachedNode, RemoteTable, FlightExpr, FlightUDXF)
+
+
+def _tokenize_parents_innermost_first(op: Node) -> None:
+    """Fill the :func:`_parent_token` memo for every placeholder under *op*,
+    innermost first.
+
+    Tokenizing a parent expression tokenizes the parents nested in it, and so
+    on down, about 13 frames per level, so a chain of ``into_backend`` hops ran
+    out of stack from about 70 levels, and earlier the deeper its caller. In
+    this order every parent finds the ones below it memoized, so the
+    placeholders of a chain cost the same frames however deep it is. The walk
+    follows the edges the placeholder rewrite follows: a placeholder's parent
+    expressions, and every other node's children. It stops at a parent already
+    memoized, whose own parents were tokenized with it, so a nested call made
+    while an outer walk fills the memo walks only its own level.
+
+    Other recursion is untouched: rewrites that descend opaque edges, such as
+    :func:`_placeholder_build_names`, still take a few frames per level.
+    """
+    # Lazy: HASHER is constructed in ``__init__`` *after* this module is
+    # imported, so a top-level import here would create a bootstrap cycle.
+    from xorq.common.utils.dasher import (  # noqa: PLC0415  # xorq-style: disable=redundant-import,unlisted-import
+        HASHER,
+        _current_hasher,
+    )
+    from xorq.common.utils.graph_utils import gen_children_of, to_node  # noqa: PLC0415
+
+    memo = _parent_token_memo.get()
+    if memo is None:
+        return
+    hasher = _current_hasher.get() or HASHER
+
+    def children(node):
+        parents = _placeholder_parents(node)
+        if parents is None:
+            return gen_children_of(node)
+        return (
+            to_node(parent)
+            for parent in parents
+            if _parent_token_key(parent, hasher)[1] not in memo
+        )
+
+    # Depth-first from an explicit stack, recording each node after its
+    # children: an inner placeholder is always recorded before an outer one.
+    finished = []
+    seen = set()
+    stack = [(op, False)]
+    while stack:
+        node, expanded = stack.pop()
+        if expanded:
+            finished.append(node)
+        elif node not in seen:
+            seen.add(node)
+            stack.append((node, True))
+            stack.extend((child, False) for child in children(node))
+    for node in finished:
+        for parent in _placeholder_parents(node) or ():
+            _parent_token(parent)
 
 
 def _xorq_opaque_to_placeholder(node, _kwargs=None, **_kw):
@@ -613,6 +705,10 @@ def _decompose_expr(
     # CachedNode.parent, FlightExpr/UDXF.input_expr,
     # ExprScalarUDF.computed_kwargs_expr). Without this, inner opaque nodes
     # keep their gen_name()-randomized names and leak randomness into SQL.
+    # The placeholders' parents are tokenized first, so that the rewrite
+    # finds each one memoized instead of recursing down a deep chain.
+    if any(isinstance(n, _placeholder_parent_types()) for n in nodes):
+        _tokenize_parents_innermost_first(op)
     rewritten = replace_nodes(_xorq_opaque_to_placeholder, op)
     sql = str(to_sql(rewritten.to_expr().unbind(), compiler=compiler))
     reads = of_type(Read)
