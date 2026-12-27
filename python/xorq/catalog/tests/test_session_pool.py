@@ -203,7 +203,7 @@ def run_cached_args(world, cache_dir: Path, *flags: str) -> tuple[str, ...]:
 
 def rows(result: Result) -> tuple[str, ...]:
     """The csv lines, header first: an unfused join does not fix the row order."""
-    header, *lines = result.output.splitlines()
+    header, *lines = result.stdout.splitlines()
     return (header, *sorted(lines))
 
 

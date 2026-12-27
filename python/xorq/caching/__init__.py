@@ -23,6 +23,7 @@ from xorq.common.exceptions import XorqError
 
 if TYPE_CHECKING:
     from xorq.vendor.ibis import Expr
+    from xorq.vendor.ibis.expr.operations import Node
 
 
 __all__ = [
@@ -135,10 +136,22 @@ class Cache:
             return self.storage.put(key, value, parquet_metadata=parquet_metadata)
 
     def set_default(self, expr, default, parquet_metadata=None):
+        return self.set_default_for_key(
+            self.calc_key(expr), default, parquet_metadata=parquet_metadata
+        )
+
+    def set_default_for_key(
+        self, key: str, default: Node, parquet_metadata: dict | None = None
+    ) -> Node:
+        """:meth:`set_default` for a *key* the caller computed.
+
+        For a caller that keys one expression and materializes another with
+        the same rows: ``xorq catalog run-cached`` keys a catalog entry as it
+        loads and writes its fused form.
+        """
         from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
 
         with tracer.start_as_current_span("cache.set_default") as span:
-            key = self.calc_key(expr)
             if not self.key_exists(key):
                 span.add_event("cache.miss", {"key": key})
                 with tracer.start_as_current_span("cache.put") as child_span:

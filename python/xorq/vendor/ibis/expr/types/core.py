@@ -941,6 +941,12 @@ class ExprMetadata:
     builders: tuple[dict, ...] = field(
         factory=tuple, validator=deep_iterable(instance_of(dict))
     )
+    # what the recorded cache key was computed under: the fingerprints of the
+    # rule sets that key it. None on a build that predates it, whose key is
+    # the expression's as built rather than as loaded.
+    cache_key_basis: Optional[dict] = field(
+        default=None, validator=optional(instance_of(dict))
+    )
 
     @staticmethod
     def _parse_cache_key(raw):
@@ -985,10 +991,30 @@ class ExprMetadata:
             sql_queries=cls._parse_sql_queries(data),
             lineage=_parse_lineage(data.get("lineage")),
             builders=tuple(data.get("builders", ())),
+            cache_key_basis=data.get("cache_key_basis"),
         )
 
+    @staticmethod
+    def _cache_key_basis():
+        from xorq.caching.strategy import SnapshotStrategy  # noqa: PLC0415
+        from xorq.common.utils.dasher import rules_fingerprint  # noqa: PLC0415
+        from xorq.ibis_yaml import normalize_registry  # noqa: PLC0415
+
+        return {
+            "dasher_rules_fingerprint": rules_fingerprint(
+                SnapshotStrategy().declared_hasher()
+            ),
+            "normalize_registry_fingerprint": normalize_registry.rules_fingerprint(),
+        }
+
     @classmethod
-    def from_expr(cls, expr):
+    def from_expr(cls, expr, key_expr=None):
+        """Metadata for *expr*; its cache key is *key_expr*'s when given.
+
+        A build passes itself as loaded for *key_expr*, so the recorded key
+        is the one a run of the entry computes; it is the same expression
+        less what bundling changed.
+        """
         from xorq.caching import (  # noqa: PLC0415
             ParquetDummySnapshotCache,
             ParquetSnapshotCache,
@@ -1008,13 +1034,17 @@ class ExprMetadata:
         tags = expr.ls.tags
         root_tag = tags[0].tag if tags else None
 
+        keyed = expr if key_expr is None else key_expr
         cache = (
-            expr.op().cache
-            if (expr.ls.is_cached and isinstance(expr.op().cache, ParquetSnapshotCache))
+            keyed.op().cache
+            if (
+                keyed.ls.is_cached
+                and isinstance(keyed.op().cache, ParquetSnapshotCache)
+            )
             else ParquetDummySnapshotCache.from_kwargs()
         )
         projected_cache_key = CacheKey(
-            key=cache.project_key(expr.as_table()),
+            key=cache.project_key(keyed.as_table()),
             relative_path=str(cache.storage.relative_path),
         )
 
@@ -1036,6 +1066,7 @@ class ExprMetadata:
             composed_from=_extract_sources(_extract_direct_catalog_tag_nodes(expr)),
             params=named_params,
             builders=builders,
+            cache_key_basis=None if key_expr is None else cls._cache_key_basis(),
         )
 
     def to_dict(self):
@@ -1079,6 +1110,7 @@ class ExprMetadata:
                     self.lineage.to_dict() if self.lineage else None,
                 ),
                 ("builders", list(self.builders) if self.builders else None),
+                ("cache_key_basis", self.cache_key_basis),
             )
             if value is not None
         }
