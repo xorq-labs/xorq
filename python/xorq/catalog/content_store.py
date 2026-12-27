@@ -700,11 +700,9 @@ def _mints_tokens() -> bool:
     An explicitly set command beats XORQ_CATALOG_TOKEN; with it unset,
     XORQ_CATALOG_TOKEN beats the default command, so CI is unchanged.
     """
-    return (
-        credential_tool.CREDENTIAL_COMMAND_ENV
-        in os.environ  # xorq-style: disable=os-environ
-        or _CATALOG_TOKEN_ENV not in os.environ  # xorq-style: disable=os-environ
-    )
+    environ = os.environ  # xorq-style: disable=os-environ
+    command_set = credential_tool.CREDENTIAL_COMMAND_ENV in environ
+    return command_set or _CATALOG_TOKEN_ENV not in environ
 
 
 @frozen
