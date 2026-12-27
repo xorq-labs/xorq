@@ -77,6 +77,7 @@ from xorq.catalog.expr_utils import (
 from xorq.catalog.git_utils import commit_context
 from xorq.catalog.tests.conftest import (
     TEST_WHEEL_NAME,
+    add_expr_entry,
     compare_repo_and_catalog,
     crash_mid_write,
     directory_store_config,
@@ -1759,6 +1760,35 @@ def test_add_alias_overwrite(catalog_populated):
         ).resolve()
     )
     catalog_populated.assert_consistency()
+
+
+def test_add_alias_repoints_an_alias_to_a_non_local_entry(tmp_path: Path) -> None:
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    catalog = Catalog.from_repo_path(
+        tmp_path / "repo",
+        init=True,
+        content_store_config=directory_store_config(store_dir),
+    )
+    name_a = add_expr_entry(catalog, "a", 1)
+    name_b = add_expr_entry(catalog, "b", 2)
+    catalog.add_alias(name_a, "x")
+    # as in a clone that never fetched the archive: the alias symlink dangles
+    catalog.get_catalog_entry(name_a).catalog_path.unlink()
+    assert not catalog.repo_path.joinpath("aliases", "x.zip").exists()
+
+    catalog_alias = catalog.add_alias(name_b, "x")
+
+    assert catalog_alias.catalog_entry.name == name_b
+    assert os.readlink(catalog_alias.alias_path) == str(
+        Path("..", CatalogInfix.ENTRY, name_b + ".zip")
+    )
+    catalog.assert_consistency()
+    # re-pointing a dangling alias at the entry it already names changes nothing
+    catalog.get_catalog_entry(name_b).catalog_path.unlink()
+    head = catalog.repo.head.commit.hexsha
+    catalog.add_alias(name_b, "x")
+    assert catalog.repo.head.commit.hexsha == head
 
 
 def test_remove_alias(catalog_populated: Catalog) -> None:

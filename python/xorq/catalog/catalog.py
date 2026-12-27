@@ -1841,7 +1841,9 @@ class CatalogAlias:
 
     def _add(self):
         alias_path = self.alias_path
-        if alias_path.exists():
+        # exists() follows the link: an alias to an entry whose archive is not
+        # local (a pointer catalog's usual state) is a dangling symlink.
+        if alias_path.is_symlink() or alias_path.exists():
             if not alias_path.is_symlink():
                 raise ValueError(f"non symlink already exists at {alias_path}")
             if (
