@@ -12,7 +12,7 @@ from xorq.common.utils.graph_utils import (
     replace_unbound,
     walk_nodes,
 )
-from xorq.expr.relations import HashingTag, Read, RemoteTable, gen_name
+from xorq.expr.relations import CachedNode, HashingTag, Read, RemoteTable, gen_name
 from xorq.ibis_yaml.enums import ExprKind
 from xorq.vendor.ibis.expr.schema import Schema
 
@@ -383,10 +383,23 @@ def fuse_catalog_source(expr):
 
         catalog_tags_set = frozenset(CatalogTag)
 
+        fused_caches = set()
+
+        def fuse(expr):
+            return replace_nodes(replacer, expr, stop=fused_caches.__contains__)
+
         def replacer(node, kwargs):
             if kwargs:
                 node = node.__recreate__(kwargs)
             match node:
+                case CachedNode():
+                    # fusing changes how the rows are computed, not which rows:
+                    # a cache whose parent it rewrites stays keyed as unfused
+                    parent = fuse(node.parent).to_expr()
+                    if parent.op() is not node.parent.op():
+                        node = node.copy(parent=parent, keyed_on=node.key_parent)
+                    fused_caches.add(node)
+                    return node
                 case HashingTag() if node.metadata.get("tag") in catalog_tags_set:
                     match node.parent:
                         case RemoteTable():
@@ -403,13 +416,13 @@ def fuse_catalog_source(expr):
                         case HashingTag() if (
                             inner.metadata.get("tag") in catalog_tags_set
                         ):
-                            return replace_nodes(replacer, inner.to_expr())
+                            return fuse(inner.to_expr())
                         case _:
                             return node
                 case _:
                     return node
 
-        result = replace_nodes(replacer, expr).to_expr()
+        result = fuse(expr).to_expr()
         retained = walk_nodes(RemoteTable, result) or ()
         payloads = (result, *(rt.remote_expr for rt in retained))
         if any(map(_reads_span_backends, payloads)):

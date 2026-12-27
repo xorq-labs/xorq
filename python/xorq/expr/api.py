@@ -264,8 +264,10 @@ def _make_cache_replacer(expr: ir.Expr) -> Replacer:
                 parquet_metadata = build_provenance_metadata(
                     expr, cache.strategy, cache.storage
                 )
+            # keyed on the unfused expression when fusing rewrote the parent,
+            # computed from the parent either way
             node = cache.set_default(
-                uncached, uncached.op(), parquet_metadata=parquet_metadata
+                node.key_parent, uncached.op(), parquet_metadata=parquet_metadata
             )
         return node
 

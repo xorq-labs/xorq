@@ -71,7 +71,14 @@ class OpaqueSpec:
 OPAQUE_SPECS = MappingProxyType(
     {
         rel.RemoteTable: OpaqueSpec(("remote_expr",)),
-        rel.CachedNode: OpaqueSpec(("parent",)),
+        rel.CachedNode: OpaqueSpec(
+            # ``keyed_on`` (the unfused expression a fused cache is keyed on) is
+            # rewritten with the graph, so params bind and backends rebind in
+            # it as in ``parent``, but never read: it is not executed, and its
+            # sources are not the expression's.
+            read_edges=("parent",),
+            write_edges=("parent", "keyed_on"),
+        ),
         rel.CacheTag: OpaqueSpec(
             # The read/write asymmetry is load-bearing, not accidental -- it is covered
             # by test_pinned_cache_yaml_roundtrip. Reads descend both children (see the
@@ -488,6 +495,7 @@ def replace_nodes(
             | {
                 name: _replace_sub(to_node(getattr(op, name)))
                 for name in spec.descend_edges
+                if getattr(op, name) is not None
             },
         )
 

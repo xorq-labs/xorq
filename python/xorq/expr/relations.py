@@ -162,6 +162,16 @@ def snapshot_pin(op: ops.Node) -> int | None:
 class CachedNode(DatabaseTableView):
     parent: Any = None
     cache: Any = None
+    # The expression the cache is keyed on when ``parent`` computes the same
+    # rows another way: fusing catalog sources rewrites ``parent`` and keeps
+    # the unfused one here, so a fused run writes under the key an unfused
+    # run, ``pin`` and ``exists`` look for. None keys ``parent``.
+    keyed_on: Any = None
+
+    @property
+    def key_parent(self) -> Any:
+        """The expression this node's cache key is computed on."""
+        return self.parent if self.keyed_on is None else self.keyed_on
 
 
 class CacheTag(Tag):
@@ -267,14 +277,14 @@ def _cached_node_materialized(node: CachedNode) -> bool:
     materialization check and the pin itself agree on cache identity.
     """
     cache = node.cache
-    return cache.key_exists(cache.calc_key(cache_keyed_expr(node.parent)))
+    return cache.key_exists(cache.calc_key(cache_keyed_expr(node.key_parent)))
 
 
 def _cached_node_to_cache_tag(node: CachedNode) -> CacheTag:
     cache = node.cache
     # compute the cache key once: cache.exists + cache.get would each recompute
     # it (calc_key) and stat the artifact separately.
-    key = cache.calc_key(cache_keyed_expr(node.parent))
+    key = cache.calc_key(cache_keyed_expr(node.key_parent))
     if not cache.key_exists(key):
         raise IntegrityError(
             "cannot pin an unmaterialized cache; execute the expression "
