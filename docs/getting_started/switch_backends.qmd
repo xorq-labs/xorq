@@ -8,6 +8,19 @@ This tutorial shows you how to run the same expression on different execution en
 
 After completing this tutorial, you'll know how to pick the right backend for your workload.
 
+:::{.callout-note}
+### Prerequisites
+This tutorial loads its data from Xorq's example datasets, which need the
+`examples` extra:
+
+```bash
+python -m pip install "xorq[examples]"
+```
+
+Without it, `xo.examples` fails with `ModuleNotFoundError: No module named
+'pins'`. See [Install Xorq](../how_to/install_xorq.qmd) for other options.
+:::
+
 ## Why switch backends?
 
 Different backends excel at different tasks. DuckDB handles analytical queries efficiently, Pandas works great for small datasets and prototyping, and DataFusion gives you custom UDF capabilities.
@@ -150,7 +163,7 @@ print(f"Result shape: {result.shape}")
 
 :::{.callout-tip}
 ### When to move data
-Move data to a different backend when you need specific features (like DuckDB's AsOf joins) or better performance for your query type.
+Move data to a different backend when you need specific features (like Trino's federation) or better performance for your query type.
 :::
 
 ## Compare backend performance
@@ -211,6 +224,7 @@ Here's when to use each backend:
 - Default choice for most workloads.
 - Excellent UDF support.
 - Fast analytical queries.
+- AsOf joins.
 - No external dependencies.
 
 **DuckDB:**

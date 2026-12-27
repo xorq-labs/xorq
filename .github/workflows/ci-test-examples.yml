@@ -10,6 +10,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -31,12 +35,9 @@ jobs:
         python-version: ["3.11"]
     steps:
       - uses: actions/checkout@v6
-      - uses: extractions/setup-just@v4
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-just
 
-      - name: download test data
-        run: just download-data
+      - uses: ./.github/actions/ibis-testing-data
 
       - uses: actions/setup-python@v6
         with:
@@ -51,18 +52,35 @@ jobs:
         run: uv sync --locked --extra examples --extra pyiceberg --extra postgres --extra sqlite --group dev --group test
         working-directory: ${{ github.workspace }}
 
-      - name: start services
-        run: docker compose up --build --wait
+      - uses: ./.github/actions/postgres
+
+      # The Hacker News examples fetch ~1,000 items one request at a time, so
+      # keep them between runs. Keyed on the fetchers that run (the pinned
+      # hackernews_lib versions the examples load, the local lib, and
+      # flight_udtf_example's own) with no fallback key: a change to any starts
+      # cold, so the live fetch path runs whenever it changes.
+      - name: Hacker News fetcher fingerprint
+        id: hackernews
+        run: |
+          fingerprint=$(
+            {
+              grep -oh '"hackernews_lib", version="[^"]*"' examples/*.py | sort -u
+              cat examples/libs/hackernews_lib.py examples/flight_udtf_example.py
+            } | sha256sum | cut -c1-16
+          )
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Hacker News items
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/hackernews-items
+          key: hackernews-items-${{ steps.hackernews.outputs.fingerprint }}
 
       - name: pytest
-        run: uv run --no-sync pytest --import-mode=importlib python/xorq/tests/test_examples.py -v --cov --cov-report=xml
+        run: uv run --no-sync pytest --import-mode=importlib python/xorq/tests/test_examples.py -v -n auto --dist=loadgroup --durations=10 --cov --cov-report=xml
         working-directory: ${{ github.workspace }}
         env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_USER: postgres
-          POSTGRES_HOST: localhost
-          POSTGRES_PORT: 5432
-          POSTGRES_DATABASE: ibis_testing
+          HACKERNEWS_ITEMS_DIR: ${{ runner.temp }}/hackernews-items
           WEATHER_FEATURES_PORT: 8819
           WEATHER_API_URL: https://api.openweathermap.org/data/2.5/weather
           OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}

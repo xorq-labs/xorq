@@ -20,6 +20,8 @@ class BackendName(StrEnum):
     XORQ_DATAFUSION = "xorq_datafusion"
     SQLITE = "sqlite"
     BIGQUERY = "bigquery"
+    REDSHIFT = "redshift"
+    PYICEBERG = "pyiceberg"
 
 
 class RunLogFile(StrEnum):

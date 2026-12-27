@@ -25,11 +25,22 @@ from __future__ import annotations
 
 import decimal
 import functools
+import hashlib
+import importlib
 import numbers
 import operator
+import pathlib
 import pickle
+import re
+import socket
 import tempfile
+import threading
+import traceback
 import types
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 import pandas as pd
@@ -37,6 +48,7 @@ import pyarrow as pa
 import pytest
 import sqlglot
 import toolz
+from attrs import define, frozen
 from sqlglot.dialects.duckdb import DuckDB
 from xorq_dasher import fqn
 
@@ -44,7 +56,8 @@ import xorq.api as xo
 import xorq.common.utils.dasher as dasher
 import xorq.expr.datatypes as dt
 import xorq.expr.relations as rel
-from xorq.caching import ParquetCache
+from xorq.caching import ParquetCache, ParquetSnapshotCache
+from xorq.caching.strategy import ModificationTimeStrategy
 from xorq.common.utils.dasher import (
     _EXTRA_RULES,
     HASHER,
@@ -68,16 +81,21 @@ from xorq.common.utils.dasher._opaque import (
     _normalize_computed_kwargs_expr,
     _parent_token,
 )
+from xorq.common.utils.dasher._paths import _normalize_path_stat
 from xorq.common.utils.dasher._relations import (
     _bigquery_last_modified_query,
     _normalize_bigquery_databasetable_xorq,
 )
 from xorq.common.utils.file_utils import normalize_read_path_stat
+from xorq.common.utils.tests._optional_backends import (
+    REDSHIFT_BACKEND_FQN,
+    redshift_backend,
+)
 from xorq.common.utils.tests._test_helpers import BombHasher, MockOp, Probe
 from xorq.common.utils.toolz_utils import curry as xo_curry
 from xorq.expr import api
 from xorq.expr.ml.metrics import MetricComputation, deferred_sklearn_metric
-from xorq.expr.udf import agg, make_pandas_expr_udf
+from xorq.expr.udf import agg, make_pandas_expr_udf, make_pandas_udf
 from xorq.ibis_yaml.compiler import build_expr
 from xorq.vendor.ibis.expr.operations.relations import DatabaseTable, Schema
 from xorq.vendor.ibis.expr.operations.udf import ScalarUDF
@@ -301,6 +319,73 @@ def test_normalize_read_nonexistent_absolute_path_raises():
     )
     with pytest.raises(FileNotFoundError, match="local path does not exist"):
         HASHER.normalize(read)
+
+
+# --- read kwargs are identity -------------------------------------------
+
+
+def _csv_reads(tmp_path):
+    """Two deferred reads of one csv that return different rows: whole file vs
+    the last data row (``skip=2`` is a duckdb parse kwarg)."""
+    path = tmp_path / "a.csv"
+    path.write_text("x,y\n1,2\n9,9\n3,4\n")
+    con = xo.duckdb.connect()
+    schema = xo.schema({"x": "int64", "y": "int64"})
+    whole = xo.deferred_read_csv(path, con, schema=schema)
+    skipped = xo.deferred_read_csv(path, con, schema=schema, skip=2)
+    return con, whole, skipped
+
+
+def test_read_kwargs_distinguish_token(tmp_path):
+    _, whole, skipped = _csv_reads(tmp_path)
+    assert tokenize(whole.op()) != tokenize(skipped.op())
+
+
+def test_read_kwargs_order_does_not_bear_identity(tmp_path):
+    _, _, skipped = _csv_reads(tmp_path)
+    op = skipped.op()
+    swapped = op.copy(read_kwargs=tuple(reversed(op.read_kwargs)))
+    assert tokenize(swapped) == tokenize(op)
+
+
+def test_read_kwargs_path_value_tokenizes_as_its_string(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A path-valued kwarg dumps as its string, so it keys as one."""
+    _, _, skipped = _csv_reads(tmp_path)
+    op = skipped.op()
+    as_path = op.copy(read_kwargs=(*op.read_kwargs, ("extra", pathlib.Path("f"))))
+    as_str = op.copy(read_kwargs=(*op.read_kwargs, ("extra", "f")))
+    assert tokenize(as_path) == tokenize(as_str)
+
+
+@pytest.mark.parametrize("cache_cls", (ParquetCache, ParquetSnapshotCache))
+def test_read_kwargs_transport_does_not_bear_identity(
+    tmp_path: pathlib.Path, cache_cls: type
+) -> None:
+    """A transport kwarg changes how bytes arrive, not which rows result: reads
+    differing only in postgres' ``chunksize`` share a key, a parse kwarg splits
+    them."""
+    con, whole, _ = _csv_reads(tmp_path)
+    op = whole.op()
+    cache = cache_cls.from_kwargs(base_path=tmp_path / "cache", source=con)
+
+    def key(*extra: tuple[str, object]) -> str:
+        read = op.copy(read_kwargs=(*op.read_kwargs, *extra))
+        return read.to_expr().cache(cache).ls.get_key()
+
+    assert key(("chunksize", 10)) == key(("chunksize", 10_000)) == key()
+    assert key(("skip", 2)) != key()
+
+
+@pytest.mark.parametrize("cache_cls", (ParquetCache, ParquetSnapshotCache))
+def test_read_kwargs_cache_serves_each_parse(tmp_path, cache_cls):
+    con, whole, skipped = _csv_reads(tmp_path)
+    cache = cache_cls.from_kwargs(base_path=tmp_path / "cache", source=con)
+    cached_whole, cached_skipped = whole.cache(cache), skipped.cache(cache)
+    assert cached_whole.ls.get_key() != cached_skipped.ls.get_key()
+    assert cached_whole.execute().to_dict("list") == {"x": [1, 9, 3], "y": [2, 9, 4]}
+    assert cached_skipped.execute().to_dict("list") == {"x": [3], "y": [4]}
 
 
 # --- NamedScalarParameter ------------------------------------------------
@@ -592,6 +677,280 @@ def test_http_csv_token_is_stable(make_table):
     assert tokenize(make_table()) == tokenize(make_table())
 
 
+class _HeadOnlyHandler(BaseHTTPRequestHandler):
+    """Answer HEAD with whatever headers the server currently holds."""
+
+    def do_HEAD(self):
+        self.send_response(200)
+        for name, value in self.server.headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def head_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HeadOnlyHandler)
+    server.headers = {}
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_http_modification_time_key_tracks_etag(head_server):
+    """A server that validates by ETag alone must re-key when the ETag changes.
+
+    Cloudflare-style responses carry an ETag but no Last-Modified or
+    Content-Length; the modification-time key has to see the ETag or the
+    cache serves stale rows forever.
+    """
+    host, port = head_server.server_address
+    expr = xo.deferred_read_csv(
+        f"http://{host}:{port}/data.csv",
+        con=xo.connect(),
+        schema=xo.schema({"a": "int64"}),
+    )
+    strategy = ModificationTimeStrategy()
+
+    def key_for(etag):
+        head_server.headers = {"ETag": etag, "Content-Type": "text/csv"}
+        return strategy.calc_key(expr)
+
+    assert key_for('"v1"') == key_for('"v1"')
+    assert key_for('"v1"') != key_for('"v2"')
+
+
+class _NotFoundHandler(BaseHTTPRequestHandler):
+    """404 everything, after redirecting ``/redirect.csv`` to a presigned-looking
+    URL (whose signature an HTTPError would hold in ``.url``)."""
+
+    def do_HEAD(self):
+        match self.path:
+            case "/redirect.csv":
+                self.send_response(302)
+                self.send_header("Location", "/data.csv?X-Amz-Signature=REDIRECTSIG")
+            case "/redirect-file.csv":
+                # urllib refuses the scheme and quotes the target URL in its
+                # error text
+                self.send_response(302)
+                self.send_header("Location", "file:///x/a.csv?sig=FILESIG&u=1")
+            case "/drop.csv":
+                self.close_connection = True
+                return
+            case echoed if echoed.startswith("/echo-reason.csv"):
+                # a reason phrase that echoes the request target, query included
+                self.send_response(404, f"no such key {self.path}")
+            case _:
+                self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def not_found_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NotFoundHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+# how the query of http://host/a.csv?sig=SECRET prints, redacted
+_HEAD_MARKER = f"<redacted:{hashlib.sha256(b'sig=SECRET').hexdigest()[:8]}>"
+
+_HEAD_SECRETS = frozenset(
+    (
+        "USERNAME",
+        "PASSWORD",
+        "PASS",
+        "WORD",
+        "SIGNATURE",
+        "FRAGMENT",
+        "REDIRECTSIG",
+        "FILESIG",
+    )
+)
+
+
+@pytest.mark.parametrize(
+    ("userinfo", "file_and_tail"),
+    (
+        pytest.param(
+            "", "data.csv?X-Amz-Signature=SIGNATURE#FRAGMENT", id="query-fragment"
+        ),
+        pytest.param("USERNAME:PASSWORD@", "data.csv", id="userinfo"),
+        # urllib reads PASS as a port and quotes it in InvalidURL
+        pytest.param(
+            "USERNAME:PASS/WORD@", "data.csv", id="userinfo-password-with-slash"
+        ),
+        # the 404 comes from the redirect target, carrying REDIRECTSIG
+        pytest.param("", "redirect.csv", id="redirect-to-presigned"),
+        # urllib's error text quotes the file:// target, carrying FILESIG
+        pytest.param("", "redirect-file.csv", id="redirect-text-names-a-url"),
+    ),
+)
+def test_http_head_failure_message_carries_no_credentials(
+    not_found_server, userinfo, file_and_tail
+):
+    """A failed HEAD, issued while tokenizing an http read, names the URL
+    without its query, fragment or userinfo; no urllib exception (whose
+    ``.url`` holds the URL) is chained to it."""
+    host, port = not_found_server.server_address
+    expr = xo.deferred_read_csv(
+        f"http://{userinfo}{host}:{port}/{file_and_tail}",
+        con=xo.connect(),
+        schema=xo.schema({"a": "int64"}),
+    )
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        ModificationTimeStrategy().calc_key(expr)
+
+    exc = excinfo.value
+    assert f"{host}:{port}/{file_and_tail.partition('?')[0]}" in str(exc)
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    shown = (
+        "".join(traceback.format_exception(exc)),
+        repr((exc.args, exc.filename, exc.filename2, vars(exc))),
+    )
+    assert not _HEAD_SECRETS & {
+        word for text in shown for word in re.findall(r"\w+", text)
+    }
+
+
+def test_http_head_dropped_connection_is_not_an_invalid_url(not_found_server):
+    """A server that closes the connection without answering is reported as a
+    server failure, not as a malformed URL."""
+    host, port = not_found_server.server_address
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(f"http://{host}:{port}/drop.csv")
+
+    assert str(excinfo.value).endswith("metadata: RemoteDisconnected")
+    assert excinfo.value.__context__ is None
+
+
+@pytest.fixture
+def echo_peer():
+    """A peer that is not an HTTP server: it answers with the request line."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def answer():
+        conn, _ = listener.accept()
+        with conn:
+            conn.sendall(conn.recv(65536).split(b"\r\n")[0] + b"\r\n")
+
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    try:
+        yield listener.getsockname()
+    finally:
+        listener.close()
+        thread.join(timeout=5)
+
+
+def test_http_head_echoed_request_line_is_not_printed(echo_peer):
+    """A garbage status line that echoes the request line (query and all) is
+    named by its kind, not printed."""
+    host, port = echo_peer
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(f"http://{host}:{port}/a.csv?X-Amz-Signature=SIGSECRET")
+
+    assert str(excinfo.value).endswith("metadata: BadStatusLine")
+    assert "SIGSECRET" not in str(excinfo.value)
+
+
+def test_http_head_reason_phrase_is_not_printed(not_found_server):
+    """An HTTP error is named by its status code: the reason phrase, which the
+    server chooses and can echo the request target, is left out."""
+    host, port = not_found_server.server_address
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(
+            f"http://{host}:{port}/echo-reason.csv?X-Amz-Signature=SIGSECRET"
+        )
+
+    assert str(excinfo.value).endswith("metadata: HTTP Error 404")
+    assert "SIGSECRET" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("make_error", "reason"),
+    (
+        pytest.param(
+            lambda url: urllib.error.URLError(f"cannot reach {url}"),
+            f"<urlopen error cannot reach http://host/a.csv?{_HEAD_MARKER}>",
+            id="url-error-naming-the-path",
+        ),
+        pytest.param(
+            # a file name other than the path: redacted on its own
+            lambda url: OSError(2, "No such file", "/cache/a.csv?sig=OTHER"),
+            "[Errno 2] No such file: '/cache/a.csv?sig="
+            f"<redacted:{hashlib.sha256(b'OTHER').hexdigest()[:8]}>'",
+            id="os-error-naming-a-file",
+        ),
+        pytest.param(lambda url: OSError(), "OSError", id="os-error-without-text"),
+    ),
+)
+def test_http_head_local_failure_text(monkeypatch, make_error, reason):
+    """A local failure keeps its own text, any URL in it redacted, and falls
+    back to its class name when it has none."""
+    url = "http://host/a.csv?sig=SECRET"
+
+    def fail(*args, **kwargs):
+        raise make_error(url)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(url)
+
+    assert str(excinfo.value).endswith(f"metadata: {reason}")
+
+
+@pytest.mark.parametrize(
+    "url",
+    (
+        # urllib's Request rejects it with a ValueError
+        pytest.param("http://[::1/a?sig=SECRET", id="value-error"),
+        # http.client reads PASS as a port and raises InvalidURL before
+        # connecting
+        pytest.param("http://user:PASS/SECRET@127.0.0.1:9/a.csv", id="invalid-url"),
+    ),
+)
+def test_http_head_malformed_url_raises_the_head_failure(url):
+    """A URL urllib or http.client rejects still raises the failed-HEAD
+    error, its secret redacted, rather than their own exception."""
+    with pytest.raises(OSError, match="failed to HEAD") as excinfo:
+        _normalize_path_stat(url)
+
+    assert str(excinfo.value).endswith("invalid URL")
+    assert "SECRET" not in str(excinfo.value)
+    assert excinfo.value.__context__ is None
+
+
+def test_missing_local_path_message_carries_no_credentials(tmp_path):
+    """A missing local path is named redacted in its FileNotFoundError."""
+    with pytest.raises(FileNotFoundError, match="local path does not exist") as excinfo:
+        _normalize_path_stat(f"{tmp_path}/absent.csv?sig=SECRET")
+
+    assert "SECRET" not in str(excinfo.value)
+
+
 def test_dasher_tokenize_dunder_is_invoked():
     """xorq_dasher's fallback rule must consult ``__dasher_tokenize__``.
 
@@ -629,15 +988,180 @@ def test_opaque_placeholders_are_content_addressed(tmp_path):
         assert tokenize(build()) == tokenize(build())
 
 
-def test_normalize_computed_kwargs_expr_is_data_free():
-    """``_normalize_computed_kwargs_expr`` is data-free per ADR-0010 — two
-    cked expressions with the same shape but different ``InMemoryTable``
-    contents must produce identical helper output."""
-    cke_a = xo.memtable(pd.DataFrame({"x": [1, 2, 3]})).filter(xo._.x > 0)
-    cke_b = xo.memtable(pd.DataFrame({"x": [10, 20, 30]})).filter(xo._.x > 0)
-    assert _normalize_computed_kwargs_expr(cke_a) == _normalize_computed_kwargs_expr(
-        cke_b
+def test_normalize_computed_kwargs_expr_is_data_free(tmp_path: pathlib.Path) -> None:
+    """``_normalize_computed_kwargs_expr`` is free of ``InMemoryTable`` data
+    (ADR-0010) -- two cked expressions with the same shape but different
+    contents must produce identical helper output, including when the data
+    sits under a ``CachedNode`` as it does for ``fit(..., cache=...)``."""
+    cache = ParquetCache.from_kwargs(base_path=tmp_path)
+
+    def _cke(values: list[int]) -> Expr:
+        return xo.memtable(pd.DataFrame({"x": values})).filter(xo._.x > 0)
+
+    assert _normalize_computed_kwargs_expr(
+        _cke([1, 2, 3])
+    ) == _normalize_computed_kwargs_expr(_cke([10, 20, 30]))
+    assert _normalize_computed_kwargs_expr(
+        _cke([1, 2, 3]).cache(cache)
+    ) == _normalize_computed_kwargs_expr(_cke([10, 20, 30]).cache(cache))
+
+
+def _train(df: pd.DataFrame) -> bytes:
+    return pickle.dumps({"trained": True})
+
+
+def _predict(model: bytes, df: pd.DataFrame) -> list[float]:
+    return [0.0] * len(df)
+
+
+def _double(df: pd.DataFrame) -> pd.Series:
+    return df["b"] * 2
+
+
+def _predict_op(t: Expr, train_on: Expr, cache: ParquetCache | None) -> ScalarUDF:
+    """A prediction over ``t`` from a model fit on ``train_on``, shaped as
+    ``fit_lib`` builds it: with a cache, the model is a cached table."""
+    model_udaf = agg.pandas_df(
+        fn=_train, schema=train_on.schema(), return_type=dt.binary, name="mymodel"
     )
+    model = model_udaf.on_expr(train_on)
+    if cache is not None:
+        model = model.as_table().cache(cache=cache)
+    predict_udf = make_pandas_expr_udf(
+        computed_kwargs_expr=model,
+        fn=_predict,
+        schema=t.schema(),
+        return_type=dt.float64,
+        name="mypredict",
+    )
+    return predict_udf(*(t[name] for name in t.schema())).op()
+
+
+@pytest.mark.parametrize(
+    "cached",
+    [pytest.param(False, id="uncached"), pytest.param(True, id="cached")],
+)
+@pytest.mark.parametrize(
+    "relation",
+    [
+        pytest.param(lambda t, u, k: t.filter(t.a < k), id="filter"),
+        pytest.param(lambda t, u, k: t.order_by(t.a).limit(k), id="order_by_limit"),
+        pytest.param(
+            lambda t, u, k: t.join(u.filter(u.a < k), "a").select("a", "b"),
+            id="join",
+        ),
+    ],
+)
+def test_scalar_udf_token_tracks_computed_kwargs_relations(
+    tmp_path: pathlib.Path, cached: bool, relation: Callable
+) -> None:
+    """Two models fit on different relations over the same tables share every
+    leaf, so only the relational ops between the leaves and the fit tell their
+    predictions apart; a fit on the same relation rebuilt must still match."""
+    cache = ParquetCache.from_kwargs(base_path=tmp_path) if cached else None
+    con = xo.connect()
+    frame = pd.DataFrame({"a": [1, 2, 3], "b": [4.0, 5.0, 6.0]})
+    t, u = con.register(frame, "t"), con.register(frame, "u")
+
+    low = _predict_op(t, relation(t, u, 2), cache)
+    high = _predict_op(t, relation(t, u, 3), cache)
+    assert tokenize(low) != tokenize(high)
+    assert tokenize(low) == tokenize(_predict_op(t, relation(t, u, 2), cache))
+
+
+def test_snapshot_cache_key_tracks_computed_kwargs_relations(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The snapshot strategy hashes with its own data-blind rules, which reach
+    the model expression through ``_current_hasher``; those must see the
+    training filter too."""
+    con = xo.connect()
+    t = con.register(pd.DataFrame({"a": [1, 2, 3], "b": [4.0, 5.0, 6.0]}), "t")
+    cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path, source=con)
+
+    def _key(train_on: Expr) -> str:
+        predicted = _predict_op(t, train_on, cache).to_expr()
+        return t.mutate(p=predicted).cache(cache).ls.get_key()
+
+    assert _key(t.filter(t.a < 2)) != _key(t.filter(t.a >= 2))
+    assert _key(t.filter(t.a < 2)) == _key(t.filter(t.a < 2))
+
+
+def test_scalar_udf_token_tracks_nested_computed_kwargs_relations() -> None:
+    """A second step trained on the first step's predictions must see the
+    first step's training filter: the structure contract holds transitively."""
+    t = xo.connect().register(pd.DataFrame({"a": [1, 2, 3], "b": [4.0, 5.0, 6.0]}), "t")
+
+    def _two_steps(first_filter: Expr) -> ScalarUDF:
+        first = _predict_op(t, t.filter(first_filter), None)
+        return _predict_op(t, t.mutate(p=first.to_expr()), None)
+
+    assert tokenize(_two_steps(t.a < 2)) != tokenize(_two_steps(t.a >= 2))
+    assert tokenize(_two_steps(t.a < 2)) == tokenize(_two_steps(t.a < 2))
+
+
+def test_nested_computed_kwargs_token_stable_across_unnamed_udf_builds() -> None:
+    """A first step trained through a UDF given no name, nested under a second
+    step, must not give the second step a new token on every build."""
+    t = xo.connect().register(pd.DataFrame({"b": [4.0, 5.0, 6.0]}), "t")
+
+    def _two_steps() -> ScalarUDF:
+        doubled = make_pandas_udf(_double, schema=t.schema(), return_type=dt.float64)
+        first = _predict_op(t, t.mutate(c=doubled(t.b)), None)
+        return _predict_op(t, t.mutate(p=first.to_expr()), None)
+
+    assert tokenize(_two_steps()) == tokenize(_two_steps())
+
+
+@pytest.mark.parametrize(
+    "cached",
+    [pytest.param(False, id="uncached"), pytest.param(True, id="cached")],
+)
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("unnamed_udf", id="unnamed_udf"),
+        pytest.param("memtable", id="memtable"),
+    ],
+)
+def test_computed_kwargs_token_stable_across_builds(
+    tmp_path: pathlib.Path, source: str, cached: bool
+) -> None:
+    """A UDF given no name compiles to a counter-suffixed name and a memtable
+    to a random one, so a model trained through either must not take a new
+    token on every build -- under a cache too, where the model expression is
+    a ``CachedNode``'s parent."""
+    cache = ParquetCache.from_kwargs(base_path=tmp_path) if cached else None
+    t = xo.connect().register(pd.DataFrame({"b": [4.0, 5.0, 6.0]}), "t")
+
+    def _build() -> ScalarUDF:
+        match source:
+            case "unnamed_udf":
+                doubled = make_pandas_udf(
+                    _double, schema=t.schema(), return_type=dt.float64
+                )
+                train_on = t.mutate(c=doubled(t.b))
+            case "memtable":
+                train_on = xo.memtable(pd.DataFrame({"b": [4.0, 5.0, 6.0]}))
+        return _predict_op(t, train_on, cache)
+
+    assert tokenize(_build()) == tokenize(_build())
+
+
+@pytest.mark.parametrize(
+    "cached",
+    [pytest.param(False, id="uncached"), pytest.param(True, id="cached")],
+)
+def test_computed_kwargs_token_compiles_with_the_training_backend(
+    tmp_path: pathlib.Path, cached: bool
+) -> None:
+    """The structural hash compiles the model expression with its own backend:
+    duckdb compiles a seeded sample, which the default backend refuses."""
+    cache = ParquetCache.from_kwargs(base_path=tmp_path) if cached else None
+    t = xo.duckdb.connect().create_table(
+        "t", pd.DataFrame({"a": [1, 2, 3], "b": [4.0, 5.0, 6.0]})
+    )
+    tokenize(_predict_op(t, t.sample(0.5, seed=7), cache))
 
 
 # NOTE: test_replace_nodes_raises_on_unhandled_opaque was removed: it guarded
@@ -670,12 +1194,6 @@ def test_normalize_methodcaller_with_kwargs():
     assert result[1] == "encode"
     assert result[2] == ()
     assert result[3] == {"encoding": "utf-8"}
-
-
-def test_normalize_methodcaller_portable():
-    mc = operator.methodcaller("upper")
-    result = normalize_methodcaller(mc)
-    assert result == ("operator.methodcaller", "upper", (), {})
 
 
 def test_methodcaller_reduce_shape_no_args():
@@ -1087,7 +1605,14 @@ def test_extra_rules_fqn_strings() -> None:
         "xorq.common.utils.toolz_utils.curry": xo_curry,
         "sklearn.utils._param_validation._Constraint": _SklearnConstraint,
         "sklearn.utils._param_validation.Hidden": _SklearnHidden,
+        "builtins.object": object,
     }
+    # Checked only where its driver extra is installed. Keyed on a string so
+    # that the fqn is still compared against production below in every job,
+    # and only the class-identity half is conditional.
+    if (redshift_cls := redshift_backend()) is not None:
+        expected[REDSHIFT_BACKEND_FQN] = redshift_cls
+
     for literal, cls in expected.items():
         assert fqn(cls) == literal, (
             f"FQN drift: {cls!r} moved from {literal!r} to {fqn(cls)!r}; "
@@ -1095,9 +1620,68 @@ def test_extra_rules_fqn_strings() -> None:
         )
 
     production_fqns = {fqn_str for fqn_str, _ in _EXTRA_RULES}
-    assert production_fqns == set(expected), (
+    unchecked = production_fqns - set(expected)
+    assert unchecked <= {REDSHIFT_BACKEND_FQN}, (
         f"test/production mismatch: {production_fqns.symmetric_difference(set(expected))}"
     )
+    assert not (set(expected) - production_fqns), (
+        f"test names rules production does not register: {set(expected) - production_fqns}"
+    )
+
+
+@pytest.mark.skipif(
+    np.lib.NumpyVersion(np.__version__) < "1.25.0",
+    reason="before numpy 1.25, np.mean is a plain function whose closure holds "
+    "itself, and the function rule recurses on it",
+)
+def test_numpy_array_function_dispatchers_tokenize() -> None:
+    t = xo.connect().register(pd.DataFrame({"x": [1.0, 2.0]}), "t")
+
+    def make_expr(reduce: Callable) -> Expr:
+        def summarize(df: pd.DataFrame, reduce: Callable = reduce) -> pd.Series:
+            return pd.Series([reduce(df["x"])] * len(df))
+
+        udf = make_pandas_udf(
+            summarize, xo.schema({"x": "float64"}), dt.float64, name="m"
+        )
+        return t.mutate(m=udf.on_expr(t))
+
+    mean, median = (make_expr(reduce).ls.tokenized for reduce in (np.mean, np.median))
+    assert mean != median
+    assert make_expr(np.mean).ls.tokenized == mean
+    assert tokenize(np.linalg.norm) != tokenize(np.fft.fft)
+
+
+@pytest.mark.skipif(
+    np.lib.NumpyVersion(np.__version__) < "1.25.0",
+    reason="before numpy 1.25, dispatchers are plain functions",
+)
+def test_third_party_array_function_dispatcher_is_refused() -> None:
+    overrides = importlib.import_module(
+        "numpy._core.overrides"
+        if np.lib.NumpyVersion(np.__version__) >= "2.0.0"
+        else "numpy.core.overrides"
+    )
+
+    @overrides.array_function_dispatch(lambda x: (x,), module="mylib")
+    def foo(x: object) -> object:
+        return x
+
+    # keyed by name and module only, two bodies would share a token
+    with pytest.raises(ValueError, match="No normalizer registered"):
+        tokenize(foo)
+
+
+def test_numpy_novalue_default_tokenizes() -> None:
+    # numpy < 1.25 exposes np.mean as a plain function with this default
+    def reduce(x: object, keepdims: object = np._NoValue) -> object:
+        return x
+
+    def other(x: object, keepdims: object = None) -> object:
+        return x
+
+    assert tokenize(reduce) == tokenize(reduce)
+    assert tokenize(reduce) != tokenize(other)
 
 
 # --- sklearn constraint normalizers -----------------------------------------
@@ -1299,3 +1883,144 @@ def test_normalize_bigquery_databasetable_keys_on_last_modified() -> None:
     assert token[:-1] == _bigquery_base(dt)
     assert token[-1] == 1721000000000
     assert type(token[-1]) is int
+
+
+# --- attrs fallback ------------------------------------------------------------
+
+
+@frozen
+class _PlainAttrs:
+    a: int
+    b: str
+
+
+@frozen
+class _SelectiveAttrs:
+    a: int
+    noise: int
+
+    def __dasher_tokenize__(self):
+        return ("selective", self.a)
+
+
+def test_attrs_fallback_tokenizes_attrs_class_without_method():
+    assert tokenize(_PlainAttrs(1, "x")) == tokenize(_PlainAttrs(1, "x"))
+    assert tokenize(_PlainAttrs(1, "x")) != tokenize(_PlainAttrs(2, "x"))
+    assert tokenize(_PlainAttrs(1, "x")) != tokenize(_PlainAttrs(1, "y"))
+
+
+def test_attrs_fallback_keeps_manual_method():
+    assert tokenize(_SelectiveAttrs(1, noise=0)) == tokenize(
+        _SelectiveAttrs(1, noise=99)
+    )
+    assert tokenize(_SelectiveAttrs(1, noise=0)) != tokenize(
+        _SelectiveAttrs(2, noise=0)
+    )
+
+
+def test_attrs_fallback_still_raises_for_plain_object():
+    class Plain:
+        pass
+
+    with pytest.raises(ValueError, match="No normalizer registered"):
+        tokenize(Plain())
+
+
+@define(slots=False)
+class _DictAttrs:
+    a: int
+
+    @functools.cached_property
+    def doubled(self):
+        return self.a * 2
+
+
+def test_attrs_fallback_ignores_cached_property_on_dict_class():
+    obj = _DictAttrs(1)
+    before = tokenize(obj)
+    assert obj.doubled == 2
+    assert tokenize(obj) == before == tokenize(_DictAttrs(1))
+
+
+def test_numpy_values_tokenize_by_dtype_and_content() -> None:
+    """A longdouble tokenizes, and structured values with different field names differ."""
+    assert HASHER.tokenize(np.longdouble(1.5)) == HASHER.tokenize(np.longdouble(1.5))
+    assert HASHER.tokenize(np.longdouble(1.5)) != HASHER.tokenize(np.longdouble(2.5))
+    ab = np.array([(1, 2.0)], dtype=[("a", "i4"), ("b", "f4")])
+    xy = np.array([(1, 2.0)], dtype=[("x", "i4"), ("y", "f4")])
+    assert HASHER.tokenize(ab) != HASHER.tokenize(xy)
+    assert HASHER.tokenize(ab[0]) != HASHER.tokenize(xy[0])
+
+
+def _with_padding(value: np.generic | np.ndarray, fill: int) -> np.ndarray:
+    """A copy of *value* whose padding bytes are all *fill*."""
+    dtype = value.dtype
+    raw = bytearray(np.asarray(value).tobytes())
+    if dtype.type is np.longdouble:  # x87 extended: 10 value bytes
+        raw[10:] = bytes([fill]) * (dtype.itemsize - 10)
+    else:
+        taken = {
+            i
+            for name in dtype.names
+            for i in range(
+                dtype.fields[name][1], dtype.fields[name][1] + dtype[name].itemsize
+            )
+        }
+        for i in set(range(dtype.itemsize)) - taken:
+            raw[i] = fill
+    return np.frombuffer(bytes(raw), dtype=dtype)
+
+
+@pytest.mark.skipif(
+    not (np.finfo(np.longdouble).nmant == 63 and np.dtype(np.longdouble).itemsize > 10),
+    reason="longdouble is not a padded x87 extended float here",
+)
+def test_numpy_longdouble_tokenizes_without_its_padding() -> None:
+    zeros, junk = (_with_padding(np.longdouble(1.5), fill) for fill in (0x00, 0xAB))
+    assert zeros[0] == junk[0]
+    assert HASHER.tokenize(zeros[0]) == HASHER.tokenize(junk[0])
+    assert HASHER.tokenize(zeros) == HASHER.tokenize(junk)
+
+
+def test_numpy_aligned_struct_tokenizes_without_its_padding() -> None:
+    value = np.array([(1, 2.0)], dtype=np.dtype([("a", "u1"), ("b", "f8")], align=True))
+    zeros, junk = (_with_padding(value, fill) for fill in (0x00, 0xCD))
+    assert (zeros == junk).all()
+    assert HASHER.tokenize(zeros) == HASHER.tokenize(junk)
+    assert HASHER.tokenize(zeros[0]) == HASHER.tokenize(junk[0])
+
+
+def test_numpy_masked_array_is_refused_not_tokenized_without_its_mask() -> None:
+    """A MaskedArray's buffer alone would make these two different params one cache key."""
+    masked = np.ma.array([1, 2], mask=[0, 1])
+    unmasked = np.ma.array([1, 999999], mask=[0, 0])
+    for value in (masked, unmasked):
+        with pytest.raises(ValueError, match="No normalizer registered"):
+            HASHER.tokenize(value)
+
+
+def test_numpy_scalar_token_follows_its_dtype_not_its_type_name() -> None:
+    """Type names are aliases (longlong/int64) and move between numpy majors (bool_ became bool)."""
+    assert np.dtype(np.longlong) == np.dtype(np.int64)
+    assert HASHER.tokenize(np.longlong(1)) == HASHER.tokenize(np.int64(1))
+    assert HASHER.tokenize(np.int64(1)) != HASHER.tokenize(np.array(1, dtype=np.int64))
+
+
+class _TaggedArray(np.ndarray):
+    def __dasher_tokenize__(self) -> tuple:
+        return ("tagged", self.tobytes(), getattr(self, "tag", None))
+
+
+def test_numpy_subclass_dasher_tokenize_hook_wins() -> None:
+    """A numpy subclass's own __dasher_tokenize__ decides its token."""
+    first, second = (np.arange(3).view(_TaggedArray) for _ in range(2))
+    first.tag, second.tag = "a", "b"
+    assert HASHER.tokenize(first) != HASHER.tokenize(second)
+
+
+def test_numpy_object_field_scalar_tokenizes_by_content() -> None:
+    """A structured scalar with an object field changes token when the object changes."""
+    record = np.array([([1],)], dtype=[("a", object)])[0]
+    before = HASHER.tokenize(record)
+    record["a"].append(2)
+    assert HASHER.tokenize(record) != before

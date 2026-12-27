@@ -22,7 +22,6 @@ from xorq.common.utils.attr_utils import (
     convert_sorted_kwargs_tuple,
     validate_kwargs_tuple,
 )
-from xorq.common.utils.dasher import normalize_attrs
 from xorq.common.utils.name_utils import make_name
 from xorq.expr.ml.enums import ResponseMethod
 
@@ -342,13 +341,12 @@ class MetricComputation:
 
     @property
     def __name__(self) -> str:
-        """Name the metric function, for naming the generated UDF node type.
+        """Name the metric function after the wrapped metric callable.
 
-        Required, not cosmetic: ``agg.pandas_df`` reads ``fn.__name__``
-        unconditionally to name the node class it builds
-        (``xorq/expr/udf.py``, ``_make_udf_name(fn.__name__)``). Deleting this
-        property raises ``AttributeError`` there -- the ``name=`` argument
-        ``on_expr`` passes covers only the UDF name, not the class name.
+        ``agg.pandas_df`` names its node class from ``name=`` and falls back to
+        ``fn.__name__`` only when ``name`` is omitted. ``on_expr`` always
+        passes the stable ``self.name``, so the node class, and with it the
+        default output column name, never carries a per-process counter.
 
         Deliberately no matching ``__module__`` property: ``type.__module__``
         reads ``cls.__dict__["__module__"]`` raw, so a property there leaks out
@@ -490,8 +488,6 @@ class MetricComputation:
             name=self.name,
         )
         return metric_udaf.on_expr(expr)
-
-    __dasher_tokenize__ = normalize_attrs
 
     @staticmethod
     def _coerce_ndarray(predictions):

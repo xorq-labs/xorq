@@ -3,6 +3,7 @@ from __future__ import annotations
 import calendar
 import contextlib
 import math
+from collections.abc import Callable
 from functools import partial, reduce
 from itertools import starmap
 
@@ -11,6 +12,7 @@ import sqlglot.expressions as sge
 from sqlglot import exp, transforms
 from sqlglot.dialects import Postgres
 from sqlglot.dialects.dialect import rename_func
+from sqlglot.generator import Generator
 
 import xorq.common.exceptions as com
 import xorq.expr.datatypes as dt
@@ -19,12 +21,16 @@ from xorq.expr.datatypes import LargeString
 from xorq.vendor.ibis.backends.sql.compilers.base import (
     FALSE,
     NULL,
-    STAR,
     AggGen,
     SQLGlotCompiler,
 )
 from xorq.vendor.ibis.backends.sql.datatypes import PostgresType
-from xorq.vendor.ibis.backends.sql.rewrites import split_select_distinct_with_order_by
+from xorq.vendor.ibis.backends.sql.rewrites import (
+    hoist_sort_keys_out_of_subquery,
+    split_select_distinct_with_order_by,
+    split_select_with_shadowed_sort_key,
+)
+from xorq.vendor.ibis.common.patterns import replace
 from xorq.vendor.ibis.common.temporal import IntervalUnit, TimestampUnit
 from xorq.vendor.ibis.expr.operations.udf import InputType
 
@@ -32,11 +38,6 @@ from xorq.vendor.ibis.expr.operations.udf import InputType
 _UNIX_EPOCH = "1970-01-01T00:00:00Z"
 
 typecode = sge.DataType.Type
-
-
-def _replace_offset(offset):
-    offset = int(offset)
-    return f"{offset + math.copysign(1, offset):.0f}"
 
 
 class DataFusionType(PostgresType):
@@ -60,6 +61,26 @@ def _int_div_sql(self: DataFusion.Generator, expression: exp.IntDiv) -> str:
     return f"{self.sql(expression, 'this')} / {self.sql(expression, 'expression')}"
 
 
+_FLIPPED_COMPARISONS = {
+    sge.GT: sge.LT,
+    sge.GTE: sge.LTE,
+    sge.LT: sge.GT,
+    sge.LTE: sge.GTE,
+}
+
+
+def _references_both_sides(pred: ops.Value, right: ops.Relation) -> bool:
+    return right in pred.relations and bool(pred.relations - {right})
+
+
+def _conjuncts(pred: ops.Value) -> tuple[ops.Value, ...]:
+    match pred:
+        case ops.And(left=left, right=right):
+            return _conjuncts(left) + _conjuncts(right)
+        case _:
+            return (pred,)
+
+
 class DataFusion(Postgres):
     class Generator(Postgres.Generator):
         TRANSFORMS = Postgres.Generator.TRANSFORMS.copy() | {
@@ -73,6 +94,7 @@ class DataFusion(Postgres):
             sge.ArrayContains: rename_func("array_has"),
             sge.ArraySize: rename_func("array_length"),
             sge.IntDiv: _int_div_sql,
+            sge.TryCast: Generator.trycast_sql,
         }
 
         TYPE_MAPPING = Postgres.Generator.TYPE_MAPPING.copy() | {
@@ -84,6 +106,132 @@ with contextlib.suppress(AttributeError):
     DataFusion.Generator.TRANSFORMS[sge.Median] = rename_func("median")
 
 
+def _narrow_int_arrow_type(dtype):
+    if dtype.is_integer() and dtype != dt.int64:
+        sign = "U" if dtype.is_unsigned_integer() else ""
+        return f"{sign}Int{dtype.nbytes * 8}"
+    return None
+
+
+def _timestamp_arrow_type(dtype):
+    unit = dtype.unit.name.capitalize() if dtype.scale is not None else "Microsecond"
+    tz = f'Some("{dtype.timezone}")' if dtype.timezone is not None else "None"
+    return f"Timestamp({unit}, {tz})"
+
+
+def _decimal_arrow_type(dtype):
+    from xorq.vendor.ibis.formats.pyarrow import PyArrowType  # noqa: PLC0415
+
+    return f"{PyArrowType.from_ibis(dtype)}".capitalize()
+
+
+def _any_type(predicate: Callable[[dt.DataType], bool], dtype: dt.DataType) -> bool:
+    match dtype:
+        case dt.Array(value_type=value_type):
+            children = (value_type,)
+        case dt.Map(key_type=key_type, value_type=value_type):
+            children = (key_type, value_type)
+        case dt.Struct():
+            children = dtype.types
+        case _:
+            children = ()
+    return predicate(dtype) or any(_any_type(predicate, typ) for typ in children)
+
+
+def _sql_misspells(dtype: dt.DataType) -> bool:
+    # the SQL type names map int8 to SMALLINT and have no unsigned integers
+    return _any_type(lambda d: d.is_int8() or d.is_unsigned_integer(), dtype)
+
+
+def _sql_lacks(dtype: dt.DataType) -> bool:
+    # DataFusion's SQL CAST cannot parse STRUCT<...> or spell map, large string,
+    # uuid, json, inet or geospatial types, and it defaults decimal precision
+    # and timestamp unit
+    return _any_type(
+        lambda d: (
+            d.is_struct()
+            or d.is_map()
+            or d.is_decimal()
+            or d.is_timestamp()
+            or d.is_uuid()
+            or d.is_json()
+            or d.is_inet()
+            or d.is_geospatial()
+            or isinstance(d, LargeString)
+        ),
+        dtype,
+    )
+
+
+def _arrow_field_name(name):
+    # the arrow type parser has no escape for a double quote or a backslash
+    # in a field name
+    if '"' in name or "\\" in name:
+        raise com.UnsupportedOperationError(
+            f"DataFusion cannot arrow_cast to a struct field named {name!r}"
+        )
+    return name
+
+
+def _arrow_type(dtype):
+    # fields stay nullable, as with SQL CAST: arrow cannot cast a nullable
+    # struct field to a non-null one
+    match dtype:
+        case dt.Integer():
+            return _narrow_int_arrow_type(dtype) or "Int64"
+        case dt.Floating():
+            return f"Float{dtype.nbytes * 8}"
+        case dt.Boolean():
+            return "Boolean"
+        case LargeString():
+            return "LargeUtf8"
+        case dt.String() | dt.UUID() | dt.JSON() | dt.INET() | dt.MACADDR():
+            # PyArrowType.from_ibis stores these as pa.string()
+            return "Utf8"
+        case dt.BinaryView():
+            return "BinaryView"
+        case dt.Binary():
+            return "Binary"
+        case dt.Date():
+            return "Date32"
+        case dt.Time():
+            return "Time64(Nanosecond)"
+        case dt.Null():
+            return "Null"
+        case dt.Interval():
+            return "Interval(MonthDayNano)"
+        case dt.Timestamp():
+            return _timestamp_arrow_type(dtype)
+        case dt.Decimal():
+            return _decimal_arrow_type(dtype)
+        case dt.Array(value_type=value_type):
+            return f"List({_arrow_type(value_type)})"
+        case dt.Map(key_type=key_type, value_type=value_type):
+            return (
+                f'Map("entries": non-null Struct("key": non-null {_arrow_type(key_type)}, '
+                f'"value": {_arrow_type(value_type)}), unsorted)'
+            )
+        case dt.Struct():
+            fields = ", ".join(
+                f'"{_arrow_field_name(name)}": {_arrow_type(typ)}'
+                for name, typ in dtype.items()
+            )
+            return f"Struct({fields})"
+        case _:
+            # geospatial types are geoarrow extension types, which arrow_cast
+            # cannot spell; unknown types have no arrow spelling at all
+            raise com.UnsupportedOperationError(
+                f"DataFusion cannot cast to {dtype} through arrow_cast"
+            )
+
+
+@replace(ops.RowID)
+def rowid_to_row_number(_: ops.RowID, **kwargs: object) -> ops.Value:
+    # DataFusion has no physical rowid; a window op (not raw SQL) lets ibis
+    # keep it out of WHERE and stop a later filter merging under it
+    return ops.Subtract(ops.WindowFunction(ops.RowNumber()), 1)
+
+
 class DataFusionCompiler(SQLGlotCompiler):
     __slots__ = ()
 
@@ -92,16 +240,17 @@ class DataFusionCompiler(SQLGlotCompiler):
 
     agg = AggGen(supports_filter=True, supports_order_by=True)
 
-    post_rewrites = (split_select_distinct_with_order_by,)
+    rewrites = (rowid_to_row_number, *SQLGlotCompiler.rewrites)
+
+    post_rewrites = (
+        hoist_sort_keys_out_of_subquery,
+        split_select_with_shadowed_sort_key,
+        split_select_distinct_with_order_by,
+    )
 
     UNSUPPORTED_OPS = (
-        ops.ArgMax,
-        ops.ArgMin,
         ops.ArrayFilter,
         ops.ArrayMap,
-        ops.ArrayZip,
-        ops.CountDistinctStar,
-        ops.RowID,
     )
 
     SIMPLE_OPS = {
@@ -121,7 +270,10 @@ class DataFusionCompiler(SQLGlotCompiler):
         ops.ArrayIntersect: "array_intersect",
         ops.ArrayUnion: "array_union",
         ops.ArrayFlatten: "flatten",
-        ops.IntegerRange: "range",
+        ops.ArraySum: "array_sum",
+        ops.ArrayMean: "array_avg",
+        ops.ArrayMin: "array_min",
+        ops.ArrayMax: "array_max",
         ops.ArrayDistinct: "array_distinct",
         ops.Unnest: "unnest",
         ops.StringToDate: "to_date",
@@ -130,19 +282,57 @@ class DataFusionCompiler(SQLGlotCompiler):
         ops.MapValues: "map_values",
     }
 
+    def cast(self, arg, to):
+        if _sql_misspells(to):
+            return self.f.arrow_cast(sge.convert(arg), _arrow_type(to))
+        return super().cast(arg, to)
+
     def _to_timestamp(self, value, target_dtype, literal=False):
-        tz = (
-            f'Some("{timezone}")'
-            if (timezone := target_dtype.timezone) is not None
-            else "None"
-        )
-        unit = (
-            target_dtype.unit.name.capitalize()
-            if target_dtype.scale is not None
-            else "Microsecond"
-        )
         str_value = str(value) if literal else value
-        return self.f.arrow_cast(str_value, f"Timestamp({unit}, {tz})")
+        return self.f.arrow_cast(str_value, _timestamp_arrow_type(target_dtype))
+
+    def visit_JoinLink(
+        self,
+        op: ops.JoinLink,
+        *,
+        how: str,
+        table: sge.Expression,
+        predicates: tuple[sge.Expression, ...],
+    ) -> sge.Join:
+        if how != "asof":
+            return super().visit_JoinLink(
+                op, how=how, table=table, predicates=predicates
+            )
+        # the match condition is the first predicate by construction; DataFusion
+        # takes only AND-ed equalities between both inputs in ON, and a
+        # post-filter would change which right row is matched, so anything
+        # else is refused here
+        match_op, *on_ops = op.predicates
+        match_condition, *on = predicates
+        if rejected := [
+            p.name
+            for p in (leaf for p_op in on_ops for leaf in _conjuncts(p_op))
+            if not (isinstance(p, ops.Equals) and _references_both_sides(p, op.table))
+        ]:
+            raise com.UnsupportedOperationError(
+                "DataFusion ASOF JOIN accepts only equality predicates between "
+                "the left and right inputs besides the match condition, got: "
+                f"{', '.join(rejected)}"
+            )
+        # DataFusion wants the left input's operand first in MATCH_CONDITION
+        if (flipped := _FLIPPED_COMPARISONS.get(type(match_condition))) and (
+            op.table in match_op.left.relations
+            and op.table not in match_op.right.relations
+        ):
+            match_condition = flipped(
+                this=match_condition.expression, expression=match_condition.this
+            )
+        return sge.Join(
+            this=table,
+            kind="asof",
+            on=sg.and_(*on) if on else None,
+            match_condition=match_condition,
+        )
 
     def visit_NonNullLiteral(self, op, *, value, dtype):
         if dtype.is_decimal():
@@ -170,7 +360,7 @@ class DataFusionCompiler(SQLGlotCompiler):
         elif dtype.is_timestamp():
             return self._to_timestamp(value, dtype, literal=True)
         elif dtype.is_date():
-            return self.f.date_trunc("day", value.isoformat())
+            return self.cast(value.isoformat(), dt.date)
         elif dtype.is_binary():
             return sg.exp.HexString(this=value.hex())
         elif dtype.is_uuid():
@@ -190,23 +380,66 @@ class DataFusionCompiler(SQLGlotCompiler):
             return sg.cast(
                 self.f.concat(self.cast(arg, dt.string), f" {unit}"), "interval"
             )
-        if to.is_timestamp():
-            return self._to_timestamp(arg, to)
-        if to.is_decimal():
-            from xorq.vendor.ibis.formats.pyarrow import PyArrowType  # noqa: PLC0415
-
-            return self.f.arrow_cast(arg, f"{PyArrowType.from_ibis(to)}".capitalize())
-
-        if isinstance(to, LargeString):
-            return self.f.arrow_cast(arg, "LargeUtf8")
-
+        if _sql_lacks(to):
+            return self.f.arrow_cast(arg, _arrow_type(to))
         return self.cast(arg, to)
+
+    def visit_TryCast(self, op, *, arg, to):
+        if _sql_misspells(to) or _sql_lacks(to):
+            return self.f.arrow_try_cast(arg, _arrow_type(to))
+        return super().visit_TryCast(op, arg=arg, to=to)
 
     def visit_Arbitrary(self, op, *, arg, where):
         cond = ~arg.is_(NULL)
         if where is not None:
             cond &= where
         return self.agg.first_value(arg, where=cond)
+
+    def _visit_arg_extreme(
+        self,
+        *,
+        arg: sge.Expression,
+        key: sge.Expression,
+        where: sge.Expression | None,
+        desc: bool,
+    ) -> sge.Expression:
+        # sg.and_ parenthesizes a compound where; sge.And would not
+        cond = sg.and_(key.is_(sg.not_(NULL, copy=False)), where)
+        order = sge.Ordered(this=key, desc=desc, nulls_first=False)
+        return self.agg.first_value(arg, where=cond, order_by=[order])
+
+    def visit_ArgMax(
+        self,
+        op: ops.ArgMax,
+        *,
+        arg: sge.Expression,
+        key: sge.Expression,
+        where: sge.Expression | None,
+    ) -> sge.Expression:
+        return self._visit_arg_extreme(arg=arg, key=key, where=where, desc=True)
+
+    def visit_ArgMin(
+        self,
+        op: ops.ArgMin,
+        *,
+        arg: sge.Expression,
+        key: sge.Expression,
+        where: sge.Expression | None,
+    ) -> sge.Expression:
+        return self._visit_arg_extreme(arg=arg, key=key, where=where, desc=False)
+
+    def visit_WindowFunction(
+        self, op: ops.WindowFunction, **kwargs: object
+    ) -> sge.Expression:
+        # argmax/argmin lower to an ordered first_value aggregate, which
+        # DataFusion rejects inside OVER (...); the multi-quantiles lower to
+        # make_array over aggregates, a scalar function OVER cannot wrap
+        if isinstance(op.func, (ops.ArgMax, ops.ArgMin, ops.MultiQuantile)):
+            raise com.UnsupportedOperationError(
+                f"{type(op.func).__name__} is not supported as a window function "
+                "in DataFusion"
+            )
+        return super().visit_WindowFunction(op, **kwargs)
 
     def visit_Variance(self, op, *, arg, how, where):
         if how == "sample":
@@ -224,14 +457,29 @@ class DataFusionCompiler(SQLGlotCompiler):
         else:
             raise ValueError(f"Unrecognized how value: {how}")
 
+    def _typed_udf_args(self, op, kw):
+        # DataFusion computes integer expressions as Int64; a UDF signature
+        # declared with a narrower integer only matches the exact type
+        return tuple(
+            arg
+            if (arrow_type := _narrow_int_arrow_type(getattr(op, name).dtype)) is None
+            else self.f.arrow_cast(arg, arrow_type)
+            for name, arg in kw.items()
+        )
+
     def visit_ScalarUDF(self, op, **kw):
         input_type = op.__input_type__
         if input_type in (InputType.PYARROW, InputType.BUILTIN):
-            return self.f.anon[op.__func_name__](*kw.values())
+            return self.f.anon[op.__func_name__](*self._typed_udf_args(op, kw))
         else:
             raise NotImplementedError(
                 f"DataFusion only supports PyArrow UDFs: got a {input_type.name.lower()} UDF"
             )
+
+    def visit_AggUDF(self, op, *, where, **kw):
+        return self.agg[self.__sql_name__(op)](
+            *self._typed_udf_args(op, kw), where=where
+        )
 
     def visit_ElementWiseVectorizedUDF(
         self, op, *, func, func_args, input_type, return_type
@@ -306,8 +554,14 @@ class DataFusionCompiler(SQLGlotCompiler):
     def visit_ExtractDayOfYear(self, op, *, arg):
         return self.f.date_part("doy", arg)
 
+    def visit_ExtractIsoYear(self, op, *, arg):
+        return self.f.date_part("isoyear", arg)
+
+    def visit_TimeFromHMS(self, op, *, hours, minutes, seconds):
+        return self.f.make_time(hours, minutes, seconds)
+
     def visit_DayOfWeekIndex(self, op, *, arg):
-        return (self.f.date_part("dow", arg) + 6) % 7
+        return sge.paren((self.f.date_part("dow", arg) + 6) % 7, copy=False)
 
     def visit_DayOfWeekName(self, op, *, arg):
         return sg.exp.Case(
@@ -390,6 +644,26 @@ class DataFusionCompiler(SQLGlotCompiler):
 
     def visit_ArrayPosition(self, op, *, arg, other):
         return self.f.coalesce(self.f.array_position(arg, other), 0)
+
+    def visit_ArrayZip(self, op, *, arg):
+        # arrays_zip names the struct fields "1", "2", ...; a List-to-List cast
+        # matches struct fields by name and fails, a cast to LargeList renames
+        # them by position. arrays_zip pads a NULL array like an empty one, ibis
+        # returns NULL
+        value_type = _arrow_type(op.dtype.value_type)
+        zipped = self.f.arrow_cast(
+            self.f.arrow_cast(self.f.arrays_zip(*arg), f"LargeList({value_type})"),
+            f"List({value_type})",
+        )
+        return self.if_(sg.or_(*(array.is_(NULL) for array in arg)), NULL, zipped)
+
+    def visit_CountDistinctStar(self, op, *, arg, where):
+        # COUNT(DISTINCT a, b) is rejected; a struct is never null, so a row
+        # of nulls still counts, even for a single column
+        row = self.f.struct(
+            *(sg.column(name, quoted=self.quoted) for name in op.arg.schema)
+        )
+        return self.agg.count(sge.Distinct(expressions=[row]), where=where)
 
     def visit_ArrayCollect(self, op, *, arg, where, order_by, include_null):
         if not include_null:
@@ -503,53 +777,6 @@ class DataFusionCompiler(SQLGlotCompiler):
             where = cond if where is None else sge.And(this=cond, expression=where)
         return self.agg.last_value(arg, where=where, order_by=order_by)
 
-    def visit_Aggregate(self, op, *, parent, groups, metrics):
-        """Support `GROUP BY` expressions in `SELECT` since DataFusion does not."""
-        quoted = self.quoted
-        metrics = tuple(self._cleanup_names(metrics))
-
-        if groups:
-            # datafusion doesn't support count distinct aggregations alongside
-            # computed grouping keys so create a projection of the key and all
-            # existing columns first, followed by the usual group by
-            #
-            # analogous to a user calling mutate -> group_by
-            cols = list(
-                map(
-                    partial(
-                        sg.column,
-                        table=sg.to_identifier(parent.alias, quoted=quoted),
-                        quoted=quoted,
-                    ),
-                    # can't use set subtraction here since the schema keys'
-                    # order matters and set subtraction doesn't preserve order
-                    (k for k in op.parent.schema.keys() if k not in groups),
-                )
-            )
-            table = (
-                sg.select(*cols, *self._cleanup_names(groups))
-                .from_(parent)
-                .subquery(parent.alias)
-            )
-
-            # datafusion lower cases all column names internally unless quoted so
-            # quoted=True is required here for correctness
-            by_names_quoted = tuple(
-                sg.column(key, table=getattr(value, "table", None), quoted=quoted)
-                for key, value in groups.items()
-            )
-            selections = by_names_quoted + metrics
-        else:
-            selections = metrics or (STAR,)
-            table = parent
-
-        sel = sg.select(*selections).from_(table)
-
-        if groups:
-            sel = sel.group_by(*by_names_quoted)
-
-        return sel
-
     def visit_ArraySlice(self, op, *, arg, start, stop):
         array_length = self.f.array_length(arg)
         start = self.cast(self.f.coalesce(start, 0), dt.int64)
@@ -575,7 +802,7 @@ class DataFusionCompiler(SQLGlotCompiler):
 
     def visit_BitwiseNot(self, op, *, arg):
         # https://stackoverflow.com/q/69648488/4001592
-        return sge.BitwiseXor(this=arg, expression=sg.exp.convert(-1))
+        return sge.Paren(this=sge.BitwiseXor(this=arg, expression=sg.exp.convert(-1)))
 
     def visit_Clip(self, op, *, arg, lower, upper):
         ifs = []
@@ -592,6 +819,31 @@ class DataFusionCompiler(SQLGlotCompiler):
         unit = unit.name.lower()
         return sg.cast(self.f.concat(self.cast(arg, dt.string), f" {unit}"), "interval")
 
+    def _zero_step_range(self, op, start, stop, step, zero):
+        # DataFusion's range() raises on a zero step between non-NULL bounds;
+        # ibis returns an empty array there, and NULL for a NULL bound
+        return self.if_(
+            sg.and_(step.eq(zero), ~start.is_(NULL), ~stop.is_(NULL)),
+            self.cast(self.f.make_array(), op.dtype),
+            self.f.range(start, stop, step),
+        )
+
+    def visit_IntegerRange(self, op, *, start, stop, step):
+        return self._zero_step_range(op, start, stop, step, sge.convert(0))
+
+    def visit_TimestampRange(self, op, *, start, stop, step):
+        zero = sge.Interval(this=sge.convert("0"), unit=sge.var("seconds"))
+        return self._zero_step_range(op, start, stop, step, zero)
+
+    def visit_DateDiff(self, op, *, left, right):
+        # DataFusion yields date - date as an int64 day count, which pyarrow
+        # cannot cast to the month_day_nano_interval that interval('D') maps
+        # to; parsing "<n> day" is how DataFusion builds that interval. Date
+        # literals and .date() compile to date_trunc timestamps, hence the casts.
+        left, right = (self.cast(arg, dt.date) for arg in (left, right))
+        days = self.cast(self.binop(sge.Sub, op, left, right), dt.string)
+        return sg.cast(sge.DPipe(this=days, expression=sge.convert(" day")), "interval")
+
     def visit_Greatest(self, op, *, arg):
         return self.f.greatest(*arg)
 
@@ -602,10 +854,10 @@ class DataFusionCompiler(SQLGlotCompiler):
         if offset is None:
             return self.f.date_bin(interval, arg)
         else:
-            this = offset.this
-            this.set("this", _replace_offset(this.this))
+            # bin boundaries must sit at offset + k * interval, so the origin
+            # is the epoch shifted forward by the offset
             offset = (
-                self.f.arrow_cast(_UNIX_EPOCH, "Timestamp(Nanosecond, None)") - offset
+                self.f.arrow_cast(_UNIX_EPOCH, "Timestamp(Nanosecond, None)") + offset
             )
         return self.f.date_bin(interval, arg, offset)
 
@@ -683,10 +935,16 @@ class DataFusionCompiler(SQLGlotCompiler):
         unit = part.this.lower()
         return self.f.timestamp_delta(unit, right, left)
 
+    def visit_DateDelta(self, op, *, part, left, right):
+        unit = part.this.lower()
+        # date_delta takes Date32; Date compiles to a timestamp and date
+        # columns may be Date64
+        return self.f.date_delta(
+            unit, self.cast(right, dt.date), self.cast(left, dt.date)
+        )
+
     def visit_RegexReplace(self, op, *, arg, pattern, replacement):
         return self.f.regexp_replace(arg, pattern, replacement)
-
-    visit_DateDelta = visit_TimestampDelta
 
     def visit_TableUnnest(
         self,
@@ -736,6 +994,57 @@ class DataFusionCompiler(SQLGlotCompiler):
         if where is not None:
             expr = sge.Filter(this=expr, expression=sge.Where(this=where))
         return expr
+
+    def _visit_multi_quantile(
+        self,
+        op: ops.MultiQuantile,
+        *,
+        arg: sge.Expression,
+        where: sge.Expression | None,
+        quantile_fn: Callable[..., sge.Expression],
+    ) -> sge.Expression:
+        match op.quantile:
+            case ops.Literal(value=quantiles) if quantiles:
+                return self.f.make_array(
+                    *(
+                        quantile_fn(op, arg=arg, quantile=sge.convert(q), where=where)
+                        for q in quantiles
+                    )
+                )
+            case _:
+                raise com.UnsupportedOperationError(
+                    f"{type(op).__name__} in DataFusion needs a non-empty literal "
+                    "array of quantiles"
+                )
+
+    def visit_MultiQuantile(
+        self,
+        op: ops.MultiQuantile,
+        *,
+        arg: sge.Expression,
+        quantile: sge.Expression,
+        where: sge.Expression | None,
+    ) -> sge.Expression:
+        return self._visit_multi_quantile(
+            op, arg=arg, where=where, quantile_fn=self.visit_Quantile
+        )
+
+    def visit_ApproxMultiQuantile(
+        self,
+        op: ops.ApproxMultiQuantile,
+        *,
+        arg: sge.Expression,
+        quantile: sge.Expression,
+        where: sge.Expression | None,
+    ) -> sge.Expression:
+        return self._visit_multi_quantile(
+            op,
+            arg=arg,
+            where=where,
+            quantile_fn=lambda _, *, arg, quantile, where: (
+                self.agg.approx_percentile_cont(arg, quantile, where=where)
+            ),
+        )
 
     def visit_ArrayConcat(self, op, *, arg):
         return reduce(

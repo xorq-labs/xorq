@@ -17,14 +17,22 @@ You'll create an expression that:
 
 The entire process takes about two minutes.
 
-::: {.callout-note}
+:::{.callout-note}
 ### Prerequisites
-Before starting, make sure you have Xorq installed. See [Install Xorq](../how_to/install_xorq.qmd) if you need help.
+This tutorial loads its data from Xorq's example datasets, which need the
+`examples` extra:
+
+```bash
+python -m pip install "xorq[examples]"
+```
+
+Without it, `xo.examples` fails with `ModuleNotFoundError: No module named
+'pins'`. See [Install Xorq](../how_to/install_xorq.qmd) for other options.
 :::
 
 :::{.callout-tip}
 ### Dataset included
-The iris dataset comes with Xorq's examples package. You don't need to download anything separately.
+The iris dataset comes with Xorq's examples package. You don't need to download it separately.
 :::
 
 :::{.callout-note}

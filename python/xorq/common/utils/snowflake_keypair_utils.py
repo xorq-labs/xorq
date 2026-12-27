@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import string
 import warnings
 from pathlib import Path
@@ -50,6 +51,112 @@ def encode_utf8(string):
 def filter_none_one(el):
     # for use with *args
     return filter(None, (el,))
+
+
+dotenv_escapes = {'"': '\\"', "\n": "\\n"}
+dotenv_unescapes = {v[1]: k for k, v in dotenv_escapes.items()}
+# The subset of direnv's dotenv grammar this reader accepts; any other line
+# is refused, not guessed at. A blank is a space, tab or form feed (Go's
+# `\s`); a no-break space or vertical tab is text. Refused because direnv
+# versions or quoting disagree on them: blanks after a bare value (kept by
+# direnv 2.25.2, dropped by 2.37.1); a quote in a comment after a quoted
+# value (direnv may extend the value to a quote of its kind; one of the
+# other kind is refused too, the simpler rule); and, in a double-quoted
+# value, `$` (expanded) and the escapes `\r` and `\\`.
+compiled_dotenv_line_re = re.compile(
+    r"""^[ \t\f]*(?:export[ \t\f]+)?([A-Za-z_][A-Za-z0-9_]*)=[ \t\f]*"""
+    r"""(?:(?:"((?:[^"\\]|\\.)*)"|'([^']*)')[ \t\f]*(?:#[^'"]*)?"""
+    r"""|([^ \t\f'"#$\\]*)(?:#.*)?)$"""
+)
+compiled_dotenv_skip_re = re.compile(r"^[ \t\f]*(?:#.*)?$")
+compiled_dotenv_escape_re = re.compile(r"\\(.)")
+dotenv_divergent_escapes = frozenset(("\\", "r"))
+
+
+# Writes the form .envrcs/README.md gives for the keypair bundle, which
+# direnv's (and so sops') dotenv parser loads: a multi-line value
+# double-quoted with \n escapes, any other value single-quoted. Refuses a
+# value with no such form: `'` in single quotes; in double quotes `$`, which
+# direnv expands (a lone `$` it keeps is refused too), and a backslash, which
+# direnv reads as an escape; and `\r` anywhere, where direnv ends a line.
+def dotenv_quote(value: str) -> str:
+    if "\r" in value:
+        raise ValueError("a dotenv value cannot contain a carriage return")
+    if "\n" in value:
+        if "$" in value:
+            raise ValueError("a multi-line dotenv value cannot contain '$'")
+        if "\\" in value:
+            raise ValueError("a multi-line dotenv value cannot contain a backslash")
+        return '"' + "".join(dotenv_escapes.get(c, c) for c in value) + '"'
+    if "'" in value:
+        raise ValueError('a single-line dotenv value cannot contain "\'"')
+    return f"'{value}'"
+
+
+def dotenv_unescape(escaped: str) -> str:
+    return compiled_dotenv_escape_re.sub(
+        lambda match: dotenv_unescapes.get(match.group(1), match.group(1)),
+        escaped,
+    )
+
+
+def is_divergent_dotenv_double(
+    double: str, compiled_re: re.Pattern = compiled_dotenv_escape_re
+) -> bool:
+    return "$" in double or bool(
+        dotenv_divergent_escapes.intersection(compiled_re.findall(double))
+    )
+
+
+def parse_dotenv_file(
+    path: str | os.PathLike,
+    compiled_re: re.Pattern = compiled_dotenv_line_re,
+    compiled_skip_re: re.Pattern = compiled_dotenv_skip_re,
+) -> dict[str, str]:
+    # a line this cannot read is refused, never dropped: a dropped line reads
+    # as an absent variable. The error names the line, not its text (a secret).
+    def parse_line(lineno: int, line: str) -> tuple[str, str]:
+        match = compiled_re.match(line)
+        if match is None or (
+            match.group(2) is not None and is_divergent_dotenv_double(match.group(2))
+        ):
+            raise ValueError(f"{path}:{lineno}: not a dotenv line this reader reads")
+        (name, double, single, bare) = match.groups()
+        return (
+            name,
+            dotenv_unescape(double)
+            if double is not None
+            else single
+            if single is not None
+            else bare,
+        )
+
+    return dict(
+        parse_line(lineno, line)
+        # split on "\n" only (read_text() already folded \r\n and \r into it):
+        # str.splitlines() also splits on \v, \f, \x1c-\x1e, \x85, U+2028 and
+        # U+2029, which direnv reads as text
+        for lineno, line in enumerate(Path(path).read_text().split("\n"), start=1)
+        if not compiled_skip_re.match(line)
+    )
+
+
+def read_envrc(
+    path: str | os.PathLike, prefix: str = snowflake_env_var_prefix
+) -> dict[str, str]:
+    # files written before to_envrc emitted dotenv hold `[export ]NAME='<PEM>'`
+    # with the PEM's newlines literal, which the dotenv reader refuses: read
+    # those with the shell-style reader, and otherwise report the dotenv error
+    try:
+        return parse_dotenv_file(path)
+    except ValueError as dotenv_error:
+        try:
+            ctx = parse_env_file(path)
+        except ValueError:
+            raise dotenv_error from None
+        if "\n" not in ctx.get(make_env_name("private_key", prefix=prefix), ""):
+            raise dotenv_error from None
+        return ctx
 
 
 @frozen
@@ -113,6 +220,9 @@ class SnowflakeKeypair:
         prefix=prefix,
         encrypted=True,
     ):
+        # writes dotenv for direnv's `dotenv` and sops' dotenv bundles, not
+        # shell: sourcing the file exports nothing, and a PEM stays on one line.
+        # No test pins the final newline; direnv loads the file without it.
         names_fields = (
             (
                 ("private_key", "private_str"),
@@ -125,8 +235,8 @@ class SnowflakeKeypair:
                 ("public_key", "public_str"),
             )
         )
-        text = "\n".join(
-            f"export {name}='{value}'"
+        text = "".join(
+            f"{name}={dotenv_quote(value)}\n"
             for name, value in (
                 (
                     make_env_name(name, prefix=prefix),
@@ -187,8 +297,7 @@ class SnowflakeKeypair:
 
     @classmethod
     def from_envrc(cls, path=default_path, prefix=prefix):
-        ctx = parse_env_file(path)
-        return cls.from_environment(ctx=ctx, prefix=prefix)
+        return cls.from_environment(ctx=read_envrc(path, prefix=prefix), prefix=prefix)
 
 
 def assign_public_key(con, user, public_key_str, do_assert=True):

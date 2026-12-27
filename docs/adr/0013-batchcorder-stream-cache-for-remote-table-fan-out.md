@@ -1,6 +1,6 @@
 # ADR-0013: Replace SafeTee with batchcorder StreamCache for RemoteTable fan-out
 
-- **Status:** Accepted
+- **Status:** Amended
 - **Date:** 2026-05-22
 - **Deciders:** Daniel
 - **Context area:** `python/xorq/expr/remote_table_exec.py`, `python/xorq/expr/api.py`, `python/xorq/expr/relations.py`
@@ -283,17 +283,67 @@ ingestion and an optional disk spill path.
 - **Counting accuracy (`max_readers`).** The sqlglot-AST scan count is a heuristic
   lower bound, and `max_readers` is a hard cap, so any query whose backend re-scans a
   source below the SQL layer can undercount and raise `ValueError: Maximum number of
-  readers reached`. The known case is a `PARTITION BY`-only aggregate window on DuckDB
-  (lowered to a `GROUP BY` self-join). Reading the backend's physical `EXPLAIN` plan
+  readers reached`. The known case, a `PARTITION BY`-only aggregate window on DuckDB
+  (lowered to a `GROUP BY` self-join), is recognised in the compiled AST on that dialect
+  and yields no count for the tables the window reads, so their caches are unbounded. Reading the backend's physical `EXPLAIN` plan
   would give the exact count, but that plan is data-dependent (the optimiser prunes
   scans of provably-empty placeholder tables), so it cannot be reproduced offline
-  without representative data; pending a fix, the AST count stands.
+  without representative data; for every other shape the AST count stands.
 - **Abandoned reader leak (streaming path).** `bind_scope_to_reader` defers cleanup
   to a wrapping generator's `finally` block, with a `weakref.finalize` backstop.
   Python guarantees the finaliser runs when the reader is GCed, but the timing is
   non-deterministic for callers that drop the reader early. In memory-only mode this
   is acceptable; disk mode would require deterministic cleanup (e.g. wrapping the
   reader in a context manager).
+
+## Amendment (2026-11-13): DataFusion targets tee their own scans
+
+The StreamCache decision stands for every other backend. A RemoteTable whose
+target is `xorq_datafusion` or `datafusion` is now registered as a
+`batchcorder_datafusion.TeeTableProvider` instead, built from the same projected
+and cast reader. The provider reserves a reader for each scan in the query plan
+when the query is planned, so the count comes from the plan, not the SQL.
+
+- `tees_stream_scans = True` on both DataFusion backends selects this path in
+  `python/xorq/expr/remote_table_exec.py`. `count_remote_table_readers` leaves
+  their RemoteTables out, and compiles no SQL when no other RemoteTable remains.
+- Weighting a CTE body by its reference count, which existed only for
+  DataFusion's CTE inlining, is removed: a CTE body now counts once.
+- The provider is sealed: it serves one executed query. A second on the same
+  placeholder fails ("earliest cached batch has been evicted").
+- The provider reports `TableType::Temporary`, which DataFusion's `DROP TABLE`
+  does not find. Both backends' `drop_table` deregisters a temporary table in the
+  default schema; with `database=` it goes to `DROP`, which fails and leaves it.
+- `pyproject.toml` pins `xorq-datafusion==0.3.0`, `batchcorder-datafusion==55.0.0`
+  and, in the `datafusion` extra, `datafusion>=55,<56`: one DataFusion major.
+- `batchcorder-datafusion` is a required dependency of every install. It
+  compiles in its own copy of DataFusion and its own Tokio runtime: 79 MB
+  installed, against 4.5 MB for `batchcorder`.
+- A host outside the provider's DataFusion major fails when a RemoteTable is
+  registered (`RuntimeError` from the provider's host check), not when it is
+  installed: the `datafusion` pin binds only when that extra is requested.
+
+## Amendment (2026-12-02): xorq-datafusion ships its own tee
+
+xorq-datafusion 0.4.0 runs DataFusion 56 and ships a native
+`xorq_datafusion.TeeTableProvider` with the same constructor and methods. The
+two DataFusion backends now sit on different majors, so each names its own
+provider class.
+
+- `tee_provider_class` on a backend replaces `tees_stream_scans = True`:
+  `xorq_datafusion` sets `xorq_datafusion.TeeTableProvider`, `datafusion` sets
+  `batchcorder_datafusion.TeeTableProvider`. A backend without it gets a
+  `StreamCache`. `remote_table_exec.py` imports neither provider at runtime.
+- `pyproject.toml` pins `xorq-datafusion==0.4.0`. `batchcorder-datafusion==55.0.0`
+  moves from the required dependencies to the `datafusion` extra, next to
+  `datafusion>=55,<56`; the previous amendment's size cost now applies only to
+  that extra.
+- The `datafusion` backend imports `batchcorder_datafusion` at module level, so
+  an install with `datafusion` but without the extra fails at backend import
+  (`ModuleNotFoundError`), not at RemoteTable registration.
+- Native-tee sessions carry `TeeFanoutRule`, so a sealed tee scan inside a
+  recursive CTE plans on `xorq_datafusion`. On `datafusion` it fails once a
+  batch has been evicted ("earliest cached batch has been evicted").
 
 ## References
 
@@ -303,3 +353,4 @@ ingestion and an optional disk spill path.
 - `python/xorq/expr/api.py` — `_transform_expr`, `remote_table_scope`, `to_pyarrow_batches`, `_pandas_execute`, `get_plans`
 - `python/xorq/expr/relations.py` — `RemoteTable`
 - [batchcorder on PyPI](https://pypi.org/project/batchcorder/)
+- [batchcorder-datafusion on PyPI](https://pypi.org/project/batchcorder-datafusion/)

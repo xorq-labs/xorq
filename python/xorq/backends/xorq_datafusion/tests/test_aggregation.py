@@ -8,6 +8,9 @@ from pytest import param
 import xorq.api as xo
 import xorq.common.exceptions as com
 import xorq.expr.datatypes as dt
+import xorq.vendor.ibis.expr.operations as ops
+import xorq.vendor.ibis.expr.types as ir
+from xorq.backends.xorq_datafusion import Backend
 from xorq.tests.util import assert_frame_equal, reduction_tolerance
 from xorq.vendor.ibis import _
 from xorq.vendor.ibis import literal as L
@@ -466,6 +469,148 @@ def test_quantile(
     assert pytest.approx(result) == expected
 
 
+QUANTILES = [0.1, 0.25, 0.5, 0.9]
+
+# group "c" is all NULL and group "d" is emptied by every `where` below: SQL
+# returns an array of NULLs there, which executes to NaN like pandas
+MULTI_QUANTILE_DF = pd.DataFrame(
+    {
+        "g": ["a", "a", "a", "a", "b", "b", "b", "c", "c", "d"],
+        "x": [1.0, 7.0, None, 2.5, 3.0, 5.0, -4.0, None, None, 9.0],
+        "y": [1, 7, 4, 2, 3, 5, -4, 6, 8, 9],
+    }
+)
+
+MULTI_QUANTILE_WHERES = [
+    param(None, slice(None), id="no_where"),
+    param(_.y < 6, MULTI_QUANTILE_DF.y < 6, id="where"),
+    param(
+        (_.y < 3) | _.x.isnull(),
+        (MULTI_QUANTILE_DF.y < 3) | MULTI_QUANTILE_DF.x.isna(),
+        id="or_where",
+    ),
+]
+
+
+def _assert_grouped_quantiles(
+    result: pd.DataFrame, expected: dict, abs: float | None = None
+) -> None:
+    actual = {key: list(value) for key, value in result.itertuples(index=False)}
+    assert actual.keys() == expected.keys()
+    for key, value in expected.items():
+        assert actual[key] == pytest.approx(value, abs=abs, nan_ok=True), key
+
+
+@pytest.mark.parametrize("column", [param("x", id="float"), param("y", id="int")])
+@pytest.mark.parametrize(("where", "mask"), MULTI_QUANTILE_WHERES)
+def test_multi_quantile_grouped_matches_pandas(
+    con: Backend, column: str, where: object, mask: object
+) -> None:
+    t = xo.memtable(MULTI_QUANTILE_DF)
+    expr = t.group_by("g").agg(q=t[column].quantile(QUANTILES, where=where))
+    assert expr.q.type() == dt.Array(dt.float64)
+    filtered = MULTI_QUANTILE_DF[mask]
+    expected = {
+        key: list(filtered.loc[filtered.g == key, column].quantile(QUANTILES))
+        for key in MULTI_QUANTILE_DF.g.unique()
+    }
+    _assert_grouped_quantiles(con.execute(expr), expected)
+
+
+@pytest.mark.parametrize(("where", "mask"), MULTI_QUANTILE_WHERES)
+def test_multi_quantile_matches_pandas(
+    con: Backend, where: object, mask: object
+) -> None:
+    t = xo.memtable(MULTI_QUANTILE_DF)
+    result = con.execute(t.x.quantile(QUANTILES, where=where))
+    expected = list(MULTI_QUANTILE_DF[mask].x.quantile(QUANTILES))
+    assert list(result) == pytest.approx(expected, nan_ok=True)
+
+
+def test_multi_quantile_of_all_null_column_is_nulls(con: Backend) -> None:
+    t = xo.memtable({"x": [None, None]}, schema={"x": "float64"})
+    assert np.isnan(con.execute(t.x.quantile(QUANTILES))).all()
+
+
+# t-digest error on 1000 evenly spaced values stays well inside 1% of the range
+APPROX_ABS_TOLERANCE = 10.0
+
+
+@pytest.mark.parametrize("column", [param("x", id="float"), param("y", id="int")])
+@pytest.mark.parametrize(
+    ("where", "mask"),
+    [
+        param(None, lambda df: slice(None), id="no_where"),
+        param(_.y > 300, lambda df: df.y > 300, id="where"),
+        param(
+            (_.y % 2 == 0) | (_.y > 500),
+            lambda df: (df.y % 2 == 0) | (df.y > 500),
+            id="or_where",
+        ),
+    ],
+)
+def test_approx_multi_quantile_grouped_within_tolerance(
+    con: Backend, column: str, where: object, mask: object
+) -> None:
+    n = 3000
+    df = pd.DataFrame(
+        {
+            "g": np.arange(n) % 3,
+            "x": [None if i % 50 == 0 else float(i // 3) for i in range(n)],
+            "y": np.arange(n) // 3,
+        }
+    )
+    t = xo.memtable(df)
+    expr = t.group_by("g").agg(q=t[column].approx_quantile(QUANTILES, where=where))
+    assert expr.q.type() == dt.Array(dt.float64)
+    filtered = df[mask(df)]
+    expected = {
+        key: list(filtered.loc[filtered.g == key, column].quantile(QUANTILES))
+        for key in range(3)
+    }
+    _assert_grouped_quantiles(con.execute(expr), expected, abs=APPROX_ABS_TOLERANCE)
+
+
+def test_approx_multi_quantile_of_all_null_column_is_nulls(con: Backend) -> None:
+    t = xo.memtable({"x": [None, None]}, schema={"x": "float64"})
+    assert np.isnan(con.execute(t.x.approx_quantile(QUANTILES))).all()
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        param(ops.MultiQuantile, id="exact"),
+        param(ops.ApproxMultiQuantile, id="approx"),
+    ],
+)
+@pytest.mark.parametrize(
+    "quantiles",
+    [
+        param(lambda: xo.array([L(0.25) + 0, L(0.75)]), id="non_literal"),
+        param(lambda: L([], type=dt.Array(dt.float64)), id="empty"),
+    ],
+)
+def test_multi_quantile_unsupported_quantiles_raise(
+    con: Backend, op: type[ops.MultiQuantile], quantiles: object
+) -> None:
+    # the public API only builds these ops from a non-empty list of literals;
+    # other quantile arrays reach the compiler through the op itself
+    t = xo.memtable(MULTI_QUANTILE_DF)
+    expr = t.agg(q=op(t.x, quantiles(), where=None).to_expr())
+    with pytest.raises(com.UnsupportedOperationError):
+        con.execute(expr)
+
+
+@pytest.mark.parametrize(
+    "method", [param("quantile", id="exact"), param("approx_quantile", id="approx")]
+)
+def test_multi_quantile_window_raises(con: Backend, method: str) -> None:
+    t = xo.memtable(MULTI_QUANTILE_DF)
+    expr = t.mutate(q=getattr(t.x, method)(QUANTILES).over(group_by="g"))
+    with pytest.raises(com.UnsupportedOperationError):
+        con.execute(expr)
+
+
 @pytest.mark.parametrize(
     "method,expected",
     [
@@ -484,3 +629,144 @@ def test_first_last_ordered_in_mutate(alltypes, con, method, expected):
     expr = t.mutate(new=method(t.val)).limit(10)
     actual = con.to_pyarrow(expr.new).to_pylist()
     assert actual == [expected] * 10
+
+
+def test_count_distinct_star(con):
+    t = xo.memtable({"a": [1, 1, 2, 2], "b": ["x", "x", "x", "y"]})
+    assert con.execute(t.nunique()) == 3
+    assert con.execute(t.nunique(where=t.a > 1)) == 2
+
+
+def test_count_distinct_star_counts_a_null_row(con):
+    t = xo.memtable({"a": [1, None, None]}, schema={"a": "int64"})
+    assert con.execute(t.nunique()) == con.execute(t.distinct().count()) == 2
+
+
+def test_group_key_shadowing_a_column_aggregates_the_column(con):
+    t = xo.memtable({"a": [1, 3, 2], "b": ["x", "x", "y"]})
+    expr = (
+        t.group_by(a=t.a % 2)
+        .agg(s=t.a.sum(), n=t.a.nunique(), m=t.nunique())
+        .order_by("a")
+    )
+    result = con.execute(expr).to_dict("records")
+    assert result == [
+        {"a": 0, "s": 2, "n": 1, "m": 1},
+        {"a": 1, "s": 4, "n": 2, "m": 2},
+    ]
+
+
+def _none_if_na(value: object) -> object:
+    return None if pd.isna(value) else value
+
+
+def _argextreme_candidates(df: pd.DataFrame, idx: str) -> set:
+    key = df.y.dropna()
+    if key.empty:
+        # pandas idxmax/idxmin raise on an all-NULL key; SQL returns NULL
+        return {None}
+    best = key.loc[getattr(key, idx)()]
+    # ties: pandas picks the first occurrence, SQL has no stable tie order,
+    # so any arg in the tied set is correct
+    return {_none_if_na(v) for v in df.x[df.y == best]}
+
+
+argextreme_params = [
+    pytest.param("argmax", "idxmax", id="argmax"),
+    pytest.param("argmin", "idxmin", id="argmin"),
+]
+
+
+@pytest.fixture
+def argextreme_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "g": ["a", "a", "a", "b", "b", "b", "c", "c"],
+            # NULL keys are skipped; the argmin row of "a" has a NULL arg,
+            # which is returned as is; "b" ties on its max key
+            "y": [3, None, 1, 5, 5, 2, None, None],
+            "x": [10, 20, None, 40, 50, 60, 70, 80],
+            "keep": [True, True, False, True, False, True, True, True],
+        }
+    )
+
+
+@pytest.fixture
+def argextreme_table(argextreme_df: pd.DataFrame) -> ir.Table:
+    return xo.memtable(
+        argextreme_df,
+        schema={"g": "string", "y": "int64", "x": "int64", "keep": "boolean"},
+    )
+
+
+@pytest.mark.parametrize(("method", "idx"), argextreme_params)
+def test_argextreme(
+    con: Backend,
+    argextreme_table: ir.Table,
+    argextreme_df: pd.DataFrame,
+    method: str,
+    idx: str,
+) -> None:
+    t = argextreme_table
+    expr = t.aggregate(r=getattr(t.x, method)(t.y))
+    result = _none_if_na(con.execute(expr).r.iat[0])
+    assert result in _argextreme_candidates(argextreme_df, idx)
+
+
+@pytest.mark.parametrize(("method", "idx"), argextreme_params)
+def test_argextreme_where(
+    con: Backend,
+    argextreme_table: ir.Table,
+    argextreme_df: pd.DataFrame,
+    method: str,
+    idx: str,
+) -> None:
+    t = argextreme_table
+    expr = t.aggregate(r=getattr(t.x, method)(t.y, where=t.keep))
+    result = _none_if_na(con.execute(expr).r.iat[0])
+    expected = _argextreme_candidates(argextreme_df[argextreme_df.keep], idx)
+    assert result in expected
+
+
+@pytest.mark.parametrize(("method", "idx"), argextreme_params)
+def test_argextreme_where_or_keeps_null_keys_out(
+    con: Backend, method: str, idx: str
+) -> None:
+    df = pd.DataFrame({"x": [7], "y": [None], "p": [False], "q": [True]})
+    t = xo.memtable(
+        df, schema={"x": "int64", "y": "int64", "p": "boolean", "q": "boolean"}
+    )
+    expr = t.aggregate(r=getattr(t.x, method)(t.y, where=t.p | t.q))
+    result = _none_if_na(con.execute(expr).r.iat[0])
+    assert result in _argextreme_candidates(df[df.p | df.q], idx)
+
+
+@pytest.mark.parametrize(("method", "idx"), argextreme_params)
+def test_argextreme_grouped(
+    con: Backend,
+    argextreme_table: ir.Table,
+    argextreme_df: pd.DataFrame,
+    method: str,
+    idx: str,
+) -> None:
+    t = argextreme_table
+    expr = t.group_by("g").aggregate(r=getattr(t.x, method)(t.y))
+    result = {g: _none_if_na(r) for g, r in con.execute(expr).itertuples(index=False)}
+    expected = {
+        g: _argextreme_candidates(group, idx) for g, group in argextreme_df.groupby("g")
+    }
+    assert result.keys() == expected.keys()
+    assert all(result[g] in expected[g] for g in expected)
+
+
+@pytest.mark.parametrize(
+    "method",
+    [pytest.param("argmax", id="argmax"), pytest.param("argmin", id="argmin")],
+)
+def test_argextreme_window_raises(
+    con: Backend, argextreme_table: ir.Table, method: str
+) -> None:
+    t = argextreme_table
+    expr = t.mutate(r=getattr(t.x, method)(t.y).over(group_by="g"))
+    with pytest.raises(com.UnsupportedOperationError):
+        con.execute(expr)

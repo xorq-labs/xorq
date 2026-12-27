@@ -237,7 +237,7 @@ class Expr(Immutable, Coercible):
         label_edges
             Show operation input names as edge labels
         verbose
-            Print the graphviz DOT code to stderr if [](`True`)
+            Print the graphviz DOT code to stderr if `True`
         node_attr
             Mapping of `(attribute, value)` pairs set for all nodes.
             Options are specified by the `graphviz` Python library.
@@ -371,10 +371,10 @@ class Expr(Immutable, Coercible):
         Parameters
         ----------
         use_default
-            If [](`True`) and the default backend isn't set, initialize the
+            If `True` and the default backend isn't set, initialize the
             default backend and use that. This should only be set to `True` for
             `.execute()`. For other contexts such as compilation, this option
-            doesn't make sense so the default value is [](`False`).
+            doesn't make sense so the default value is `False`.
 
         Returns
         -------
@@ -726,8 +726,39 @@ def _extract_catalog_tag_nodes(expr):
     )
 
 
-def _extract_sources(catalog_tag_nodes):
+def _extract_direct_catalog_tag_nodes(expr):
+    """Catalog tags reachable without descending below a catalog source.
+
+    A source's own sources belong to that source's sidecar, so composed_from
+    lists direct sources and transforms only. A transform is
+    this entry's own work, so the sources inside it are direct. Where the walk
+    stops is the lineage cut's own test, so the two never disagree.
+    """
+    from xorq.common.utils.graph_utils import (  # noqa: PLC0415
+        gen_children_of,
+        walk_nodes,
+    )
+    from xorq.common.utils.lineage_utils import (  # noqa: PLC0415
+        is_catalog_source_tag,
+    )
+    from xorq.expr.relations import HashingTag  # noqa: PLC0415
+
+    def children(node):
+        return () if is_catalog_source_tag(node) else tuple(gen_children_of(node))
+
     return tuple(
+        ht
+        for ht in (walk_nodes(HashingTag, expr, gen_children=children) or ())
+        if ht.metadata.get("tag") in frozenset(CatalogTag)
+    )
+
+
+def _extract_sources(catalog_tag_nodes):
+    """Each source and transform entry once, in first-seen order.
+
+    One entry loaded under two aliases is one item: the first one seen.
+    """
+    items = tuple(
         {
             "entry_name": ht.metadata.get("entry_name"),
             "alias": ht.metadata.get("alias"),
@@ -735,6 +766,10 @@ def _extract_sources(catalog_tag_nodes):
         }
         for ht in catalog_tag_nodes
         if ht.metadata.get("tag") in (CatalogTag.SOURCE, CatalogTag.TRANSFORM)
+    )
+    names = dict.fromkeys(item["entry_name"] for item in items)
+    return tuple(
+        next(item for item in items if item["entry_name"] == name) for name in names
     )
 
 
@@ -859,6 +894,32 @@ def _parse_lineage(raw):
             )
 
 
+# one (name, engine, sql, relations) entry per query in the expression plan
+SqlQueries = tuple[tuple[str, str, str, tuple[str, ...]], ...]
+
+
+def _normalize_sql_queries(value):
+    """Pad entries to (name, engine, sql, relations).
+
+    Entries from before relations were recorded have no relations element;
+    normalizing in the field converter keeps every construction path (from_dict,
+    evolve, direct construction) producing the shape consumers unpack. Malformed
+    entries degrade instead of failing the whole metadata parse: entries too
+    short to name a query are dropped, and a relations value that is not a
+    list reads as no relations.
+    """
+    return tuple(
+        (
+            q[0],
+            q[1],
+            q[2],
+            tuple(q[3]) if len(q) > 3 and isinstance(q[3], (tuple, list)) else (),
+        )
+        for q in value
+        if len(q) >= 3
+    )
+
+
 @frozen
 class ExprMetadata:
     kind: ExprKind = field(validator=instance_of(ExprKind))
@@ -875,7 +936,7 @@ class ExprMetadata:
         factory=tuple, validator=deep_iterable(instance_of(dict))
     )
     params: tuple = field(factory=tuple)
-    sql_queries: tuple[tuple[str, str, str], ...] = field(factory=tuple)
+    sql_queries: SqlQueries = field(factory=tuple, converter=_normalize_sql_queries)
     lineage: Optional[LineageDAG] = field(default=None, validator=_validate_lineage)
     builders: tuple[dict, ...] = field(
         factory=tuple, validator=deep_iterable(instance_of(dict))
@@ -887,6 +948,22 @@ class ExprMetadata:
         from xorq.common.utils.caching_utils import CacheKey  # noqa: PLC0415
 
         return CacheKey(**raw) if raw else None
+
+    @staticmethod
+    def _parse_sql_queries(data):
+        """Join the 3-element sql_queries entries with the sql_relations map.
+
+        Entries stay [name, engine, sql] on disk so readers that predate
+        relations keep parsing them; each query's relations live under the
+        parallel "sql_relations" key. Entries briefly written with inline
+        relations carry them as a 4th element.
+        """
+        relations = data.get("sql_relations") or {}
+        return tuple(
+            # the field converter normalizes shapes; only the join happens here
+            (*q, relations.get(q[0])) if len(q) == 3 else tuple(q)
+            for q in data.get("sql_queries") or ()
+        )
 
     @classmethod
     def from_dict(cls, data):
@@ -905,7 +982,7 @@ class ExprMetadata:
             projected_cache_key=cls._parse_cache_key(data.get("cache_keys")),
             composed_from=tuple(data.get("composed_from") or data.get("sources") or ()),
             params=tuple(data.get("params") or ()),
-            sql_queries=tuple(tuple(q) for q in data.get("sql_queries", ())),
+            sql_queries=cls._parse_sql_queries(data),
             lineage=_parse_lineage(data.get("lineage")),
             builders=tuple(data.get("builders", ())),
         )
@@ -926,7 +1003,6 @@ class ExprMetadata:
         validate_params(expr)
 
         unbound_node = _extract_unbound_node(expr)
-        catalog_tag_nodes = _extract_catalog_tag_nodes(expr)
         builders = _extract_builders(expr)
 
         tags = expr.ls.tags
@@ -938,7 +1014,7 @@ class ExprMetadata:
             else ParquetDummySnapshotCache.from_kwargs()
         )
         projected_cache_key = CacheKey(
-            key=cache.calc_key(expr.as_table()),
+            key=cache.project_key(expr.as_table()),
             relative_path=str(cache.storage.relative_path),
         )
 
@@ -957,7 +1033,7 @@ class ExprMetadata:
             schema_out=expr.as_table().schema(),
             root_tag=root_tag,
             projected_cache_key=projected_cache_key,
-            composed_from=_extract_sources(catalog_tag_nodes),
+            composed_from=_extract_sources(_extract_direct_catalog_tag_nodes(expr)),
             params=named_params,
             builders=builders,
         )
@@ -984,9 +1060,19 @@ class ExprMetadata:
                     "composed_from",
                     list(self.composed_from) if self.composed_from else None,
                 ),
+                # sql_queries entries stay [name, engine, sql] so readers that
+                # predate relations keep parsing them; relations go in the
+                # parallel sql_relations map those readers ignore.
                 (
                     "sql_queries",
-                    [list(q) for q in self.sql_queries] if self.sql_queries else None,
+                    [list(q[:3]) for q in self.sql_queries]
+                    if self.sql_queries
+                    else None,
+                ),
+                (
+                    "sql_relations",
+                    {q[0]: list(q[3]) for q in self.sql_queries if len(q) > 3 and q[3]}
+                    or None,
                 ),
                 (
                     "lineage",
@@ -1182,6 +1268,20 @@ class LETSQLAccessor:
         )
 
     @property
+    def reads(self) -> tuple:
+        """All `Read` operations in the expression graph.
+
+        Returns
+        -------
+        tuple
+            Every `Read` in the graph, outermost first.
+        """
+        from xorq.common.utils.graph_utils import walk_nodes
+        from xorq.expr.relations import Read
+
+        return walk_nodes((Read,), self.expr)
+
+    @property
     def is_cached(self) -> bool:
         """Whether the root op is a `CachedNode`.
 
@@ -1355,6 +1455,11 @@ class LETSQLAccessor:
 
         Raises
         ------
+        SessionTableCollisionError
+            When the cache keys the expression with a snapshot key and two
+            sessions hold a table it reads under one key, as executing it
+            would; `get_key`, `get_keys`, `get_cache_path` and
+            `get_cache_paths` raise it too.
         Exception
             Propagates any error raised by the cache storage while probing
             for the key (filesystem or database access inside

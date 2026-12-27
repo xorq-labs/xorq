@@ -1,5 +1,8 @@
+import datetime
+import threading
 from operator import methodcaller
 
+import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
@@ -11,6 +14,8 @@ from xorq.caching import (
     SourceSnapshotCache,
 )
 from xorq.common.utils.dasher import tokenize
+from xorq.common.utils.defer_utils import infer_csv_schema_pandas
+from xorq.config import options
 from xorq.tests.util import assert_frame_equal
 
 
@@ -120,6 +125,99 @@ def test_can_deferred_read(sqlite_con, file_format, request):
     assert not read.execute().empty
 
 
+def test_deferred_read_csv_keeps_schema(astronauts_csv_path, tmp_path):
+    con = xo.sqlite.connect(tmp_path / "warehouse.sqlite")
+    schema = xo.schema(
+        {**infer_csv_schema_pandas(astronauts_csv_path), "id": "float64"}
+    )
+    xo.deferred_read_csv(
+        astronauts_csv_path, con=con, schema=schema, table_name="astronauts"
+    ).execute()
+    assert con.table("astronauts").schema() == schema
+
+
+@pytest.mark.parametrize(
+    ("database", "kwargs"),
+    [
+        (None, {}),
+        ("file::memory:", {"uri": True}),
+        ("file:x?mode=memory", {"uri": True}),
+    ],
+)
+def test_is_in_memory(database, kwargs):
+    assert xo.sqlite.connect(database, **kwargs).is_in_memory()
+
+
+def test_is_in_memory_false_for_file_under_memory_dir(tmp_path):
+    path = tmp_path / "memory" / "warehouse.sqlite"
+    path.parent.mkdir()
+    assert not xo.sqlite.connect(path).is_in_memory()
+
+
+def test_is_in_memory_from_another_thread():
+    # expression hashing asks is_in_memory, and may run off the connecting
+    # thread; sqlite3 objects refuse use from any other thread
+    con = xo.sqlite.connect()
+    result = []
+    thread = threading.Thread(target=lambda: result.append(con.is_in_memory()))
+    thread.start()
+    thread.join()
+    assert result == [True]
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda path, con: con.read_csv(path, "astronauts"),
+        lambda path, con: xo.deferred_read_csv(path, con=con),
+    ],
+    ids=["direct", "deferred"],
+)
+def test_read_csv_on_swapped_default_backend(astronauts_csv_path, monkeypatch, read):
+    # the default backend is user-settable; duckdb's read_csv rejects schema=
+    # and deferred_read_csv always records one
+    monkeypatch.setattr(options, "default_backend", xo.duckdb.connect())
+    assert not read(astronauts_csv_path, xo.sqlite.connect()).execute().empty
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda path, con, schema: con.read_csv(path, "padded", schema=schema),
+        lambda path, con, schema: xo.deferred_read_csv(
+            path, con=con, schema=schema, table_name="padded"
+        ),
+    ],
+    ids=["direct", "deferred"],
+)
+@pytest.mark.parametrize("in_memory", [True, False], ids=["memory", "file"])
+def test_read_csv_schema_on_pandas_default_backend(
+    tmp_path, monkeypatch, read, in_memory
+):
+    # with pandas as the default backend a supplied schema used to be dropped
+    # on the way to the reader: ids 001/002 were stored as integers 1/2
+    monkeypatch.setattr(options, "default_backend", xo.pandas.connect())
+    path = tmp_path / "zero_padded.csv"
+    path.write_text("id,region\n001,north\n002,south\n")
+    schema = xo.schema({"id": "string", "region": "string"})
+    con = xo.sqlite.connect(None if in_memory else tmp_path / "warehouse.sqlite")
+    assert read(path, con, schema).execute()["id"].tolist() == ["001", "002"]
+    assert con.table("padded").schema() == schema
+
+
+def test_read_csv_missing_ints_on_pandas_default_backend(tmp_path, monkeypatch):
+    # pandas reads a nullable int schema with its Int64 dtype, which comes
+    # back through the arrow metadata as pd.NA; sqlite3 binds only None
+    monkeypatch.setattr(options, "default_backend", xo.pandas.connect())
+    path = tmp_path / "missing.csv"
+    path.write_text("k,n\na,1\nb,\nc,3\n")
+    schema = xo.schema({"k": "string", "n": "int64"})
+    t = xo.sqlite.connect().read_csv(path, "missing", schema=schema)
+    assert t.count().execute() == 3
+    assert t.n.sum().execute() == 4
+    assert t.filter(t.n.isnull()).k.execute().tolist() == ["b"]
+
+
 def test_sqlite_snapshot(con_snapshot):
     con_snapshot(xo.sqlite.connect())
 
@@ -141,3 +239,15 @@ def test_can_train_test_split(sqlite_con, astronauts_parquet_path):
     (train, test) = xo.train_test_splits(t, 0.2)
     assert train.execute() is not None
     assert test.execute() is not None
+
+
+def test_time_values_execute(sqlite_con):
+    # sqlite hands time back as text; it used to be cast to a duration, which
+    # arrow cannot turn into time64, and a time literal came back as Timedelta
+    t = sqlite_con.create_table(
+        "clocks", pd.DataFrame({"ts": pd.to_datetime(["2024-01-01 12:30:00"])})
+    )
+    assert t.ts.time().execute().tolist() == [datetime.time(12, 30)]
+    assert sqlite_con.execute(xo.literal(datetime.time(12, 30))) == datetime.time(
+        12, 30
+    )

@@ -97,15 +97,15 @@ def test_yaml_roundtrip_preserves_hashing_tag(t, compiler):
     assert roundtrip_expr.schema() == expr.schema()
 
 
-def test_yaml_snapshot_hash_stored(t, compiler):
-    """snapshot_hash is stored after YAML serialization for HashingTag."""
+def test_yaml_node_hash_stored(t, compiler):
+    """node_hash is stored after YAML serialization for HashingTag."""
     expr = t.hashing_tag("v1")
     yaml_dict = compiler.to_yaml(expr)
 
     node_ref = yaml_dict["expression"][RefEnum.node_ref]
     expression = yaml_dict["definitions"][RegistryEnum.nodes][node_ref]
 
-    assert "snapshot_hash" in expression
+    assert "node_hash" in expression
 
 
 def test_nested_tag_outer_stripped_inner_preserved(t):

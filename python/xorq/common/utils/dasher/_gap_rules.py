@@ -12,14 +12,17 @@ import operator
 import types
 from typing import TYPE_CHECKING
 
+import attrs
+import numpy as np
 import toolz
+from xorq_dasher.rules.fallback import normalize_object_fallback
 from xorq_dasher.rules.functions import normalize_function
+from xorq_dasher.rules.other import normalize_numpy_array_function_dispatcher
 
 from xorq.common.utils.inspect_utils import get_partial_arguments
 
 
 if TYPE_CHECKING:
-    import numpy as np
     import pandas as pd
     from sklearn.utils._param_validation import (
         Hidden as _SklearnHidden,  # noqa: PLC2701
@@ -43,16 +46,85 @@ def _extract_methodcaller_fields(
     return constructor_args[0], constructor_args[1:], {}
 
 
-def normalize_attrs(obj: object) -> tuple:
-    """Stable normalization for any ``attrs.frozen`` object.
+_NUMPY_DISPATCHER = type(np.mean)
 
-    Used by classes that previously aliased ``__dask_tokenize__ = normalize_attrs``.
+
+def normalize_attrs(obj: object) -> tuple:
+    """Normalize an attrs instance (frozen or mutable) by its declared fields.
+
+    Applied by :func:`normalize_object_or_attrs` to attrs classes that do not
+    define ``__dasher_tokenize__``.
     """
     if not hasattr(type(obj), "__attrs_attrs__"):
         raise TypeError(
             f"normalize_attrs expected an attrs class, got {type(obj).__name__!r}"
         )
-    return tuple(sorted(obj.__getstate__().items()))
+    # Read the declared fields, not ``__getstate__``: a ``slots=False`` class's
+    # state is its whole ``__dict__`` (cached_property values included), and
+    # Python 3.10 has no ``object.__getstate__`` at all.
+    return tuple(
+        sorted((a.name, getattr(obj, a.name)) for a in attrs.fields(type(obj)))
+    )
+
+
+def normalize_object_or_attrs(obj: object) -> tuple:
+    """Fallback for ``builtins.object``: an attrs instance without its own
+    ``__dasher_tokenize__`` normalizes by its fields; anything else defers to
+    xorq_dasher's fallback (call ``__dasher_tokenize__`` or raise).
+
+    numpy scalars and arrays (a RandomState's state is one) and numpy's
+    array-function dispatchers (``np.mean``) are handled here rather than by
+    their own rules: a new rule key moves the rules fingerprint and with it
+    every build hash, while these types used to raise.
+    """
+    match obj:
+        case _ if hasattr(obj, "__dasher_tokenize__"):
+            return normalize_object_fallback(obj)
+        case _ if attrs.has(type(obj)):
+            return normalize_attrs(obj)
+        # numpy >= 1.25 names this class ``numpy._ArrayFunctionDispatcher``;
+        # xorq_dasher keys its rule on private ``_multiarray_umath`` paths,
+        # which never match. Older numpy dispatches through plain functions
+        # that close over themselves, which the function rule cannot hash.
+        # The normalizer keys on name and module only, which is sound for
+        # numpy's own dispatchers (bodies change with the numpy version) but
+        # not for third-party ones, which keep raising.
+        # ``np._NoValue`` is a default sentinel many numpy-facing functions use.
+        case _ if type(obj) is _NUMPY_DISPATCHER and (
+            obj.__module__.partition(".")[0] == "numpy"
+        ):
+            return normalize_numpy_array_function_dispatcher(obj)
+        case _ if obj is np._NoValue:  # xorq-style: disable=protected-access
+            return ("numpy", "_NoValue")
+        # obj.dtype goes through the numpy.dtype rule, which keeps structured
+        # field names. ndarray subclasses (MaskedArray's mask, matrix) carry
+        # state the buffer does not, so only a plain ndarray goes here.
+        case _ if isinstance(obj, np.generic) or type(obj) is np.ndarray:
+            # the dtype names the type; type names are aliases and move
+            # between numpy majors (bool_ became bool)
+            kind = "ndarray" if isinstance(obj, np.ndarray) else "scalar"
+            return ("numpy", kind, obj.dtype, obj.shape, _numpy_values(obj))
+        case _:
+            return normalize_object_fallback(obj)
+
+
+def _numpy_values(obj: np.generic | np.ndarray) -> object:
+    """The content of a numpy value, without the padding its buffer may carry.
+
+    Raw bytes are exact and cheap, but a longdouble (x87 extended: 10 value
+    bytes in 12 or 16) and an aligned structured dtype carry padding that
+    numpy leaves uninitialised, so equal values can differ there. Those go by
+    value: str is numpy's shortest round-trip form of a longdouble, whose
+    .item() is itself. Tokens are exact bits otherwise, so -0.0 and 0.0, or
+    NaNs with different payloads, are different values here.
+    """
+    match obj.dtype:
+        case dtype if dtype.type in (np.longdouble, np.clongdouble):
+            return tuple(map(str, np.ravel(obj).tolist()))
+        case dtype if dtype.hasobject or dtype.names:
+            return obj.tolist()
+        case _:
+            return obj.tobytes()
 
 
 def normalize_lru_cache(func: functools._lru_cache_wrapper) -> tuple:
@@ -179,6 +251,7 @@ __all__ = [
     "normalize_lru_cache",
     "normalize_methodcaller",
     "normalize_numpy_dtype",
+    "normalize_object_or_attrs",
     "normalize_pandas_dataframe",
     "normalize_pandas_series",
     "normalize_property",

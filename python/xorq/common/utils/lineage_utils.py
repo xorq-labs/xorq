@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from functools import singledispatch
@@ -12,6 +13,9 @@ from attrs.validators import instance_of
 import xorq.expr.relations as rel
 import xorq.expr.udf as udf
 import xorq.vendor.ibis.expr.operations as ops
+from xorq.caching.strategy import SnapshotStrategy
+from xorq.catalog.enums import CatalogTag
+from xorq.common.exceptions import LocalReadPathWarning
 from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.dasher import tokenize
 from xorq.common.utils.graph_utils import (
@@ -19,26 +23,41 @@ from xorq.common.utils.graph_utils import (
     find_all_sources,
     gen_children_flight_leaf,
     gen_children_of,
+    postorder,
     to_node,
+    walk_nodes,
 )
+from xorq.common.utils.name_utils import is_generated_name
+from xorq.common.utils.redact_utils import SECRET_HINTS
+from xorq.common.utils.session_utils import is_in_memory_sqlite
+from xorq.ibis_yaml.common import TranslationContext, tuplify
+from xorq.ibis_yaml.utils import to_profile_name
+from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.expr.operations.core import Node
 
 
 __all__ = [
     "CAPABILITY_REGISTRY",
     "COLUMN_KIND",
+    "JoinedLineage",
     "LineageDAG",
     "LineageRow",
     "base_kind",
     "build_column_trees",
     "build_tree",
+    "catalog_source_remote_tables",
     "compact_lineage_rows",
     "compact_node_label",
     "extract_lineage_dag",
     "format_compact_lineage",
     "format_mermaid_lineage",
+    "expand_upstream_leaves",
+    "is_catalog_source_tag",
+    "join_upstream_lineage",
     "node_columns",
     "schema_diff",
+    "source_leaf_of",
+    "upstream_prefix",
 ]
 
 
@@ -148,9 +167,6 @@ def _schema_dict(schema: Any) -> dict[str, str] | None:
     return {k: str(v) for k, v in schema.items()}
 
 
-_SECRET_HINTS = ("password", "passwd", "secret", "token", "credential", "api_key")
-
-
 def _redact(key: str, value: Any) -> Any:
     """Drop credential-looking read kwargs; strip userinfo from URI values.
 
@@ -158,7 +174,7 @@ def _redact(key: str, value: Any) -> Any:
     next to the build -- a ``postgres://user:pw@host/db`` uri must not travel
     with it.
     """
-    if any(hint in key.lower() for hint in _SECRET_HINTS):
+    if any(hint in key.lower() for hint in SECRET_HINTS):
         return "***"
     if isinstance(value, str) and "://" in value:
         scheme, _, rest = value.partition("://")
@@ -393,9 +409,16 @@ def _(node: rel.RemoteTable) -> dict[str, Any]:
 @_boundary_extras.register
 def _(node: rel.Read) -> dict[str, Any]:
     kwargs = dict(getattr(node, "read_kwargs", None) or ())
+    if (read_path := kwargs.get("read_path")) is not None:
+        # a table bundled into a build: its hash_path is absolute under the
+        # build's temporary dir; record the build-relative path, as expr.yaml
+        # does, so the sidecar is the same on every build
+        kwargs["hash_path"] = read_path
     method_name = getattr(node, "method_name", None)
     extras: dict[str, Any] = {
         "backend": _backend_label(node),
+        # a build stores each in-memory table as a Read under the table's name
+        "table_name": getattr(node, "name", None),
         "read_kind": method_name,
         "format": _read_format(method_name),
         "path_or_uri": _read_path_or_uri(kwargs),
@@ -709,7 +732,13 @@ def _(node: ops.Literal) -> str:
     return f"Literal: {node.value}"
 
 
-LINEAGE_VERSION = 2
+# 4: an entry's lineage stops at its catalog sources: the
+# RemoteTable under each catalog-source tag is written with no children.
+# 5: a build's lineage is the graph its expr.yaml stores: each bundled table
+# is a ``Read`` (boundary kind ``ingestion``) with a build-relative path, and
+# every relation's ``node_hash`` is expr.yaml's. Readers treat 5 as 4: the
+# graph is still cut at catalog sources (every ``version < 4`` check holds).
+LINEAGE_VERSION = 5
 ROOT_SCOPE = "root"
 
 
@@ -734,7 +763,7 @@ class LineageDAG:
     """Typed container for a serialisable, self-contained lineage DAG.
 
     Storage model (a): ONE shared node table (outer + all nested Flight lineage),
-    deduped by ``snapshot_hash``; edges are scope-tagged ``{from, to, scope}``
+    deduped by ``node_hash``; edges are scope-tagged ``{from, to, scope}``
     (``"root"`` for the outer graph, the owning Flight label for nested edges).
     ``compact()`` and ``scope()`` are computed *views* over this table, not
     stored sub-documents.
@@ -779,7 +808,7 @@ class LineageDAG:
     def resolve(self, handle: Any) -> tuple[dict, ...]:
         """Resolve a handle to node dict(s).
 
-        Accepts a ``snapshot_hash``, an ``@label`` id, a tag string, a
+        Accepts a ``node_hash``, an ``@label`` id, a tag string, a
         ``boundary_kind``, or a predicate callable over node dicts.
         """
         by_id = self.by_id
@@ -790,7 +819,8 @@ class LineageDAG:
         matches = tuple(
             n
             for n in self.nodes
-            if n.get("snapshot_hash") == handle
+            # a sidecar written before LINEAGE_VERSION 3 calls it snapshot_hash
+            if n.get("node_hash", n.get("snapshot_hash")) == handle
             or handle in (n.get("boundary_kind"), base_kind(n.get("boundary_kind")))
         )
         if matches:
@@ -982,7 +1012,27 @@ def _arg_token(value: Any, node_hash: Callable[[Node], str]) -> Any:
         return tuple((str(k), _arg_token(v, node_hash)) for k, v in value.items())
     if isinstance(value, (tuple, list)):
         return tuple(_arg_token(v, node_hash) for v in value)
+    if isinstance(value, BaseBackend):
+        # the profile as a node_hash hashes it, without the process-local idx,
+        # unless only the idx tells two sessions' data apart
+        profile = value._profile  # xorq-style: disable=protected-access
+        return tuplify(
+            to_profile_name(value), snapshot=not is_in_memory_sqlite(profile)
+        )
     return str(value)
+
+
+def _arg_nodes(value: Any) -> tuple[Node, ...]:
+    """The nodes :func:`_arg_token` hashes inside one op argument, in order."""
+    match value:
+        case Node():
+            return (value,)
+        case Mapping():
+            return tuple(n for v in value.values() for n in _arg_nodes(v))
+        case tuple() | list():
+            return tuple(n for v in value for n in _arg_nodes(v))
+        case _:
+            return ()
 
 
 def _structural_token(node: Node, node_hash: Callable[[Node], str]) -> str:
@@ -1001,41 +1051,78 @@ def _structural_token(node: Node, node_hash: Callable[[Node], str]) -> str:
     )
 
 
-def make_node_hasher() -> Callable[[Node], str]:
+def make_node_hasher(
+    context: TranslationContext | None = None,
+) -> Callable[[Node], str]:
     """Return a memoized ``node -> hash`` function for one extraction pass.
 
-    Relations hash with :func:`content_hash` -- the identity ``ibis_yaml`` stores
-    as ``snapshot_hash``, so a relation cross-references between expr.yaml and the
-    sidecar by hash. Everything else (``Field``, ``Literal``, ``SortKey``,
-    ``JoinLink``, …) gets a structural token: ``content_hash`` snapshot-normalizes
-    and may compile to SQL, which is both wasted work and outright unsupported for
-    some value ops (a ``SortKey`` cannot be re-projected), and none of them appear
-    as expr.yaml nodes anyway. Both forms are deterministic, so dedup is stable
-    across runs.
+    Relations hash with :func:`content_hash`, the identity ``ibis_yaml`` stores
+    as ``node_hash``. A relation yaml cannot serialize, and every value op
+    (``Field``, ``Literal``, ``SortKey``, ``JoinLink``, ...), gets a structural
+    token instead: value ops never appear as expr.yaml nodes, so translating
+    them would buy no cross-reference. Both forms hash what ``tuplify`` keeps, so
+    dedup is stable across runs except for a process-local value no handler
+    marks, such as a backend table's generated name or an unnamed
+    ``ibis.param``'s counter.
     """
-    memo: dict[Node, str] = {}
 
-    def node_hash(node: Node) -> str:
-        if (hashed := memo.get(node)) is not None:
-            return hashed
-        hashed = None
+    memo: dict[Node, str] = {}
+    # one translation context and one warmed set: the graph is translated
+    # once, children first. A caller that already translated the graph, as
+    # the build does for expr.yaml, passes its context so nothing is
+    # translated twice.
+    context = TranslationContext() if context is None else context
+    warmed: set[Node] = set()
+
+    def children(node: Node) -> tuple[Node, ...]:
+        # A relation content_hash covers stops the walk; any other node needs
+        # its argument nodes hashed first.
+        if node in memo:
+            return ()
         if isinstance(node, ops.Relation):
             try:
-                hashed = content_hash(node)
+                memo[node] = content_hash(node, context, warmed)
+                return ()
             except Exception:  # noqa: BLE001 - lineage must never break a build
-                hashed = None
-        if hashed is None:
-            hashed = _structural_token(node, node_hash)
-        memo[node] = hashed
-        return hashed
+                pass
+        return tuple(
+            n
+            for name in getattr(node, "__argnames__", ())
+            for n in _arg_nodes(getattr(node, name, None))
+        )
+
+    def node_hash(node: Node) -> str:
+        # Children first, so each structural token finds its argument hashes
+        # in the memo and the graph's depth never reaches the Python stack.
+        for n in postorder(node, children=children):
+            if n not in memo:
+                memo[n] = _structural_token(n, memo.__getitem__)
+        return memo[node]
 
     return node_hash
 
 
-def _node_dict(node: Node, label: str, snapshot_hash: str) -> dict:
+def _original_location(original: Node | None) -> Any:
+    """Where a bundled read's file came from: the read the build replaced.
+
+    A build bundles a local file it reads (``relocate_reads``) under
+    ``reads/``; its lineage node then shows that bundled path, and this the
+    path or URI the expression read. A bundled memtable or backend table
+    has no file to name.
+    """
+    match original:
+        case rel.Read():
+            return _read_path_or_uri(dict(original.read_kwargs or ()))
+        case _:
+            return None
+
+
+def _node_dict(
+    node: Node, label: str, node_hash: str, original: Node | None = None
+) -> dict:
     d: dict[str, Any] = {
         "id": label,
-        "snapshot_hash": snapshot_hash,
+        "node_hash": node_hash,
         "type": type(node).__name__,
         "label": format_node(node),
     }
@@ -1046,6 +1133,8 @@ def _node_dict(node: Node, label: str, snapshot_hash: str) -> dict:
         for k, v in _boundary_extras(node).items():
             if v is not None:
                 d[k] = v
+        if (location := _original_location(original)) is not None:
+            d["original_location"] = location
     else:
         d["is_boundary"] = False
     schema = _schema_dict(getattr(node, "schema", None))
@@ -1056,7 +1145,319 @@ def _node_dict(node: Node, label: str, snapshot_hash: str) -> dict:
     return d
 
 
-def extract_lineage_dag(expr: Any) -> LineageDAG:
+def is_catalog_source_tag(node: Node) -> bool:
+    """A ``catalog-source`` tag over a RemoteTable: one upstream catalog entry
+    as ``catalog.load`` wraps it. Every reader that stops at a source uses this."""
+    return (
+        isinstance(node, rel.HashingTag)
+        and node.metadata.get("tag") == CatalogTag.SOURCE
+        and isinstance(node.parent, rel.RemoteTable)
+    )
+
+
+def catalog_source_remote_tables(expr: Any) -> frozenset[rel.RemoteTable]:
+    """The RemoteTables directly under this expression's catalog-source tags.
+
+    Each one wraps a whole upstream catalog entry (``catalog.load``). An
+    entry's written metadata stops there: the upstream's lineage and SQL are
+    the upstream's own sidecar's. Sources inside a bound transform count, since
+    a transform is this entry's own work; the walk never descends below a
+    source, so sources of sources are not included.
+    """
+
+    def children(node: Node) -> tuple[Node, ...]:
+        return () if is_catalog_source_tag(node) else tuple(gen_children_of(node))
+
+    return frozenset(
+        tag.parent
+        for tag in walk_nodes(rel.HashingTag, expr, gen_children=children)
+        if is_catalog_source_tag(tag)
+    )
+
+
+# ── Joining an entry's lineage to its upstreams' ──────────────────────
+#
+# From LINEAGE_VERSION 4 an entry's lineage stops at its catalog sources: the
+# RemoteTable under each catalog-source tag is a leaf, and the upstream's graph
+# is in the upstream's own sidecar. A reader that wants the whole graph joins
+# the two back together here; `xorq catalog lineage --upstreams` and the TUI's
+# Lineage panel both call this.
+
+
+@frozen
+class JoinedLineage:
+    """A lineage DAG with its upstreams spliced in, and what was left out.
+
+    ``notes`` says, one line per upstream left unexpanded, why: its source tag
+    names no entry, it is not in the catalog, its sidecar could not be read,
+    it has no lineage, or the depth bound was reached. A version 3 upstream is
+    not noted: it is spliced in as written, its own upstreams already inline.
+    A version 3 root has nothing to join, and its one note says so.
+    """
+
+    dag: LineageDAG
+    notes: tuple[str, ...] = ()
+
+
+def _source_leaves(dag: LineageDAG) -> tuple[tuple[dict, str, str], ...]:
+    """(catalog-source tag node, RemoteTable id under it, edge scope) per source."""
+    by_id = dag.by_id
+
+    def is_source_tag(node: dict) -> bool:
+        meta = node.get("tag_metadata")
+        return isinstance(meta, Mapping) and meta.get("tag") == CatalogTag.SOURCE
+
+    return tuple(
+        (by_id[e["from"]], e["to"], e["scope"])
+        for e in map(_norm_edge, dag.edges)
+        if is_source_tag(by_id.get(e["from"], {}))
+        and by_id.get(e["to"], {}).get("type") == "RemoteTable"
+    )
+
+
+def _prefixed(dag: LineageDAG, prefix: str, scope: str) -> tuple[tuple, tuple]:
+    """*dag*'s nodes and edges with every id prefixed, its root scope as *scope*.
+
+    Ids are per-document handles (``@join_chain_2``), so two entries' ids
+    collide; the upstream's ``entry_name`` keeps them apart. A node keeps its
+    ``node_hash``, so a hash still finds the node wherever it was spliced.
+    """
+
+    def rename(node_id: str) -> str:
+        return f"{prefix}{node_id}"
+
+    nodes = tuple(
+        {
+            **node,
+            "id": rename(node["id"]),
+            **(
+                {"nested_root": rename(node["nested_root"])}
+                if node.get("nested_root") is not None
+                else {}
+            ),
+        }
+        for node in dag.nodes
+    )
+    edges = tuple(
+        {
+            "from": rename(e["from"]),
+            "to": rename(e["to"]),
+            "scope": scope if e["scope"] == ROOT_SCOPE else rename(e["scope"]),
+        }
+        for e in map(_norm_edge, dag.edges)
+    )
+    return nodes, edges
+
+
+def _source_name(tag: dict) -> str:
+    meta = tag["tag_metadata"]
+    entry_name = meta.get("entry_name")
+    return f"{meta['alias']} ({entry_name})" if meta.get("alias") else f"{entry_name}"
+
+
+def _read_upstream(
+    lineage_of: Callable[[str], LineageDAG | None], entry_name: str
+) -> LineageDAG | None | Exception:
+    try:
+        return lineage_of(entry_name)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        # What an unreadable sidecar raises: bad YAML (ValueError), a lineage
+        # without its keys (KeyError), a document of the wrong shape
+        # (TypeError). One upstream's broken sidecar is a note, not the end of
+        # the join; anything else is a bug and propagates.
+        return error
+
+
+def _splice_upstream(
+    tag: dict,
+    leaf: str,
+    scope: str,
+    lineage_of: Callable[[str], LineageDAG | None],
+    inner: Callable[[LineageDAG], JoinedLineage],
+) -> tuple[tuple, tuple, tuple]:
+    """(nodes, edges, notes) that hang one source's upstream under its leaf.
+
+    *inner* is what is done to a version 4 upstream's own lineage before it is
+    spliced: join its upstreams in turn, or leave it as it is. A version 3
+    upstream already holds its own upstreams, so it is spliced as written.
+    """
+    entry_name = tag["tag_metadata"].get("entry_name")
+
+    def hang(joined: JoinedLineage) -> tuple[tuple, tuple, tuple]:
+        # A leaf already inside a spliced upstream carries that upstream's
+        # prefix; keep it, so an id names the whole path of entries.
+        prefix = f"{leaf.rpartition('@')[0]}{entry_name}:"
+        nodes, edges = _prefixed(joined.dag, prefix, scope)
+        link = {"from": leaf, "to": f"{prefix}{joined.dag.root}", "scope": scope}
+        return nodes, (link, *edges), joined.notes
+
+    def note(text: str) -> tuple[tuple, tuple, tuple]:
+        return (), (), (f"{_source_name(tag)}: {text}",)
+
+    if entry_name is None:
+        return (), (), (f"{leaf}: its source tag names no entry, not expanded",)
+    match _read_upstream(lineage_of, entry_name):
+        case None:
+            return note("not in this catalog, not expanded")
+        case Exception() as error:
+            return note(
+                f"its sidecar could not be read ({type(error).__name__}), not expanded"
+            )
+        case LineageDAG(nodes=()):
+            return note("has no lineage, not expanded")
+        case LineageDAG(version=version) as upstream if version < 4:
+            return hang(JoinedLineage(dag=upstream))
+        case LineageDAG() as upstream:
+            return hang(inner(upstream))
+        case _:
+            raise TypeError(f"lineage_of({entry_name!r}) returned a non-DAG")
+
+
+def _merged(dag: LineageDAG, splices: tuple[tuple, ...], notes=()) -> JoinedLineage:
+    """*dag* with every splice added, each node, edge and note kept once.
+
+    The same upstream loaded twice is spliced twice under the same prefix.
+    """
+    nodes = {
+        node["id"]: node
+        for node in (*dag.nodes, *(n for ns, _, _ in splices for n in ns))
+    }
+    edges = dict.fromkeys(
+        (e["from"], e["to"], e["scope"])
+        for e in (
+            *map(_norm_edge, dag.edges),
+            *(e for _, es, _ in splices for e in es),
+        )
+    )
+    return JoinedLineage(
+        dag=evolve(
+            dag,
+            nodes=tuple(nodes.values()),
+            edges=tuple({"from": f, "to": t, "scope": sc} for f, t, sc in edges),
+        ),
+        notes=tuple(
+            dict.fromkeys((*notes, *(note for _, _, ns in splices for note in ns)))
+        ),
+    )
+
+
+def join_upstream_lineage(
+    dag: LineageDAG,
+    lineage_of: Callable[[str], LineageDAG | None],
+    depth: int,
+) -> JoinedLineage:
+    """Splice each catalog source's own lineage under its RemoteTable leaf.
+
+    *lineage_of* maps an ``entry_name`` to that entry's stored lineage, or
+    ``None`` when the catalog does not hold it; it may raise OSError,
+    ValueError, KeyError or TypeError for a sidecar it cannot read. *depth* is
+    how many entry levels to join: 1 splices the direct upstreams and leaves
+    theirs as leaves.
+
+    An upstream with lineage version 3 or lower is spliced as written and not
+    descended into: such a sidecar already holds its own upstreams. An entry of
+    that version has nothing to join. A sidecar *lineage_of* cannot read does
+    not raise here: it is named in ``notes``, as is whatever else is not
+    expanded. Any other exception from *lineage_of* propagates, and a value
+    that is neither a DAG nor ``None`` raises TypeError. The overlays are the
+    root entry's own.
+    """
+    if dag.version < 4:
+        return JoinedLineage(
+            dag=dag,
+            notes=(
+                f"lineage version {dag.version} holds its upstreams inline; "
+                f"nothing to join",
+            ),
+        )
+
+    def splice(tag: dict, leaf: str, scope: str) -> tuple[tuple, tuple, tuple]:
+        if depth < 1:
+            return (
+                (),
+                (),
+                (f"{_source_name(tag)}: not expanded, the depth bound was reached",),
+            )
+        return _splice_upstream(
+            tag,
+            leaf,
+            scope,
+            lineage_of,
+            inner=lambda up: join_upstream_lineage(up, lineage_of, depth - 1),
+        )
+
+    return _merged(dag, tuple(splice(*source) for source in _source_leaves(dag)))
+
+
+def source_leaf_of(dag: LineageDAG, node_id: str) -> str | None:
+    """The source leaf a node stands for: a catalog-source tag or the
+    RemoteTable directly under one. ``None`` for any other node."""
+    return next(
+        (leaf for tag, leaf, _ in _source_leaves(dag) if node_id in (tag["id"], leaf)),
+        None,
+    )
+
+
+def upstream_prefix(dag: LineageDAG, leaf: str) -> str | None:
+    """The id prefix the upstream under *leaf* is spliced with, so every id
+    starting with it is inside that upstream; ``None`` if *leaf* is no source."""
+    return next(
+        (
+            f"{leaf.rpartition('@')[0]}{tag['tag_metadata'].get('entry_name')}:"
+            for tag, source_leaf, _ in _source_leaves(dag)
+            if source_leaf == leaf
+        ),
+        None,
+    )
+
+
+def expand_upstream_leaves(
+    dag: LineageDAG,
+    leaves: frozenset[str],
+    lineage_of: Callable[[str], LineageDAG | None],
+    _tried: frozenset[str] = frozenset(),
+    _notes: tuple[str, ...] = (),
+) -> JoinedLineage:
+    """Splice one entry level under each source leaf in *leaves*, and no other.
+
+    The TUI expands one source at a time, so this is the join with the choice of
+    sources handed in. A leaf inside a spliced upstream is in the graph only
+    once its parent is spliced, so the splice repeats until no chosen leaf is
+    left untried. A version 3 entry is returned as it is.
+    """
+    if dag.version < 4:
+        return JoinedLineage(dag=dag)
+    has_children = frozenset(_norm_edge(e)["from"] for e in dag.edges)
+    todo = tuple(
+        source
+        for source in _source_leaves(dag)
+        # a leaf with children already has its upstream inline
+        if source[1] in leaves and source[1] not in _tried | has_children
+    )
+    if not todo:
+        return JoinedLineage(dag=dag, notes=_notes)
+    merged = _merged(
+        dag,
+        tuple(
+            _splice_upstream(*source, lineage_of, inner=JoinedLineage)
+            for source in todo
+        ),
+        _notes,
+    )
+    return expand_upstream_leaves(
+        merged.dag,
+        leaves,
+        lineage_of,
+        _tried | {leaf for _, leaf, _ in todo},
+        merged.notes,
+    )
+
+
+def extract_lineage_dag(
+    expr: Any,
+    context: TranslationContext | None = None,
+    bundled_from: tuple[tuple[Node, Node], ...] = (),
+) -> LineageDAG:
     """Extract a compact, self-contained lineage DAG from an expression.
 
     The outer walk treats ``FlightExpr``/``FlightUDXF`` as leaves
@@ -1064,10 +1465,29 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
     flattened into the outer graph but recursed as a *nested* sub-DAG whose nodes
     live in the same shared table under a ``scope`` tag (the owning Flight
     label).  Nodes are deduped across scopes by ``content_hash`` (the durable
-    ``snapshot_hash``, shared with expr.yaml); the ``@op_N`` label is a readable
+    ``node_hash``, shared with expr.yaml); the ``@op_N`` label is a readable
     within-doc handle.  BFS dedup guards nested-of-nested recursion.
+
+    The walk stops at catalog sources (``catalog_source_remote_tables``): the
+    RemoteTable under each catalog-source tag is a leaf, so an upstream
+    entry's graph is not copied into this one. Only the written graph is cut;
+    the expression, and every hash computed from it, are unchanged.
+
+    *context* is a translation of *expr* already made, as the build makes one
+    for expr.yaml: hashing reads relations out of it instead of translating
+    the graph again, and each relation's ``node_hash`` is then the one
+    expr.yaml records. Without it a fresh translation is made.
+
+    *bundled_from* pairs each read the build bundled into *expr* with the
+    node it replaced; a bundled local file's node records the replaced
+    read's path or URI as ``original_location``.
     """
     root = to_node(expr)
+    originals = dict(bundled_from)
+    sources = catalog_source_remote_tables(expr)
+
+    def stop_at_sources(node: Node) -> tuple[Node, ...]:
+        return () if node in sources else gen_children_flight_leaf(node)
 
     hash_to_label: dict[str, str] = {}
     nodes: dict[str, dict] = {}
@@ -1075,7 +1495,7 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
     edge_seen: set[tuple[str, str, str]] = set()
     expanded_flights: set[str] = set()
     counter = count(1)
-    node_hash = make_node_hasher()
+    node_hash = make_node_hasher(context)
 
     def register(node: Node) -> str:
         h = node_hash(node)
@@ -1083,7 +1503,7 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
         if label is None:
             label = f"@{_op_slug(node)}_{next(counter)}"
             hash_to_label[h] = label
-            nodes[label] = _node_dict(node, label, h)
+            nodes[label] = _node_dict(node, label, h, originals.get(node))
         return label
 
     def add_edge(frm: str, to: str, scope: str) -> None:
@@ -1093,7 +1513,7 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
             edges.append({"from": frm, "to": to, "scope": scope})
 
     def walk(subroot: Node, scope: str) -> str:
-        graph = bfs(subroot, children=gen_children_flight_leaf)
+        graph = bfs(subroot, children=stop_at_sources)
         labels = {node: register(node) for node in graph}
         for node, children in graph.items():
             for child in children:
@@ -1109,7 +1529,16 @@ def extract_lineage_dag(expr: Any) -> LineageDAG:
             nodes[label]["nested_root"] = walk(to_node(input_expr), label)
         return labels[subroot]
 
-    root_label = walk(root, ROOT_SCOPE)
+    # one snapshot normalization context for the whole extraction, so
+    # content_hash does not open (and walk the subtree for) one per node; the
+    # build already warns about local read paths when it serializes, and
+    # hashing translates the same Reads again
+    with (
+        SnapshotStrategy().normalization_context(root),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("ignore", LocalReadPathWarning)
+        root_label = walk(root, ROOT_SCOPE)
 
     return LineageDAG(
         nodes=tuple(nodes.values()),
@@ -1249,7 +1678,12 @@ def _kind_label(node: dict, kind: str | None) -> str:
         return f"→ {target}"
     if kind == "ingestion":
         backend = node.get("backend")
-        return f"Read[{backend}]" if backend else "Read"
+        label = f"Read[{backend}]" if backend else "Read"
+        # a build stores each table as a Read under the table's name; keep a
+        # name someone gave, not one ibis or xorq generated
+        name = node.get("table_name")
+        given = name and not is_generated_name(name)
+        return f"{label} {name}" if given else label
     if kind in ("table", "unbound"):
         backend = node.get("backend")
         name = node.get("table_name") or ""

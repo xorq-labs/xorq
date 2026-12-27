@@ -1491,7 +1491,7 @@ class GeoSpatialValue(NumericValue):
 
         See Also
         --------
-        [`flip_coordinates`](#ibis.expr.types.geospatial.GeoSpatialValue.flip_coordinates)
+        `flip_coordinates`
 
         Examples
         --------

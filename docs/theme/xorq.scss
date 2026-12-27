@@ -1,0 +1,887 @@
+/*-- scss:defaults --*/
+// Xorq docs theme · matches xorq.dev since its Dec 2026 retheme
+// (xorq-website c102c0e, "New design across the site"): Cloud paper,
+// Midnight ink, Blue Sky as a flat plate, Archivo and Geist Mono, heavy wide
+// headings in sentence case, square corners. The site's shared chrome lives in
+// xorq-website home/_chrome-style.html (classes prefixed xc-); the footer here
+// (theme/footer.html) is generated from it by docs/sync_site_footer.py, and the Quarto navbar below is
+// drawn to the same box as its header so the two read as one site.
+//
+// Fonts are Google Fonts, loaded by theme/header.html.
+
+$font-family-base: Archivo, "Helvetica Neue", Arial, sans-serif;
+$font-family-sans-serif: Archivo, "Helvetica Neue", Arial, sans-serif;
+$font-family-monospace: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
+$headings-font-family: Archivo, "Helvetica Neue", Arial, sans-serif;
+$headings-font-weight: 760;
+$font-size-base: 1rem;
+$line-height-base: 1.65;
+
+// palette (xorq-website home/_chrome-style.html, as hex)
+$xq-paper:     #f0faff;   // hsl(200 100% 97%)
+$xq-white:     #ffffff;
+$xq-ink:       #05181a;   // hsl(186 68% 6%), Midnight
+$xq-ink-2:     #19393e;   // hsl(187 42% 17%)
+$xq-nav:       #28545d;   // hsl(190 40% 26%)
+$xq-muted:     #486b70;   // hsl(188 22% 36%)
+$xq-faint:     #9ab1b6;   // hsl(192 16% 66%)
+$xq-rule:      #c7e0e6;   // hsl(192 38% 84%)
+$xq-rule-2:    #d5e7ec;   // hsl(192 38% 88%)
+$xq-sky:       #c1f0ff;   // Blue Sky
+$xq-pen:       #c82f14;   // hsl(9 82% 43%), the red pen
+$xq-slash:     #18b2dc;   // hsl(193 80% 48%)
+$xq-link:      #0f6f85;
+$xq-code-bg:   #e3f2f7;
+$xq-code-line: rgba(5, 24, 26, 0.15);
+// syntax (xorq-website theme/xorq.scss, light)
+$xq-syn-keyword: #15538f;
+$xq-syn-string:  #0f5c33;
+$xq-syn-number:  #8a5a00;
+
+$body-bg: $xq-paper;
+$body-color: $xq-ink-2;
+$link-color: $xq-link;
+$link-hover-color: $xq-ink;
+$headings-color: $xq-ink;
+$code-bg: $xq-code-bg;
+$code-color: $xq-ink;
+$pre-bg: $xq-code-bg;
+$border-color: $xq-rule;
+$navbar-bg: $xq-paper;
+$navbar-fg: $xq-ink-2;
+$navbar-hl: $xq-ink;
+$sidebar-bg: transparent;
+$sidebar-fg: $xq-ink-2;
+$sidebar-hl: $xq-ink;
+$footer-bg: transparent;
+$footer-fg: $xq-muted;
+$toc-color: $xq-muted;
+$toc-active-border: $xq-ink;
+$callout-border-width: 1px;
+$enable-rounded: false;
+$enable-shadows: false;
+
+// NOTE: the rules below are expanded one declaration per line. Quarto 1.8.24's
+// CSS-variable analyzer cannot parse the compact single-line form and aborts
+// with "Error adding css vars block SCSSParsingError", dropping the
+// --quarto-scss-export-* custom properties from the compiled CSS. Keep it
+// expanded.
+/*-- scss:rules --*/
+
+html {
+  // Reserve the scrollbar gutter like xorq.dev does, so the centred header
+  // lands in the same place on both sites.
+  scrollbar-gutter:stable;
+}
+body {
+  background:$xq-paper;
+  color:$xq-ink-2;
+  font-variant-numeric:tabular-nums;
+  -webkit-font-smoothing:antialiased;
+  -moz-osx-font-smoothing:grayscale;
+}
+::selection {
+  background:$xq-sky;
+  color:$xq-ink;
+}
+* {
+  scrollbar-width:thin;
+  scrollbar-color:rgba(5,24,26,.18) transparent;
+}
+
+// Square corners everywhere, as on the site. Circles keep theirs.
+#quarto-content *:not(.rounded-circle),
+#quarto-header *,
+.aa-DetachedOverlay * {
+  border-radius:0 !important;
+}
+
+// ---------- prose ----------
+.content p, .content li, .content td, .content dd, .callout-body, .quarto-title-block .description {
+  font-size:1rem;
+  line-height:1.7;
+  color:$xq-ink-2;
+  text-wrap:pretty;
+}
+// Table cells keep the prose line height and colour but not its size: the
+// table rule below sets 14px, and 1rem here would override it.
+.content td {
+  font-size:inherit;
+}
+// A long unbroken string (a bare URL in a docstring, a long inline call)
+// wraps instead of widening the page on a phone. Quarto sets inline code
+// to white-space:pre, which would keep it on one line.
+main.content {
+  overflow-wrap:break-word;
+}
+main.content code:not(pre code) {
+  white-space:pre-wrap;
+}
+.content strong {
+  color:$xq-ink;
+}
+.content a {
+  color:$xq-link;
+  text-decoration:underline;
+  text-decoration-thickness:1px;
+  text-underline-offset:.2em;
+}
+.content a:hover {
+  color:$xq-ink;
+  text-decoration-thickness:2px;
+}
+
+// Headings: Archivo, wide and heavy, sentence case (xorq-website
+// theme/xorq.scss, "Nov 2026 retheme").
+h1, h2, h3, h4, h5, h6, .h1, .h2, .h3, .h4 {
+  font-family:$headings-font-family;
+  color:$xq-ink;
+  text-transform:none;
+}
+h1, h2, h3, h4 {
+  font-weight:760;
+  font-stretch:112%;
+  letter-spacing:-.028em;
+}
+h1, h2 {
+  line-height:1.04;
+  text-wrap:balance;
+}
+h3, h4 {
+  font-weight:680;
+  font-stretch:106%;
+  letter-spacing:-.015em;
+}
+h1.title {
+  font-size:clamp(34px,4.4vw,56px);
+  line-height:1.02;
+}
+@media (min-width: 760px) {
+  h1.title {
+    font-stretch:120%;
+  }
+}
+// One rule above each section, none below: Quarto's default h2
+// border-bottom would box every heading in (the site sets it to none too).
+h2 {
+  font-size:clamp(24px,2.6vw,32px);
+  margin-top:3rem;
+  padding-top:2rem;
+  padding-bottom:0;
+  border-top:1px solid $xq-rule;
+  border-bottom:0;
+}
+h3 {
+  font-size:1.3rem;
+  margin-top:2rem;
+}
+h4 {
+  font-size:1.1rem;
+}
+.quarto-title-block .description {
+  font-size:1.15rem;
+  color:$xq-ink-2;
+}
+
+// Small labels: Geist Mono caps, as the site's menu and footer labels.
+.quarto-title-block .quarto-categories .quarto-category, .quarto-title-meta-heading {
+  font-family:$font-family-monospace;
+  font-size:11px;
+  letter-spacing:.08em;
+  text-transform:uppercase;
+  color:$xq-muted;
+  border-color:$xq-rule;
+}
+
+// ---------- navbar ----------
+// Drawn to the box of xorq.dev's header (home/_chrome-style.html, .xc-top):
+// paper ground at 95% with a blur, a 1720px column inset
+// clamp(24px, 3.4vw, 52px), a 64px bar, the Midnight mark with the word mark
+// beside it, quiet items in Archivo and a solid "Book a demo" button.
+#quarto-header {
+  background:rgba(240,250,255,.95);
+  -webkit-backdrop-filter:blur(14px) saturate(1.4);
+  backdrop-filter:blur(14px) saturate(1.4);
+  border-bottom:1px solid $xq-rule;
+}
+#quarto-header > .navbar {
+  background:transparent;
+  padding:0 8px;
+}
+.navbar > .container-fluid,
+.navbar > .container {
+  max-width:1720px;
+  margin-left:auto;
+  margin-right:auto;
+  padding:10px clamp(24px,3.4vw,52px);
+  min-height:64px;
+  align-items:center;
+  justify-content:flex-start;
+}
+.navbar .navbar-brand-container.mx-auto {
+  margin-left:0 !important;
+  margin-right:0 !important;
+}
+.navbar .navbar-brand-container {
+  max-width:none;
+  min-width:0;
+  flex:0 0 auto;
+}
+.navbar .navbar-brand {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  min-height:44px;
+  padding:0;
+  margin:0;
+  overflow:visible;
+  text-overflow:clip;
+}
+.navbar .navbar-brand img,
+.navbar .navbar-brand img.navbar-logo,
+.navbar .navbar-logo {
+  height:24px;
+  max-height:24px;
+  width:auto;
+  padding:0;
+}
+// The word mark, as the site's second <img>: 2220x576 at 17px tall.
+.navbar .navbar-brand::after {
+  content:"";
+  display:block;
+  width:66px;
+  height:17px;
+  flex:0 0 auto;
+  background:url("images/Xorq_WordMark_RGB_Midnight.svg") left center / contain no-repeat;
+}
+.navbar .navbar-collapse {
+  flex-grow:1;
+}
+.navbar .navbar-nav.me-auto {
+  margin-left:clamp(16px,3vw,48px) !important;
+}
+.navbar .navbar-nav {
+  align-items:center;
+  gap:clamp(4px,1vw,14px);
+}
+.navbar .nav-link {
+  font-family:$font-family-base;
+  font-size:15px;
+  font-weight:560;
+  color:$xq-ink-2;
+  padding:0 10px !important;
+  min-height:44px;
+  display:flex;
+  align-items:center;
+  line-height:1;
+  // The site's pen underline: a 2px red rule that draws in under the item.
+  background:linear-gradient($xq-pen,$xq-pen) no-repeat 10px calc(100% - 8px) / 0 2px;
+  transition:background-size .25s, color .2s;
+}
+.navbar .nav-link:hover,
+.navbar .nav-link:focus-visible,
+.navbar .nav-link.active {
+  color:$xq-ink;
+  background-size:calc(100% - 20px) 2px;
+}
+.navbar .nav-link:has(i.bi) {
+  background:none;
+  font-size:18px;
+}
+// Book a demo (the right-hand text item in _quarto.yml): the site header's
+// solid button.
+.navbar .nav-link[href="https://xorq.dev/demo/"] {
+  background:$xq-ink;
+  color:$xq-paper;
+  border:1.5px solid $xq-ink;
+  min-height:44px;
+  padding:0 14px !important;
+  margin-left:6px;
+  font-size:13px;
+  font-weight:650;
+  font-stretch:80%;
+  letter-spacing:.08em;
+  text-transform:uppercase;
+  white-space:nowrap;
+  transition:background-color .2s, color .2s;
+}
+.navbar .nav-link[href="https://xorq.dev/demo/"]:hover {
+  background:$xq-sky;
+  color:$xq-ink;
+}
+// Phone header, as xorq.dev's (xorq-website home/_chrome-style.html, .xc-burger
+// and the max-width: 1019px block): the mark on the left; search, a "Book a
+// demo" button (theme/header.html copies it into the bar) and a 44px menu
+// button on the right; the menu drops over the page under the bar.
+.navbar-toggler {
+  border:1.5px solid $xq-ink;
+  border-radius:0;
+  color:$xq-ink;
+  width:44px;
+  height:44px;
+  padding:0;
+  display:none;
+  align-items:center;
+  justify-content:center;
+  box-shadow:none !important;
+}
+.navbar-toggler .navbar-toggler-icon {
+  width:20px;
+  height:20px;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M3 6h14M3 10h14M3 14h14' fill='none' stroke='%2305181a' stroke-width='1.8'/%3E%3C/svg%3E");
+}
+.xq-bar-demo {
+  display:none;
+}
+@media (max-width: 991.98px) {
+  #quarto-header > .navbar {
+    position:relative;
+  }
+  .navbar > .container-fluid,
+  .navbar > .container {
+    flex-wrap:nowrap;
+    gap:8px;
+  }
+  .navbar .navbar-brand-container {
+    order:0;
+  }
+  #quarto-header .navbar #quarto-search {
+    order:1;
+    margin-left:auto;
+  }
+  .navbar .xq-bar-demo {
+    order:2;
+    flex:none;
+  }
+  .navbar .navbar-toggler {
+    order:3;
+    display:inline-flex;
+    flex:none;
+  }
+  .navbar .xq-bar-demo {
+    display:inline-flex;
+    align-items:center;
+    min-height:44px;
+    padding:0 14px;
+    background:$xq-ink;
+    color:$xq-paper;
+    border:1.5px solid $xq-ink;
+    font-size:13px;
+    font-weight:650;
+    font-stretch:80%;
+    letter-spacing:.08em;
+    text-transform:uppercase;
+    white-space:nowrap;
+    text-decoration:none;
+  }
+  .navbar .xq-bar-demo:hover {
+    background:$xq-sky;
+    color:$xq-ink;
+  }
+  .navbar .navbar-collapse {
+    position:absolute;
+    top:100%;
+    left:0;
+    right:0;
+    z-index:30;
+    max-height:calc(100vh - 64px);
+    max-height:calc(100dvh - 64px);
+    overflow:auto;
+    padding:8px calc(clamp(24px,3.4vw,52px) + 8px) 28px;
+    background:$xq-paper;
+    border-bottom:1px solid $xq-rule;
+    box-shadow:0 30px 60px -30px rgba(7,72,95,.35);
+  }
+  .navbar .navbar-nav {
+    align-items:stretch;
+    gap:0;
+    max-height:none;
+    overflow:visible;
+  }
+  .navbar .navbar-nav.me-auto {
+    margin-left:0 !important;
+  }
+  .navbar .navbar-nav.me-auto .nav-item {
+    border-bottom:1px solid $xq-rule-2;
+  }
+  .navbar .nav-link {
+    justify-content:space-between;
+    font-size:18px;
+    font-weight:640;
+    color:$xq-ink-2;
+    min-height:56px;
+    padding:0 !important;
+    background:none;
+  }
+  .navbar .navbar-nav.me-auto .nav-link::after {
+    content:"\2192";
+    font-weight:400;
+  }
+  // The GitHub icon item, as the site's quieter links under its menu.
+  .navbar .nav-link:has(i.bi) {
+    justify-content:flex-start;
+    gap:10px;
+    min-height:0;
+    padding:16px 0 8px !important;
+    font-size:16px;
+    font-weight:560;
+  }
+  .navbar .nav-link:has(i.bi) i.bi {
+    margin:0;
+  }
+  .navbar .nav-link:has(i.bi)::after {
+    content:"GitHub";
+  }
+  // The bar holds Book a demo on a phone, so the menu does not repeat it.
+  .navbar .navbar-nav .nav-link[href="https://xorq.dev/demo/"] {
+    display:none;
+  }
+}
+
+// Narrow phones, as xorq.dev's max-width: 420px rules: a smaller mark and word
+// mark and a tighter button, so the bar keeps all four items on one line.
+@media (max-width: 420px) {
+  .navbar > .container-fluid,
+  .navbar > .container {
+    gap:6px;
+  }
+  .navbar .navbar-brand {
+    gap:7px;
+  }
+  .navbar .navbar-brand img,
+  .navbar .navbar-brand img.navbar-logo,
+  .navbar .navbar-logo {
+    height:20px;
+    max-height:20px;
+  }
+  .navbar .navbar-brand::after {
+    width:54px;
+    height:14px;
+  }
+  .navbar .xq-bar-demo {
+    padding:0 10px;
+    letter-spacing:.06em;
+  }
+  #quarto-header #quarto-search .aa-DetachedSearchButton {
+    width:36px;
+  }
+}
+@media (max-width: 349px) {
+  .navbar .navbar-brand::after {
+    display:none;
+  }
+}
+
+// search: the detached button in the bar, the overlay under <body>
+// In the bar the search is a quiet icon, the size of the GitHub one, a
+// step away from the Book a demo button: no box of its own.
+.navbar #quarto-search {
+  margin-left:8px;
+}
+#quarto-search .aa-DetachedSearchButton {
+  width:44px;
+  height:44px;
+  padding:0;
+  justify-content:center;
+  background:transparent;
+  border:0;
+  box-shadow:none;
+  color:$xq-ink-2;
+}
+#quarto-search .aa-DetachedSearchButton:hover,
+#quarto-search .aa-DetachedSearchButton:focus-visible {
+  color:$xq-ink;
+  background:rgba(5,24,26,.06);
+}
+#quarto-search .aa-DetachedSearchButtonIcon {
+  width:auto;
+  color:inherit;
+  cursor:pointer;
+}
+// Quarto sizes this icon at 26px with a rule that outranks a plain one;
+// match the GitHub icon (19px).
+#quarto-search .aa-DetachedSearchButton .aa-DetachedSearchButtonIcon svg {
+  width:19px !important;
+  height:19px !important;
+  color:inherit;
+}
+#quarto-search .aa-DetachedSearchButtonPlaceholder {
+  display:none;
+}
+.aa-DetachedOverlay .aa-Form {
+  font-family:$font-family-monospace;
+  background:$xq-white;
+  border:1px solid $xq-rule;
+  color:$xq-ink;
+  box-shadow:none;
+}
+.aa-DetachedOverlay .aa-Input {
+  background:transparent;
+  color:$xq-ink;
+}
+.aa-Panel, .aa-DetachedOverlay {
+  font-family:$font-family-base;
+}
+.aa-DetachedOverlay .aa-Item[aria-selected="true"] {
+  background:$xq-paper;
+}
+
+// ---------- sidebar ----------
+.sidebar-title {
+  font-family:$font-family-base;
+  font-stretch:72%;
+  font-weight:600;
+  font-size:12.5px;
+  letter-spacing:.085em;
+  text-transform:uppercase;
+  color:$xq-ink;
+  padding-bottom:8px;
+  border-bottom:1px solid $xq-rule;
+}
+.sidebar-navigation .sidebar-item .sidebar-item-text {
+  font-size:14.5px;
+  color:$xq-ink-2;
+  padding:5px 0 5px 12px;
+  border-left:1px solid $xq-rule;
+}
+.sidebar-navigation .sidebar-item .sidebar-item-text:hover {
+  color:$xq-ink;
+  border-left-color:$xq-ink;
+}
+.sidebar-navigation .sidebar-item.active > .sidebar-item-container > .sidebar-item-text,
+.sidebar-navigation .sidebar-link.active .sidebar-item-text,
+.sidebar-navigation .sidebar-item-text.active {
+  color:$xq-ink;
+  font-weight:640;
+  border-left:2px solid $xq-pen;
+  // One less pixel of padding for the wider rule, so the text stays in line.
+  padding-left:11px;
+}
+// Section headers only: the collapsible <li class="sidebar-item-section">.
+// The links inside a section sit in its <ul class="sidebar-section"> and keep
+// the item style above.
+.sidebar-navigation .sidebar-item-section > .sidebar-item-container > .sidebar-item-text {
+  font-family:$font-family-monospace;
+  font-size:11px;
+  font-weight:400;
+  letter-spacing:.08em;
+  text-transform:uppercase;
+  color:$xq-muted;
+  border-left:0;
+  padding-left:0;
+}
+
+// ---------- on this page ----------
+// The toc title is an <h2>, so it inherits the section rule above; undo it.
+#TOC .toc-title, #quarto-margin-sidebar h2 {
+  font-family:$font-family-monospace;
+  font-size:11px;
+  font-weight:400;
+  font-stretch:100%;
+  letter-spacing:.08em;
+  text-transform:uppercase;
+  color:$xq-muted;
+  margin-top:0;
+  padding-top:0;
+  border-top:0;
+}
+#TOC a, #quarto-margin-sidebar a {
+  font-size:13.5px;
+  color:$xq-muted;
+  border-left:1px solid $xq-rule;
+  text-decoration:none;
+}
+#TOC a:hover, #quarto-margin-sidebar a:hover {
+  color:$xq-ink;
+}
+#TOC a.active, #quarto-margin-sidebar a.active {
+  color:$xq-ink;
+  border-left-color:$xq-ink;
+}
+
+// ---------- code ----------
+pre, div.sourceCode {
+  background:$xq-code-bg;
+  border:1px solid $xq-code-line;
+  padding:14px 18px;
+  font-family:$font-family-monospace;
+  font-size:13px;
+  line-height:1.7;
+}
+// Quarto nests pre.sourceCode inside div.sourceCode; box the wrapper only, or
+// the border and padding are drawn twice. Padding stays on the pre so the
+// horizontal scroll region (code-overflow: scroll) spans the whole box.
+div.sourceCode {
+  padding:0;
+}
+div.sourceCode > pre {
+  margin:0;
+  background:transparent;
+  border:0;
+}
+pre code, .sourceCode span {
+  color:$xq-ink;
+}
+code:not(pre code) {
+  font-family:$font-family-monospace;
+  background:$xq-code-bg;
+  color:$xq-ink;
+  padding:.08em .35em;
+  font-size:.88em;
+  border:1px solid $xq-rule-2;
+}
+.content a code {
+  color:inherit;
+}
+.code-copy-button {
+  color:$xq-muted;
+}
+.code-copy-button-checked {
+  color:$xq-syn-string !important;
+}
+// Annotated blocks: Quarto zeroes the padding (pre.sourceCode.code-annotation-code
+// drops padding-right, pre.code-annotation-code drops top and bottom), so they
+// lose this theme's box and sit flush against the border. It also floats a
+// gutter of numbered anchors at the right edge, and the anchors cascade down
+// and to the left, so the line-1 anchor lands under the copy button. Restore
+// the padding and reserve the top-right corner instead. The extra class beats
+// Quarto's two-class selectors.
+pre.sourceCode.code-annotated.code-annotation-code {
+  padding:34px 18px 14px;
+}
+.code-copy-button-tooltip {
+  font-family:$font-family-monospace;
+}
+.code-annotation-anchor {
+  color:$xq-link;
+  border-color:$xq-link;
+}
+// Syntax palette: the site's light set.
+.sourceCode .kw, .sourceCode .cf, .sourceCode .im, .sourceCode .bu { // codespell:ignore bu
+  color:$xq-syn-keyword;
+  font-weight:600;
+}
+.sourceCode .st, .sourceCode .vs, .sourceCode .ss, .sourceCode .sc {
+  color:$xq-syn-string;
+}
+.sourceCode .dv, .sourceCode .bn, .sourceCode .fl, .sourceCode .cn {
+  color:$xq-syn-number;
+}
+.sourceCode .dt, .sourceCode .at, .sourceCode .fu, .sourceCode .va, .sourceCode .ex, .sourceCode .ot { // codespell:ignore ot
+  color:$xq-ink;
+}
+.sourceCode .co, .sourceCode .do {
+  color:$xq-muted;
+  font-style:italic;
+}
+.sourceCode .op {
+  color:$xq-ink-2;
+}
+.sourceCode .er {
+  color:$xq-pen;
+}
+// Cell output
+.cell-output pre, .cell-output-stdout pre {
+  background:$xq-white;
+}
+
+// ---------- tabsets ----------
+.panel-tabset .nav-tabs {
+  border-bottom:1px solid $xq-rule;
+}
+.panel-tabset .nav-link {
+  font-family:$font-family-base;
+  font-stretch:76%;
+  font-weight:600;
+  font-size:13px;
+  letter-spacing:.1em;
+  text-transform:uppercase;
+  color:$xq-nav;
+  background:transparent;
+  border:0;
+  border-bottom:2px solid transparent;
+  padding:8px 14px;
+  margin-right:4px;
+}
+.panel-tabset .nav-link:hover {
+  color:$xq-ink;
+  border-bottom-color:$xq-rule;
+}
+.panel-tabset .nav-link.active {
+  color:$xq-ink;
+  background:transparent;
+  border-bottom-color:$xq-pen;
+}
+
+// The tab body is the code block itself: no second frame around it.
+.panel-tabset .tab-content {
+  border:0;
+  padding:0;
+}
+
+// ---------- tables ----------
+table {
+  font-size:14px;
+}
+thead th {
+  font-family:$font-family-monospace;
+  font-size:11px;
+  letter-spacing:.08em;
+  text-transform:uppercase;
+  color:$xq-muted;
+  border-bottom:1px solid $xq-ink;
+  font-weight:400;
+}
+tbody td {
+  border-top:1px solid $xq-rule-2;
+  color:$xq-ink-2;
+}
+// On a phone a wide table (the API parameter tables, the backend matrix)
+// scrolls on its own instead of making the whole page scroll sideways.
+@media (max-width: 767.98px) {
+  main.content table {
+    display:block;
+    max-width:100%;
+    overflow-x:auto;
+  }
+}
+
+// ---------- callouts ----------
+// One surface; the type shows only on the left rule, in shades that read on
+// paper.
+div.callout {
+  background:$xq-white;
+  border:1px solid $xq-rule !important;
+  border-left:3px solid $xq-ink !important;
+}
+div.callout .callout-header,
+div.callout.callout-titled .callout-header {
+  font-family:$font-family-monospace;
+  background:transparent !important;
+  border-bottom:0 !important;
+  font-size:11px;
+  letter-spacing:.08em;
+  text-transform:uppercase;
+  color:$xq-muted;
+}
+// Inline code in a caps label (callout titles, table headers) stays as
+// typed, at the label's size: uppercasing `xorq uv build` changes it.
+div.callout .callout-header code,
+thead th code {
+  font-size:1em;
+  letter-spacing:normal;
+  text-transform:none;
+}
+div.callout .callout-icon-container {
+  display:none;
+}
+div.callout-note {
+  border-left-color:$xq-link !important;
+}
+div.callout-tip {
+  border-left-color:$xq-syn-string !important;
+}
+div.callout-important, div.callout-warning {
+  border-left-color:$xq-syn-number !important;
+}
+div.callout-caution {
+  border-left-color:$xq-pen !important;
+}
+
+// ---------- figures ----------
+figcaption, caption {
+  color:$xq-muted;
+}
+
+// ---------- pagination ----------
+.page-navigation .nav-page a {
+  font-family:$font-family-base;
+  font-weight:600;
+  color:$xq-ink;
+  background:$xq-white;
+  border:1px solid $xq-rule;
+  padding:14px 18px;
+  text-decoration:none;
+}
+// Long page names (SourceSnapshotCache) wrap inside the button on a phone.
+.page-navigation .nav-page {
+  min-width:0;
+}
+.page-navigation .nav-page a {
+  overflow-wrap:anywhere;
+}
+.page-navigation .nav-page a:hover {
+  border-color:$xq-ink;
+}
+.nav-footer {
+  font-family:$font-family-monospace;
+  border-top:1px solid $xq-rule;
+  font-size:11px;
+  letter-spacing:.06em;
+  color:$xq-muted;
+  padding:24px 0;
+}
+.nav-footer a {
+  color:$xq-muted;
+}
+
+// ---------- footer ----------
+// include-after-body drops theme/footer.html inside #quarto-content, which is a
+// CSS grid on every non-custom page layout. Without a column it falls back to
+// `.page-columns > *` and is squeezed into the article column instead of
+// spanning the page.
+.page-columns > .xc-foot {
+  grid-column:screen-start/screen-end;
+  width:100%;
+  // Its own row after the last named row line. Quarto puts the page
+  // navigation (previous/next) in content-bottom/page-bottom, so a footer
+  // there sits on top of it; starting at page-bottom opens an implicit row
+  // below everything, clear of the sticky sidebars too.
+  grid-row:page-bottom/span 1;
+  margin-top:4rem;
+  // The left nav and right TOC are `position: sticky; z-index: 1` and stay
+  // pinned to the viewport past the end of their grid area (the browser bounds
+  // a sticky element by its containing block, #quarto-content, which also
+  // holds this footer). Stack the footer above them so it covers them as it
+  // scrolls in; its background is opaque. The phone drawer (fixed, z-index
+  // 1055) still opens above it.
+  position:relative;
+  z-index:2;
+}
+
+// End the sticky sidebars' grid area at content-bottom rather than
+// page-bottom. On its own this doesn't keep them off the footer, because a
+// sticky element is bounded by its containing block, not its grid area; the
+// footer's z-index above does that.
+body.floating {
+  #quarto-sidebar,
+  .sidebar-navigation.floating,
+  #quarto-margin-sidebar {
+    grid-row:content-top/content-bottom;
+  }
+}
+
+// The site is light only: no colour-scheme toggle.
+.quarto-color-scheme-toggle {
+  display:none;
+}
+
+// Chrome that should stay in the UI mono.
+.quarto-title-meta-contents,
+.quarto-page-breadcrumbs {
+  font-family:$font-family-monospace;
+  font-size:12px;
+}
+// The prose rule (.content li, 1rem) also matches the breadcrumb's list
+// items, which overrode the 12px above and made the trail compete with
+// the title.
+.quarto-page-breadcrumbs :is(.breadcrumb, .breadcrumb-item, a) {
+  font-size:inherit;
+}
+#title-block-header .quarto-page-breadcrumbs {
+  margin-bottom:.75rem;
+}
+.quarto-secondary-nav {
+  background:$xq-paper;
+  border-bottom:1px solid $xq-rule;
+}

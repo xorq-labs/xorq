@@ -19,6 +19,7 @@ import xorq.common.exceptions as exc
 import xorq.vendor.ibis.config
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.types as ir
+from xorq.common.utils.deltalake_utils import import_write_deltalake
 from xorq.loader import load_backend
 from xorq.vendor import ibis
 from xorq.vendor.ibis import util
@@ -26,7 +27,7 @@ from xorq.vendor.ibis.backends.profiles import Profile
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, MutableMapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping
     from urllib.parse import ParseResult
 
     import pandas as pd
@@ -576,14 +577,7 @@ class _FileIOHandler:
             Additional keyword arguments passed to deltalake.writer.write_deltalake method
 
         """
-        try:
-            from deltalake.writer import write_deltalake
-        except ImportError:
-            raise ImportError(
-                "The deltalake extra is required to use the "
-                "to_delta method. You can install it using pip:\n\n"
-                "pip install 'ibis-framework[deltalake]'\n"
-            )
+        write_deltalake = import_write_deltalake()
 
         with expr.to_pyarrow_batches(params=params) as batch_reader:
             write_deltalake(path, batch_reader, **kwargs)
@@ -861,6 +855,12 @@ class BaseBackend(abc.ABC, _FileIOHandler, CacheHandler):
     supports_temporary_tables = False
     supports_python_udfs = False
     supports_in_memory_tables = True
+    # Whether a `SessionPool` (xorq.ibis_yaml.compiler) may hand several
+    # backend objects one connection. A backend opts out where several
+    # backends interleaving result streams on one connection (``--no-fuse``)
+    # is unsafe and ``_on_share`` cannot make it safe: shown by a test, or for
+    # postgres reasoned until a live check (see its ``Backend``).
+    supports_shared_sessions = True
 
     def __init__(self, *args, **kwargs):
         from xorq.common.utils.env_utils import maybe_substitute_env_var
@@ -881,6 +881,36 @@ class BaseBackend(abc.ABC, _FileIOHandler, CacheHandler):
 
         Returns None if the backend is not a SQL backend.
         """
+
+    def upload_ingest(self, table_name: str) -> Callable[..., None] | None:
+        """A bulk ingest that writes a Flight upload into ``table_name`` as it
+        streams in, or None.
+
+        A backend that returns a callable here lets the Flight server's
+        ``do_put`` consume the upload stream directly instead of reading it
+        all into memory first. The callable is invoked as
+        ``ingest(table_name, reader, mode=ingest_mode)`` with an ``IngestMode``
+        and must:
+
+        - write the table ``table_name`` names on this backend's connection:
+          a name only this session can see (a temporary table) gets ``None``;
+        - not use this backend's connection: it runs outside the server lock,
+          concurrently with other RPCs, so anything that needs the connection
+          is resolved when this method is called (under the lock);
+        - write all of ``reader`` or nothing: a failure partway, e.g. the
+          client going away, must leave the table as it was;
+        - write what the buffered path would: the same declared types, and
+          rows matched to an existing table's columns by name, with casts;
+        - hold no lock another RPC may wait on while the stream arrives,
+          since that RPC waits holding the server lock.
+
+        sqlite and postgres meet these with ``staged_ingest``: the stream goes
+        into a temporary table on a connection of their own, and the target
+        is written from it in the one transaction that commits. A database
+        whose DDL commits on its own (Snowflake, Databricks, BigQuery) cannot,
+        so it keeps the default, ``None``: the buffered write.
+        """
+        return None
 
     def __getstate__(self):
         return {"_con_args": self._con_args, "_con_kwargs": self._con_kwargs}
@@ -944,6 +974,13 @@ class BaseBackend(abc.ABC, _FileIOHandler, CacheHandler):
         new_backend = self.__class__(*args, **kwargs)
         new_backend.reconnect()
         return new_backend
+
+    def _on_share(self) -> None:
+        """Called by a `SessionPool` on a backend it cloned from its pooled
+        connection, before handing it out. The clone already holds that
+        connection in ``.con``; a backend whose driver serves one pending
+        result per connection replaces it here with a handle of its own on
+        the same session (duckdb: ``con.cursor()``)."""
 
     @abc.abstractmethod
     def disconnect(self) -> None:
@@ -1151,6 +1188,15 @@ class BaseBackend(abc.ABC, _FileIOHandler, CacheHandler):
         """Backend-specific hooks to run before an expression is executed."""
         self._register_udfs(expr)
         self._register_in_memory_tables(expr)
+
+    def refuse_before_execute(self, expr: ir.Expr) -> None:
+        """Raise if this backend would refuse to execute ``expr``.
+
+        Called on every expression this backend will run *before* xorq's
+        transform passes do any work for it -- uploading a remote table,
+        building a cache -- so a refusal is not preceded by work that is then
+        thrown away. It must therefore have no side effects. A no-op here.
+        """
 
     def compile(
         self,

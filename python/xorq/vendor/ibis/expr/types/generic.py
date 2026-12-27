@@ -206,7 +206,7 @@ class Value(Expr):
         └─────────────────────────────┘
 
         If you make an illegal cast, you won't know until the backend actually
-        executes it. Consider [`.try_cast()`](#ibis.expr.types.generic.Value.try_cast).
+        executes it. Consider `.try_cast()`.
 
         >>> ibis.literal("a string").cast("int64")  # quartodoc: +SKIP # doctest: +SKIP
         <error>
@@ -1268,7 +1268,7 @@ class Value(Expr):
         Parameters
         ----------
         kwargs
-            Same as keyword arguments to [`execute`](#ibis.expr.types.core.Expr.execute)
+            Same as keyword arguments to `execute`
 
         Examples
         --------

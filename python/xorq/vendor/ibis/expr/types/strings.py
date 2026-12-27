@@ -27,7 +27,7 @@ class StringValue(Value):
         Parameters
         ----------
         key
-            [](`int`), [](`slice`) or integer scalar expression
+            `int`, `slice` or integer scalar expression
 
         Returns
         -------
@@ -383,7 +383,7 @@ class StringValue(Value):
     def capitalize(self) -> StringValue:
         """Uppercase the first letter, lowercase the rest.
 
-        This API matches the semantics of the Python [](`str.capitalize`)
+        This API matches the semantics of the Python `str.capitalize`
         method.
 
         Returns

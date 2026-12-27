@@ -200,11 +200,21 @@ class Profile:
         return dict(self.kwargs_tuple)
 
     @property
-    def hash_name(self):
+    def content_hash(self):
+        """Digest of this profile's connection content, excluding session-local `idx`.
+
+        Two `Profile`s describing the same backend config hash equal here
+        even if their `idx` differs (e.g. two independently-constructed
+        profiles for the same connection in the same process). This is
+        what `xorq.ibis_yaml.compiler.profile_content_key` returns.
+        """
         from xorq.common.utils.dasher import tokenize  # noqa: PLC0415
 
-        dasher_hash = tokenize(toolz.dissoc(self.as_dict(), "idx"))
-        return f"{dasher_hash}_{self.idx}"
+        return tokenize(toolz.dissoc(self.as_dict(), "idx"))
+
+    @property
+    def hash_name(self):
+        return f"{self.content_hash}_{self.idx}"
 
     def get_con(self, lazy=False, **kwargs):
         """Create a connection using this profile's parameters.
@@ -218,7 +228,9 @@ class Profile:
         _kwargs = dict(self.kwargs_tuple) | kwargs
         connect = getattr(load_backend(self.con_name), "connect")
         if lazy:
-            return LazyBackend(connect, **_kwargs)
+            # Only this profile as stored: an override may be one the backend
+            # strips, so with one the backend's own is reported.
+            return LazyBackend(connect, _profile=None if kwargs else self, **_kwargs)
         return connect(**_kwargs)
 
     def clone(self, idx=None, **kwargs):
@@ -427,19 +439,26 @@ class Profile:
         if con.name == "xorq_flight":
             return None
 
-        kwargs_name = "config" if con.name == "duckdb" else "kwargs"
-        arguments = get_combined_arguments()
-        kwargs = toolz.dissoc(arguments, kwargs_name) | arguments.get(kwargs_name, {})
-
-        # Fix port type if needed
-        if (
-            "port" in kwargs
-            and kwargs["port"] is not None
-            and isinstance(kwargs["port"], str)
-        ):
-            kwargs["port"] = int(kwargs["port"])
-
+        kwargs = normalize_connect_arguments(con.name, get_combined_arguments())
         return cls(con_name=con.name, kwargs_tuple=tuple(sorted(kwargs.items())))
+
+
+def normalize_connect_arguments(con_name: str, arguments: dict) -> dict:
+    """``do_connect``'s bound arguments as a profile records them.
+
+    The ``**kwargs`` parameter (duckdb's ``**config``) is flattened into the
+    rest, and a string port becomes an int, so ``port="5432"`` (as
+    ``connect_env`` passes it) and ``port=5432`` record the same connection.
+    ``Profile.from_con`` and ``caching_utils.database_key`` both read connect
+    arguments through this, so both flatten ``**kwargs`` and cast a port alike.
+    """
+    kwargs_name = "config" if con_name == "duckdb" else "kwargs"
+    kwargs = toolz.dissoc(arguments, kwargs_name) | arguments.get(kwargs_name, {})
+    match kwargs.get("port"):
+        case str() as port:
+            return kwargs | {"port": int(port)}
+        case _:
+            return kwargs
 
 
 # Static secret keys by connection name, mirrored from each backend's
@@ -451,6 +470,17 @@ class Profile:
 con_name_to_secret_keys = MappingProxyType(
     {
         "postgres": (
+            "password",
+            "sslcert",
+            "sslkey",
+            "sslrootcert",
+            "sslcrl",
+            "options",
+            "passfile",
+        ),
+        # Redshift subclasses the postgres backend and inherits its
+        # _secret_keys unchanged, so the mirror must carry the same seven.
+        "redshift": (
             "password",
             "sslcert",
             "sslkey",

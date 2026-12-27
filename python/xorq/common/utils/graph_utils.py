@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from types import MappingProxyType
 from typing import Any, OrderedDict, Tuple
 
+import toolz
 from attrs import field, frozen
 from attrs.validators import deep_iterable, instance_of, optional
 
 import xorq.expr.relations as rel
 import xorq.expr.udf as udf
 import xorq.vendor.ibis.expr.operations as ops
+from xorq.common.enums import BackendName
 from xorq.expr.operations import NamedScalarParameter
 from xorq.vendor.ibis import Expr
 from xorq.vendor.ibis.common.graph import Graph
@@ -307,6 +309,52 @@ def bfs(
     return Graph(dct)
 
 
+def postorder(
+    node: Expr | Node, *, children: Callable[[Node], Iterable[Node]] = gen_children_of
+) -> tuple[Node, ...]:
+    """Return the depth-first post-order of the graph under *node*.
+
+    Every child before its parent, children left to right, each node once;
+    iterative, so graph depth never reaches the Python stack. Unlike
+    ``bfs(...).toposort()`` (Kahn's algorithm) this is exactly the order a
+    recursive children-first walk produces, which matters when a consumer
+    keeps the first of two equal keys (``Registry.register_node``).
+
+    Parameters
+    ----------
+    node
+        Root; an ``Expr`` is unwrapped with :func:`to_node`.
+    children
+        Child enumeration (default the one :func:`bfs` uses), called once
+        per node.
+
+    Returns
+    -------
+    tuple[Node, ...]
+        The root is last.
+
+    Contract
+    --------
+    Raises ``ValueError`` from :func:`to_node` for a root that is neither a
+    ``Node`` nor an ``Expr``. A cycle does not loop (each
+    node is visited once) but its order is not a post-order.
+    """
+    root = to_node(node)
+    visited, order = {root}, []
+    stack = [(root, iter(children(root)))]
+    while stack:
+        current, kids = stack[-1]
+        for child in kids:
+            if child not in visited:
+                visited.add(child)
+                stack.append((child, iter(children(child))))
+                break
+        else:
+            stack.pop()
+            order.append(current)
+    return tuple(order)
+
+
 def walk_nodes(
     node_types: type | Tuple[type, ...],
     expr: Expr | Node,
@@ -314,28 +362,49 @@ def walk_nodes(
     gen_children: Callable[[Node], Any] = gen_children_of,
 ) -> Tuple[Node, ...]:
     """DFS walk yielding matching nodes in parent-before-descendant order
-    for tree-shaped expressions; shared (DAG) nodes may appear before a
-    non-matching ancestor.
+    for tree-shaped expressions; a shared (DAG) node may appear before an
+    ancestor, matching or not.
 
-    Callers (e.g. ``_rebuild_subexpr``) depend on ancestors appearing before
-    their descendants.  Changing traversal strategy (BFS, reverse, etc.) will
-    break that invariant.
+    ``_rebuild_subexpr`` relies on this order to skip tags inside one it has
+    already selected (a shared tag yielded before its ancestor is selected
+    too, and rebuilt once). Changing traversal strategy (BFS, reverse, etc.)
+    breaks that skip.
 
     ``gen_children`` overrides how a node's children are enumerated (defaults
     to ``gen_children_of``); pass a variant to prune specific opaque edges
     (see ``find_all_sources``).
     """
+    return tuple(
+        node
+        for node in visit_order(expr, gen_children=gen_children)
+        if isinstance(node, node_types)
+    )
+
+
+def visit_order(
+    expr: Expr | Node,
+    *,
+    gen_children: Callable[[Node], Any] = gen_children_of,
+) -> Tuple[Node, ...]:
+    """Every node reachable from *expr*, in the order ``walk_nodes`` visits them.
+
+    The order depends only on the graph and ``gen_children``, never on the
+    types a caller wants, so filtering it by type gives exactly what
+    ``walk_nodes`` gives for those types. A caller that needs several types
+    from one graph walks it once and partitions the result (see
+    ``_decompose_expr``).
+    """
     visited = set()
     to_visit = [to_node(expr)]
-    result = ()
+    # a list, appended: ``tuple +=`` copied the whole result on every match
+    order = []
 
     while to_visit:
         node = to_visit.pop()
         if node in visited:
             continue
         visited.add(node)
-        if isinstance(node, node_types):
-            result += (node,)
+        order.append(node)
 
         to_visit += (
             child
@@ -343,15 +412,37 @@ def walk_nodes(
             if child not in visited
         )
 
-    return result
+    return tuple(order)
+
+
+def recreate_opaque(op: Node, kwargs: dict) -> Node:
+    """*op* recreated with *kwargs*; a ``rebind`` edge goes through its spec."""
+    match _opaque_lookup(op, OPAQUE_SPECS):
+        case OpaqueSpec(rebind=rebind, descend_edges=(edge,)) if (
+            rebind is not None and edge in kwargs
+        ):
+            return recreate_opaque(rebind(op, kwargs[edge]), toolz.dissoc(kwargs, edge))
+        case _:
+            return op.__recreate__(dict(zip(op.__argnames__, op.__args__)) | kwargs)
 
 
 def replace_nodes(
-    replacer: Callable[[Node, dict | None], Node], expr: Expr | Node
+    replacer: Callable[[Node, dict | None], Node],
+    expr: Expr | Node,
+    *,
+    recreate: Callable[[Node, dict], Node] = recreate_opaque,
+    stop: Callable[[Node], bool] = lambda op: False,
+    filter: Callable[[Node], bool] | None = None,
 ) -> Node:
     """Apply *replacer* across the expression graph, descending into opaque
     sub-expressions (``RemoteTable.remote_expr``, ``CachedNode.parent``,
     ``FlightExpr.input_expr``, ``ExprScalarUDF.computed_kwargs_expr``).
+
+    An opaque op the replacer returns is rebuilt by ``recreate(op, kwargs)``,
+    *kwargs* holding its rewritten edges and, where its spec forwards them,
+    its rewritten children. ``stop(op)`` true keeps *op* undescended.
+    ``filter(op)`` false keeps *op* unvisited, and every node reached only
+    through it, as ``Node.replace``'s ``filter`` does.
 
     Only safe for **pure structural rewrites** — replacers with side effects
     (materializing batches, registering tables on a backend, deferred writes)
@@ -365,25 +456,17 @@ def replace_nodes(
     # re-traversed once per reference — O(n²) for a depth-n pipeline.
     sub_expr_memo = {}
 
-    def do_recreate(op, _kwargs, **kwargs):
-        # ``_kwargs`` is keyed for the node as seen *before* the replacer ran. A
-        # replacer may change the node's type (e.g. CacheTag -> CachedNode on
-        # unpin), so keep only keys that are valid slots for the post-replacer
-        # ``op``; forwarding foreign keys would crash ``__recreate__``. Explicit
-        # overrides in ``kwargs`` always win.
-        argnames = op.__argnames__
-        merged = dict(zip(argnames, op.__args__))
-        if _kwargs:
-            merged |= {k: v for k, v in _kwargs.items() if k in argnames}
-        return op.__recreate__(merged | kwargs)
-
     def _replace_sub(sub_op):
         if sub_op not in sub_expr_memo:
-            sub_expr_memo[sub_op] = sub_op.replace(process_node).to_expr()
+            sub_expr_memo[sub_op] = sub_op.replace(
+                process_node, filter=filter
+            ).to_expr()
         return sub_expr_memo[sub_op]
 
     def process_node(op, _kwargs):
         op = replacer(op, _kwargs)
+        if stop(op):
+            return op
         # No "unhandled opaque op" guard: opaque_ops is derived from
         # OPAQUE_SPECS and this lookup matches by isinstance over the same
         # keys, so "no spec" and "not opaque" are the same condition.
@@ -392,23 +475,28 @@ def replace_nodes(
             _require_registered_if_expr_bearing(op)
             return op
         _require_expr_args_recorded(op)
-        if spec.rebind is not None:
-            # Exactly one edge, enforced at spec construction time.
-            (name,) = spec.descend_edges
-            rebound = spec.rebind(op, _replace_sub(to_node(getattr(op, name))))
-            return do_recreate(rebound, _kwargs if spec.forward_kwargs else None)
         if not spec.descend_edges:
             return op
-        overrides = {
-            name: _replace_sub(to_node(getattr(op, name)))
-            for name in spec.descend_edges
-        }
-        return do_recreate(op, _kwargs if spec.forward_kwargs else None, **overrides)
+        # ``_kwargs`` is keyed for the node as seen *before* the replacer ran. A
+        # replacer may change the node's type (e.g. CacheTag -> CachedNode on
+        # unpin), so keep only keys that are valid slots for the post-replacer
+        # ``op``; forwarding foreign keys would crash ``__recreate__``.
+        forwarded = (_kwargs if spec.forward_kwargs else None) or {}
+        return recreate(
+            op,
+            {k: v for k, v in forwarded.items() if k in op.__argnames__}
+            | {
+                name: _replace_sub(to_node(getattr(op, name)))
+                for name in spec.descend_edges
+            },
+        )
 
     # hasattr(x, "op") is unreliable: some Nodes have an `op` field (e.g. IntervalAdd)
-    initial_op = to_node(expr)
-    op = initial_op.replace(process_node)
-    return op
+    return to_node(expr).replace(process_node, filter=filter)
+
+
+# Exact source classes whose data lives in their backend, so it is copied over.
+TRANSFERRED_TABLE_TYPES = (ops.DatabaseTable, rel.PyIcebergTable)
 
 
 def replace_sources(source_mapping, expr, *, transfer_tables=False):
@@ -463,6 +551,8 @@ def replace_sources(source_mapping, expr, *, transfer_tables=False):
 
     # Track DatabaseTable nodes that need data transferred: (old_backend, new_backend, table_name)
     tables_to_transfer = []
+    # `_probe_key` -> snapshot id, for transfers a copy by name cannot honor.
+    pinned: dict[tuple[int, str, str | None, str | None], int] = {}
 
     def replacer(node, kwargs):
         overrides = {}
@@ -473,11 +563,26 @@ def replace_sources(source_mapping, expr, *, transfer_tables=False):
             overrides["source"] = new_source
 
             # DatabaseTable (but not its subclasses like CachedNode, RemoteTable,
-            # Read) needs its data transferred to the new backend.
-            if type(node) is ops.DatabaseTable:
+            # Read) needs its data transferred to the new backend. A
+            # PyIcebergTable is a backend table too.
+            if type(node) in TRANSFERRED_TABLE_TYPES:
+                snapshot_id = rel.snapshot_pin(node)
+                backend_name = new_source.__class__.name
+                if snapshot_id is not None and backend_name != BackendName.PYICEBERG:
+                    # Refused whether or not the table is already there: a
+                    # table of that name holds some other snapshot's rows.
+                    raise ValueError(
+                        f"cannot move {node.name!r} to a {backend_name} backend: "
+                        f"it is pinned to snapshot {snapshot_id}, which only a "
+                        "pyiceberg backend can read"
+                    )
                 tables_to_transfer.append(
                     (source, new_source, node.name, node.namespace)
                 )
+                if snapshot_id is not None:
+                    pinned[_probe_key(new_source, node.name, node.namespace)] = (
+                        snapshot_id
+                    )
 
         cache = getattr(node, "cache", None)
         if cache is not None:
@@ -495,6 +600,15 @@ def replace_sources(source_mapping, expr, *, transfer_tables=False):
             if kwargs:
                 merged |= kwargs
             merged |= overrides
+            # Only a pyiceberg backend scans a PyIcebergTable; on any other
+            # backend the transferred copy is a plain table.
+            if (
+                type(node) is rel.PyIcebergTable
+                and overrides.get("source", node.source).__class__.name
+                != BackendName.PYICEBERG
+            ):
+                merged.pop("snapshot_id")
+                return ops.DatabaseTable(**merged)
             return node.__recreate__(merged)
         return node
 
@@ -503,17 +617,21 @@ def replace_sources(source_mapping, expr, *, transfer_tables=False):
     if tables_to_transfer:
         # Filter out tables that already exist on the target backend
         # (e.g. cloned backends that share the same underlying connection).
-        missing = _find_missing_tables(tables_to_transfer)
+        probe_errors = {}
+        missing = _find_missing_tables(tables_to_transfer, errors=probe_errors)
+        if copied_pins := sorted(
+            (table_name, pinned[key])
+            for (_, new_backend, table_name, namespace) in missing
+            if (key := _probe_key(new_backend, table_name, namespace)) in pinned
+        ):
+            raise ValueError(
+                f"cannot copy {copied_pins} (table, snapshot id) to another "
+                "backend: tables are copied by name, which reads the current "
+                "snapshot, not the pinned one"
+            )
         if missing:
             if not transfer_tables:
-                names = sorted({name for _, _, name in missing})
-                raise ValueError(
-                    f"Expression contains DatabaseTable nodes {names} whose "
-                    f"data would need to be materialized and transferred to "
-                    f"the new backend. Use deferred reads (e.g. "
-                    f"deferred_read_parquet) to avoid this, or pass "
-                    f"transfer_tables=True to materialize."
-                )
+                raise ValueError(_missing_tables_message(missing, probe_errors))
             _transfer_tables(missing)
 
     return result
@@ -528,30 +646,131 @@ def _namespace_to_database(namespace):
     return None
 
 
-def _find_missing_tables(tables_to_transfer):
-    """Return the subset of tables that don't exist on the target backend."""
+def _database_kwargs(namespace):
+    """Kwargs for ``table``/``list_tables``/``create_table``.
+
+    Empty for a bare namespace: the pandas backend's ``table`` has no
+    ``database`` parameter, so ``database=None`` must not be passed either.
+    """
+    database = _namespace_to_database(namespace)
+    return {"database": database} if database is not None else {}
+
+
+def _probe_key(new_backend, table_name, namespace):
+    """Per-backend key, so a failed probe on one backend cannot answer for another."""
+    return (id(new_backend), table_name, namespace.catalog, namespace.database)
+
+
+def _qualify(table_name, namespace):
+    return ".".join(
+        part for part in (namespace.catalog, namespace.database, table_name) if part
+    )
+
+
+def _missing_tables_message(missing, probe_errors):
+    """ValueError text for *missing*, separating unverified tables from absent ones."""
+    names = sorted({name for _, _, name, _ in missing})
+    unverified = []
+    for _, new_backend, table_name, namespace in missing:
+        error = probe_errors.get(_probe_key(new_backend, table_name, namespace))
+        if error is not None:
+            unverified.append((table_name, namespace, error))
+    detail = "\n".join(
+        f"  {_qualify(table_name, namespace)}: {type(error).__name__}: {error}"
+        for table_name, namespace, error in unverified
+    )
+
+    if len(unverified) == len(missing):
+        # Nothing was shown absent, so do not advise a transfer; and
+        # _transfer_tables does not handle a table that turns out to exist.
+        return (
+            f"Could not determine whether DatabaseTable nodes {names} exist "
+            f"on the new backend: introspecting it raised. Fix the "
+            f"introspection error, or pass transfer_tables=True to "
+            f"materialize them regardless -- which fails outright if a table "
+            f"is in fact already there.\n{detail}"
+        )
+
+    message = (
+        f"Expression contains DatabaseTable nodes {names} whose data would "
+        f"need to be materialized and transferred to the new backend. Use "
+        f"deferred reads (e.g. deferred_read_parquet) to avoid this, or pass "
+        f"transfer_tables=True to materialize."
+    )
+    if unverified:
+        unverified_names = sorted(
+            {_qualify(table_name, namespace) for table_name, namespace, _ in unverified}
+        )
+        message += (
+            f"\n\nPresence could not be confirmed for {unverified_names} -- "
+            f"introspection raised:\n{detail}"
+        )
+    return message
+
+
+def _is_rebind_clone(old_backend, new_backend):
+    """True when *new_backend* is a copy of *old_backend* sharing its live ``con``.
+
+    ``normalize_profiles`` makes such pairs (``_clone_backend_with_profile``
+    shares the original's ``con``) to canonicalize ``Profile.idx``; a
+    rebind across them moves no data, so there is nothing to probe.
+
+    A backend mapped to itself is excluded: ``normalize_profiles`` never
+    produces that pair, and callers passing ``(con, con)`` want a real probe.
+    """
+    if old_backend is new_backend:
+        return False
+    old_con = getattr(old_backend, "con", None)
+    return old_con is not None and old_con is getattr(new_backend, "con", None)
+
+
+def _find_missing_tables(tables_to_transfer, errors=None):
+    """Return the subset of tables not present on the target backend.
+
+    *errors*, if given, receives ``{_probe_key(...): exception}`` for each
+    table on which both ``table()`` and ``list_tables()`` raised.  Such tables
+    are still returned as missing; the mapping tells "absent" from "unknown".
+    """
     missing = []
     seen = set()
     for old_backend, new_backend, table_name, namespace in tables_to_transfer:
-        key = (id(new_backend), table_name, namespace.catalog, namespace.database)
+        if _is_rebind_clone(old_backend, new_backend):
+            continue
+        key = _probe_key(new_backend, table_name, namespace)
         if key in seen:
             continue
         seen.add(key)
+        db_kwargs = _database_kwargs(namespace)
         try:
-            database = _namespace_to_database(namespace)
-            new_backend.table(table_name, database=database)
+            new_backend.table(table_name, **db_kwargs)
             continue
+        except Exception as e:
+            probe_error = e
+
+        # A raise from .table() does not mean absent: the exception type is
+        # no help (duckdb raises a bare XorqError for a missing table), and
+        # .table() builds a schema -- on postgres via pg_catalog.pg_enum,
+        # which Redshift lacks, so there it raises for a table that exists.
+        # list_tables reads information_schema and answers presence directly.
+        # If it raises too, we do not know, which is not "no".
+        try:
+            listed = new_backend.list_tables(**db_kwargs)
         except Exception:
-            pass
-        missing.append((old_backend, new_backend, table_name))
+            if errors is not None:
+                errors[key] = probe_error
+        else:
+            if table_name in listed:
+                continue
+        missing.append((old_backend, new_backend, table_name, namespace))
     return missing
 
 
 def _transfer_tables(tables_to_transfer):
-    """Materialize and register table data on new backends."""
-    for old_backend, new_backend, table_name in tables_to_transfer:
-        table = old_backend.table(table_name).to_pyarrow()
-        new_backend.create_table(table_name, table)
+    """Copy each table across, into the namespace the rebound node still names."""
+    for old_backend, new_backend, table_name, namespace in tables_to_transfer:
+        db_kwargs = _database_kwargs(namespace)
+        table = old_backend.table(table_name, **db_kwargs).to_pyarrow()
+        new_backend.create_table(table_name, table, **db_kwargs)
 
 
 def replace_unbound(expr, replacement, *, target=None):
@@ -698,6 +917,41 @@ def gen_children_flight_leaf(node: Node) -> Tuple[Node, ...]:
     return tuple(gen_children_of(node, opaque_edges=_FLIGHT_LEAF_EDGES))
 
 
+# Every opaque edge cut: a walk stays inside the one execution scope it starts in.
+_SCOPE_EDGES = MappingProxyType(dict.fromkeys(OPAQUE_EDGES, ()))
+
+
+def execution_scopes(expr: Expr | Node) -> Tuple[Tuple[Any, ...], ...]:
+    """The backend sources of each part of *expr* that one backend runs.
+
+    The root is one part, and so is each sub-expression an opaque op runs on
+    its own (``OPAQUE_SPECS``, along the execution path): a ``RemoteTable``'s
+    ``remote_expr``, a cache's ``parent``, a Flight input, a UDF's computed
+    kwargs. An opaque op is a leaf of the part holding it, by its own source.
+    """
+    op = expr.op() if isinstance(expr, Expr) else expr
+    roots = (
+        op,
+        *(
+            child
+            for opaque in walk_nodes(opaque_ops, op, gen_children=_gen_children_exec)
+            for child in _gen_children_exec(opaque)
+        ),
+    )
+    return tuple(
+        get_ordered_unique_sources(
+            walk_nodes(
+                BACKEND_LEAF_NODE_TYPES,
+                root,
+                gen_children=lambda node: gen_children_of(
+                    node, opaque_edges=_SCOPE_EDGES
+                ),
+            )
+        )
+        for root in roots
+    )
+
+
 def exclusively_pinned_leaves(
     expr: Expr | Node, leaf_types: type | Tuple[type, ...]
 ) -> frozenset:
@@ -725,6 +979,29 @@ def exclusively_pinned_leaves(
     return frozenset(under_pin - live)
 
 
+# Every node type that carries a backend-bearing `.source` (or, for
+# TeeNode, `.writer.cons`). Single source of truth for "what can hold a
+# backend" -- consumers that need to reason about backend-bearing nodes
+# individually (not just get the deduplicated sources, like find_all_sources
+# does) must walk this same tuple rather than keep their own copy: a second,
+# hand-maintained list silently stops covering a node type added here later,
+# which is a fail-*open* bug (the omitted type's backend looks untouched by
+# anything, instead of looking untouched-by-nothing-we-checked).
+BACKEND_LEAF_NODE_TYPES = (
+    ops.DatabaseTable,
+    ops.SQLQueryResult,
+    rel.CachedNode,
+    rel.Read,
+    rel.RemoteTable,
+    rel.FlightUDXF,
+    rel.FlightExpr,
+    # TeeNode holds its write target's backend(s) inside its writer
+    rel.TeeNode,
+    # ExprScalarUDF has an expr we need to get to
+    # FlightOperator has a dynamically generated connection: it should be passed a Profile instead
+)
+
+
 def find_all_sources(
     expr: Expr | Node, *, execution_only: bool = False
 ) -> Tuple[Any, ...]:
@@ -743,20 +1020,7 @@ def find_all_sources(
     shared between ``uncached`` and a live branch is still found via the live
     branch.
     """
-    node_types = (
-        ops.DatabaseTable,
-        ops.SQLQueryResult,
-        rel.CachedNode,
-        rel.Read,
-        rel.RemoteTable,
-        rel.FlightUDXF,
-        rel.FlightExpr,
-        # TeeNode holds its write target's backend(s) inside its writer
-        rel.TeeNode,
-        # ExprScalarUDF has an expr we need to get to
-        # FlightOperator has a dynamically generated connection: it should be passed a Profile instead
-    )
     gen_children = _gen_children_exec if execution_only else gen_children_of
-    nodes = walk_nodes(node_types, expr, gen_children=gen_children)
+    nodes = walk_nodes(BACKEND_LEAF_NODE_TYPES, expr, gen_children=gen_children)
     sources = get_ordered_unique_sources(nodes)
     return sources

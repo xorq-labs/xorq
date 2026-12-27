@@ -1,27 +1,40 @@
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import itertools
 import json
 import os
 import pathlib
+import re
 import shutil
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import warnings
+from collections.abc import Callable
+from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import toolz
 import yaml12
+from attr import evolve
 from toolz import identity
 
 import xorq.api as xo
+import xorq.common.utils.lineage_utils as lineage_utils
 import xorq.expr.datatypes as dt
+import xorq.expr.relations
 import xorq.vendor.ibis as ibis
 import xorq.vendor.ibis.expr.operations.relations as rel
+import xorq.vendor.ibis.expr.types as ir
 from xorq import udf
 from xorq.caching import (
     ParquetCache,
@@ -33,7 +46,7 @@ from xorq.caching import (
 from xorq.caching.strategy import SnapshotStrategy, snapshot_normalize_read
 from xorq.catalog.backend import GitBackend
 from xorq.catalog.catalog import Catalog
-from xorq.common.constants import READ_IDENTITY_KEYS
+from xorq.common.exceptions import LocalReadPathWarning
 from xorq.common.utils.dasher import tokenize
 from xorq.common.utils.defer_utils import (
     deferred_read_csv,
@@ -42,29 +55,46 @@ from xorq.common.utils.defer_utils import (
 from xorq.common.utils.file_utils import normalize_read_path_md5sum
 from xorq.common.utils.graph_utils import find_all_sources, walk_nodes
 from xorq.common.utils.name_utils import get_uid_prefix
+from xorq.common.utils.provenance_utils import get_expr_hash
 from xorq.conftest import array_types_df
+from xorq.expr.ml.pipeline_lib import get_outermost_pipeline
+from xorq.expr.operations import _MISSING
 from xorq.expr.relations import CachedNode, CacheTag, Read, RemoteTable
 from xorq.expr.udf import ExprScalarUDF
+from xorq.ibis_yaml.common import (
+    Registry,
+    TranslationContext,
+    reachable_node_refs,
+    translate_to_yaml,
+    warm_translate_to_yaml,
+)
 from xorq.ibis_yaml.compiler import (
     ArtifactStore,
+    ConCacheDuckDBWarning,
     DumpFiles,
     ExprDumper,
     ExprKind,
     RefEnum,
     WritePlan,
+    YamlExpressionTranslator,
     _extract_sql_queries,
     _is_relocatable_candidate,
     _prepare_relocatable_reads,
     _sanitize_generated_names,
     build_expr,
+    dehydrate_cons,
+    hydrate_cons,
     load_expr,
+    make_read_op,
+    profile_content_key,
 )
 from xorq.ibis_yaml.config import config
-from xorq.ibis_yaml.enums import WritePhase
-from xorq.ibis_yaml.sql import find_relations
+from xorq.ibis_yaml.enums import NodeKey, ReadKwarg, RegistryEnum, WritePhase
+from xorq.ibis_yaml.sql import find_relations, sql_query_deps
 from xorq.ibis_yaml.translate import warn_on_local_path
 from xorq.tests.util import assert_frame_equal
 from xorq.vendor.ibis.common.collections import FrozenOrderedDict
+from xorq.vendor.ibis.expr.types.core import ExprMetadata
 
 
 do_roundtrip_expr = toolz.compose(load_expr, build_expr)
@@ -276,27 +306,6 @@ def test_ibis_compiler_expr_schema_ref(t, builds_dir):
 
 
 def test_multi_engine_deferred_reads(builds_dir, parquet_dir):
-    con0 = xo.connect()
-    con1 = xo.connect()
-    con2 = xo.duckdb.connect()
-    con3 = xo.connect()
-
-    awards_players = deferred_read_parquet(
-        parquet_dir / "awards_players.parquet", con=con0
-    ).into_backend(con1)
-    batting = deferred_read_parquet(
-        parquet_dir / "batting.parquet", con=con2
-    ).into_backend(con1)
-    expr = (
-        awards_players.join(batting, predicates=["playerID", "yearID", "lgID"])
-        .into_backend(con3)
-        .filter(xo._.G == 1)
-    )
-    roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
-    assert expr.execute().equals(roundtrip_expr.execute())
-
-
-def test_multi_engine_with_caching(builds_dir, parquet_dir):
     con0 = xo.connect()
     con1 = xo.connect()
     con2 = xo.duckdb.connect()
@@ -585,6 +594,153 @@ def test_roundtrip_database_table_behind_cache(
     assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
 
 
+@pytest.mark.parametrize(
+    "backend",
+    (
+        pytest.param("sqlite", id="sqlite-memory"),
+        pytest.param("duckdb", id="duckdb-memory"),
+    ),
+)
+def test_roundtrip_session_held_table(builds_dir, users_df, backend):
+    con = getattr(xo, backend).connect()
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
+def test_file_sqlite_table_is_not_bundled(builds_dir, tmp_path, users_df):
+    con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    con.insert("users", pd.DataFrame({"user_id": [6], "age": [50], "name": ["Finn"]}))
+
+    loaded = load_expr(build_path).execute()
+    assert sorted(loaded.user_id) == [2, 4, 5, 6]
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+def test_attached_sqlite_file_is_not_bundled(builds_dir, tmp_path, users_df):
+    file_con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    file_con.create_table("users", users_df)
+    con = xo.sqlite.connect()
+    con.attach("other", str(tmp_path / "users.db"))
+    t = con.table("users")
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    file_con.insert(
+        "users", pd.DataFrame({"user_id": [6], "age": [50], "name": ["Finn"]})
+    )
+
+    loaded = load_expr(build_path).execute()
+    assert sorted(loaded.user_id) == [2, 4, 5, 6]
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+def test_qualified_attached_sqlite_table_is_not_bundled(builds_dir, tmp_path, users_df):
+    file_con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    file_con.create_table("users", users_df)
+    con = xo.sqlite.connect()
+    con.create_table("users", users_df.head(1))
+    con.attach("other", str(tmp_path / "users.db"))
+    t = con.table("users", database="other")
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    file_con.insert(
+        "users", pd.DataFrame({"user_id": [6], "age": [50], "name": ["Finn"]})
+    )
+
+    loaded = load_expr(build_path).execute()
+    assert sorted(loaded.user_id) == [2, 4, 5, 6]
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+def test_temp_sqlite_table_on_file_is_not_bundled(builds_dir, tmp_path, users_df):
+    db_path = tmp_path / "users.db"
+    con = xo.sqlite.connect(str(db_path))
+    con.create_table("users", users_df.head(1))
+    con.create_table("users", users_df, temp=True)
+    t = con.table("users")
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    load_expr(build_path)
+
+    with contextlib.closing(sqlite3.connect(db_path)) as raw:
+        ((n_main,),) = raw.execute("SELECT count(*) FROM main.users").fetchall()
+    assert n_main == 1
+    assert not any(Path(build_path).rglob("*.parquet"))
+
+
+@pytest.mark.parametrize(
+    "database",
+    (
+        pytest.param("temp", id="qualified"),
+        pytest.param(None, id="unqualified"),
+    ),
+)
+def test_temp_memory_sqlite_table_is_bundled(builds_dir, users_df, database):
+    con = xo.sqlite.connect()
+    con.create_table("users", users_df, temp=True)
+    t = con.table("users", database=database)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
+def test_file_sqlite_table_builds_off_connecting_thread(builds_dir, tmp_path, users_df):
+    con = xo.sqlite.connect(str(tmp_path / "users.db"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        build_path = pool.submit(build_expr, expr, builds_dir=builds_dir).result()
+
+    assert sorted(load_expr(build_path).execute().user_id) == [2, 4, 5]
+
+
+@pytest.mark.parametrize(
+    ("name", "database"),
+    (
+        pytest.param("USERS", None, id="name-case"),
+        pytest.param("users", "MAIN", id="qualifier-case"),
+    ),
+)
+def test_memory_sqlite_table_read_in_another_case_is_bundled(
+    builds_dir, users_df, name, database
+):
+    con = xo.sqlite.connect()
+    con.create_table("users", users_df)
+    t = con.table(name, database=database)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
+def test_file_duckdb_table_is_bundled(builds_dir, tmp_path, users_df):
+    con = xo.duckdb.connect(str(tmp_path / "users.duckdb"))
+    t = con.create_table("users", users_df)
+    expr = t.filter(t.age > 30).select(t.user_id, t.name)
+
+    build_path = build_expr(expr, builds_dir=builds_dir)
+
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+    assert any(Path(build_path).rglob("*.parquet"))
+
+
 def test_build_pandas_backend(builds_dir, users_df):
     xo_con = xo.connect()
     pandas_con = xo.pandas.connect()
@@ -597,6 +753,16 @@ def test_build_pandas_backend(builds_dir, users_df):
     )
     actual = do_roundtrip_expr(expected, builds_dir=builds_dir)
     assert_frame_equal(xo.execute(expected), actual.execute())
+
+
+def artifact_md5s(build_path):
+    # one snapshot file per build artifact, so a normalization change shows up
+    # as a diff of only the artifacts it touched
+    return {
+        f"{p.name}.md5": hashlib.md5(p.read_bytes()).hexdigest()
+        for p in build_path.iterdir()
+        if p.name != DumpFiles.build_metadata and p.is_file()
+    }
 
 
 @pytest.mark.slow(level=1)
@@ -632,17 +798,7 @@ def test_build_file_stability_https(builds_dir, snapshot):
     )
     build_path = build_expr(expr, builds_dir=builds_dir, debug=True)
 
-    actual = json.dumps(
-        {
-            p.name: hashlib.md5(p.read_bytes()).hexdigest()
-            for p in build_path.iterdir()
-            if p.name != DumpFiles.build_metadata
-        },
-        indent=2,
-        sort_keys=True,
-    )
-
-    snapshot.assert_match(actual, "expected.json")
+    snapshot.assert_match_dir(artifact_md5s(build_path), "artifacts")
 
     # test that it also runs
     roundtrip_expr = load_expr(build_path)
@@ -696,17 +852,7 @@ def test_build_file_stability_local(
     build_path = build_expr(
         expr, builds_dir=builds_dir, debug=True, relocate_reads=False
     )
-    actual = json.dumps(
-        {
-            p.name: hashlib.md5(p.read_bytes()).hexdigest()
-            for p in build_path.iterdir()
-            if p.name != DumpFiles.build_metadata
-        },
-        indent=2,
-        sort_keys=True,
-    )
-
-    snapshot.assert_match(actual, "expected.json")
+    snapshot.assert_match_dir(artifact_md5s(build_path), "artifacts")
 
     # test that it also runs
     roundtrip_expr = load_expr(build_path)
@@ -739,19 +885,9 @@ def test_build_file_stability_and_relocatability(
         read_normalize_method=normalize_read_path_md5sum,
         relocate_reads=False,
     )
-    actual = json.dumps(
-        {
-            p.name: hashlib.md5(p.read_bytes()).hexdigest()
-            for p in build_dir.iterdir()
-            if p.name != DumpFiles.build_metadata and p.is_file()
-        }
-        | {
-            "build_dir_name": build_dir.name,
-        },
-        indent=2,
-        sort_keys=True,
+    snapshot.assert_match_dir(
+        artifact_md5s(build_dir) | {"build_dir_name.txt": build_dir.name}, "artifacts"
     )
-    snapshot.assert_match(actual, "expected.json")
 
     # test that it also runs
     roundtrip_expr = load_expr(build_dir)
@@ -822,10 +958,17 @@ def test_roundtrip_parquet_snapshot_cache(builds_dir, tmp_path, users_df):
 
     cache = ParquetSnapshotCache.from_kwargs(source=ddb, relative_path=tmp_path)
 
-    t = original.register(users_df, table_name="users")
+    # a name of its own: a loaded build's session outlives the test (it is
+    # pinned by translate_from_yaml's cache), and these keys are otherwise one
+    t = original.register(users_df, table_name="users_parquet")
     expr = t.filter(t.age > 30).select(t.user_id, t.name, t.age * 2).cache(cache=cache)
+    expected = xo.execute(expr)
     roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
-    assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
+    # the loaded build rehydrates the table into a session of its own, and a
+    # snapshot key names it by name, not session: one process may hold only
+    # one live session's table under that key
+    del original, t, expr
+    assert_frame_equal(expected, roundtrip_expr.execute())
 
 
 def test_roundtrip_parquet_ttl_snapshot_cache(builds_dir, tmp_path, users_df):
@@ -836,10 +979,17 @@ def test_roundtrip_parquet_ttl_snapshot_cache(builds_dir, tmp_path, users_df):
         source=ddb, relative_path=tmp_path, ttl=datetime.timedelta(hours=2)
     )
 
-    t = original.register(users_df, table_name="users")
+    # a name of its own: a loaded build's session outlives the test (it is
+    # pinned by translate_from_yaml's cache), and these keys are otherwise one
+    t = original.register(users_df, table_name="users_ttl")
     expr = t.filter(t.age > 30).select(t.user_id, t.name, t.age * 2).cache(cache=cache)
+    expected = xo.execute(expr)
     roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
-    assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
+    # the loaded build rehydrates the table into a session of its own, and a
+    # snapshot key names it by name, not session: one process may hold only
+    # one live session's table under that key
+    del original, t, expr
+    assert_frame_equal(expected, roundtrip_expr.execute())
 
 
 def test_roundtrip_source_snapshot_cache(builds_dir, users_df):
@@ -847,10 +997,17 @@ def test_roundtrip_source_snapshot_cache(builds_dir, users_df):
 
     cache = SourceSnapshotCache.from_kwargs(source=xo.connect())
 
-    t = original.register(users_df, table_name="users")
+    # a name of its own: a loaded build's session outlives the test (it is
+    # pinned by translate_from_yaml's cache), and these keys are otherwise one
+    t = original.register(users_df, table_name="users_source")
     expr = t.filter(t.age > 30).select(t.user_id, t.name, t.age * 2).cache(cache=cache)
+    expected = xo.execute(expr)
     roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
-    assert_frame_equal(xo.execute(expr), roundtrip_expr.execute())
+    # the loaded build rehydrates the table into a session of its own, and a
+    # snapshot key names it by name, not session: one process may hold only
+    # one live session's table under that key
+    del original, t, expr
+    assert_frame_equal(expected, roundtrip_expr.execute())
 
 
 def test_generated_name_sanitization_parquet(
@@ -1048,6 +1205,7 @@ def make_multi_join_expr(parquet_dir: pathlib.Path):
     ).drop("playerID_right", "yearID_right", "teamID_right")
 
 
+@pytest.mark.examples_remote
 def test_multi_join_expr_yaml_line_count(tmp_path, builds_dir):
     parquet_dir = make_lahman_parquet_dir(tmp_path)
     expr = make_multi_join_expr(parquet_dir)
@@ -1075,6 +1233,144 @@ def test_build_expr_kind_bound(tmp_path):
     assert "schema_in" not in entry
 
 
+def test_build_lineage_hashes_relations_as_expr_yaml_does(tmp_path: Path) -> None:
+    # Lineage hashes the graph expr.yaml stores, in the translation that wrote
+    # it: an in-memory table is stored as a Read of the bundled parquet, so
+    # lineage shows that Read, and every relation's node_hash is expr.yaml's.
+    expr = (
+        xo.memtable({"a": [1, 2, 3], "b": [4, 5, 6]})
+        .filter(xo._.a > 1)
+        .into_backend(xo.duckdb.connect())
+        .select("b")
+    )
+    build_dir = build_expr(expr, builds_dir=tmp_path)
+    doc = yaml12.parse_yaml((build_dir / DumpFiles.expr).read_text())
+    yaml_hashes = {
+        node[NodeKey.node_hash] for node in doc["definitions"]["nodes"].values()
+    }
+    lineage = json.loads((build_dir / DumpFiles.expr_metadata).read_text())["lineage"]
+
+    def is_relation(name: str) -> bool:
+        cls = getattr(rel, name, None) or getattr(xorq.expr.relations, name, None)
+        return isinstance(cls, type) and issubclass(cls, rel.Relation)
+
+    relations = [n for n in lineage["nodes"] if is_relation(n["type"])]
+    assert len(relations) >= 4
+    assert {n["node_hash"] for n in relations} <= yaml_hashes
+    leaves = [n for n in relations if n["type"] in ("Read", "InMemoryTable")]
+    assert [(n["type"], n.get("boundary_kind")) for n in leaves] == [
+        ("Read", "ingestion")
+    ]
+    # the bundled parquet is named by its build-relative path, as in expr.yaml,
+    # never by the build's temporary dir: two builds write the same sidecar
+    [read] = leaves
+    relative = read["read_kwargs"]["read_path"]
+    assert not Path(relative).is_absolute()
+    assert read["path_or_uri"] == read["read_kwargs"]["hash_path"] == relative
+    assert str(tmp_path) not in (build_dir / DumpFiles.expr_metadata).read_text()
+
+
+def _lineage_nodes(build_dir: Path) -> list[dict]:
+    meta = json.loads((build_dir / DumpFiles.expr_metadata).read_text())
+    return meta["lineage"]["nodes"]
+
+
+def test_build_lineage_reuses_the_expr_yaml_translation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The build translates its graph once, for expr.yaml, and lineage hashes
+    # relations out of that same TranslationContext. Translating again in a
+    # fresh context is the cost this avoids, and the context is what makes
+    # lineage's node_hash expr.yaml's.
+    yaml_contexts = []
+    lineage_contexts = []
+    to_yaml = YamlExpressionTranslator.to_yaml
+    extract = lineage_utils.extract_lineage_dag
+
+    def recording_to_yaml(expr, profiles=(), cache_dir=None, context=None):
+        yaml_contexts.append(context)
+        return to_yaml(expr, profiles, cache_dir, context)
+
+    def recording_extract(expr, context=None, **kwargs):
+        lineage_contexts.append(context)
+        return extract(expr, context=context, **kwargs)
+
+    monkeypatch.setattr(
+        YamlExpressionTranslator, "to_yaml", staticmethod(recording_to_yaml)
+    )
+    monkeypatch.setattr(lineage_utils, "extract_lineage_dag", recording_extract)
+
+    build_expr(xo.memtable({"a": [1, 2]}).filter(xo._.a > 1), builds_dir=tmp_path)
+
+    [yaml_context] = yaml_contexts
+    [lineage_context] = lineage_contexts
+    assert isinstance(yaml_context, TranslationContext)
+    assert lineage_context is yaml_context
+
+
+def test_build_lineage_names_a_bundled_file_by_its_original_location(
+    tmp_path: Path,
+) -> None:
+    # A relocated local read is stored as a Read of its bundled copy under
+    # reads/; lineage shows that bundled path, and the file's original
+    # location beside it.
+    parquet_path = tmp_path / "source.parquet"
+    pd.DataFrame({"a": [1, 2, 3]}).to_parquet(parquet_path)
+    t = deferred_read_parquet(parquet_path, xo.connect(), table_name="src")
+    build_dir = build_expr(
+        t.filter(t.a > 1), builds_dir=tmp_path / "builds", relocate_reads=True
+    )
+
+    [read] = [n for n in _lineage_nodes(build_dir) if n["type"] == "Read"]
+
+    assert read["path_or_uri"].startswith("reads/")
+    assert read["read_kwargs"]["hash_path"] == read["path_or_uri"]
+    assert read["original_location"] == str(parquet_path)
+    assert read["table_name"] == "src"
+
+
+def test_build_lineage_of_a_bundled_memtable_names_no_original_location(
+    tmp_path: Path,
+) -> None:
+    build_dir = build_expr(
+        xo.memtable({"a": [1, 2]}, name="people").filter(xo._.a > 1),
+        builds_dir=tmp_path,
+    )
+
+    [read] = [n for n in _lineage_nodes(build_dir) if n["type"] == "Read"]
+
+    assert read["path_or_uri"].startswith("memtables/")
+    assert "original_location" not in read
+    assert read["table_name"] == "people"
+
+
+def test_build_lineage_shows_twin_tables_once_by_node_hash(
+    tmp_path: Path,
+) -> None:
+    # Two in-memory tables with the same name and contents, on two
+    # connections, bundle to one parquet, and expr.yaml stores them as one
+    # Read. The two RemoteTables stay two definitions, so they load as two
+    # tables, but the ordinal that names the second apart is no part of its
+    # node_hash: both share one, and lineage, keyed by node_hash, shows one.
+    con = xo.connect()
+    left = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
+    right = xo.connect().create_table("dup", pa.table({"k": [1, 2]}))
+    expr = left.into_backend(con).join(right.into_backend(con), "k")
+    assert len(walk_nodes(RemoteTable, expr)) == 2
+
+    build_dir = build_expr(expr, builds_dir=tmp_path)
+
+    stored = yaml12.parse_yaml((build_dir / DumpFiles.expr).read_text())["definitions"][
+        "nodes"
+    ].values()
+    remote_hashes = [n["node_hash"] for n in stored if n["op"] == "RemoteTable"]
+    types = [n["type"] for n in _lineage_nodes(build_dir)]
+    assert len(remote_hashes) == 2
+    assert len(set(remote_hashes)) == 1
+    assert types.count("Read") == 1
+    assert types.count("RemoteTable") == 1
+
+
 def test_build_expr_kind_partial(tmp_path):
     t = xo.table(schema={"a": "int64"})
     expr = t.filter(t.a > 0)
@@ -1086,7 +1382,7 @@ def test_build_expr_kind_partial(tmp_path):
     assert entry["schema_in"] == {"a": "int64"}
 
 
-def test_extract_sql_queries_binds_non_none_defaults():
+def test_extract_sql_queries_binds_non_none_defaults() -> None:
     """Params with non-None defaults are bound into the generated SQL."""
     threshold = xo.param("threshold", "float64", default=1.0)
     t = xo.table(schema={"x": "float64"})
@@ -1096,11 +1392,208 @@ def test_extract_sql_queries_binds_non_none_defaults():
     assert "1.0" in result[0][2]
 
 
+def _param_behind_remote_table(default):
+    """The expression from GH #2374: a filter on a param, then an into_backend seam."""
+    con = xo.connect()
+    t = con.create_table(
+        "t",
+        pd.DataFrame({"d": pd.to_datetime(["2026-08-15", "2026-09-15"]), "v": [1, 2]}),
+    )
+    start = xo.param("start", "string", default=default)
+    filtered = t.filter(t.d >= start.cast("timestamp"))
+    return filtered.into_backend(xo.connect(), "seam")
+
+
+def test_build_param_default_behind_remote_table(tmp_path: pathlib.Path) -> None:
+    """A defaulted param behind into_backend builds, with the default bound into
+    the SQL recorded for the remote expression."""
+    build_dir = build_expr(
+        _param_behind_remote_table("2026-09-01"), builds_dir=tmp_path
+    )
+    entry = json.loads((build_dir / DumpFiles.expr_metadata).read_text())
+    assert any("2026-09-01" in sql for _, _, sql in entry["sql_queries"])
+
+
+def test_build_param_without_default_behind_remote_table(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A required param behind into_backend still builds: SQL extraction is
+    best-effort metadata, so it warns and records no queries."""
+    with pytest.warns(UserWarning, match="Failed to extract SQL queries"):
+        build_dir = build_expr(
+            _param_behind_remote_table(_MISSING), builds_dir=tmp_path
+        )
+    entry = json.loads((build_dir / DumpFiles.expr_metadata).read_text())
+    assert "sql_queries" not in entry
+    assert entry["params"] == [{"param_name": "start", "type": "string"}]
+
+
+def test_extract_sql_queries_records_relations(parquet_dir: pathlib.Path) -> None:
+    """Each query carries the relations it references, so consumers (e.g. the
+    TUI SQL DAG) can order queries without parsing SQL text."""
+    con = xo.connect()
+    awards_players = deferred_read_parquet(
+        parquet_dir / "awards_players.parquet", con=con
+    )
+    batting = deferred_read_parquet(parquet_dir / "batting.parquet", con=con)
+    expr = awards_players.join(batting, predicates=["playerID", "yearID", "lgID"])
+
+    result = _extract_sql_queries(expr, ExprKind.Expr)
+    by_name = {name: relations for name, _, _, relations in result}
+    read_names = set(by_name) - {"main"}
+    assert read_names, "expected one query per deferred read"
+    assert read_names <= set(by_name["main"])
+    assert all(by_name[name] == (name,) for name in read_names)
+
+
+def test_extract_sql_queries_unbound_records_relations(
+    parquet_dir: pathlib.Path,
+) -> None:
+    """The UnboundExpr branch records source relations like every other kind,
+    so consumers can tell "no sources" from "not recorded"."""
+    con = xo.connect()
+    batting = deferred_read_parquet(parquet_dir / "batting.parquet", con=con)
+    t = xo.table({"playerID": "string"}, name="unbound_t")
+    expr = batting.join(t, predicates=["playerID"])
+
+    ((name, _, _, relations),) = _extract_sql_queries(expr, ExprKind.UnboundExpr)
+    assert name == "main"
+    assert any(r.startswith("ibis_xorq-read_parquet") for r in relations)
+
+
+def test_sql_query_deps_rules() -> None:
+    """Edges come only from references to other recorded queries: a query's
+    own name (deferred reads list themselves), plain source tables, and the
+    synthetic "main" root key are never edges."""
+    sqls = (
+        ("main", "duckdb", "SELECT 1", ("r1", "batting", "main")),
+        ("r1", "duckdb", "SELECT 2", ("r1", "main")),
+    )
+    assert sql_query_deps(sqls) == {"main": frozenset({"r1"}), "r1": frozenset()}
+
+
+def test_expr_metadata_sql_queries_tolerates_pre_relations_entries() -> None:
+    """Metadata written before relations were recorded has 3-element
+    sql_queries entries; they parse with empty relations and round-trip."""
+    meta = ExprMetadata.from_dict(
+        {
+            "kind": "expr",
+            "schema_out": {"a": "int64"},
+            "sql_queries": [["main", "duckdb", "SELECT 1"]],
+        }
+    )
+    assert meta.sql_queries == (("main", "duckdb", "SELECT 1", ()),)
+    assert ExprMetadata.from_dict(meta.to_dict()).sql_queries == meta.sql_queries
+
+
+def test_expr_metadata_serializes_relations_out_of_band() -> None:
+    """sql_queries entries stay [name, engine, sql] on disk, the shape readers
+    that predate relations unpack; relations round-trip through the parallel
+    sql_relations key those readers ignore."""
+    meta = ExprMetadata.from_dict(
+        {
+            "kind": "expr",
+            "schema_out": {"a": "int64"},
+            "sql_queries": [["main", "duckdb", "SELECT 1", ["r1"]]],
+        }
+    )
+    data = meta.to_dict()
+    assert data["sql_queries"] == [["main", "duckdb", "SELECT 1"]]
+    assert data["sql_relations"] == {"main": ["r1"]}
+    assert ExprMetadata.from_dict(data).sql_queries == meta.sql_queries
+
+
+def test_expr_metadata_normalizes_legacy_sql_queries_on_construction() -> None:
+    """3-element entries are padded by the field converter at every
+    construction boundary, so evolve/direct construction cannot smuggle in
+    tuples that crash consumers (to_dict, the TUI match arms) far from the
+    construction site."""
+    meta = ExprMetadata.from_dict({"kind": "expr", "schema_out": {"a": "int64"}})
+    evolved = evolve(meta, sql_queries=(("main", "duckdb", "SELECT 1"),))
+    assert evolved.sql_queries == (("main", "duckdb", "SELECT 1", ()),)
+    assert evolved.to_dict()["sql_queries"] == [["main", "duckdb", "SELECT 1"]]
+
+
+def test_expr_metadata_sql_queries_degrades_on_malformed_entries() -> None:
+    """A malformed sidecar (hand edit, merge-conflict damage, foreign writer)
+    degrades to fewer/relation-less queries instead of making the whole
+    catalog entry unreadable: entries too short to name a query are dropped,
+    and null or scalar relations read as no relations (never per-character
+    tuples)."""
+    meta = ExprMetadata.from_dict(
+        {
+            "kind": "expr",
+            "schema_out": {"a": "int64"},
+            "sql_queries": [
+                ["truncated"],
+                ["q1", "duckdb", "SELECT 1", None],
+                ["q2", "duckdb", "SELECT 2", "batting"],
+                ["q3", "duckdb", "SELECT 3"],
+            ],
+            "sql_relations": {"q3": None},
+        }
+    )
+    assert meta.sql_queries == (
+        ("q1", "duckdb", "SELECT 1", ()),
+        ("q2", "duckdb", "SELECT 2", ()),
+        ("q3", "duckdb", "SELECT 3", ()),
+    )
+
+
+def test_loaded_sklearn_estimator_refits_with_list_params(
+    tmp_path: pathlib.Path,
+) -> None:
+    """yaml freezes list params into tuples; the loaded estimator must give
+    back lists where sklearn validates for one and keep tuple params."""
+    sk_compose = pytest.importorskip("sklearn.compose")
+    sk_pipeline = pytest.importorskip("sklearn.pipeline")
+    sk_preprocessing = pytest.importorskip("sklearn.preprocessing")
+
+    table = xo.memtable({"c": ["x", "y", "x"], "n": [1.0, 2.0, 3.0], "t": [0, 1, 0]})
+    sk = sk_pipeline.Pipeline(
+        [
+            (
+                "columns",
+                sk_compose.ColumnTransformer(
+                    [
+                        (
+                            "cat",
+                            sk_preprocessing.OneHotEncoder(categories=[["x", "y"]]),
+                            ["c"],
+                        ),
+                        (
+                            "num",
+                            sk_preprocessing.MinMaxScaler(feature_range=(0, 2)),
+                            ["n"],
+                        ),
+                    ]
+                ),
+            )
+        ]
+    )
+    fitted = xo.Pipeline.from_instance(sk).fit(table, features=("c", "n"), target="t")
+    expr = fitted.transform(table)
+
+    loaded = load_expr(build_expr(expr, builds_dir=tmp_path))
+
+    rebuilt = get_outermost_pipeline(loaded)
+    df = table.execute()[["c", "n"]]
+    assert rebuilt.fit(df).transform(df).shape == (3, 3)
+
+
 def test_read_kwargs_contains_hash_path_and_read_path(builds_dir):
     t = xo.memtable({"a": [1, 2], "b": [3, 4]})
     build_path = build_expr(t, builds_dir=builds_dir)
-    loaded_yaml = yaml12.parse_yaml(build_path.joinpath(DumpFiles.expr).read_text())
+    expr_text = build_path.joinpath(DumpFiles.expr).read_text()
+    loaded_yaml = yaml12.parse_yaml(expr_text)
     loaded = load_expr(build_path, raise_on_unbound=False)
+
+    # Node defs are keyed by NodeKey members, and _to_yaml_safe passes keys
+    # through untouched: pin that yaml12 writes a str subclass as a plain,
+    # untagged scalar so a dependency bump cannot silently tag them.
+    assert re.search(rf"^\s*{NodeKey.read_kwargs}:$", expr_text, re.MULTILINE)
+    assert re.search(rf"^\s*{NodeKey.op}: Read$", expr_text, re.MULTILINE)
+    assert not re.search(r"^\s*!", expr_text, re.MULTILINE)
 
     reads = tuple(walk_nodes((Read,), loaded))
     assert not reads, "deferred reads should be converted to memtables after load"
@@ -1467,6 +1960,72 @@ def test_relocate_reads_build_is_load_rebuild_hash_stable(
     assert fresh.name == rebuilt.name
 
 
+def _remote_join(right: Callable[[ir.Table], ir.Table] = identity) -> ir.Table:
+    # into_backend twice: two twin RemoteTables, which differ only in their
+    # generated names, so they share a token. ``right`` changes what the
+    # right side moves: a table of the same name elsewhere, or a filter of
+    # this one.
+    source, into = xo.connect(), xo.connect()
+    table = source.create_table("t", pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]}))
+    left = table.into_backend(into)
+    other = right(table).into_backend(into).view()
+    return left.join(other, left.b == other.a)
+
+
+def test_a_join_of_twin_remote_tables_is_load_rebuild_hash_stable(
+    builds_dir: pathlib.Path,
+) -> None:
+    """expr.yaml names the two RemoteTables apart, so the loaded join has the
+    two leaves the built one had, and hashes as it did."""
+    fresh = build_expr(_remote_join(), builds_dir=builds_dir / "fresh")
+    loaded = load_expr(fresh)
+    rebuilt = build_expr(loaded, builds_dir=builds_dir / "rebuilt")
+    assert fresh.name == rebuilt.name == get_expr_hash(loaded)
+
+
+def test_a_cached_join_of_twin_remote_tables_keeps_its_cache_key(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A loaded build finds what a live run cached: the loaded join keeps both
+    RemoteTables, so its cache key is the live one."""
+    database = str(tmp_path / "t.db")
+    xo.sqlite.connect(database=database).create_table(
+        "t", pd.DataFrame({"a": [1, 2, 3], "b": [2, 3, 1]})
+    )
+    table = xo.sqlite.connect(database=database).table("t")
+    into = xo.connect()
+    left, right = table.into_backend(into), table.into_backend(into).view()
+    expr = left.join(right, left.b == right.a).cache(
+        ParquetCache.from_kwargs(base_path=tmp_path / "cache")
+    )
+    loaded = load_expr(build_expr(expr, builds_dir=tmp_path / "builds"))
+    live_key, loaded_key = (
+        tuple(node.cache.calc_key(node.parent) for node in walk_nodes(CachedNode, e))
+        for e in (expr, loaded)
+    )
+    assert live_key == loaded_key
+
+
+@pytest.mark.parametrize(
+    "right",
+    [
+        pytest.param(
+            lambda table: xo.connect().create_table(
+                "t", pd.DataFrame({"a": [1, 2, 3], "b": [3, 1, 2]})
+            ),
+            id="other-table",
+        ),
+        pytest.param(lambda table: table.filter(table.a > 1), id="other-remote-expr"),
+    ],
+)
+def test_a_join_of_two_remote_tables_hashes_apart_from_a_twin_join(
+    right: Callable[[ir.Table], ir.Table],
+) -> None:
+    # a control: the structural SQL of the two joins can match, and only the
+    # leaves tell them apart
+    assert get_expr_hash(_remote_join(right)) != get_expr_hash(_remote_join())
+
+
 def test_relocatable_api_and_flag_produce_same_hash(
     builds_dir: pathlib.Path, sample_parquet: pathlib.Path
 ) -> None:
@@ -1508,6 +2067,30 @@ def test_relocatable_survives_round_trip(
     kw = dict(reads[0].read_kwargs)
     assert kw.get("relocatable") is True
     assert "read_path" in kw
+
+
+def test_read_kwargs_keys_are_plain_str(
+    builds_dir: pathlib.Path, sample_parquet: pathlib.Path
+) -> None:
+    """read_kwargs keys must never be StrEnum members: they reach op state and repr."""
+
+    def assert_plain(expr):
+        reads = list(walk_nodes(Read, expr))
+        assert reads
+        for node in reads:
+            assert all(type(name) is str for name, _ in node.read_kwargs), (
+                node.read_kwargs
+            )
+
+    t = deferred_read_parquet(sample_parquet, relocatable=True)
+    assert_plain(_prepare_relocatable_reads(t, mark=True))
+    assert_plain(load_expr(build_expr(t, builds_dir=builds_dir)))
+
+    dr_op = make_read_op(
+        parquet_path=sample_parquet,
+        read_kwargs={ReadKwarg.table_name: "t", ReadKwarg.read_path: "reads/t.parquet"},
+    )
+    assert all(type(name) is str for name, _ in dr_op.read_kwargs)
 
 
 def test_relocatable_rebuild_from_loaded_expr(
@@ -1565,11 +2148,6 @@ def test_prepare_relocatable_reads_skips_remote(sample_parquet: pathlib.Path) ->
 # ---------------------------------------------------------------------------
 
 
-def test_identity_keys_includes_relocatable() -> None:
-    """READ_IDENTITY_KEYS must contain 'relocatable'."""
-    assert "relocatable" in READ_IDENTITY_KEYS
-
-
 def test_tokenize_differs_by_relocatable(sample_parquet: pathlib.Path) -> None:
     """Two Reads differing only in relocatable should produce different tokens."""
     plain = deferred_read_parquet(sample_parquet)
@@ -1589,6 +2167,32 @@ def test_snapshot_normalize_read_differs_by_relocatable(
     reloc_read = list(walk_nodes(Read, reloc))[0]
 
     assert snapshot_normalize_read(plain_read) != snapshot_normalize_read(reloc_read)
+
+
+@pytest.mark.parametrize(
+    "connect",
+    [
+        pytest.param(lambda: xo.duckdb.connect(), id="duckdb"),
+        pytest.param(lambda: xo.connect(), id="datafusion"),
+    ],
+)
+def test_csv_read_identity_survives_build_round_trip(
+    builds_dir, tmp_path, connect
+) -> None:
+    """The schema bears identity and loads back as a plain mapping (duckdb's
+    ``columns``) or as a Schema (``schema``); the read must keep its token
+    and cache keys either way."""
+    path = tmp_path / "a.csv"
+    path.write_text("x,y\n1,2\n")
+    expr = deferred_read_csv(
+        path,
+        connect(),
+        schema=xo.schema({"x": "int64", "y": "int64"}),
+        skip=1,
+    )
+    loaded = load_expr(build_expr(expr, builds_dir=builds_dir, relocate_reads=False))
+    assert tokenize(loaded.op()) == tokenize(expr.op())
+    assert SnapshotStrategy().calc_key(loaded) == SnapshotStrategy().calc_key(expr)
 
 
 # ---------------------------------------------------------------------------
@@ -1743,7 +2347,7 @@ def test_warn_on_local_path_warns_for_non_relocatable_local(
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         warn_on_local_path(items)
-    assert len(caught) == 1
+    assert [w.category for w in caught] == [LocalReadPathWarning]
     assert "relocatable=True" in str(caught[0].message)
     assert "--relocate-reads" in str(caught[0].message)
 
@@ -1788,6 +2392,113 @@ def test_loaded_non_relocatable_becomes_database_table(
 
     reads = [r for r in walk_nodes(Read, loaded) if "read_path" in dict(r.read_kwargs)]
     assert reads == [], "non-relocatable Read should be resolved to DatabaseTable"
+
+
+# ---------------------------------------------------------------------------
+# load_expr's con_cache shares same-profile connections across independent loads
+# ---------------------------------------------------------------------------
+
+
+def test_load_expr_con_cache_shares_same_profile_connections(
+    builds_dir: pathlib.Path, sample_parquet: pathlib.Path
+) -> None:
+    """Two independent `load_expr` calls sharing a `con_cache` dict get the
+    *same* connection object for a matching profile, instead of two distinct
+    objects that a later rebind pass has to reconcile. This is the proactive
+    counterpart to `combine.py`'s `_rebind_same_profile_sources` -- callers
+    that load several builds up front (join_builds/union_builds, catalog
+    join/union) share one cache across all their loads."""
+    left = deferred_read_parquet(sample_parquet, xo.connect(), table_name="t")
+    right = deferred_read_parquet(sample_parquet, xo.connect(), table_name="t")
+    left_path = build_expr(left, builds_dir=builds_dir)
+    right_path = build_expr(right, builds_dir=builds_dir)
+
+    con_cache: dict = {}
+    loaded_left = load_expr(left_path, con_cache=con_cache)
+    loaded_right = load_expr(right_path, con_cache=con_cache)
+
+    left_backends, _ = loaded_left._find_backends()
+    right_backends, _ = loaded_right._find_backends()
+    assert left_backends[0] is right_backends[0]
+
+
+@pytest.mark.parametrize(
+    ("make_con", "shared"),
+    (
+        (lambda tmp_path: xo.duckdb.connect(), False),
+        (lambda tmp_path: xo.duckdb.connect(str(tmp_path / "f.duckdb")), True),
+        (lambda tmp_path: xo.sqlite.connect(str(tmp_path / "f.sqlite")), True),
+        (lambda tmp_path: xo.connect(), True),
+    ),
+    ids=("duckdb-memory", "duckdb-file", "sqlite", "xorq"),
+)
+def test_hydrate_cons_con_cache_shares_every_backend_but_in_memory_duckdb(
+    tmp_path: pathlib.Path, make_con, shared: bool
+) -> None:
+    """w4c7: duckdb streams one result per connection, so ``con_cache`` does
+    not share an unnamed in-memory duckdb connection -- two hydrations of one
+    such profile get two connections, both held in ``con_cache`` for its owner
+    to close -- while every other backend, file-backed duckdb included, shares
+    one. ``hydrate_cons`` itself never warns: its internal callers (catalog
+    join/union, join_builds) did not ask to share."""
+    profiles = dehydrate_cons((make_con(tmp_path),))
+    con_cache: dict = {}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ((first,), (second,)) = (
+            tuple(hydrate_cons(profiles, con_cache=con_cache).values())
+            for _ in range(2)
+        )
+    duckdb_warnings = tuple(
+        w for w in caught if issubclass(w.category, ConCacheDuckDBWarning)
+    )
+    held = tuple(map(id, con_cache.values()))
+    assert (first is second, held, duckdb_warnings) == (
+        shared,
+        (id(first),) if shared else (id(first), id(second)),
+        (),
+    )
+
+
+@pytest.mark.parametrize(
+    "make_con",
+    (
+        lambda tmp_path: xo.duckdb.connect(),
+        lambda tmp_path: xo.duckdb.connect(str(tmp_path / "f.duckdb")),
+    ),
+    ids=("duckdb-memory", "duckdb-file"),
+)
+def test_hydrate_cons_uses_a_duckdb_connection_the_caller_put_in_con_cache(
+    tmp_path: pathlib.Path, make_con
+) -> None:
+    """A caller that seeds ``con_cache`` itself (as rebase seeds connections a
+    swap left, unconnected) gets that connection back, in-memory duckdb
+    included, and nothing else is added to the dict."""
+    con = make_con(tmp_path)
+    profiles = dehydrate_cons((con,))
+    seeded = con._profile.get_con(lazy=True)
+    con_cache = {profile_content_key(con._profile): seeded}
+    (hydrated,) = hydrate_cons(profiles, con_cache=con_cache).values()
+    assert (hydrated is seeded, tuple(con_cache.values())) == (True, (seeded,))
+
+
+def test_load_expr_without_con_cache_keeps_connections_independent(
+    builds_dir: pathlib.Path, sample_parquet: pathlib.Path
+) -> None:
+    """Default behavior (no `con_cache` passed) is unchanged: each `load_expr`
+    call still constructs its own fresh connection, matching every caller
+    that predates this parameter (e.g. `catalog run`, `compose`)."""
+    left = deferred_read_parquet(sample_parquet, xo.duckdb.connect(), table_name="t")
+    right = deferred_read_parquet(sample_parquet, xo.duckdb.connect(), table_name="t")
+    left_path = build_expr(left, builds_dir=builds_dir)
+    right_path = build_expr(right, builds_dir=builds_dir)
+
+    loaded_left = load_expr(left_path)
+    loaded_right = load_expr(right_path)
+
+    left_backends, _ = loaded_left._find_backends()
+    right_backends, _ = loaded_right._find_backends()
+    assert left_backends[0] is not right_backends[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1938,12 +2649,17 @@ def test_execution_handles_remote_table_in_computed_kwargs_expr(
     assert list(result["out"]) == expected_out
 
 
-def test_write_phase_expr_is_last() -> None:
-    # ExprDumper._execute_write_plans sorts plans by phase, and the expr YAML
-    # must be written last because it tokenizes the DATA parquets by content.
-    # That invariant holds only while EXPR is the highest phase value — lock it
-    # so adding a new phase can't silently reorder the expr write.
-    assert max(WritePhase) is WritePhase.EXPR
+def test_write_phases_run_data_then_expr_then_metadata() -> None:
+    # ExprDumper._execute_write_plans sorts plans by phase. The expr YAML must
+    # follow DATA because it tokenizes the DATA parquets by content, and
+    # expr_metadata.json must follow EXPR because its lineage reads the expr
+    # YAML's translation. Lock the full order so a new phase can't reorder it.
+    assert sorted(WritePhase) == [
+        WritePhase.DATA,
+        WritePhase.ARTIFACT,
+        WritePhase.EXPR,
+        WritePhase.METADATA,
+    ]
 
 
 def test_execute_write_plans_non_dedupable_collision_raises(
@@ -1973,3 +2689,413 @@ def test_execute_write_plans_dedupable_writes_once(
     )
     ExprDumper._execute_write_plans(plans)
     assert calls == ["a"]
+
+
+def test_duckdb_mutate_drop_join_roundtrip(builds_dir, parquet_dir):
+    """GH #1519: a column renamed by mutate+drop that keys a join and a group_by survives build_expr/load_expr on duckdb."""
+    con = xo.duckdb.connect()
+    batting_raw = con.read_parquet(
+        parquet_dir / "batting.parquet", table_name="batting"
+    )
+    people = con.create_table(
+        "people",
+        pd.DataFrame(
+            {"player_id": ["aardsda01", "aaronha01"], "birth_year": [1981, 1934]}
+        ),
+    )
+    renamed = batting_raw.mutate(
+        player_id=batting_raw.playerID,
+        year_id=batting_raw.yearID,
+    ).drop("playerID", "yearID")
+    expr = (
+        renamed.join(people.select(people.player_id, people.birth_year), "player_id")
+        .group_by("player_id")
+        .aggregate(seasons=renamed.year_id.nunique(), ab_total=renamed.AB.sum())
+    )
+    roundtrip_expr = do_roundtrip_expr(expr, builds_dir=builds_dir)
+    assert_frame_equal(
+        *(
+            e.execute().sort_values("player_id", ignore_index=True)
+            for e in (expr, roundtrip_expr)
+        )
+    )
+
+
+def test_nested_estimator_numpy_params_round_trip(builds_dir: pathlib.Path) -> None:
+    """numpy integer, float32 and RandomState params on a nested estimator build, load and refit."""
+    sk_compose = pytest.importorskip("sklearn.compose")
+    sk_ensemble = pytest.importorskip("sklearn.ensemble")
+    sk_pipeline = pytest.importorskip("sklearn.pipeline")
+    sk_preprocessing = pytest.importorskip("sklearn.preprocessing")
+    sk_tree = pytest.importorskip("sklearn.tree")
+
+    t = xo.memtable({"f": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "y": [0, 1, 0, 1, 0, 1]})
+    tree = sk_tree.DecisionTreeClassifier(
+        max_depth=np.int64(2),
+        min_impurity_decrease=np.float32(0.0),
+        random_state=np.random.RandomState(0),
+    )
+    sk = sk_pipeline.Pipeline(
+        [
+            (
+                "ct",
+                sk_compose.ColumnTransformer(
+                    [("num", sk_preprocessing.StandardScaler(), ["f"])]
+                ),
+            ),
+            ("clf", sk_ensemble.BaggingClassifier(estimator=tree, n_estimators=2)),
+        ]
+    )
+    expr = xo.Pipeline.from_instance(sk).fit(t, features=("f",), target="y").predict(t)
+    loaded = load_expr(build_expr(expr, builds_dir=builds_dir))
+    pipeline = get_outermost_pipeline(loaded)
+    loaded_tree = pipeline.named_steps["clf"].estimator
+
+    assert loaded_tree.max_depth == 2
+    assert isinstance(loaded_tree.max_depth, np.integer)
+    assert isinstance(loaded_tree.min_impurity_decrease, np.float32)
+    assert np.array_equal(
+        loaded_tree.random_state.get_state()[1],
+        np.random.RandomState(0).get_state()[1],
+    )
+    refit = (
+        xo.Pipeline.from_instance(pipeline)
+        .fit(t, features=("f",), target="y")
+        .predict(t)
+        .execute()
+    )
+    assert len(refit) == 6
+
+
+@pytest.mark.parametrize(
+    "value",
+    [np.timedelta64(5, "ns"), np.timedelta64("NaT", "D")],
+    ids=["ns", "nat"],
+)
+def test_numpy_timedelta_param_is_refused_not_unit_stripped(value) -> None:
+    """np.timedelta64 is an np.signedinteger; writing its .item() would load it back without its unit."""
+    with pytest.raises(NotImplementedError, match="No translation rule"):
+        translate_to_yaml(value, TranslationContext())
+
+
+def test_random_state_on_another_bit_generator_is_refused_by_name() -> None:
+    """Only MT19937 has the legacy state tuple the NumpyRandomState op writes."""
+    with pytest.raises(NotImplementedError, match="PCG64"):
+        translate_to_yaml(
+            np.random.RandomState(np.random.PCG64(0)), TranslationContext()
+        )
+
+
+def test_build_writes_cache_source_profile_used_nowhere_else(
+    builds_dir, tmp_path, parquet_dir
+):
+    """GH #1216: a backend that only backs the cache storage is still written to profiles.yaml, so the build loads and runs."""
+    expr = (
+        xo.deferred_read_parquet(parquet_dir / "astronauts.parquet")
+        .into_backend(con=xo.duckdb.connect())
+        .select(xo._.name, xo._.id, xo._.number)
+        .cache(ParquetCache.from_kwargs(source=xo.sqlite.connect(), base_path=tmp_path))
+    )
+    build_path = build_expr(expr, builds_dir=builds_dir)
+    profiles = yaml12.parse_yaml(build_path.joinpath(DumpFiles.profiles).read_text())
+    assert {profile["con_name"] for profile in profiles.values()} == {
+        "xorq_datafusion",
+        "duckdb",
+        "sqlite",
+    }
+    assert_frame_equal(expr.execute(), load_expr(build_path).execute())
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    (
+        pytest.param(
+            {"x": "int64", "y": "string"}, {"y": "string", "x": "int64"}, id="columns"
+        ),
+        pytest.param(
+            {"s": "struct<x: int64, y: string>"},
+            {"s": "struct<y: string, x: int64>"},
+            id="struct-fields",
+        ),
+    ),
+)
+def test_yaml_roundtrip_keeps_order_of_same_column_schemas(compiler, first, second):
+    # two schemas that differ only in order must not share a registry entry
+    a = xo.table(first, name="a")
+    b = xo.table(second, name="b")
+    expr = a.cross_join(b.rename(lambda c: f"{c}_b"))
+
+    loaded = compiler().from_yaml(compiler().to_yaml(expr))
+
+    def table_schemas(e):
+        return {
+            op.name: tuple((name, str(typ)) for name, typ in op.schema.items())
+            for op in e.op().find(rel.UnboundTable)
+        }
+
+    assert table_schemas(loaded) == table_schemas(expr)
+
+
+def test_snapshot_pin_on_a_non_pinning_backend_refuses_to_load(builds_dir, tmp_path):
+    con = xo.sqlite.connect(str(tmp_path / "db.sqlite"))
+    con.create_table("t", pd.DataFrame({"a": [1, 2]}))
+    build_path = build_expr(con.table("t"), builds_dir=builds_dir)
+    expr_path = build_path / DumpFiles.expr
+    text = expr_path.read_text()
+    (line,) = (
+        line for line in text.splitlines() if line.strip() == "op: DatabaseTable"
+    )
+    indent = line[: len(line) - len(line.lstrip())]
+    expr_path.write_text(text.replace(line, f"{line}\n{indent}snapshot_id: 1"))
+
+    with pytest.raises(ValueError, match="snapshot_id"):
+        load_expr(build_path)
+
+
+def test_to_yaml_round_trips_an_expr_nested_in_tag_metadata() -> None:
+    t = ibis.table({"a": "int64"}, name="t")
+    expr = t.tag("x", extra=(ibis.literal(7),)).filter(lambda s: s.a > 1)
+    yaml_dict = YamlExpressionTranslator.to_yaml(expr)
+    tag = YamlExpressionTranslator.from_yaml(yaml_dict).op().parent
+    assert tag.metadata["extra"][0].op() == ibis.literal(7).op()
+
+
+def _translate(expr: ibis.Expr, warm: bool) -> tuple:
+    context = TranslationContext()
+    with SnapshotStrategy().normalization_context(expr):
+        if warm:
+            warm_translate_to_yaml(expr.op(), context)
+        expr_dict = translate_to_yaml(expr, context)
+    return context.definitions, expr_dict
+
+
+def _shared_read_subquery(tmp_path: Path) -> ibis.Expr:
+    # the Read sits both inside a RemoteTable (scoped name) and outside it;
+    # the recursive handlers meet it outside first (InSubquery: needle, rel)
+    path = tmp_path / "t.csv"
+    pd.DataFrame({"a": [1, 2, 3]}).to_csv(path, index=False)
+    read = deferred_read_csv(path, xo.connect())
+    return read.filter(read.a.isin(read.into_backend(xo.connect()).a))
+
+
+def _expr_scalar_udf(tmp_path: Path) -> ibis.Expr:
+    # the handler registers the UDF dtype (string) before it translates
+    # computed_kwargs_expr (int64), so that subtree must not be warmed first
+    t = ibis.table({"x": "float64"}, name="t")
+    predict_udf = udf.make_pandas_expr_udf(
+        computed_kwargs_expr=t.aggregate(n=t.x.count()),
+        fn=lambda value, frame, **kw: frame["x"].astype(str),
+        schema=ibis.schema({"x": dt.float64}),
+        name="to_str",
+        return_type=dt.string,
+        post_process_fn=identity,
+    )
+    return t.mutate(out=predict_udf.on_expr(t))
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        _shared_read_subquery,
+        _expr_scalar_udf,
+        lambda p: (
+            ibis.table({"a": "int64"}, name="t").tag("x").filter(lambda s: s.a > 1)
+        ),
+        lambda p: (
+            ibis.table({"a": "int64"}, name="t")
+            .filter(lambda s: s.a > 1)
+            .union(
+                ibis.table({"a": "int64"}, name="t").tag("v1").filter(lambda s: s.a > 1)
+            )
+        ),
+        lambda p: ibis.table({"a": "int64", "k": "int64"}, name="t").mutate(
+            s=lambda s: s.a.sum().over(
+                ibis.window(group_by="k", order_by="a", preceding=1, following=0)
+            )
+        ),
+    ],
+)
+def test_warmed_translation_matches_recursive_translation(build, tmp_path) -> None:
+    # the warm-up must register nodes in the order the handlers would, so
+    # expr.yaml (definition order, first-registered ref) does not change
+    expr = build(tmp_path)
+    assert _translate(expr, warm=True) == _translate(expr, warm=False)
+
+
+def test_to_yaml_serializes_a_chain_past_the_old_recursion_limit() -> None:
+    # 250 ops: the recursive handlers needed ~5 frames each and failed near 190
+    t = ibis.table({"a": "int64"}, name="t")
+    for i in range(250):
+        t = t.filter(t.a > i)
+    assert len(YamlExpressionTranslator.to_yaml(t)["definitions"]["nodes"]) == 251
+
+
+def test_to_yaml_serializes_a_deep_inline_value_expression() -> None:
+    # value ops serialize inline, so the node hash walks 300 nested binary ops
+    t = ibis.table({"a": "int64"}, name="t")
+    x = t.a
+    for _ in range(300):
+        x = x + 1
+    nodes = YamlExpressionTranslator.to_yaml(t.filter(x > 0))["definitions"]["nodes"]
+    assert [ref.split("_")[0] for ref in nodes] == ["@unboundtable", "@filter"]
+
+
+def _stack_depth() -> int:
+    frame, depth = sys._getframe(1), 0
+    while frame is not None:
+        frame, depth = frame.f_back, depth + 1
+    return depth
+
+
+def test_load_expr_depth_does_not_grow_with_chain_length(tmp_path):
+    # translating node by node recursed about 8 frames per op, so a 30-op
+    # chain needed ~250 frames and failed under this limit
+    expr = xo.memtable({"a": [1, 2, 3]}, name="t")
+    for i in range(30):
+        expr = (
+            expr.mutate(**{f"m{i}": expr.a + i})
+            if i % 2 == 0
+            else expr.filter(expr.a > -i)
+        )
+    build_path = build_expr(expr, builds_dir=tmp_path)
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(_stack_depth() + 150)
+    try:
+        loaded = load_expr(build_path)
+    finally:
+        sys.setrecursionlimit(limit)
+    assert loaded.schema() == expr.schema()
+
+
+def test_from_yaml_depth_does_not_depend_on_definition_order(compiler):
+    expr = ibis.table({"a": "int64"}, name="t")
+    for i in range(30):
+        expr = expr.filter(expr.a > -i)
+    yaml_dict = compiler.to_yaml(expr)
+    nodes = yaml_dict["definitions"][RegistryEnum.nodes]
+    yaml_dict = toolz.assoc_in(
+        yaml_dict,
+        ["definitions", RegistryEnum.nodes],
+        dict(reversed(tuple(nodes.items()))),
+    )
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(_stack_depth() + 150)
+    try:
+        restored = YamlExpressionTranslator.from_yaml(yaml_dict)
+    finally:
+        sys.setrecursionlimit(limit)
+    assert restored.schema() == expr.schema()
+
+
+def test_map_literal_with_node_ref_key_round_trips(compiler):
+    value = {"node_ref": "value"}
+    expr = ibis.literal(value, type="map<string, string>")
+
+    restored = compiler.from_yaml(compiler.to_yaml(expr))
+
+    assert restored.op().value == value
+
+
+def test_plain_dict_document_with_a_column_named_op_loads(compiler):
+    # a Project's values mapping keys "op" to a column node, not an op name
+    t = ibis.table({"a": "int64"}, name="t")
+    expr = t.select(op=t.a + 1)
+    plain = json.loads(json.dumps(compiler.to_yaml(expr), default=str))
+
+    assert compiler.from_yaml(plain).schema() == expr.schema()
+
+
+def test_map_literal_does_not_reach_unused_node_definition(compiler):
+    value = {"node_ref": "@unused"}
+    expr = ibis.literal(value, type="map<string, string>")
+    yaml_dict = toolz.assoc_in(
+        compiler.to_yaml(expr),
+        ["definitions", RegistryEnum.nodes, "@unused"],
+        {"op": "DatabaseTable", "profile": "missing"},
+    )
+
+    restored = compiler.from_yaml(yaml_dict)
+
+    assert restored.op().value == value
+
+
+def test_parameter_default_does_not_reach_node_definition():
+    registry = Registry(
+        nodes={"@unused": {"op": "DatabaseTable", "profile": "missing"}}
+    )
+    param = {"op": "NamedScalarParameter", "default": {"node_ref": "@unused"}}
+
+    assert reachable_node_refs(registry, param) == ()
+
+
+def test_from_yaml_ignores_unreachable_node_definitions(compiler):
+    table = ibis.table({"a": "int64"}, name="t")
+    expr = table.filter(table.a > 0)
+    yaml_dict = toolz.assoc_in(
+        compiler.to_yaml(expr),
+        ["definitions", RegistryEnum.nodes, "@unused"],
+        {"op": "DatabaseTable", "profile": "missing"},
+    )
+
+    restored = YamlExpressionTranslator.from_yaml(yaml_dict)
+
+    assert restored.schema() == expr.schema()
+
+
+def test_build_without_an_estimator_does_not_import_sklearn(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sklearn costs about half a second to import, and the test session
+    imports it at collection, so only a fresh interpreter can see a build
+    pull it in."""
+    pytest.importorskip("sklearn")
+    script = (
+        "import sys\n"
+        "import xorq.api as xo\n"
+        "from xorq.ibis_yaml.compiler import build_expr\n"
+        f"build_expr(xo.memtable({{'a': [1, 2]}}), builds_dir={str(tmp_path)!r})\n"
+        "print('sklearn' in sys.modules)\n"
+    )
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.splitlines()[-1] == "False"
+
+
+def test_nested_sklearn_estimators_round_trip(tmp_path: pathlib.Path) -> None:
+    """A ColumnTransformer keeps its nested sklearn Pipeline as a step param,
+    so the estimator itself goes through expr.yaml and back."""
+    sk_compose = pytest.importorskip("sklearn.compose")
+    sk_impute = pytest.importorskip("sklearn.impute")
+    sk_pipeline = pytest.importorskip("sklearn.pipeline")
+    sk_preprocessing = pytest.importorskip("sklearn.preprocessing")
+
+    table = xo.memtable(
+        {"a": [1.0, None, 3.0, 4.0], "b": [0.5, 1.5, None, 2.0], "y": [0, 1, 0, 1]}
+    )
+    numeric = sk_pipeline.Pipeline(
+        [
+            ("impute", sk_impute.SimpleImputer(strategy="median")),
+            ("scale", sk_preprocessing.StandardScaler(with_mean=False)),
+        ]
+    )
+    sk = sk_pipeline.Pipeline(
+        [("columns", sk_compose.ColumnTransformer([("num", numeric, ["a", "b"])]))]
+    )
+    fitted = xo.Pipeline.from_instance(sk).fit(table, features=("a", "b"), target="y")
+    expr = fitted.transform(table)
+
+    loaded = load_expr(build_expr(expr, builds_dir=tmp_path))
+
+    ((_, columns),) = get_outermost_pipeline(loaded).steps
+    ((_, nested, _),) = columns.transformers
+    assert [(name, repr(step)) for name, step in nested.steps] == [
+        (name, repr(step)) for name, step in numeric.steps
+    ]
+    pd.testing.assert_frame_equal(loaded.execute(), expr.execute())

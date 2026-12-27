@@ -102,12 +102,13 @@ def relocate_reads_option(
         default=True,
         show_default=True,
         help=(
-            f"Bundle local-file Read nodes{caches} into the {noun} so it is "
+            f"Bundle local-file Read nodes{caches} into the {noun} so it's "
             "self-contained and runnable from anywhere. Remote reads "
-            "(s3://, gs://, ...) are already location-independent and left in "
+            "(s3://, gs://, http:// and other remote schemes) are already "
+            "location-independent and left in "
             f"place. Pass --no-relocate-reads for a lean, machine-local {noun}; "
-            "this only affects reads not already bundled -- relocation discards "
-            "a read's original path, so it cannot be undone by a later "
+            "this only affects reads not already bundled. Relocation discards "
+            "a read's original path, so it can't be undone by a later "
             "--no-relocate-reads on an already-relocated input."
         ),
     )
@@ -118,6 +119,95 @@ ensure_materialized_option = click.option(
     "--ensure-materialized",
     is_flag=True,
     help="Materialize any unpopulated caches (by executing) before pinning.",
+)
+
+
+emit_build_path_option = click.option(
+    "--emit-build-path-to",
+    type=click.Path(),
+    default=None,
+    help=(
+        "Write the resulting build directory path to this file. Use when "
+        "stdout may be polluted (for example by OTel console fallback) and a "
+        "subprocess consumer needs the path unambiguously."
+    ),
+)
+
+
+# Shared by `xorq join` and `xorq catalog join` so the predicate flags stay
+# identical across both tiers. Only the noun (build vs catalog entry) varies.
+def join_predicate_options(noun: str = "table") -> Callable[[_F], _F]:
+    noun_plural = f"{noun[:-1]}ies" if noun.endswith("y") else f"{noun}s"
+
+    def decorator(fn: _F) -> _F:
+        return apply_in_help_order(
+            fn,
+            click.option(
+                "--on",
+                default=None,
+                help=f"Comma-separated columns present in both {noun_plural} to join on.",
+            ),
+            click.option(
+                "--left-on",
+                default=None,
+                help=f"Comma-separated left-{noun} columns (paired with --right-on).",
+            ),
+            click.option(
+                "--right-on",
+                default=None,
+                help=f"Comma-separated right-{noun} columns (paired with --left-on).",
+            ),
+            click.option(
+                "--how",
+                type=click.Choice(
+                    ("inner", "left", "right", "outer", "semi", "anti", "cross")
+                ),
+                default="inner",
+                show_default=True,
+                help="Join method.",
+            ),
+            click.option(
+                "--lname",
+                default="",
+                show_default=True,
+                help="Rename format string for overlapping left columns.",
+            ),
+            click.option(
+                "--rname",
+                default="{name}_right",
+                show_default=True,
+                help="Rename format string for overlapping right columns.",
+            ),
+        )
+
+    return decorator
+
+
+ignore_library_version_mismatch_option = click.option(
+    "--ignore-library-version-mismatch",
+    is_flag=True,
+    default=False,
+    help="Proceed even if the builds recorded different Xorq library versions.",
+)
+
+
+ignore_venv_mismatch_option = click.option(
+    "--ignore-venv-mismatch",
+    is_flag=True,
+    default=False,
+    help="Proceed even if the entries' wheel requirements or Python minor differ.",
+)
+
+
+# Shared by `xorq join`/`union` and `xorq catalog join`/`union`.
+rebind_backends_option = click.option(
+    "--rebind-backends/--no-rebind-backends",
+    default=True,
+    show_default=True,
+    help=(
+        "In multi-root mode, rebind same-profile backend sources to one "
+        "backend before execution. Never transfers table data."
+    ),
 )
 
 
@@ -194,6 +284,31 @@ fuse_option = click.option(
 )
 
 
+# Shared by ``catalog run`` and ``catalog run-cached``. The help describes
+# ``catalog run``'s routing; ``catalog run-cached`` re-invokes every run
+# without --use-this-venv.
+share_sessions_option = click.option(
+    "--share-sessions/--no-share-sessions",
+    default=False,
+    show_default=True,
+    envvar="XORQ_SESSION_POOL",
+    show_envvar=True,
+    help=(
+        "Connect once per connection content for the whole run: the "
+        "entries' profiles that differ only in idx share one connection "
+        "(one login on snowflake). Postgres/redshift, in-memory and "
+        "session-held backends connect per profile as before. Without "
+        "--use-this-venv a pooled run re-invokes in the entries' pinned env "
+        "and passes the choice as XORQ_SESSION_POOL, which an entry pinned "
+        "to a xorq without the pool ignores (it then connects per profile). "
+        "A single unmodified bound entry re-invokes only when its pinned xorq "
+        "has the pool (then, as with --limit, that xorq fuses it unless "
+        "--no-fuse); otherwise it runs from its archive with a warning. An "
+        "unbound entry always re-invokes."
+    ),
+)
+
+
 rename_params_option = click.option(
     "--rename-params",
     "raw_rename_params",
@@ -249,9 +364,9 @@ gcs_option = click.option(
 content_store_option = click.option(
     "--content-store",
     "content_store_type",
-    type=click.Choice(["s3", "directory"]),
+    type=click.Choice(["s3", "directory", "presigned"]),
     default=None,
-    help="Create a pointer-backend catalog with the given content store type.",
+    help="Create a pointer catalog backed by directory, S3, or hosted storage.",
 )
 
 

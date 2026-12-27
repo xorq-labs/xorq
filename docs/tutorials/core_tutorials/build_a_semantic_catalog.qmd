@@ -5,7 +5,7 @@ icon: "diagram-3"
 headline: "Define once, query many"
 ---
 
-This tutorial shows you how to build a semantic model over an FAA-style flights dataset using the **Boring Semantic Layer (BSL)**, query it through Xorq, and store it in the catalog so anyone (or any future build) can recover the model and issue new queries against it.
+This tutorial shows you how to build a semantic model over an FAA-style flights dataset using the **Boring Semantic Layer (BSL)**, query it through Xorq, and store it in a catalog (the Git repository of runnable entries the docs also call a **ledger**) so anyone (or any future build) can recover the model and issue new queries against it.
 
 After completing this tutorial, you understand how to define dimensions and measures with BSL, query them through Xorq, and round-trip the model through the catalog so a downstream consumer can recover it and ask their own questions.
 

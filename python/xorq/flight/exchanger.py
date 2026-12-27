@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import functools
+import inspect
+import textwrap
 from abc import (
     ABC,
     abstractmethod,
@@ -310,10 +312,15 @@ class UnboundExprExchanger(AbstractExchanger):
 
     @staticmethod
     def get_one_unbound(expr):
-        (unbound, *rest) = walk_nodes(ops.UnboundTable, expr)
-        if rest:
-            raise ValueError("expr must only have one unbound table")
-        return unbound
+        match walk_nodes(ops.UnboundTable, expr):
+            case (unbound,):
+                return unbound
+            case unbounds:
+                names = ", ".join(unbound.name for unbound in unbounds)
+                listed = f": {names}" if names else ""
+                raise ValueError(
+                    f"expr must have exactly one unbound table, found {len(unbounds)}{listed}"
+                )
 
     @staticmethod
     def set_one_unbound_name(expr, unbound, name="fixed-name"):
@@ -392,6 +399,40 @@ def _unbound_exchanger_from_zip_bytes(zip_bytes, make_connection):
     return exchanger
 
 
+def _source_of(func):
+    # a lambda's source is the whole line it sits on, not a definition
+    if getattr(func, "__name__", "<lambda>") == "<lambda>":
+        return None
+    try:
+        return textwrap.dedent(inspect.getsource(func))
+    except (OSError, TypeError):
+        return None
+
+
+def process_batch(process_df, calc_schema_out, batch, metadata=None, **kwargs):
+    schema = calc_schema_out(ibis.Schema.from_pyarrow(batch.schema)).to_pyarrow()
+    out = process_df(batch.to_pandas())
+    match (
+        sorted(set(schema.names) - set(out.columns)),
+        sorted(set(out.columns) - set(schema.names)),
+    ):
+        case ([], []):
+            return pa.RecordBatch.from_pandas(out[schema.names], preserve_index=False)
+        case (missing, extra):
+            raise ValueError(
+                f"process_df returned columns {list(out.columns)}, schema out is "
+                f"{schema.names}: missing columns {missing}, extra columns {extra}"
+            )
+
+
+def _token_or_none(*objs: object) -> str | None:
+    # a callable object may have no dasher normalizer: it keys as None
+    try:
+        return tokenize(*objs)
+    except ValueError:
+        return None
+
+
 def make_udxf(
     process_df,
     maybe_schema_in,
@@ -401,11 +442,6 @@ def make_udxf(
     command=None,
     do_wraps=True,
 ):
-    def process_batch(process_df, batch, metadata=None, **kwargs):
-        df = batch.to_pandas()
-        out = process_df(df)
-        return pa.RecordBatch.from_pandas(out, preserve_index=False)
-
     if isinstance(maybe_schema_in, pa.Schema):
         raise ValueError(
             "maybe_schema_in must be an ibis.Schema or Callable, not a pyarrow Schema"
@@ -441,13 +477,20 @@ def make_udxf(
         # wrapping twice only doubles the traceback
         exchange_f = functools.partial(
             streaming_exchange,
-            functools.partial(process_batch, process_df),
+            functools.partial(process_batch, process_df, calc_schema_out),
             out_schema=out_schema.to_pyarrow() if out_schema else None,
         )
     else:
         exchange_f = process_df
 
     name = name or process_df.__name__
+    key = (
+        process_df,
+        *map(_token_or_none, (maybe_schema_in, maybe_schema_out)),
+        do_wraps,
+    )
+    # None when a part has no normalizer: FlightServer then compares identity
+    content_token = None if None in key[1:3] else _token_or_none(*key)
     typ = type(
         name,
         (AbstractExchanger,),
@@ -457,7 +500,12 @@ def make_udxf(
             "schema_in_condition": schema_in_condition,
             "calc_schema_out": calc_schema_out,
             "description": description or name,
-            "command": command or tokenize(process_df),
+            # tokenize raises for an untokenizable process_df with no command
+            "command": command or content_token or tokenize(*key),
+            # read by FlightServer to tell equivalent copies from clashes
+            "content_token": content_token,
+            # read by decompile, which cannot recover it from the pickled class
+            "process_df_source": _source_of(process_df),
         },
     )
     return typ

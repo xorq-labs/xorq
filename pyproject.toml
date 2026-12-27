@@ -25,7 +25,7 @@ only-include = ["python"]
 
 [project]
 name = "xorq"
-version = "0.3.39"
+version = "0.5.4"
 dependencies = [
     "attrs>=24.1.0; python_version >= '3.10' and python_version < '4.0'",
     "pyarrow>=18.0.0,<22; python_version >= '3.10' and python_version < '4.0'",
@@ -33,6 +33,22 @@ dependencies = [
     "pandas>=2.2.3,<3 ; python_version >= '3.10' and python_version < '4.0'",
     "atpublic>=5.1",
     "parsy>=2",
+    "packaging>=22",
+    # Per-interpreter floors so `--resolution lowest-direct` gets a wheel and not
+    # a source build.  Each is the first release with wheels for that Python,
+    # except numpy on 3.10, where 1.22.4 is pandas' own floor (1.21.3 was the
+    # first with cp310 wheels).  The `>= '3.13'` rows are open upward and only
+    # safe while requires-python caps at <3.14; raising that cap needs a new row
+    # per interpreter, or lowest-direct picks a release with no wheel for it.
+    "numpy>=1.22.4; python_version < '3.11'",
+    "numpy>=1.23.2; python_version == '3.11'",
+    "numpy>=1.26.0; python_version == '3.12'",
+    "numpy>=2.1.0; python_version >= '3.13'",
+    "xxhash>=3.0; python_version < '3.11'",
+    "xxhash>=3.2; python_version == '3.11'",
+    "xxhash>=3.4; python_version == '3.12'",
+    "xxhash>=3.5; python_version >= '3.13'",
+    "pygments>=2.13",
     "python-dateutil>=2.8.2",
     "pytz>=2022.7",
     "sqlglot>=23.4,!=26.32.0,<28.7.0",
@@ -41,7 +57,7 @@ dependencies = [
     "typing-extensions>=4.3.0",
     "py-yaml12",
     "cloudpickle>=3.1.1",
-    "xorq-datafusion==0.2.10",
+    "xorq-datafusion==0.4.0",
     "opentelemetry-sdk>=1.32.1",
     "opentelemetry-exporter-otlp>=1.32.1",
     "opentelemetry-exporter-otlp-proto-grpc>=1.32.1",
@@ -56,7 +72,7 @@ dependencies = [
     "textual>=1.0.0",
     "filelock>=3.13",
     "xorq-dasher>=0.1.1",
-    "batchcorder==0.1.3",
+    "batchcorder==0.1.4",
 ]
 requires-python = ">=3.10,<3.14"
 authors = [
@@ -89,18 +105,19 @@ Homepage = "https://www.xorq.dev/"
 Repository = "https://github.com/xorq-labs/xorq/"
 Issues = "https://github.com/xorq-labs/xorq/issues"
 Changelog = "https://github.com/xorq-labs/xorq/blob/main/CHANGELOG.md"
-Documentation = "https://docs.xorq.dev/"
+Documentation = "https://xorq.dev/opensource/"
 Blog = "https://xorq.dev/blog/"
 
 [project.optional-dependencies]
 pyiceberg = [
-    "pyiceberg[sql-sqlite,sql-postgres]>=0.9.0",
+    "pyiceberg[sql-sqlite,sql-postgres]>=0.11.0",
 ]
 duckdb = [
     "duckdb>=1.5",  # 1.5 required for stable Arrow stream registration used by StreamCache
 ]
 datafusion = [
-    "datafusion>=47.0.0,<49; python_version >= '3.10' and python_version < '4.0'"
+    "datafusion>=55.0.0,<56; python_version >= '3.10' and python_version < '4.0'",
+    "batchcorder-datafusion==55.0.0",
 ]
 snowflake = [
     "adbc-driver-snowflake>=1.5.0",
@@ -117,13 +134,25 @@ examples = [
     "openai>=1.65.4",
     "adbc-driver-postgresql>=1.4.0",
     "adbc-driver-sqlite>=1.4.0",
-    "pyiceberg[sql-sqlite,sql-postgres]>=0.9.0",
+    "pyiceberg[sql-sqlite,sql-postgres]>=0.11.0",
     "mcp>=1.5.0",
     "requests>=2.32.3",
     "xorq-feature-utils",
     "xorq-weather-lib",
 ]
 postgres = [
+    "adbc-driver-postgresql>=1.4.0",
+    "psycopg[binary]>=3.2.0; python_version < '3.13'",
+    "psycopg[binary]>=3.2.2; python_version >= '3.13'",  # 3.2.2 is first psycopg-binary with cp313 wheels
+]
+redshift = [
+    # Mirrors postgres: the backend subclasses it. Importing the backend needs
+    # adbc_driver_manager (imported at module scope by xorq.backends.postgres)
+    # and psycopg -- but NOT adbc_driver_postgresql, which is reached only
+    # through the lazily imported postgres_utils. So a psycopg-only extra is
+    # possible: it would declare adbc-driver-manager and omit the driver.
+    # Whether it should exist is open; this one only stops the entry point
+    # installing with no extra.
     "adbc-driver-postgresql>=1.4.0",
     "psycopg[binary]>=3.2.0; python_version < '3.13'",
     "psycopg[binary]>=3.2.2; python_version >= '3.13'",  # 3.2.2 is first psycopg-binary with cp313 wheels
@@ -138,7 +167,7 @@ gizmosql = [
     "cryptography>=42",
 ]
 ibis = [
-    "ibis-framework>=10.5.0",
+    "ibis-framework[duckdb]>=10.5.0",
 ]
 geospatial = [
     "geoarrow-types>=0.2,<1",
@@ -196,6 +225,8 @@ test = [
     "pytest-snapshot<1.0.0,>=0.9.0",
     "coverage[toml]==7.13.4",
     "pytest-xdist>=3.8.0",
+    "deltalake>=1.0",
+    "hypothesis>=6.112",
 ]
 docs = [
     "quartodoc<0.11.2,>=0.7.2",
@@ -223,6 +254,8 @@ sqlite = "xorq.backends.sqlite"
 gizmosql = "xorq.backends.gizmosql"
 databricks = "xorq.backends.databricks"
 bigquery = "xorq.backends.bigquery"
+redshift = "xorq.backends.redshift"
+xorq_flight = "xorq.flight"
 
 [project.scripts]
 xorq = "xorq.cli:main"
@@ -281,6 +314,13 @@ known-first-party = ["xorq"]
 section-order = ["future", "standard-library", "third-party", "first-party", "local-folder"]
 lines-after-imports = 2
 
+[tool.xorq-style.unlisted-import]
+# The package lives under python/, which the ("src", ".") default does not
+# cover: with it, the rule resolves no module and silently passes every import.
+# "." keeps examples/, docs/ and scripts/ in scope, which a bare "python" would
+# exempt outright -- the rule only fires on files under a listed root.
+src-roots = ["python", "."]
+
 [tool.xorq-style.print]
 # Example scripts print receipts to stdout by design. allow-files matches on
 # basename only (no globs), so list each example explicitly as it's touched.
@@ -290,7 +330,7 @@ allow-files = [
 ]
 
 [tool.codespell]
-skip = "*.lock,.direnv,.git,docs/_freeze/**/html.json"
+skip = "*.lock,.direnv,.git,docs/_freeze/**/html.json,docs/images/*.svg"
 ignore-regex = '\b(DOUB|i[if]f|I[IF]F|lamduh|AFE|crate|ba|fpr)\b'
 builtin = "clear,rare,names"
 
@@ -311,6 +351,8 @@ markers = [
     "gcs",
     "snapshot_check",
     "slow",
+    "examples_remote: calls connect_examples(); ci-test-examples-remote runs these against the public server",
+    "annex: catalog tests that need the git-annex binary; CI runs them in the catalog annex shard",
     "datafusion: Apache Datafusion tests",
     "duckdb: DuckDB tests",
 
@@ -324,13 +366,27 @@ markers = [
     "databricks: Databricks tests",
     "xorq_datafusion: xorq DataFusion backend tests",
     "uv_export: tests that call uv export against the project lockfile",
+    "dep_floor: exercises a third-party API surface at its dependency floor; ci-test-lowest-direct selects these outside core",
+    "bare_install: tests that build the wheel and drive the CLI against declared dependencies only",
     "bigquery: BigQuery tests",
+    "redshift: Redshift tests",
+    "installs_entry_wheel: catalog test that installs an entry's wheel with uv, so entries carry the full wheel",
 ]
 consider_namespace_packages = true
 addopts = "--pdbcls=IPython.terminal.debugger:TerminalPdb"
+# keep tmp_path dirs only for failed tests: a full run writes tens of thousands
+# of files (catalog repos, builds); pytest's per-test removal skips git-annex's
+# read-only object dirs, and removes them with the run's basetemp once
+# tmp_path_retention_count (3) newer runs exist
+tmp_path_retention_policy = "failed"
 
 [tool.coverage.run]
 source = ["python/xorq"]
+# sys.monitoring tracing, Python >= 3.12; older Pythons fall back to the C
+# tracer. Silence that fallback warning: every subprocess under --cov would
+# otherwise print it to its stderr.
+core = "sysmon"
+disable_warnings = ["no-sysmon"]
 omit = [
     "*/tests/*",
     "*/vendor/*",
@@ -350,6 +406,8 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n
+## [Unreleased]
+### Details\n
 """
 # template for the changelog body
 # https://keats.github.io/tera/docs/#introduction

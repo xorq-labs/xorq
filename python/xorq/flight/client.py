@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import itertools
 import time
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from queue import Queue
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 from cloudpickle import dumps, loads
@@ -17,13 +18,121 @@ from xorq.common.utils.logging_utils import get_logger
 from xorq.common.utils.rbr_utils import (
     copy_rbr_batches,
 )
+from xorq.flight.enums import UPLOAD_ABORTED, UploadMode
 from xorq.vendor import ibis
 
 
-executor = ThreadPoolExecutor()
+if TYPE_CHECKING:
+    from xorq.flight.server import PutCommand
+
+
+def submit(fn, *args):
+    # one thread per task: an exchange's tasks block on each other and on
+    # the exchanges nested inside it, so a shared bounded pool can deadlock
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="xorq-flight")
+    fut = executor.submit(fn, *args)
+    executor.shutdown(wait=False)
+    return fut
 
 
 logger = get_logger(__name__)
+
+
+def make_put_descriptor(
+    table_name: str, mode: UploadMode | str | None, kwargs: dict[str, Any]
+) -> pa.flight.FlightDescriptor:
+    """Pickle a ``do_put`` command into a ``FlightDescriptor``.
+
+    Parameters
+    ----------
+    table_name
+        Name of the target table on the server.
+    mode
+        A ``UploadMode`` or its string value, or ``None`` for append-or-create.
+    kwargs
+        Forwarded to the server backend's write.
+
+    Returns
+    -------
+    pyarrow.flight.FlightDescriptor
+        A command descriptor carrying a ``PutCommand``.
+
+    Raises
+    ------
+    ValueError
+        If ``mode`` is not a ``UploadMode`` value (explicit, ``UploadMode(mode)``),
+        before anything is sent.
+    TypeError
+        If a value in ``kwargs`` cannot be pickled, e.g. a generator (implicit,
+        from ``cloudpickle.dumps``).
+    """
+    command: PutCommand = {
+        "table_name": table_name,
+        "kwargs": kwargs,
+        "mode": None if mode is None else UploadMode(mode).value,
+    }
+    return pa.flight.FlightDescriptor.for_command(dumps(command))
+
+
+def abandon_exchange(
+    writer: pa.flight.FlightStreamWriter, reader: pa.flight.FlightStreamReader
+) -> None:
+    """End an exchange that failed part way, without waiting on it.
+
+    Closing the writer alone would wait for the call to finish, but the server
+    is still waiting for input that will never come, and a read of its output
+    is still in progress: under load the two block each other for good. So
+    the call is cancelled first, which ends both, and then the writer is
+    closed; its close now reports the cancel, which is dropped so the caller
+    sees the input's own error.
+
+    Contract
+    --------
+    Silences
+        - Any ``pyarrow.ArrowException`` from closing the cancelled writer:
+          the cancel's own error, or the server's if the call had already
+          failed. The caller re-raises the error that made it abandon the
+          exchange.
+    """
+    reader.cancel()
+    with contextlib.suppress(pa.ArrowException):
+        # no test pins this close: without it the writer's destructor closes
+        # it, printing "Close() failed: Cancelled"
+        writer.close()
+
+
+def write_unless_closed(
+    write: Callable[..., None], *args: Any
+) -> pa.ArrowInvalid | None:
+    """Run ``write``; return the error if the server already ended the call.
+
+    A server that stops reading early (an exchange over a ``limit``) ends the
+    call while the client is still sending, and the next write fails with
+    ``ArrowInvalid: Destination already closed``. The read side still carries
+    the full result, so that one error is returned, not raised; every other
+    error is raised.
+
+    Returns
+    -------
+    pyarrow.ArrowInvalid or None
+        The "Destination already closed" error, or ``None`` if the write
+        succeeded.
+
+    Contract
+    --------
+    Silences
+        - Any ``ArrowInvalid`` whose message contains "Destination already
+          closed" is returned instead of raised, whatever closed the call:
+          the server finishing early, or the server failing. In the second
+          case the failure still reaches the caller through the read side.
+    """
+    try:
+        write(*args)
+    except pa.ArrowInvalid as e:
+        if "Destination already closed" not in str(e):
+            raise
+        return e
+    return None
 
 
 class FlightClient:
@@ -138,41 +247,106 @@ class FlightClient:
 
         return reader
 
-    def upload(self, table_name, expr, **kwargs):
+    def upload(
+        self,
+        table_name: str,
+        expr: Any,
+        mode: UploadMode | str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Execute ``expr`` locally and upload its batches; see ``upload_table``."""
         return self.upload_batches(
-            self, table_name, expr.to_pyarrow_batches(), **kwargs
+            table_name, expr.to_pyarrow_batches(), mode=mode, **kwargs
         )
 
-    def upload_table(self, table_name, data, **kwargs):
-        """
-        Upload data to create or replace a table
+    def upload_table(
+        self,
+        table_name: str,
+        data: pa.Table,
+        mode: UploadMode | str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Upload a ``pa.Table`` to the server as ``table_name``.
 
-        Args:
-            table_name: Name of the table to create
-            data: pa.Table containing the data
-            **kwargs: Additional metadata (e.g., "target": "duckdb" or "iceberg")
-        """
-        command_payload = {"table_name": table_name, "kwargs": kwargs}
+        Parameters
+        ----------
+        table_name
+            Name of the target table on the server.
+        data
+            The rows to upload.
+        mode
+            A ``UploadMode`` or its string value: ``create``, ``append`` or
+            ``replace``. ``None`` appends when the table exists and creates it
+            otherwise.
+        **kwargs
+            Passed to the server backend's ``create_table`` or ``insert``.
 
+        Raises
+        ------
+        ValueError
+            If ``mode`` is not a ``UploadMode`` value, before anything is sent.
+        TypeError
+            If a value in ``kwargs`` cannot be pickled (from
+            ``make_put_descriptor``), before anything is sent.
+        pyarrow.ArrowException
+            If the server's write fails, e.g. ``create`` on an existing table:
+            ``FlightServerError``, or ``ArrowInvalid`` when the backend raised
+            ``ValueError``. It surfaces at ``writer.close()``, after all of
+            ``data`` has been sent.
+        pyarrow.flight.FlightUnavailableError
+            If the server cannot be reached (external, from ``do_put``).
+
+        Contract
+        --------
+        Preconditions
+            - ``kwargs`` must suit the server backend's ``create_table`` or
+              ``insert``; the client cannot check this, so a bad keyword fails
+              on the server, after the upload.
+        """
         writer, _ = self._client.do_put(
-            pa.flight.FlightDescriptor.for_command(dumps(command_payload)),
+            make_put_descriptor(table_name, mode, kwargs),
             data.schema,
             options=self._options,
         )
         writer.write_table(data)
         writer.close()
 
-    def upload_batches(self, table_name, reader, **kwargs):
-        command_payload = {"table_name": table_name, "kwargs": kwargs}
+    def upload_batches(
+        self,
+        table_name: str,
+        reader: pa.RecordBatchReader,
+        mode: UploadMode | str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Upload a ``pa.RecordBatchReader``; see ``upload_table``.
 
+        Parameters, modes and errors are as for ``upload_table``. If
+        ``reader`` raises, the upload is aborted, so the server writes
+        nothing, and the reader's exception propagates.
+
+        Contract
+        --------
+        Preconditions
+            - ``reader`` is consumed, and a single-use reader cannot be
+              replayed: after a failed upload, the caller needs a new reader
+              to retry.
+        """
         writer, _ = self._client.do_put(
-            pa.flight.FlightDescriptor.for_command(dumps(command_payload)),
+            make_put_descriptor(table_name, mode, kwargs),
             reader.schema,
             options=self._options,
         )
 
-        for batch in copy_rbr_batches(reader):
-            writer.write_batch(batch)
+        try:
+            for batch in copy_rbr_batches(reader):
+                writer.write_batch(batch)
+        except BaseException:
+            # closing ends the stream as if complete, so tell the server first
+            with contextlib.suppress(pa.ArrowException):
+                writer.write_metadata(UPLOAD_ABORTED)
+            with contextlib.suppress(pa.ArrowException):
+                writer.close()
+            raise
         writer.done_writing()
         writer.close()
 
@@ -214,14 +388,60 @@ class FlightClient:
             )
         )
 
-    def do_exchange_batches(self, command, reader):
-        def do_writes(writer, reader):
+    def do_exchange_batches(
+        self, command: str, reader: pa.RecordBatchReader
+    ) -> tuple[Future[dict[str, int | bool]], pa.RecordBatchReader]:
+        """Stream ``reader`` through the exchanger ``command`` on the server.
+
+        Parameters
+        ----------
+        command
+            Name of a registered exchanger on the server.
+        reader
+            The input batches; consumed once, on a background thread.
+
+        Returns
+        -------
+        tuple[concurrent.futures.Future, pyarrow.RecordBatchReader]
+            A future for the write and read threads (``{"n_writes",
+            "n_reads", "stopped_early"}`` on success) and the result stream
+            with the exchanger's output schema.
+
+        Raises
+        ------
+        ValueError
+            If ``command`` is not a registered exchanger, or ``reader``'s
+            schema does not satisfy its input condition (before the exchange
+            opens).
+        Exception
+            Errors from opening the exchange, writing or reading are raised
+            when the returned stream is read, not from this call.
+
+        Contract
+        --------
+        Silences
+            - When the server ends the call before all input is sent (an
+              early-stopping exchanger such as ``limit``), the stream ends
+              normally with the full result, the "Destination already closed"
+              error is dropped, and the future reports ``stopped_early`` with
+              ``n_writes`` counting only the batches the server took.
+            - The result queue is unbounded: if the caller stops reading the
+              returned stream, the read thread keeps buffering the server's
+              output in memory until the exchange ends.
+        """
+
+        def do_writes(
+            writer: pa.flight.FlightStreamWriter, reader: pa.RecordBatchReader
+        ) -> tuple[int, pa.ArrowInvalid | None]:
             writer.begin(reader.schema)
             i = -1
             for i, batch in enumerate(reader, 1):  # noqa: B007
-                writer.write_batch(batch)
-            writer.done_writing()
-            return i
+                if (
+                    closed := write_unless_closed(writer.write_batch, batch)
+                ) is not None:
+                    # the refused batch never reached the server
+                    return i - 1, closed
+            return i, write_unless_closed(writer.done_writing)
 
         def do_reads(_reader, queue):
             i = -1
@@ -237,20 +457,30 @@ class FlightClient:
             try:
                 descriptor = pa.flight.FlightDescriptor.for_command(command)
                 writer, _reader = self._client.do_exchange(descriptor, self._options)
-                # `with writer` must happen inside a future
-                # # so its context remains alive during enclosed writes and reads
-                with writer:
-                    do_writes_fut = executor.submit(do_writes, writer, reader)
-                    do_reads_fut = executor.submit(do_reads, _reader, queue)
-                    (n_writes, n_reads) = (
-                        do_writes_fut.result(),
-                        do_reads_fut.result(),
-                    )
+                # the writer is opened and closed inside this future, so it
+                # stays alive during the writes and reads it encloses
+                try:
+                    # reads start first: the server may not take more input
+                    # until its output is drained
+                    do_reads_fut = submit(do_reads, _reader, queue)
+                    (n_writes, write_error) = do_writes(writer, reader)
+                    n_reads = do_reads_fut.result()
+                except BaseException:
+                    # a close here would wait on a call nobody can finish
+                    abandon_exchange(writer, _reader)
+                    raise
+                writer.close()
             except BaseException as e:
                 queue.put(e)
                 raise
             queue.put(None)
-            return {"n_writes": n_writes, "n_reads": n_reads}
+            # the caller has the whole result; a refused write only means the
+            # server stopped reading early (a limit), which is a success
+            return {
+                "n_writes": n_writes,
+                "n_reads": n_reads,
+                "stopped_early": write_error is not None,
+            }
 
         def queue_to_rbr(schema, queue):
             def queue_to_gen(queue):
@@ -264,15 +494,19 @@ class FlightClient:
 
         def get_output_schema(command, reader):
             (dct,) = self.do_action("query-exchange", command, options=self._options)
-            assert dct["schema-in-condition"](ibis.schema(reader.schema))
-            output_schema = dct["calc-schema-out"](
-                ibis.schema(reader.schema)
-            ).to_pyarrow()
-            return output_schema
+            if dct is None:
+                raise ValueError(f"unknown exchange {command!r}")
+            schema_in = ibis.schema(reader.schema)
+            if not dct["schema-in-condition"](schema_in):
+                raise ValueError(
+                    f"exchange {command!r} rejects input schema {schema_in}; "
+                    f"it requires {dct['schema-in-required']}"
+                )
+            return dct["calc-schema-out"](schema_in).to_pyarrow()
 
         queue = Queue()
         output_schema = get_output_schema(command, reader)
-        fut = executor.submit(do_writes_reads, command, reader, queue)
+        fut = submit(do_writes_reads, command, reader, queue)
         rbr = queue_to_rbr(output_schema, queue)
         return fut, rbr
 

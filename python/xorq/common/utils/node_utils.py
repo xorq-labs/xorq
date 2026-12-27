@@ -1,9 +1,13 @@
 import importlib
+import itertools
+from enum import Enum
 
 import toolz
 
 import xorq.expr.relations as rel
 import xorq.vendor.ibis.expr.operations as ops
+from xorq.caching.strategy import SnapshotStrategy
+from xorq.common.utils.content_hash import content_hash
 from xorq.common.utils.graph_utils import (
     bfs,
     find_all_sources,
@@ -32,15 +36,31 @@ def compute_expr_hash(expr, strategy=None):
         strategy: Optional normalization strategy for consistent hashing
 
     Returns:
-        Hash string for the expression
+        Hash string for the expression. Under ``SnapshotStrategy`` this is the
+        ``node_hash`` expr.yaml stores, not the strategy's cache key: a cache
+        keys with ``strategy.calc_key``.
     """
     # Convert to expr if it's a node
     if hasattr(expr, "to_expr"):
         expr = expr.to_expr()
 
-    if strategy is None:
-        return expr.ls.tokenized
+    match strategy:
+        case None:
+            return expr.ls.tokenized
+        case SnapshotStrategy():
+            # the node_hash expr.yaml stores, so a hash copied from a
+            # build finds its node; a plain Tag at the root is stripped too.
+            # An expression yaml cannot serialize has no stored hash to
+            # match, and hashes by its tokens instead
+            try:
+                return content_hash(expr.ls.untagged.op())
+            except NotImplementedError:
+                return _tokenize_untagged(expr, strategy)
+        case _:
+            return _tokenize_untagged(expr, strategy)
 
+
+def _tokenize_untagged(expr, strategy):
     with strategy.normalization_context(expr) as hasher:
         return hasher.tokenize(expr.ls.untagged)
 
@@ -71,38 +91,83 @@ def get_typs(maybe_typs):
     return typs
 
 
-def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None):
-    def matches_hash(node):
-        return compute_expr_hash(node, strategy) == to_replace_hash
+def only_match(matches, description):
+    # Two matches already prove ambiguity: stop before hashing the rest.
+    match tuple(itertools.islice(matches, 2)):
+        case (node,):
+            return node
+        case ():
+            raise ValueError(f"found no node with {description}")
+        case _:
+            raise ValueError(f"found multiple nodes with {description}")
+
+
+def find_by_expr_hash(expr, to_replace_hash, typs=None, strategy=None, as_stored=None):
+    """Return the one node of *expr* among *typs* whose hash is *to_replace_hash*.
+
+    *as_stored*, given for a loaded build (``LoadedBuild.stored_nodes``),
+    maps each node of *expr* to the node the build's expr.yaml stores for
+    it. Loading replaces a bundled read with a memtable or a backend table,
+    so such a node and every node above it hash differently from the
+    ``node_hash`` the build recorded; under ``SnapshotStrategy`` each node is
+    hashed as its stored counterpart, so a hash copied from the build's
+    expr.yaml or lineage finds it.
+
+    Twin RemoteTables (one remote expression moved twice) share a
+    ``node_hash`` (see ``OrdinalName``), and so do equal nodes above each
+    twin. A lookup of one of them raises "found multiple nodes", live and,
+    since a loaded build keeps the twins apart, loaded.
+    """
+
+    def matching(hash_of):
+        nodes = walk_nodes(typs, expr)
+        # two matches already prove ambiguity: stop before hashing the rest
+        found = (node for node in nodes if hash_of(node) == to_replace_hash)
+        return tuple(itertools.islice(found, 2))
 
     typs = get_typs(typs)
-    (to_replace, *rest) = filter(
-        matches_hash,
-        walk_nodes(typs, expr),
+    stored = (
+        as_stored(expr)
+        if as_stored is not None and isinstance(strategy, SnapshotStrategy)
+        else {}
     )
-    if rest:
-        raise ValueError(f"found multiple nodes with hash {to_replace_hash!r}")
-    return to_replace
+    matches = matching(lambda node: compute_expr_hash(stored.get(node, node), strategy))
+    if not matches and stored:
+        # a hash from a sidecar written before lineage hashed the stored
+        # graph (version 4 and older): it hashed the expression as built,
+        # which a loaded memtable or in-memory datafusion table, and each
+        # node above one, hashes as itself. A loaded duckdb table does not,
+        # so its version 4 hash still misses, as on main.
+        matches = matching(lambda node: compute_expr_hash(node, strategy))
+    if not matches and isinstance(strategy, SnapshotStrategy):
+        # a hash from a build made before node_hash: the strategy's own
+        # token, which this finder matched then and pinned hashes carry. A
+        # Read's snapshot_hash in such an expr.yaml is another token, which
+        # never matched.
+        matches = matching(lambda node: _tokenize_untagged(node.to_expr(), strategy))
+    return only_match(
+        iter(matches),
+        f"hash {to_replace_hash!r} among {[typ.__name__ for typ in typs]}",
+    )
 
 
 def find_by_expr_tag(expr, tag):
     yield from (node for node in walk_nodes(rel.Tag, expr) if node.tag == tag)
 
 
-def find_node(expr, hash, tag, typs=None, strategy=None):
+def find_node(expr, hash, tag, typs=None, strategy=None, as_stored=None):
     match [hash, tag]:
         case [None, None]:
             raise ValueError("at least one of hash or tag must be provided")
         case [_, None]:
-            if isinstance(typs, tuple) and rel.Tag in typs:
+            typs = get_typs(typs)
+            if rel.Tag in typs:
                 raise ValueError("typs must not include Tag when searching by hash")
-            return find_by_expr_hash(expr, hash, typs=typs, strategy=strategy)
+            return find_by_expr_hash(
+                expr, hash, typs=typs, strategy=strategy, as_stored=as_stored
+            )
         case [None, _]:
-            (node, *rest) = find_by_expr_tag(expr, tag)
-            if rest:
-                raise ValueError(f"found multiple nodes with tag {tag!r}")
-            else:
-                return node
+            return only_match(find_by_expr_tag(expr, tag), f"tag {tag!r}")
         case _:
             raise ValueError("cannot specify both hash and tag")
 
@@ -165,12 +230,16 @@ def elide_downstream_cached_node(expr, downstream_of):
     return elide_cached_node
 
 
-def expr_to_unbound(expr, hash, tag, typs, strategy=None):
-    """create an unbound expr that only needs to have a source of record batches fed in"""
+def expr_to_unbound(expr, hash, tag, typs, strategy=None, as_stored=None):
+    """create an unbound expr that only needs to have a source of record batches fed in
 
-    found = find_node(expr, hash=hash, tag=tag, typs=typs, strategy=strategy)
+    *as_stored*: see ``find_by_expr_hash``.
+    """
+
+    found = find_node(
+        expr, hash=hash, tag=tag, typs=typs, strategy=strategy, as_stored=as_stored
+    )
     found_expr = found.to_expr()
-    to_unbind_hash = hash or compute_expr_hash(found_expr, strategy)
     found_con = None
     # execution_only: don't let a pin's discarded ``uncached`` upstream drive
     # connection selection -- only its frozen parent actually executes.
@@ -202,11 +271,12 @@ def expr_to_unbound(expr, hash, tag, typs, strategy=None):
             assert found_con
     unbound_table = UnboundTable("unbound", found.schema)
     replace_with = unbound_table.to_expr().into_backend(found_con).op()
-    replaced = replace_by_expr_hash(
-        expr, to_unbind_hash, replace_with, typs=(type(found),), strategy=strategy
+    # Replace the node already found, not whatever shares its hash: a Tag
+    # hashes like its parent, so stacked tags would all match.
+    replaced = replace_nodes(do_replace_dct(replace_dct={found: replace_with}), expr)
+    elided = replace_nodes(
+        elide_downstream_cached_node(replaced, unbound_table), replaced
     )
-    (found,) = walk_nodes(UnboundTable, replaced)
-    elided = replace_nodes(elide_downstream_cached_node(replaced, found), replaced)
     return elided
 
 
@@ -215,7 +285,16 @@ def recreate(op, **kwargs):
     return op.__recreate__(new_kwargs)
 
 
+def plain_key(name):
+    # read_kwargs keys live in op state: a StrEnum member would survive into the
+    # node and show up in repr diagnostics, so coerce once here rather than at
+    # every call site
+    return name.value if isinstance(name, Enum) else name
+
+
 def update_read_kwargs(old_read_kwargs, new_read_kwargs):
+    old_read_kwargs = tuple((plain_key(name), value) for name, value in old_read_kwargs)
+    new_read_kwargs = tuple((plain_key(name), value) for name, value in new_read_kwargs)
     existing = {name for name, _ in old_read_kwargs}
     to_append = tuple(
         (name, value) for (name, value) in new_read_kwargs if name not in existing

@@ -392,6 +392,38 @@ def test_day_of_week_column_group_by(
     assert_frame_equal(result, expected, check_dtype=False)
 
 
+def test_date_delta_outside_timestamp_ns_range():
+    t = xo.connect().create_table(
+        "t",
+        {"d": [datetime.date(1500, 1, 1)], "d2": [datetime.date(1500, 1, 11)]},
+    )
+    assert t.d2.delta(t.d, "day").execute().tolist() == [10]
+
+
+def test_date_literal_outside_timestamp_ns_range():
+    con = xo.connect()
+    d, d2 = xo.date("1500-01-01"), xo.date("1500-01-11")
+    assert con.execute(d2) == datetime.date(1500, 1, 11)
+    assert con.execute(d2.delta(d, "day")) == 10
+
+
+def test_date_delta_non_date32_operands() -> None:
+    t = xo.memtable(
+        pa.table(
+            {
+                "ts": [datetime.datetime(2020, 1, 5, 3)],
+                "d64": pa.array([datetime.date(2020, 1, 3)], type=pa.date64()),
+            }
+        )
+    )
+    d = xo.date("2020-01-01")
+    expr = t.select(
+        a=t.ts.date().delta(d, "day"),
+        b=t.d64.delta(d, "day"),
+    )
+    assert xo.connect().execute(expr).to_dict("records") == [{"a": 4, "b": 2}]
+
+
 def test_date_scalar_from_iso(con):
     expr = xo.literal("2022-02-24")
     expr2 = xo.date(expr)
@@ -711,6 +743,31 @@ def test_timestamp_bucket_offset(alltypes, offset_in_minutes):
     assert_series_equal(res, sol)
 
 
+@pytest.mark.parametrize(
+    ("stride_in_minutes", "offset_in_minutes"),
+    [
+        param(5, 1, id="five-minute-stride"),
+        param(10, 3, id="ten-minute-stride"),
+        param(60, 30, id="hour-stride"),
+    ],
+)
+def test_timestamp_bucket_offset_not_half_stride(
+    alltypes, stride_in_minutes, offset_in_minutes
+):
+    # pairs where -(offset + 1) and offset differ modulo the stride, so an
+    # origin of epoch - (offset + 1 unit) places the bins wrong
+    ts = alltypes.timestamp_col
+    expr = ts.bucket(
+        minutes=stride_in_minutes, offset=xo.interval(minutes=offset_in_minutes)
+    )
+    res = expr.execute().astype("datetime64[ns]").rename("ts")
+    td = pd.Timedelta(minutes=offset_in_minutes)
+    sol = (
+        (ts.execute().rename("ts") - td).dt.floor(f"{stride_in_minutes}min") + td
+    ).astype("datetime64[ns]")
+    assert_series_equal(res, sol)
+
+
 @pytest.mark.parametrize("offset_in_hours", [2, -2], ids=["pos", "neg"])
 def test_timestamp_bucket_offset_in_hours(alltypes, offset_in_hours):
     ts = alltypes.timestamp_col
@@ -721,6 +778,31 @@ def test_timestamp_bucket_offset_in_hours(alltypes, offset_in_hours):
         "datetime64[ns]"
     )
     assert_series_equal(res, sol)
+
+
+def test_timestamp_bucket_shared_offset(alltypes):
+    # one interval op used by two bucket calls and projected on its own:
+    # translation must not edit the memoized sqlglot node in place (#2383)
+    ts = alltypes.timestamp_col
+    offset = xo.interval(minutes=30)
+    expr = alltypes.select(
+        b1=ts.bucket(hours=1, offset=offset),
+        b2=ts.bucket(hours=2, offset=offset),
+        off=offset,
+    )
+
+    sql = xo.to_sql(expr)
+    assert "INTERVAL '30 MINUTES' AS \"off\"" in sql
+    assert sql.count("INTERVAL '30 MINUTES'") == 3
+
+    df = expr.execute()
+    epoch = pd.Timestamp("1970-01-01")
+    assert (
+        df["off"].map(lambda o: epoch + o) == epoch + pd.Timedelta(minutes=30)
+    ).all()
+    for name, hours in (("b1", 1), ("b2", 2)):
+        sol = ts.bucket(hours=hours, offset=xo.interval(minutes=30)).execute()
+        assert_series_equal(df[name], sol, check_names=False)
 
 
 @pytest.mark.parametrize(
@@ -784,6 +866,7 @@ delta_parameters = tuple(
                 "year",
                 "quarter",
                 "month",
+                "week",
                 "day",
                 "hour",
                 "minute",
@@ -804,6 +887,26 @@ def test_delta_using_ddb_standard(con, start, end, unit):
     ddb_con = xo.duckdb.connect()
     expr = end.delta(start, unit)
     assert ddb_con.execute(expr) == con.execute(expr)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("duckdb") is None, reason="requires duckdb"
+)
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2020-01-31", "2021-03-01"),
+        ("2024-01-06", "2024-01-08"),
+        ("2024-02-26", "2024-03-04"),
+        ("2024-01-01 23:00", "2024-01-08 01:00"),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_week_delta_matches_duckdb(con, start, end, reverse):
+    make = xo.timestamp if " " in start else xo.date
+    start, end = (make(end), make(start)) if reverse else (make(start), make(end))
+    expr = end.delta(start, "week")
+    assert con.execute(expr) == xo.duckdb.connect().execute(expr)
 
 
 @pytest.mark.parametrize(
@@ -831,3 +934,107 @@ def test_strftime_multiple_patterns(con, pattern):
 
     result = con.execute(expr)
     assert_series_equal(result, expected)
+
+
+def _interval_days(values):
+    return [None if value in (None, pd.NaT) else value.days for value in values]
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("duckdb") is None, reason="requires duckdb"
+)
+def test_date_diff(con):
+    df = pd.DataFrame(
+        {
+            "start": [
+                datetime.date(2024, 1, 1),
+                datetime.date(2024, 3, 15),
+                datetime.date(2020, 2, 29),
+                None,
+            ],
+            "end": [
+                datetime.date(2024, 1, 10),
+                datetime.date(2024, 3, 1),
+                datetime.date(2024, 2, 29),
+                datetime.date(2024, 1, 1),
+            ],
+        }
+    )
+    t = xo.memtable(df)
+    expr = t.select(delta=t.end - t.start)
+    expected = [
+        None if start is None else (end - start).days
+        for start, end in zip(df.start, df.end, strict=True)
+    ]
+    assert expr.delta.type() == dt.Interval("D")
+
+    arrow = con.to_pyarrow(expr).column("delta")
+    assert arrow.type == pa.month_day_nano_interval()
+    assert arrow.to_pylist() == [
+        None if days is None else (0, days, 0) for days in expected
+    ]
+    assert _interval_days(con.execute(expr).delta) == expected
+    assert _interval_days(xo.duckdb.connect().execute(expr).delta) == expected
+
+    shifted = t.select(delta=t.end - (t.start + xo.interval(days=1)))
+    assert _interval_days(con.execute(shifted).delta) == [
+        None if days is None else days - 1 for days in expected
+    ]
+    truncated = t.select(delta=t.end.cast("timestamp").date() - t.start)
+    assert _interval_days(con.execute(truncated).delta) == expected
+    assert con.execute(xo.date("2024-01-10") - xo.date("2024-01-01")).days == 9
+
+
+def test_iso_year(con):
+    t = xo.memtable({"d": [datetime.date(2021, 1, 1), datetime.date(2024, 6, 1), None]})
+    result = con.execute(t.d.iso_year()).tolist()
+    assert result[:2] == [2020, 2024] and pd.isna(result[2])
+
+
+def test_time_from_hms(con):
+    t = xo.memtable({"h": [1, 23], "m": [2, 59], "s": [3, 0]})
+    result = con.execute(xo.time(t.h, t.m, t.s))
+    assert result.tolist() == [datetime.time(1, 2, 3), datetime.time(23, 59)]
+
+
+def test_month_delta_keeps_null_operand(con):
+    t = xo.memtable(
+        {
+            "d": [datetime.date(2024, 1, 15), None, datetime.date(2024, 1, 1)],
+            "d2": [datetime.date(2024, 4, 15), datetime.date(2024, 1, 1), None],
+        }
+    )
+    result = con.execute(t.d2.delta(t.d, "month"))
+    assert result.isna().tolist() == [False, True, True]
+    assert result.iloc[0] == 3
+
+
+def test_date_epoch_seconds_matches_duckdb(con):
+    data = {"d": [datetime.date(2020, 1, 2), datetime.date(1969, 12, 31), None]}
+    t = con.create_table("epoch_dates", data)
+    expected = xo.duckdb.connect().create_table("t", data).d.epoch_seconds().execute()
+    assert_series_equal(t.d.epoch_seconds().execute(), expected)
+    assert con.execute(xo.date("2020-01-01").epoch_seconds()) == 1577836800
+
+
+@pytest.mark.parametrize(
+    "to_interval",
+    [
+        pytest.param(lambda i: i.as_interval("D"), id="as_interval"),
+        pytest.param(lambda i: i.cast("interval('D')"), id="cast"),
+    ],
+)
+def test_interval_null_from_integer(to_interval):
+    i = pa.array([3, None], pa.int64())
+    t = xo.memtable(pa.table({"d": [datetime.date(2024, 1, 1)] * 2, "i": i}))
+    result = xo.connect().execute(t.d + to_interval(t.i))
+    assert result.isna().tolist() == [False, True]
+    assert result[0] == datetime.date(2024, 1, 4)
+
+
+def test_day_of_week_index_in_arithmetic() -> None:
+    df = pd.DataFrame({"d": pd.date_range("2024-01-01", periods=7).date, "n": [2] * 7})
+    t = xo.memtable(df)
+    result = xo.connect().execute(t.n * t.d.day_of_week.index())
+    expected = df.n * pd.to_datetime(df.d).dt.dayofweek
+    assert result.tolist() == expected.tolist()

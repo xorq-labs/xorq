@@ -63,6 +63,18 @@ _UDF_INPUT_TYPE_MAPPING = {
 }
 
 
+# duckdb's create_function has no volatility; it takes side_effects
+_SIDE_EFFECTS_BY_VOLATILITY = {"immutable": False, "stable": False, "volatile": True}
+
+
+def _create_function_config(config):
+    match dict(config):
+        case {"volatility": volatility, **rest}:
+            return {"side_effects": _SIDE_EFFECTS_BY_VOLATILITY[volatility], **rest}
+        case rest:
+            return rest
+
+
 class _Settings:
     def __init__(self, con: duckdb.DuckDBPyConnection) -> None:
         self.con = con
@@ -1389,12 +1401,24 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
         where performance might matter, and use the standard
         `duckdb_con.execute` everywhere else.
         """
+        return self.con.sql(
+            self._to_duckdb_sql(expr, params=params, limit=limit, **kwargs)
+        )
+
+    def _to_duckdb_sql(
+        self,
+        expr: ir.Expr,
+        *,
+        params: Mapping[ir.Scalar, Any] | None = None,
+        limit: int | str | None = None,
+        **kwargs: Any,
+    ) -> str:
         self._run_pre_execute_hooks(expr)
         table_expr = expr.as_table()
         sql = self.compile(table_expr, limit=limit, params=params, **kwargs)
         if table_expr.schema().geospatial:
             self._load_extensions(["spatial"])
-        return self.con.sql(sql)
+        return sql
 
     def to_pyarrow_batches(
         self,
@@ -1802,11 +1826,9 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
             register_func = getattr(
                 self, f"_register_{udf_node.__input_type__.name.lower()}_udf"
             )
-            with contextlib.suppress(duckdb.InvalidInputException):
-                con.remove_function(udf_node.__class__.__name__)
-
-            registration_func = register_func(udf_node)
-            if registration_func is not None:
+            if (registration_func := register_func(udf_node)) is not None:
+                with contextlib.suppress(duckdb.InvalidInputException):
+                    con.remove_function(udf_node.__func_name__)
                 registration_func(con)
 
     def _register_udf(self, udf_node: ops.ScalarUDF):
@@ -1823,7 +1845,7 @@ class Backend(SQLBackend, CanCreateDatabase, CanCreateSchema, UrlFromPath):
                 parameters=input_types,
                 return_type=type_mapper.to_string(udf_node.dtype),
                 type=_UDF_INPUT_TYPE_MAPPING[udf_node.__input_type__],
-                **udf_node.__config__,
+                **_create_function_config(udf_node.__config__),
             )
 
         return register_udf

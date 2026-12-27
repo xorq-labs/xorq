@@ -631,6 +631,25 @@ def test_bitwise_not_col(alltypes, alltypes_df):
 
 
 @pytest.mark.parametrize(
+    "fn",
+    [
+        param(lambda c: ~c + c, id="not-plus"),
+        param(lambda c: ~c * 2, id="not-times"),
+        param(lambda c: ~c - 1, id="not-minus"),
+        param(lambda c: ~(c + 1) * 2, id="not-of-sum-times"),
+        param(lambda c: ~(c & 3) + c, id="not-and-plus"),
+        param(lambda c: ~(c | 3) - c, id="not-or-minus"),
+    ],
+)
+def test_bitwise_not_in_arithmetic(
+    alltypes: ibis.Table, alltypes_df: pd.DataFrame, fn: Callable
+) -> None:
+    result = fn(alltypes.int_col).name("tmp").execute()
+    expected = fn(alltypes_df.int_col)
+    assert_series_equal(result, expected.rename("tmp"), check_dtype=False)
+
+
+@pytest.mark.parametrize(
     ("ibis_func", "pandas_func"),
     [
         param(lambda x: x.clip(lower=0), lambda x: x.clip(lower=0), id="lower-int"),

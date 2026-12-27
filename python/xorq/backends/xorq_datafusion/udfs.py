@@ -16,7 +16,7 @@ def _extract_epoch_seconds(array) -> dt.int32:
 
 
 def extract_epoch_seconds_date(array: dt.date) -> dt.int32:
-    return _extract_epoch_seconds(array)
+    return pc.cast(pc.multiply(pc.cast(array, pa.int32()), 86_400), pa.int32())
 
 
 def extract_epoch_seconds_timestamp(array: dt.Timestamp(scale=6)) -> dt.int32:
@@ -145,13 +145,14 @@ def _compute_interval(unit, start, end):
         case "month":
             return pa.array(
                 [
-                    v.months
+                    None if v is None else v.months
                     for v in pc.month_day_nano_interval_between(start, end).tolist()
                 ],
                 type=pa.int64(),
             )
         case "week":
-            return pc.weeks_between(start, end)
+            # whole weeks truncated toward zero, like duckdb date_diff
+            return pc.divide(pc.days_between(start, end), 7)
         case "day":
             return pc.days_between(start, end)
         case "hour":

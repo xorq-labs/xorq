@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import abc
 import base64
 import datetime
 import decimal
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import numpy as np
 import toolz
 
 import xorq.expr.datatypes as dt
@@ -18,7 +20,11 @@ import xorq.vendor.ibis.expr.datashape as ds
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.operations.temporal as tm
 import xorq.vendor.ibis.expr.types as ir
+from xorq.common.enums import BackendName
+from xorq.common.exceptions import LocalReadPathWarning
 from xorq.common.utils.dasher import tokenize
+from xorq.common.utils.dasher._canonical import normalize_inmemorytable_canonical
+from xorq.common.utils.defer_utils import is_multi_read_path
 from xorq.common.utils.name_utils import get_uid_prefix
 from xorq.common.utils.node_utils import update_read_kwargs
 from xorq.expr.operations import _MISSING, NamedScalarParameter
@@ -26,29 +32,40 @@ from xorq.expr.relations import (
     CachedNode,
     CacheTag,
     HashingTag,
+    PyIcebergTable,
     Read,
     RemoteTable,
     Tag,
     TeeNode,
     into_backend,
+    snapshot_pin,
 )
 from xorq.ibis_yaml.common import (
     TranslationContext,
     _translate_type,
-    deserialize_callable,
+    pickled_callable,
     register_from_yaml_handler,
-    serialize_callable,
     translate_to_yaml,
+    unpickled_callable,
 )
-from xorq.ibis_yaml.enums import RefEnum, RegistryEnum
+from xorq.ibis_yaml.enums import (
+    NamespaceKey,
+    NodeKey,
+    ReadKwarg,
+    RefEnum,
+    RegistryEnum,
+)
 from xorq.ibis_yaml.normalize_registry import (
     deserialize_normalize_method,
     serialize_normalize_method,
 )
 from xorq.ibis_yaml.udf import _scalar_udf_from_yaml, _scalar_udf_to_yaml  # noqa: F401
 from xorq.ibis_yaml.utils import (
+    LocalCounter,
     freeze,
     load_cache_from_yaml,
+    to_profile_name,
+    to_yaml_name,
     translate_cache,
 )
 from xorq.vendor.ibis.common.collections import FrozenDict, FrozenOrderedDict
@@ -104,14 +121,14 @@ def _callable_to_yaml(obj: Callable, context: TranslationContext) -> dict:
     return freeze(
         {
             "op": "Callable",
-            "pickled_fn": serialize_callable(obj),
+            "pickled_fn": pickled_callable(obj, context),
         }
     )
 
 
 @register_from_yaml_handler("Callable")
 def _callable_from_yaml(yaml_dict: dict, compiler: Any) -> Callable:
-    return deserialize_callable(yaml_dict["pickled_fn"])
+    return unpickled_callable(yaml_dict["pickled_fn"], compiler)
 
 
 @translate_to_yaml.register(tuple)
@@ -127,13 +144,11 @@ def _tuple_from_yaml(yaml_dict: dict, context: TranslationContext) -> Any:
 
 
 @translate_to_yaml.register(frozenset)
-def _frozenset_to_yaml(tpl: tuple, context: TranslationContext) -> dict:
-    return freeze(
-        {
-            "op": "frozenset",
-            "values": [context.translate_to_yaml(value) for value in tpl],
-        }
-    )
+def _frozenset_to_yaml(values: frozenset, context: TranslationContext) -> dict:
+    # a frozenset iterates in hash-seed order: sort, so the yaml and the
+    # content hash read from it are the same in every process
+    translated = (context.translate_to_yaml(value) for value in values)
+    return freeze({"op": "frozenset", "values": sorted(translated, key=repr)})
 
 
 @register_from_yaml_handler("frozenset")
@@ -217,6 +232,81 @@ def _float_to_yaml(dct: float, context: TranslationContext) -> dict:
 @register_from_yaml_handler("float")
 def _float_from_yaml(yaml_dict: dict, context: TranslationContext) -> any:
     return float(yaml_dict["value"])
+
+
+# np.float64 and np.str_ subclass float and str and keep those rules; a
+# np.generic or np.floating rule would outrank them in the MRO
+@translate_to_yaml.register(np.integer)
+@translate_to_yaml.register(np.bool_)
+@translate_to_yaml.register(np.float32)
+@translate_to_yaml.register(np.float16)
+def _numpy_scalar_to_yaml(obj: np.generic, context: TranslationContext) -> dict:
+    return freeze(
+        {
+            "op": "NumpyScalar",
+            "dtype": obj.dtype.str,
+            "value": context.translate_to_yaml(obj.item()),
+        }
+    )
+
+
+# np.timedelta64 is an np.signedinteger, but its .item() drops the unit;
+# send it back to the base rule rather than load it as a different value
+translate_to_yaml.register(np.timedelta64, translate_to_yaml.dispatch(object))
+
+
+@register_from_yaml_handler("NumpyScalar")
+def _numpy_scalar_from_yaml(yaml_dict: dict, context: TranslationContext) -> Any:
+    return np.dtype(yaml_dict["dtype"]).type(
+        context.translate_from_yaml(yaml_dict["value"])
+    )
+
+
+@translate_to_yaml.register(np.random.RandomState)
+def _random_state_to_yaml(
+    obj: np.random.RandomState, context: TranslationContext
+) -> dict:
+    # get_state() is the legacy tuple only on MT19937; other bit generators
+    # give a dict, which this op does not carry
+    match obj.get_state():
+        case {"bit_generator": other}:
+            raise NotImplementedError(
+                f"No translation rule for a RandomState on {other}; only MT19937"
+            )
+        case bit_generator, key, pos, has_gauss, cached_gaussian:
+            return freeze(
+                {
+                    "op": "NumpyRandomState",
+                    "bit_generator": bit_generator,
+                    "key": base64.b64encode(key.astype("<u4").tobytes()).decode(
+                        "ascii"
+                    ),
+                    "pos": int(pos),
+                    "has_gauss": int(has_gauss),
+                    "cached_gaussian": context.translate_to_yaml(
+                        float(cached_gaussian)
+                    ),
+                }
+            )
+
+
+@register_from_yaml_handler("NumpyRandomState")
+def _random_state_from_yaml(
+    yaml_dict: dict, context: TranslationContext
+) -> np.random.RandomState:
+    random_state = np.random.RandomState()
+    random_state.set_state(
+        (
+            yaml_dict["bit_generator"],
+            np.frombuffer(base64.b64decode(yaml_dict["key"]), dtype="<u4").astype(
+                np.uint32
+            ),
+            yaml_dict["pos"],
+            yaml_dict["has_gauss"],
+            context.translate_from_yaml(yaml_dict["cached_gaussian"]),
+        )
+    )
+    return random_state
 
 
 @_translate_type.register(dt.Timestamp)
@@ -304,7 +394,11 @@ def _translate_literal_value(value: Any, dtype: dt.DataType) -> Any:
         return str(value)
     elif isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
         return value.isoformat()
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)) and dtype.value_type.is_struct():
+        # no struct translation yet: written as ibis holds it, as before
+        return value
+    elif isinstance(value, (list, tuple)):
+        # ibis stores an array literal as a tuple
         return [_translate_literal_value(v, dtype.value_type) for v in value]
     elif isinstance(value, dict):
         if isinstance(dtype, dt.Struct):
@@ -370,19 +464,13 @@ def _window_function_to_yaml(
     if op.order_by:
         result["order_by"] = [context.translate_to_yaml(expr) for expr in op.order_by]
 
+    # The same integer bounds can describe either ROWS or RANGE. Preserve
+    # typed boundaries too, including frames entirely before or after this row.
+    result["how"] = op.how
     if op.start is not None:
-        result["start"] = (
-            context.translate_to_yaml(op.start.value)["value"]
-            if isinstance(op.start, ops.WindowBoundary)
-            else op.start
-        )
-
+        result["start"] = context.translate_to_yaml(op.start)
     if op.end is not None:
-        result["end"] = (
-            context.translate_to_yaml(op.end.value)["value"]
-            if isinstance(op.end, ops.WindowBoundary)
-            else op.end
-        )
+        result["end"] = context.translate_to_yaml(op.end)
 
     return freeze(result)
 
@@ -392,12 +480,31 @@ def _window_function_from_yaml(yaml_dict: dict, context: TranslationContext) -> 
     func = context.translate_from_yaml(yaml_dict["args"][0])
     group_by = [context.translate_from_yaml(g) for g in yaml_dict.get("group_by", [])]
     order_by = [context.translate_from_yaml(o) for o in yaml_dict.get("order_by", [])]
-    start = ibis.literal(yaml_dict["start"]) if "start" in yaml_dict else None
-    end = ibis.literal(yaml_dict["end"]) if "end" in yaml_dict else None
-    window = ibis.window(
-        group_by=group_by, order_by=order_by, preceding=start, following=end
-    )
-    return func.over(window)
+    if "how" in yaml_dict:
+        how = yaml_dict["how"]
+        start = context.translate_from_yaml(yaml_dict.get("start"))
+        end = context.translate_from_yaml(yaml_dict.get("end"))
+    else:
+        # Older builds stored only scalar offsets. Keep their historical
+        # interpretation since the original frame kind cannot be recovered.
+        window = ibis.window(
+            preceding=ibis.literal(yaml_dict["start"])
+            if "start" in yaml_dict
+            else None,
+            following=ibis.literal(yaml_dict["end"]) if "end" in yaml_dict else None,
+        )
+        how, start, end = window.how, window.start, window.end
+
+    # not func.over(window): with no group_by/order_by and a func without
+    # relations (RowNumber, Rank) it returns an unbound Deferred (gh-2395)
+    return ops.WindowFunction(
+        func.op(),
+        how=how,
+        start=start,
+        end=end,
+        group_by=tuple(g.op() for g in group_by),
+        order_by=tuple(o.op() for o in order_by),
+    ).to_expr()
 
 
 @translate_to_yaml.register(ops.WindowBoundary)
@@ -415,9 +522,11 @@ def _window_boundary_to_yaml(
 
 
 @register_from_yaml_handler("WindowBoundary")
-def _window_boundary_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
+def _window_boundary_from_yaml(
+    yaml_dict: dict, context: TranslationContext
+) -> ops.WindowBoundary:
     value = context.translate_from_yaml(yaml_dict["value"])
-    return ops.WindowBoundary(value, preceding=yaml_dict["preceding"])
+    return ops.WindowBoundary(value.op(), preceding=yaml_dict["preceding"])
 
 
 @translate_to_yaml.register(ops.UnboundTable)
@@ -450,36 +559,72 @@ def _unbound_table_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir
     return ibis.table(schema, name=table_name, catalog=catalog, database=database)
 
 
+@translate_to_yaml.register(ops.InMemoryTable)
+@convert_to_node_ref
+def _in_memory_table_to_yaml(
+    op: ops.InMemoryTable, context: TranslationContext
+) -> dict:
+    # A build turns memtables into deferred reads before serializing, so this
+    # serializes an expression no build prepared: lineage, a raw to_yaml, a
+    # serve hash taken of a loaded build's node. The data is folded in as its
+    # canonical token, so the yaml cannot be loaded.
+    return freeze(
+        {
+            NodeKey.op: "InMemoryTable",
+            NodeKey.name: to_yaml_name(op.name),
+            "data": tokenize(normalize_inmemorytable_canonical(op)),
+        }
+        | context.registry.register_schema(op.schema)
+    )
+
+
+@register_from_yaml_handler("InMemoryTable")
+def in_memory_table_from_yaml(yaml_dict: dict, context: TranslationContext):
+    raise NotImplementedError(
+        "an InMemoryTable node carries a token of its data, not the data;"
+        " build the expression (build_expr) to serialize a memtable"
+    )
+
+
 @translate_to_yaml.register(ops.DatabaseTable)
 @convert_to_node_ref
 def _database_table_to_yaml(op: ops.DatabaseTable, context: TranslationContext) -> dict:
-    profile_name = op.source._profile.hash_name
+    profile_name = to_profile_name(op.source)
     namespace_dict = freeze(
         {
-            "catalog": op.namespace.catalog,
-            "database": op.namespace.database,
+            NamespaceKey.catalog: op.namespace.catalog,
+            NamespaceKey.database: op.namespace.database,
         }
     )
 
     node_dict = freeze(
         {
-            "op": "DatabaseTable",
-            "table": op.name,
-            "profile": profile_name,
-            "namespace": namespace_dict,
+            NodeKey.op: "DatabaseTable",
+            NodeKey.table: op.name,
+            NodeKey.profile: profile_name,
+            NodeKey.namespace: namespace_dict,
         }
         | context.registry.register_schema(op.schema)
+        | _snapshot_pin_to_yaml(op)
     )
     return node_dict
 
 
+def _snapshot_pin_to_yaml(op: ops.DatabaseTable) -> dict[NodeKey, int]:
+    match snapshot_pin(op):
+        case None:
+            return {}
+        case snapshot_id:
+            return {NodeKey.snapshot_id: snapshot_id}
+
+
 @register_from_yaml_handler("DatabaseTable")
 def database_table_from_yaml(yaml_dict: dict, context: TranslationContext) -> ibis.Expr:
-    profile_name = yaml_dict.get("profile")
-    table_name = yaml_dict.get("table")
-    namespace_dict = yaml_dict.get("namespace", {})
-    catalog = namespace_dict.get("catalog")
-    database = namespace_dict.get("database")
+    profile_name = yaml_dict.get(NodeKey.profile)
+    table_name = yaml_dict.get(NodeKey.table)
+    namespace_dict = yaml_dict.get(NodeKey.namespace, {})
+    catalog = namespace_dict.get(NamespaceKey.catalog)
+    database = namespace_dict.get(NamespaceKey.database)
     # we should validate that schema is the same
     schema = context.get_schema(yaml_dict.get(RefEnum.schema_ref))
 
@@ -489,12 +634,27 @@ def database_table_from_yaml(yaml_dict: dict, context: TranslationContext) -> ib
         raise ValueError(
             f"Profile {profile_name!r} not found in context.profiles"
         ) from err
-    return ops.DatabaseTable(
-        schema=schema,
-        source=con,
-        name=table_name,
-        namespace=Namespace(catalog=catalog, database=database),
-    ).to_expr()
+    kwargs = {
+        "schema": schema,
+        "source": con,
+        "name": table_name,
+        "namespace": Namespace(catalog=catalog, database=database),
+    }
+    # The profile's backend picks the op class, so a pinned and an unpinned
+    # pyiceberg table load back as the same class `Backend.table` builds.
+    # Read off the class: a lazy profile must not connect here.
+    snapshot_id = yaml_dict.get(NodeKey.snapshot_id)
+    match con.__class__.name:
+        case BackendName.PYICEBERG:
+            return PyIcebergTable(**kwargs, snapshot_id=snapshot_id).to_expr()
+        case backend_name if snapshot_id is not None:
+            # Loading unpinned would silently read the latest data instead.
+            raise ValueError(
+                f"{table_name!r} records snapshot_id {snapshot_id}, but its "
+                f"profile is a {backend_name} backend, which cannot pin a read"
+            )
+        case _:
+            return ops.DatabaseTable(**kwargs).to_expr()
 
 
 @translate_to_yaml.register(CachedNode)
@@ -506,7 +666,7 @@ def _cached_node_to_yaml(op: CachedNode, context: any) -> dict:
             "op": "CachedNode",
             "name": op.name,
             "parent": context.translate_to_yaml(op.parent),
-            "source": op.source._profile.hash_name,
+            "source": to_profile_name(op.source),
             "cache": translate_cache(op.cache, context),
         }
         | context.registry.register_schema(op.schema)
@@ -568,7 +728,7 @@ def translate_writer(writer: Any) -> dict:
             return freeze(
                 {
                     "kind": type(writer).__name__,
-                    "profile": writer.con._profile.hash_name,  # xorq-style: disable=protected-access
+                    "profile": to_profile_name(writer.con),
                     "table_name": writer.table_name,
                     "mode": writer.mode.value,
                 }
@@ -660,8 +820,8 @@ def _tee_node_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr
 @translate_to_yaml.register(RemoteTable)
 @convert_to_node_ref
 def _remotetable_to_yaml(op: RemoteTable, context: TranslationContext) -> dict:
-    deterministic_name = tokenize(op)
-    profile_name = op.source._profile.hash_name
+    deterministic_name = context.remote_table_name(op, tokenize(op))
+    profile_name = to_profile_name(op.source)
     with context.remote_table_scope(op.name):
         remote_expr_yaml = context.translate_to_yaml(op.remote_expr)
     return freeze(
@@ -703,17 +863,29 @@ def warn_on_local_path(items: Iterable[tuple[str, Any]]) -> None:
         return not parsed.scheme or parsed.scheme == "file"
 
     kw = dict(items)
-    if kw.get("relocatable", False):
+    if kw.get(ReadKwarg.relocatable, False):
         return
-    if path := next((v for k, v in kw.items() if k in ("hash_path", "source")), None):
+    path_keys = (ReadKwarg.hash_path, ReadKwarg.source)
+    if path := next((v for k, v in kw.items() if k in path_keys), None):
         f = toolz.excepts((ValueError, AttributeError), is_local_path)
         paths = normalize_filenames(path)
-        if any(map(f, paths)):
+        if not any(map(f, paths)):
+            return
+        if is_multi_read_path(path):
+            warnings.warn(
+                "The Read op paths are local filesystem paths. Multi-path reads"
+                " cannot be relocated, so the build keeps them as machine-local"
+                " paths and may not work in other environments.",
+                LocalReadPathWarning,
+                stacklevel=2,
+            )
+        else:
             warnings.warn(
                 "The Read op path is using a local filesystem path, running"
                 " the build may not work in other environments. Consider"
                 " using relocatable=True in deferred_read_parquet/deferred_read_csv"
                 " or --relocate-reads when building.",
+                LocalReadPathWarning,
                 stacklevel=2,
             )
 
@@ -722,7 +894,7 @@ def warn_on_local_path(items: Iterable[tuple[str, Any]]) -> None:
 @convert_to_node_ref
 def _read_to_yaml(op: Read, context: TranslationContext) -> dict:
     profile_hash_name = (
-        op.source._profile.hash_name if hasattr(op.source, "_profile") else None
+        to_profile_name(op.source) if hasattr(op.source, "_profile") else None
     )
 
     warn_on_local_path(op.read_kwargs)
@@ -734,15 +906,17 @@ def _read_to_yaml(op: Read, context: TranslationContext) -> dict:
         if (outer := context.current_remote_table) is not None:
             rename_key = (op, outer)
         table_name = f"{prefix}{tokenize(rename_key)}"
-        read_kwargs = update_read_kwargs(read_kwargs, (("table_name", table_name),))
+        read_kwargs = update_read_kwargs(
+            read_kwargs, ((ReadKwarg.table_name, table_name),)
+        )
     return freeze(
         {
-            "op": "Read",
-            "method_name": op.method_name,
-            "name": table_name,
-            "profile": profile_hash_name,
-            "read_kwargs": read_kwargs,
-            "normalize_method": serialize_normalize_method(op.normalize_method),
+            NodeKey.op: "Read",
+            NodeKey.method_name: op.method_name,
+            NodeKey.name: table_name,
+            NodeKey.profile: profile_hash_name,
+            NodeKey.read_kwargs: read_kwargs,
+            NodeKey.normalize_method: serialize_normalize_method(op.normalize_method),
         }
         | context.registry.register_schema(op.schema)
     )
@@ -751,19 +925,19 @@ def _read_to_yaml(op: Read, context: TranslationContext) -> dict:
 @register_from_yaml_handler("Read")
 def _read_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
     schema = context.get_schema(yaml_dict[RefEnum.schema_ref])
-    source = context.profiles[yaml_dict["profile"]]
+    source = context.profiles[yaml_dict[NodeKey.profile]]
     read_kwargs = tuple(
-        (k, ibis.schema(v)) if k == "schema" else (k, v)
-        for k, v in yaml_dict.get("read_kwargs", ())
+        (k, ibis.schema(v)) if k == ReadKwarg.schema else (k, v)
+        for k, v in yaml_dict.get(NodeKey.read_kwargs, ())
     )
     read_op = Read(
-        method_name=yaml_dict["method_name"],
-        name=yaml_dict["name"],
+        method_name=yaml_dict[NodeKey.method_name],
+        name=yaml_dict[NodeKey.name],
         schema=schema,
         source=source,
         read_kwargs=read_kwargs,
         normalize_method=deserialize_normalize_method(
-            yaml_dict.get("normalize_method")
+            yaml_dict.get(NodeKey.normalize_method)
         ),
     )
 
@@ -838,10 +1012,28 @@ def _literal_to_yaml(op: ops.Literal, context: TranslationContext) -> dict:
     )
 
 
+def _decode_binary_value(value: Any, dtype: dt.DataType) -> Any:
+    # the yaml writer stores bytes as base64; a binary dtype normalizes only
+    # bytes, so a str in a binary position is always that encoding. Map keys
+    # are not decoded: the writer leaves dict keys raw, so a binary map key
+    # still fails at the yaml write
+    if value is None:
+        return None
+    elif dtype.is_binary():
+        return base64.b64decode(value) if isinstance(value, str) else value
+    elif dtype.is_array():
+        return [_decode_binary_value(v, dtype.value_type) for v in value]
+    elif dtype.is_map():
+        return {k: _decode_binary_value(v, dtype.value_type) for k, v in value.items()}
+    elif dtype.is_struct():
+        return {k: _decode_binary_value(v, dtype[k]) for k, v in value.items()}
+    return value
+
+
 @register_from_yaml_handler("Literal")
 def _literal_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
-    value = yaml_dict["value"]
     dtype = context.translate_from_yaml(yaml_dict["type"])
+    value = _decode_binary_value(yaml_dict["value"], dtype)
     return ibis.literal(value, type=dtype)
 
 
@@ -1048,20 +1240,29 @@ def _drop_columns_to_yaml(op: ops.DropColumns, context: TranslationContext) -> d
 
 @register_from_yaml_handler("JoinChain")
 def _join_chain_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
-    first = context.translate_from_yaml(yaml_dict["first"])
-    result = first
-
-    for join in yaml_dict["rest"]:
-        table = context.translate_from_yaml(join["table"])
-        predicates = [context.translate_from_yaml(pred) for pred in join["predicates"]]
-        result = result.join(table, predicates, how=join["how"])
-
+    # rebuild the chain op as stored rather than replaying it through .join():
+    # a replay renames the right side's fields with the default rname, which can
+    # collide with the left's own `_right` columns, and the stored values then
+    # dereference to the wrong side
+    first = context.translate_from_yaml(yaml_dict["first"]).op()
+    rest = tuple(
+        ops.JoinLink(
+            join["how"],
+            table=context.translate_from_yaml(join["table"]).op(),
+            predicates=tuple(
+                context.translate_from_yaml(pred).op() for pred in join["predicates"]
+            ),
+        )
+        for join in yaml_dict["rest"]
+    )
     values = {
-        name: context.translate_from_yaml(val)
+        name: context.translate_from_yaml(val).op()
         for name, val in yaml_dict["values"].items()
     }
-    result = result.select(values)
-    return result
+    # always a Join: expr.yaml does not record whether the live expression was
+    # a Join or a Table over this chain, so a later .select() on the loaded
+    # expression can fold into the chain where the live one adds a Project
+    return ops.JoinChain(first, rest=rest, values=values).to_expr()
 
 
 @translate_to_yaml.register(ops.InSubquery)
@@ -1115,7 +1316,7 @@ def field_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
 
 @translate_to_yaml.register(ops.SelfReference)
 def _self_reference_to_yaml(op: ops.SelfReference, context: TranslationContext) -> dict:
-    result = {"op": "SelfReference", "identifier": op.identifier}
+    result = {"op": "SelfReference", "identifier": LocalCounter(op.identifier)}
     if op.args:
         result["args"] = [context.translate_to_yaml(op.args[0])]
     return freeze(result)
@@ -1150,8 +1351,10 @@ def _joinreference_to_yaml(op: ops.JoinReference, context: TranslationContext) -
 
 @register_from_yaml_handler("JoinReference")
 def _join_reference_from_yaml(yaml_dict: dict, context: TranslationContext) -> ir.Expr:
-    table_yaml = yaml_dict["parent"]
-    return context.translate_from_yaml(table_yaml)
+    # keep the reference: two join tables over one relation (a self-join, or
+    # two reads that canonicalize to one node) are told apart only by it
+    parent = context.translate_from_yaml(yaml_dict["parent"])
+    return ops.JoinReference(parent.op(), identifier=yaml_dict["identifier"]).to_expr()
 
 
 @translate_to_yaml.register(FrozenDict)
@@ -1304,34 +1507,33 @@ def _schema_from_yaml(yaml_dict: dict, context: TranslationContext) -> Schema:
     return Schema(toolz.valmap(context.translate_from_yaml, yaml_dict["value"]))
 
 
-# sklearn estimator YAML translation
-# to_yaml registration is deferred to avoid importing sklearn at module load time
-# (sklearn import costs ~0.48s due to scipy/joblib/numpy transitive deps)
+class _SklearnEstimator(abc.ABC):  # noqa: B024 (a virtual type, nothing to implement)
+    """Any class with sklearn.base.BaseEstimator in its MRO.
+
+    Matched by name, so a build whose expr holds no estimator never imports
+    sklearn (about half a second).
+    """
+
+    @classmethod
+    def __subclasshook__(cls, other: type) -> bool:
+        return (
+            "sklearn.base.BaseEstimator"
+            in (f"{k.__module__}.{k.__qualname__}" for k in other.__mro__)
+            or NotImplemented
+        )
 
 
-@functools.cache
-def _ensure_sklearn_to_yaml_registered():
-    try:
-        from sklearn.base import BaseEstimator  # noqa: PLC0415
-
-        @translate_to_yaml.register(BaseEstimator)
-        def _sklearn_estimator_to_yaml(
-            obj: BaseEstimator, context: TranslationContext
-        ) -> dict:
-            params = freeze(obj.get_params(deep=False))
-            return freeze(
-                {
-                    "op": "SklearnEstimator",
-                    "estimator_module": type(obj).__module__,
-                    "estimator_class": type(obj).__name__,
-                    "params": {
-                        k: context.translate_to_yaml(v) for k, v in params.items()
-                    },
-                }
-            )
-
-    except ImportError:
-        pass
+@translate_to_yaml.register(_SklearnEstimator)
+def _sklearn_estimator_to_yaml(obj: Any, context: TranslationContext) -> dict:
+    params = freeze(obj.get_params(deep=False))
+    return freeze(
+        {
+            "op": "SklearnEstimator",
+            "estimator_module": type(obj).__module__,
+            "estimator_class": type(obj).__name__,
+            "params": {k: context.translate_to_yaml(v) for k, v in params.items()},
+        }
+    )
 
 
 def _import_estimator_class(module: str, classname: str):
@@ -1342,10 +1544,24 @@ def _import_estimator_class(module: str, classname: str):
     return getattr(mod, classname)
 
 
+def _thaw_sklearn_param(value: Any, constraint: Any) -> Any:
+    """yaml freezes list params into tuples: give a list back where sklearn
+    validates for a list and not a tuple (``feature_range`` stays a tuple)."""
+    match value, constraint:
+        case tuple(), [*options] if list in options and tuple not in options:
+            return list(value)
+        case _:
+            return value
+
+
 @register_from_yaml_handler("SklearnEstimator")
 def _sklearn_estimator_from_yaml(yaml_dict: dict, context: TranslationContext) -> Any:
     cls = _import_estimator_class(
         yaml_dict["estimator_module"], yaml_dict["estimator_class"]
     )
-    params = {k: context.translate_from_yaml(v) for k, v in yaml_dict["params"].items()}
+    constraints = getattr(cls, "_parameter_constraints", {})
+    params = {
+        k: _thaw_sklearn_param(context.translate_from_yaml(v), constraints.get(k))
+        for k, v in yaml_dict["params"].items()
+    }
     return cls(**params)

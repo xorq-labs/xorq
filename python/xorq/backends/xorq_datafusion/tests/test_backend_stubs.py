@@ -20,16 +20,6 @@ def stub_con_with_table(stub_con):
     return stub_con
 
 
-def test_current_catalog_not_implemented(stub_con):
-    with pytest.raises(NotImplementedError):
-        stub_con.current_catalog
-
-
-def test_current_database_not_implemented(stub_con):
-    with pytest.raises(NotImplementedError):
-        stub_con.current_database
-
-
 def test_drop_catalog_unsupported(stub_con):
     with pytest.raises(com.UnsupportedOperationError):
         stub_con.drop_catalog("nonexistent")
@@ -48,10 +38,3 @@ def test_to_parquet_roundtrip(stub_con_with_table, tmp_path):
     written = pq.read_table(out)
     assert written.num_rows == 3
     assert set(written.column_names) == {"a", "b"}
-
-
-def test_extract_catalog(stub_con_with_table):
-    catalog = stub_con_with_table._extract_catalog("SELECT * FROM t")
-
-    assert set(catalog) == {"t"}
-    assert catalog["t"].columns == ["a", "b"]

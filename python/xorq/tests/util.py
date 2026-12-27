@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import pathlib
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pandas as pd
 import pandas.testing as tm
+import pyarrow as pa
+import pytest
 
+from xorq.init_templates import InitTemplates
 from xorq.loader import _load_entry_points
 
 
@@ -38,13 +40,9 @@ def installed_mid_process(root: pathlib.Path, con_name: str) -> Iterator[str]:
     assert not any(ep.name == con_name for ep in _load_entry_points())  # warm it
     sys.path.insert(0, str(root))
     try:
-        # the cached value still predates the install
-        assert not any(ep.name == con_name for ep in _load_entry_points())
         yield con_name
     finally:
         sys.path.remove(str(root))
-        importlib.invalidate_caches()
-        _load_entry_points.cache_clear()
 
 
 def _pandas_semi_join(left, right, on, **_):
@@ -91,7 +89,46 @@ def default_series_rename(series: pd.Series, name: str = "tmp") -> pd.Series:
     return series.rename(name)
 
 
-def reader_counts(expr: Any) -> list[int]:
-    from xorq.expr.remote_table_exec import count_remote_table_readers  # noqa: PLC0415
+SPLIT_KEY = "split"
 
-    return sorted(count_remote_table_readers(expr).values())
+EXAMPLES_DIR = pathlib.Path(__file__).parents[3] / "examples"
+
+
+def examples_remote_marks(script: str) -> tuple[pytest.MarkDecorator, ...]:
+    """Mark an example script that calls connect_examples():
+    ci-test-examples-remote runs those against the public server.
+
+    An installed wheel ships no examples/ (ci-test-library), so a missing
+    script carries no mark; the tests that run it are not selected there."""
+    path = EXAMPLES_DIR.joinpath(script)
+    return (
+        (pytest.mark.examples_remote,)
+        if path.exists() and "connect_examples(" in path.read_text()
+        else ()
+    )
+
+
+# cached-fetcher's live fetch runs end to end in ci-test-templates, on pull
+# requests and on push to main, so the slow suite leaves it out.
+OFFLINE_TEMPLATES = tuple(
+    template for template in InitTemplates if template != InitTemplates.cached_fetcher
+)
+
+
+def make_batch(split: int, n_rows: int) -> pa.RecordBatch:
+    return pa.RecordBatch.from_pydict(
+        {SPLIT_KEY: [split] * n_rows, "a": list(range(n_rows))}
+    )
+
+
+def make_split_f(fail_on: int) -> Callable:
+    """A per-split ``f`` that raises on the ``fail_on`` split."""
+
+    def f(split_reader: pa.RecordBatchReader) -> pa.RecordBatch:
+        table = split_reader.read_all()
+        (split,) = set(table[SPLIT_KEY].to_pylist())
+        if split == fail_on:
+            raise ValueError(f"boom on split {split}")
+        return pa.RecordBatch.from_pydict({SPLIT_KEY: [split], "n": [table.num_rows]})
+
+    return f

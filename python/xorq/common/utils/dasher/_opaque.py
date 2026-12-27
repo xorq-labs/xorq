@@ -15,6 +15,7 @@ import logging
 from pathlib import PurePath
 from typing import TYPE_CHECKING
 
+import cloudpickle
 import xxhash
 
 from xorq.common.utils.dasher._canonical import normalize_inmemorytable_canonical
@@ -73,6 +74,14 @@ _parent_token_memo: contextvars.ContextVar[dict | None] = contextvars.ContextVar
 # Per-outer-call memo for ``_normalize_expr_xorq`` keyed by ``op``.
 _expr_normalize_memo: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "_xorq_expr_normalize_memo", default=None
+)
+
+# Per-outer-call memo for ``_normalize_computed_kwargs_expr`` keyed by
+# ``(id(hasher), op)``.  Each step of a fitted pipeline nests the previous
+# step's model expression, and its structural hash tokenizes every UDF below
+# it, so without this the cost of a deep pipeline roughly quadruples per step.
+_cke_normalize_memo: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "_xorq_cke_normalize_memo", default=None
 )
 
 # When True, TeeNode writer identity is folded into the structural hash.
@@ -324,26 +333,119 @@ def _xorq_opaque_to_placeholder(node, _kwargs=None, **_kw):
     return api.table(node.schema, name=name).op()
 
 
-def _normalize_computed_kwargs_expr(cke):
+def _placeholder_build_names(op: Node) -> Node:
+    """Replace the names a build generates with placeholders, for SQL hashing.
+
+    An ``InMemoryTable`` compiles to a random name and a UDF given no name to a
+    counter-suffixed one, so the same expression built twice compiles to two
+    SQL strings. Each ``InMemoryTable`` becomes an unbound table keyed by schema
+    and position, and each UDF class a subclass named by its first-appearance
+    order. Neither carries identity here: an ``InMemoryTable``'s data is an
+    outer data slot, and a UDF's function is in the structural hash's ``udfs``.
+
+    A ``DatabaseTable`` keeps its name, generated or not: an unbound placeholder
+    would drop its backend, and the SQL would compile with the default one. So
+    a model trained on a table registered or read with no ``table_name`` takes
+    a new key on every build.
+    """
+    from xorq.common.utils.graph_utils import replace_nodes  # noqa: PLC0415
+    from xorq.expr import api, udf  # noqa: PLC0415
+    from xorq.vendor.ibis.expr.operations.relations import (  # noqa: PLC0415
+        InMemoryTable,
+    )
+    from xorq.vendor.ibis.expr.operations.udf import AggUDF, ScalarUDF  # noqa: PLC0415
+
+    memtable_count = itertools.count()
+    udf_classes = {}
+
+    # Known limit: a fresh class per call makes the rewritten op unequal across
+    # calls, so each tokenize adds an entry to ``to_sql``'s unbounded
+    # ``_cached_with_op`` cache. Main already adds one per tokenize of a fitted
+    # pipeline (``restore_udf`` makes a new class per call); this adds more.
+    def _placeholder_class(cls):
+        if cls not in udf_classes:
+            name = f"udf_{len(udf_classes)}"
+            udf_classes[cls] = type(name, (cls,), {"__func_name__": name})
+        return udf_classes[cls]
+
+    def rename(node, _kwargs=None, **_kw):
+        if isinstance(node, InMemoryTable):
+            name = _stable_opaque_name(
+                "memtable", node.schema, str(next(memtable_count))
+            )
+            return api.table(node.schema, name=name).op()
+        if isinstance(node, (AggUDF, ScalarUDF)):
+            args = _kwargs or dict(zip(node.__argnames__, node.__args__))
+            return _placeholder_class(type(node))(**args)
+        if _kwargs:
+            return node.__recreate__(_kwargs)
+        return node
+
+    # Descend opaque edges (a fitted model sits under ``CachedNode.parent``), but
+    # not a nested ``ExprScalarUDF``'s model: its token comes from its own
+    # normalization, memoized on the unrewritten op, which a rewrite would miss.
+    return replace_nodes(
+        rename, op, stop=lambda node: isinstance(node, udf.ExprScalarUDF)
+    )
+
+
+def _normalize_computed_kwargs_expr(cke: Expr) -> str:
+    """Token of :func:`_normalize_computed_kwargs_expr_impl`, memoized per
+    outer call via :data:`_cke_normalize_memo`. A token rather than the tuple,
+    so a memo hit does not re-normalize the UDF ops the tuple holds."""
+    # Lazy: HASHER is constructed in ``__init__`` *after* this module is
+    # imported, so a top-level import here would create a bootstrap cycle.
+    from xorq.common.utils.dasher import (  # noqa: PLC0415  # xorq-style: disable=redundant-import,unlisted-import
+        HASHER,
+        _current_hasher,
+    )
+
+    hasher = _current_hasher.get() or HASHER
+    memo = _cke_normalize_memo.get()
+    key = (id(hasher), cke.op())
+    if memo is not None and key in memo:
+        return memo[key]
+    tok = hasher.tokenize(_normalize_computed_kwargs_expr_impl(cke))
+    if memo is not None:
+        memo[key] = tok
+    return tok
+
+
+def _normalize_computed_kwargs_expr_impl(cke: Expr) -> tuple:
     """Content-stable, structural-only normalization of a ``computed_kwargs_expr``.
 
-    The default Expr rule routes through SQL compilation, which embeds the
-    auto-generated counter-suffixed dynamic class names that ibis assigns to
-    each ScalarUDF (``_inner_fit_0`` vs ``_inner_fit_3``). Two pipelines built
-    in different import orders would therefore tokenize differently — a
-    correctness regression for ML fit-then-predict flows.
+    The default Expr rule routes through SQL compilation, which embeds names
+    generated per build (see :func:`_placeholder_build_names`), so two
+    identical pipelines would tokenize differently depending on what was
+    built before them. The structural hash below compiles the expression only
+    after those names are replaced.
 
-    Per ADR-0010, this helper is **data-free**: data identity for any leaf
-    reachable through ``ExprScalarUDF.computed_kwargs_expr`` flows into the
-    outer expression's leaves (via the recursive HASHER tokenization of the
-    enclosing expression), so here we contribute only structural shape
-    (schemas, op types, UDF function identity, cache class).
+    Per ADR-0010, data identity for any leaf reachable through
+    ``ExprScalarUDF.computed_kwargs_expr`` flows into the outer expression's
+    data slots (via the recursive HASHER tokenization of the enclosing
+    expression), so this helper's job is structure: schemas, UDF function
+    identity, cache class, and the expression's structural hash -- its SQL
+    after :func:`_placeholder_build_names`, without the leaf data slots. The
+    structural hash is what carries the relational ops between the leaves and
+    the fit: two fits on different filters of one table share every leaf, so
+    without it their predictions share a key.
+
+    It is free of ``InMemoryTable`` data, including under a ``CachedNode``.
+    It is not free of every leaf's identity: the structural SQL names each
+    opaque node by a placeholder that folds in a ``Read``'s path, the full
+    parent token of a ``CachedNode``, ``RemoteTable``, ``FlightExpr`` or
+    ``FlightUDXF``, and a ``CacheTag``'s cache key. That identity also
+    reaches the outer data slots, so it never substitutes for them.
+
+    The structural hash compiles the model expression to SQL, so a model
+    expression its backend cannot compile (``Table.sample`` with a seed on the
+    default backend) raises here, at tokenize time, rather than at execution.
 
     Decomposition mirrors the legacy
     ``dask_normalize_expr._normalize_computed_kwargs_expr`` (deleted with the
     ``dask_normalize/`` package); ScalarUDF normalization recurses through
-    this helper so the structural-only contract holds transitively across
-    nested ``ExprScalarUDF`` steps.
+    this helper so the contract holds transitively across nested
+    ``ExprScalarUDF`` steps.
     """
     from xorq.expr.relations import CachedNode, Read  # noqa: PLC0415
     from xorq.vendor.ibis.expr.operations import relations as _rel  # noqa: PLC0415
@@ -369,6 +471,7 @@ def _normalize_computed_kwargs_expr(cke):
         )
         for r in reads
     )
+    cke_structure = _placeholder_build_names(op)
     return (
         "normalize_computed_kwargs_expr",
         cke.schema() if isinstance(cke, Table) else cke.type(),
@@ -377,17 +480,17 @@ def _normalize_computed_kwargs_expr(cke):
         scalar_udfs,
         read_structural,
         tuple((c.schema, type(c.cache).__name__) for c in cached),
+        _hash_expr_components(cke_structure.to_expr(), cke_structure)[0],
     )
 
 
 def _normalize_scalar_udf_xorq(udf):
-    """ScalarUDF normalizer that routes ``computed_kwargs_expr`` through the
-    data-free :func:`_normalize_computed_kwargs_expr` helper.
+    """ScalarUDF normalizer that routes ``computed_kwargs_expr`` through
+    :func:`_normalize_computed_kwargs_expr`.
 
     Dasher 0.1.0's rule returns the raw ``computed_kwargs_expr`` and lets
-    recursion through the Expr rule normalize it via SQL — which embeds the
-    counter-suffixed dynamic class name (see :func:`_normalize_computed_kwargs_expr`
-    for context).
+    recursion through the Expr rule normalize it via SQL, which embeds names
+    generated per build (see :func:`_placeholder_build_names`).
     """
     typs = tuple(arg.dtype for arg in udf.args)
     computed_kwargs_expr = udf.__config__.get("computed_kwargs_expr")
@@ -396,12 +499,24 @@ def _normalize_scalar_udf_xorq(udf):
         if computed_kwargs_expr is not None
         else None
     )
+    # volatility and post_process_fn change the result; each is appended only
+    # when set to a non-default, so the hash of a UDF without it does not move
+    # (cloudpickle.loads is make_pandas_expr_udf's default post_process_fn:
+    # xorq.expr.udf.unwrap_model is bound to it. Compared here rather than
+    # imported so the dasher does not import xorq.expr; if unwrap_model ever
+    # stops being cloudpickle.loads, every ML UDF hash moves.)
+    volatility = udf.__config__.get("volatility")
+    post_process_fn = udf.__config__.get("post_process_fn", cloudpickle.loads)
     return (
-        "ibis.ScalarUDF",
-        typs,
-        udf.dtype,
-        udf.__func__,
-        cke_token,
+        (
+            "ibis.ScalarUDF",
+            typs,
+            udf.dtype,
+            udf.__func__,
+            cke_token,
+        )
+        + (() if volatility is None else (volatility,))
+        + (() if post_process_fn is cloudpickle.loads else (post_process_fn,))
     )
 
 
@@ -421,21 +536,18 @@ def _normalize_expr_xorq(expr):
     return result
 
 
-def _collect_param_anchors(op: Node) -> tuple[str, ...]:
+def _collect_param_anchors(params: tuple[Node, ...]) -> tuple[str, ...]:
     """Return a stable tuple of per-parameter identity strings.
 
-    Walks the op graph for NamedScalarParameter nodes and produces a
-    content-stable anchor for each occurrence (preserving graph order).
-    These anchors are folded into the structural hash so that two
-    same-dtype parameters produce distinct tokens even though their
-    placeholders (typed NULLs) are identical in SQL.
+    Takes the op graph's NamedScalarParameter nodes in graph order and
+    produces a content-stable anchor for each occurrence. These anchors are
+    folded into the structural hash so that two same-dtype parameters produce
+    distinct tokens even though their placeholders (typed NULLs) are identical
+    in SQL.
     """
-    import xorq.expr.operations as xops  # noqa: PLC0415
-    from xorq.common.utils.graph_utils import walk_nodes  # noqa: PLC0415
-
     return tuple(
         _stable_opaque_name("param", p.label, str(p.dtype), str(p.default))
-        for p in walk_nodes(xops.NamedScalarParameter, op)
+        for p in params
     )
 
 
@@ -460,10 +572,11 @@ def _decompose_expr(
     strings for each NamedScalarParameter in graph order, *hashing_tags*
     carry user-supplied metadata, and *tee_nodes* carry writer identity.
     """
+    import xorq.expr.operations as xops  # noqa: PLC0415
     from xorq.common.utils.graph_utils import (  # noqa: PLC0415
         exclusively_pinned_leaves,
         replace_nodes,
-        walk_nodes,
+        visit_order,
     )
     from xorq.expr.api import get_compiler, to_sql  # noqa: PLC0415
     from xorq.expr.relations import (  # noqa: PLC0415
@@ -479,9 +592,22 @@ def _decompose_expr(
     )
     from xorq.vendor.ibis.expr.operations.udf import AggUDF, ScalarUDF  # noqa: PLC0415
 
+    # One walk, partitioned by type: the visit order does not depend on the
+    # types asked for, so each partition is exactly what a separate
+    # ``walk_nodes(typ, op)`` returns. Separate walks cost one full traversal
+    # per type at every opaque level (each nested RemoteTable re-decomposes its
+    # whole subtree), which dominated a warm run-cached hit. The walk descends
+    # the same Any-typed boundaries as ``replace_nodes`` below, so leaves
+    # reachable only through opaque sub-expressions still contribute their
+    # data identity to the hash.
+    nodes = visit_order(op)
+
+    def of_type(typs):
+        return tuple(n for n in nodes if isinstance(n, typs))
+
     compiler = get_compiler(expr)
     # Collect param anchors *before* replacement erases the identity.
-    param_anchors = _collect_param_anchors(op)
+    param_anchors = _collect_param_anchors(of_type(xops.NamedScalarParameter))
     # Use replace_nodes (not op.replace) so the opaque-placeholder rewrite
     # descends into Any-typed sub-expressions (RemoteTable.remote_expr,
     # CachedNode.parent, FlightExpr/UDXF.input_expr,
@@ -489,24 +615,19 @@ def _decompose_expr(
     # keep their gen_name()-randomized names and leak randomness into SQL.
     rewritten = replace_nodes(_xorq_opaque_to_placeholder, op)
     sql = str(to_sql(rewritten.to_expr().unbind(), compiler=compiler))
-    # walk_nodes descends through the same Any-typed boundaries, so leaves
-    # reachable only through opaque sub-expressions still contribute their
-    # data identity to the hash.
-    reads = tuple(walk_nodes(Read, op))
+    reads = of_type(Read)
     dts = tuple(
-        n
-        for n in walk_nodes(DatabaseTable, op)
-        if not isinstance(n, (CachedNode, Read))
+        n for n in of_type(DatabaseTable) if not isinstance(n, (CachedNode, Read))
     )
-    udfs = tuple(walk_nodes((AggUDF, ScalarUDF), op))
-    mems = tuple(walk_nodes(InMemoryTable, op))
-    hashing_tags = tuple(walk_nodes(HashingTag, op))
-    tee_nodes = tuple(walk_nodes(TeeNode, op))
+    udfs = of_type((AggUDF, ScalarUDF))
+    mems = of_type(InMemoryTable)
+    hashing_tags = of_type(HashingTag)
+    tee_nodes = of_type(TeeNode)
     # A pinned read (CacheTag) is a hash *leaf*: its identity is the cache key,
     # folded in _hash_expr_components via __dasher_tokenize__. Prune the leaves
     # that token already represents -- those exclusively under a pin -- from the
     # data/identity collections gathered above (see exclusively_pinned_leaves).
-    cache_tags = tuple(walk_nodes(CacheTag, op))
+    cache_tags = of_type(CacheTag)
     if cache_tags:
         pinned_leaf_types = (
             Read,

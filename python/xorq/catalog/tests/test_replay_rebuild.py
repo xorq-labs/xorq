@@ -1,3 +1,5 @@
+import uuid
+import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -5,18 +7,43 @@ import pytest
 from click.testing import CliRunner
 
 import xorq.api as xo
-from xorq.catalog.backend import GitBackend
+from xorq.catalog import replay
+from xorq.catalog.backend import GitBackend, GitPointerBackend
 from xorq.catalog.bind import bind
-from xorq.catalog.catalog import Catalog
+from xorq.catalog.catalog import (
+    Catalog,
+    SourceAt,
+    SwappedSource,
+    stamp_rebased_from,
+)
 from xorq.catalog.cli import cli
 from xorq.catalog.composer import ExprComposer
+from xorq.catalog.content_store import (
+    ContentCache,
+    PresignedContentStore,
+    PresignedContentStoreConfig,
+    compute_content_key,
+    compute_sha256,
+    parse_pointer,
+)
 from xorq.catalog.enums import CatalogTag
-from xorq.catalog.replay import Replayer
-from xorq.catalog.tests.conftest import _replay_rebuild
-from xorq.common.utils.graph_utils import walk_nodes
+from xorq.catalog.expr_utils import build_expr_context
+from xorq.catalog.replay import (
+    AddAlias,
+    AddEntry,
+    RebuildContext,
+    RemoveEntry,
+    Replayer,
+    UnknownOp,
+    _rebuild_expr_for_target,
+    _rebuild_subexpr,
+)
+from xorq.catalog.tests.conftest import _replay_rebuild, directory_store_config
+from xorq.common.utils.graph_utils import find_all_sources, replace_nodes, walk_nodes
 from xorq.expr.builders import TagHandler, register_tag_handler
 from xorq.expr.relations import HashingTag, Tag
 from xorq.ibis_yaml.enums import ExprKind
+from xorq.vendor.ibis.backends.profiles import Profile
 from xorq.vendor.ibis.expr import operations as ops
 
 
@@ -62,6 +89,54 @@ def test_rebuild_produces_consistent_target(source_catalog, target_path):
         pd.testing.assert_frame_equal(src_df, tgt_df)
 
 
+def test_plain_replay_uploads_entry_to_presigned_target(tmp_path, monkeypatch):
+    source = Catalog(backend=GitBackend(repo=Catalog.init_repo_path(tmp_path / "src")))
+    source_entry = source.add(xo.memtable({"value": [1, 2, 3]}))
+
+    catalog_id = str(uuid.uuid4())
+    service_url = "http://127.0.0.1:8765/"
+    config = PresignedContentStoreConfig(
+        catalog_id=catalog_id,
+        service_url=service_url,
+    )
+    target_repo = Catalog.init_repo_path(
+        tmp_path / "target",
+        content_store_config=config,
+    )
+    target_repo.create_remote("origin", f"{service_url}alice/replay.git")
+    target = Catalog(
+        backend=GitPointerBackend.from_repo(
+            target_repo,
+            cache=ContentCache(cache_dir=tmp_path / "cache", max_bytes=10**9),
+        )
+    )
+
+    uploaded = {}
+
+    def upload(_store, key, local_path, *, sha256=None):
+        uploaded[key] = (Path(local_path).read_bytes(), sha256)
+        return True
+
+    monkeypatch.setattr(PresignedContentStore, "ensure_present", upload)
+    # A hosted add checks its token before reading the archive.
+    monkeypatch.setenv("XORQ_CATALOG_TOKEN", "write-token")
+    monkeypatch.setenv("XORQ_CATALOG_TOKEN_SERVICE_URL", service_url)
+
+    Replayer(from_catalog=source).replay(target)
+
+    target_entry = target.get_catalog_entry(source_entry.name)
+    pointer_path = target.backend.entry_tracked_path(target_entry.catalog_path)
+    source_bytes = source_entry.catalog_path.read_bytes()
+    sha256 = compute_sha256(source_entry.catalog_path)
+    key = compute_content_key(catalog_id, sha256)
+
+    assert target.list() == [source_entry.name]
+    assert target_entry.sidecar_metadata == source_entry.sidecar_metadata
+    assert parse_pointer(pointer_path, canonical=True) == (sha256, len(source_bytes))
+    assert target_entry.catalog_path.read_bytes() == source_bytes
+    assert uploaded == {key: (source_bytes, sha256)}
+
+
 def test_rebuild_preserves_composed_from_linkage(source_catalog, target_path):
     catalog, source_entry, transform_entry, bound_entry = source_catalog
     target = _replay_rebuild(catalog, target_path)
@@ -99,11 +174,6 @@ def test_rebuild_rewrites_remote_expr_not_just_metadata(source_catalog, target_p
 
 def test_rebuild_expr_for_target_returns_input_when_no_catalog_tags(source_catalog):
     from types import SimpleNamespace  # noqa: PLC0415
-
-    from xorq.catalog.replay import (  # noqa: PLC0415
-        RebuildContext,
-        _rebuild_expr_for_target,
-    )
 
     catalog, _source, _transform, _bound = source_catalog
     # Stub a minimal source_entry so lazy_expr is a stable object; the
@@ -271,6 +341,477 @@ def test_rebuild_source_transform_code_composition(source_catalog, target_path):
     assert recovered.code == "source.select('user_id')"
 
 
+def _negate_amount(expr):
+    return expr.mutate(amount=-expr.amount)
+
+
+def _interior_ops(source_entry, transform_entry):
+    """Ops of the user's own between the source tag and the transform."""
+    return bind(_negate_amount(source_entry.catalog.load("my-source")), transform_entry)
+
+
+def _interior_ops_over_into_backend(source_entry, transform_entry):
+    """The same, over a RemoteTable of the user's own: it wraps the source tag
+    exactly as the one bind() adds does, so the tags alone look like a chain."""
+    loaded = source_entry.catalog.load("my-source")
+    return bind(_negate_amount(loaded.into_backend(xo.connect())), transform_entry)
+
+
+def _interior_ops_between_transforms(source_entry, transform_entry):
+    return bind(_negate_amount(bind(source_entry, transform_entry)), transform_entry)
+
+
+def _interior_ops_under_code(source_entry, transform_entry):
+    code = "source.filter(source.amount < -15)"
+    inner = _negate_amount(bind(source_entry, transform_entry))
+    return inner.filter(inner.amount < -15).hashing_tag(CatalogTag.CODE, code=code)
+
+
+def _edited_transform_step(source_entry, transform_entry):
+    """An op inside the transform's step differs from the transform entry's."""
+    bound = bind(source_entry, transform_entry)
+    (step_filter,) = walk_nodes(ops.Filter, bound)
+    edited = step_filter.to_expr().limit(1).op()
+    return replace_nodes(
+        lambda node, kwargs: (
+            edited
+            if node is step_filter
+            else node.__recreate__(kwargs)
+            if kwargs
+            else node
+        ),
+        bound,
+    ).to_expr()
+
+
+@pytest.fixture
+def signed_catalog(tmp_path):
+    """A source and a transform that keeps every row whatever its sign."""
+    repo = Catalog.init_repo_path(tmp_path / "signed-repo")
+    catalog = Catalog(backend=GitBackend(repo=repo))
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    source_entry = catalog.add(source_expr, aliases=("my-source",))
+    unbound = ops.UnboundTable(name="p", schema=source_expr.schema()).to_expr()
+    transform_entry = catalog.add(
+        unbound.filter(unbound.user_id > 0).select("user_id", "amount"),
+        aliases=("my-transform",),
+    )
+    return catalog, source_entry, transform_entry
+
+
+@pytest.mark.parametrize(
+    "compose",
+    (
+        _interior_ops,
+        _interior_ops_over_into_backend,
+        _interior_ops_between_transforms,
+        _interior_ops_under_code,
+        _edited_transform_step,
+    ),
+)
+def test_rebuild_keeps_ops_the_recipe_does_not_name(
+    signed_catalog, target_path, compose
+):
+    catalog, source_entry, transform_entry = signed_catalog
+    entry = catalog.add(compose(source_entry, transform_entry), aliases=("composed",))
+    expected = entry.load_expr().execute().sort_values("user_id", ignore_index=True)
+    plain = bind(source_entry, transform_entry).execute()
+    assert not expected.equals(plain.sort_values("user_id", ignore_index=True))
+
+    target = _replay_rebuild(catalog, target_path)
+    rebuilt = target.get_catalog_entry("composed", maybe_alias=True)
+    actual = rebuilt.load_expr().execute().sort_values("user_id", ignore_index=True)
+    pd.testing.assert_frame_equal(actual, expected)
+    assert rebuilt.name == entry.name
+
+
+def test_rebuild_composition_over_a_composed_entry(source_catalog, target_path):
+    """The source entry is itself composed, so its own catalog tags sit under
+    the outer source tag."""
+    catalog, _source, _transform, bound_entry = source_catalog
+    unbound = ops.UnboundTable(
+        name="p", schema=bound_entry.lazy_expr.schema()
+    ).to_expr()
+    doubled = catalog.add(
+        unbound.mutate(doubled=unbound.amount * 2), aliases=("doubled",)
+    )
+    entry = catalog.add(bind(bound_entry, doubled), aliases=("nested",))
+
+    target = _replay_rebuild(catalog, target_path)
+    rebuilt = target.get_catalog_entry("nested", maybe_alias=True)
+    assert rebuilt.name == entry.name
+    assert {c["entry_name"] for c in rebuilt.composed_from} <= set(target.list())
+    pd.testing.assert_frame_equal(
+        rebuilt.load_expr().execute(), entry.load_expr().execute()
+    )
+
+
+def _catalog_entry_names(expr):
+    return {
+        ht.metadata["entry_name"]
+        for ht in walk_nodes(HashingTag, expr)
+        if ht.metadata.get("tag") in frozenset(CatalogTag)
+        and ht.metadata.get("entry_name")
+    }
+
+
+def _sorted_rows(expr):
+    return sorted(expr.execute().itertuples(index=False, name=None))
+
+
+def _register_threshold_handler(threshold, override=False):
+    def reemit(tag_node, rebuild_subexpr):
+        inner = rebuild_subexpr(tag_node.parent.to_expr())
+        return inner.filter(inner.amount > threshold)
+
+    register_tag_handler(
+        TagHandler(
+            tag_names=("threshold_handler",),
+            extract_metadata=lambda tag_node: {"type": "threshold_handler"},
+            reemit=reemit,
+        ),
+        override=override,
+    )
+
+
+def _compose_two(source, transform, _outer):
+    return bind(source, transform)
+
+
+def _compose_with_code(source, transform, _outer):
+    code = "source.mutate(tripled=source.amount * 3)"
+    return ExprComposer(source=source, transforms=(transform,), code=code).expr
+
+
+def _compose_code_over_composed(source, transform, outer):
+    composed = source.catalog.add(bind(source, transform), aliases=("inner",))
+    code = "source.mutate(tripled=source.doubled * 3)"
+    return ExprComposer(source=composed, transforms=(outer,), code=code).expr
+
+
+@pytest.mark.parametrize("changed", ("source", "transform"))
+@pytest.mark.parametrize(
+    "compose", (_compose_two, _compose_with_code, _compose_code_over_composed)
+)
+def test_rebuild_carries_a_changed_entry_into_a_composition(
+    tmp_path, saved_registry, compose, changed
+):
+    """The entry's own rebuild changes its rows and its name; the composition
+    over it must follow in both."""
+    _register_threshold_handler(0)
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    unbound = ops.UnboundTable(name="p", schema=source_expr.schema()).to_expr()
+    outer = catalog.add(unbound.mutate(doubled=unbound.amount * 2), aliases=("outer",))
+    tagged = {"source": source_expr, "transform": unbound}
+    tagged[changed] = tagged[changed].tag("threshold_handler")
+    source = catalog.add(tagged["source"], aliases=("s",))
+    transform = catalog.add(
+        tagged["transform"].select("user_id", "amount"), aliases=("t",)
+    )
+    entry = catalog.add(compose(source, transform, outer), aliases=("composed",))
+    assert len(_sorted_rows(entry.load_expr())) == 3
+
+    _register_threshold_handler(15, override=True)
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("composed", maybe_alias=True)
+
+    assert [row[0] for row in _sorted_rows(rebuilt.load_expr())] == [2, 3]
+    old_name = {"source": source, "transform": transform}[changed].name
+    assert old_name not in target.list()
+    names = _catalog_entry_names(rebuilt.lazy_expr)
+    assert names and names <= set(target.list())
+    assert {c["entry_name"] for c in rebuilt.composed_from} <= set(target.list())
+
+
+def _own_connection(_path):
+    return None
+
+
+def _in_memory_connection(_path):
+    return xo.connect()
+
+
+def _same_file_connection(path):
+    """Another connection of the entry's own profile."""
+    return xo.duckdb.connect(str(path))
+
+
+@pytest.mark.parametrize(
+    "make_con, n_connections",
+    (
+        (_own_connection, 1),
+        (_in_memory_connection, 2),
+        (_same_file_connection, 2),
+    ),
+)
+def test_rebuild_keeps_the_connections_of_a_composition(
+    tmp_path, make_con, n_connections
+):
+    # a name per case: pytest reuses tmp_path's, and duckdb keeps the first
+    # case's database open in this process
+    path = tmp_path / f"t-{make_con.__name__}.duckdb"
+    con = xo.duckdb.connect(str(path))
+    con.create_table("t", pd.DataFrame({"amount": [10.0, 20.0]}))
+    # closing writes the file, which moves the table's cache key: do it first
+    con.disconnect()
+    table = xo.duckdb.connect(str(path)).table("t")
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source = catalog.add(table, aliases=("s",))
+    unbound = ops.UnboundTable(name="p", schema=table.schema()).to_expr()
+    transform = catalog.add(unbound.filter(unbound.amount > 15), aliases=("t",))
+    bound = bind(source, transform, con=make_con(path))
+    entry = catalog.add(bound, aliases=("c",))
+
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("c", maybe_alias=True)
+    assert rebuilt.name == entry.name
+    loaded = rebuilt.load_expr()
+    assert len({id(source) for source in find_all_sources(loaded)}) == n_connections
+    assert _sorted_rows(loaded.ls.fused) == [(20.0,)]
+
+
+def test_rebuild_source_tag_over_no_remote_table(tmp_path):
+    """A source tag written by hand, without the RemoteTable ``bind`` adds."""
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    expr = xo.memtable({"amount": [10.0, 20.0]})
+    source = catalog.add(expr, aliases=("s",))
+    tagged = expr.hashing_tag(CatalogTag.SOURCE, entry_name=source.name, alias="s")
+    catalog.add(tagged, aliases=("tagged",))
+
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("tagged", maybe_alias=True)
+    assert _sorted_rows(rebuilt.load_expr()) == [(10.0,), (20.0,)]
+
+
+def test_rebuild_keeps_a_plain_entry_lazy(tmp_path, monkeypatch):
+    """A plain entry is rebuilt without connecting to its backend."""
+    path = tmp_path / "t.duckdb"
+    con = xo.duckdb.connect(str(path))
+    con.create_table("t", pd.DataFrame({"amount": [10.0, 20.0]}))
+    con.disconnect()
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    catalog.add(xo.duckdb.connect(str(path)).table("t"), aliases=("s",))
+    lazy_args = []
+    get_con = Profile.get_con
+
+    def recording_get_con(self, lazy=False, **kwargs):
+        lazy_args.append(lazy)
+        return get_con(self, lazy=lazy, **kwargs)
+
+    monkeypatch.setattr(Profile, "get_con", recording_get_con)
+    _replay_rebuild(catalog, tmp_path / "tgt")
+    assert lazy_args and all(lazy_args)
+
+
+def test_rebuild_keeps_the_alias_a_source_was_loaded_under(signed_catalog, target_path):
+    catalog, source_entry, transform_entry = signed_catalog
+    catalog.add_alias(source_entry.name, "my-source-2")
+    loaded = catalog.load("my-source-2")
+    entry = catalog.add(bind(_negate_amount(loaded), transform_entry), aliases=("c",))
+
+    target = _replay_rebuild(catalog, target_path)
+    assert target.get_catalog_entry("c", maybe_alias=True).name == entry.name
+
+
+def _two_steps(loaded, transform):
+    return bind(loaded, transform), bind(_negate_amount(loaded), transform)
+
+
+def _source_and_a_step(loaded, transform):
+    return loaded, bind(_negate_amount(loaded), transform)
+
+
+def _two_into_backends(loaded, _transform):
+    con = xo.connect()
+    return loaded.into_backend(con), _negate_amount(loaded).into_backend(con)
+
+
+def _two_caches(loaded, _transform):
+    return loaded.cache(), _negate_amount(loaded).cache()
+
+
+def _a_step_and_a_step_over_it(loaded, transform):
+    step = bind(loaded, transform)
+    return step, bind(_negate_amount(step), transform)
+
+
+@pytest.mark.parametrize(
+    "split",
+    (
+        _two_steps,
+        _source_and_a_step,
+        _two_into_backends,
+        _two_caches,
+        _a_step_and_a_step_over_it,
+    ),
+)
+def test_rebuild_rebuilds_every_use_of_a_shared_source(tmp_path, saved_registry, split):
+    """One loaded source reached twice, whose own rebuild drops a row: every
+    use must take the rebuilt source, or the left join keeps the dropped row."""
+    _register_threshold_handler(0)
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    catalog.add(source_expr.tag("threshold_handler"), aliases=("s",))
+    unbound = ops.UnboundTable(name="p", schema=source_expr.schema()).to_expr()
+    transform = catalog.add(
+        unbound.filter(unbound.user_id > 0).select("user_id", "amount"),
+        aliases=("t",),
+    )
+    plain, negated = split(catalog.load("s"), transform)
+    plain = plain.rename(amount2="amount")
+    catalog.add(plain.join(negated, "user_id", how="left"), aliases=("c",))
+
+    _register_threshold_handler(15, override=True)
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("c", maybe_alias=True)
+    assert _catalog_entry_names(rebuilt.lazy_expr) <= set(target.list())
+    assert {c["entry_name"] for c in rebuilt.composed_from} <= set(target.list())
+    assert sorted(rebuilt.load_expr().execute()["user_id"]) == [2, 3]
+
+
+@pytest.mark.parametrize("outer_first", (False, True))
+def test_rebuild_rebuilds_a_tag_once_however_often_it_occurs(
+    tmp_path, saved_registry, monkeypatch, outer_first
+):
+    """A step used beside a step over it: the inner step occurs twice, and
+    in one join order the walk selects it before the step over it."""
+    _register_threshold_handler(0)
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    catalog.add(source_expr.tag("threshold_handler"), aliases=("s",))
+    unbound = ops.UnboundTable(name="p", schema=source_expr.schema()).to_expr()
+    transform = catalog.add(
+        unbound.filter(unbound.user_id > 0).select("user_id", "amount"),
+        aliases=("t",),
+    )
+    plain, negated = _a_step_and_a_step_over_it(catalog.load("s"), transform)
+    plain = plain.rename(amount2="amount")
+    joined = (
+        negated.join(plain, "user_id", how="right")
+        if outer_first
+        else plain.join(negated, "user_id", how="left")
+    )
+    catalog.add(joined, aliases=("c",))
+    rebuilt_tags = []
+    rebuild_catalog_tag = replay._rebuild_catalog_tag
+
+    def recording_rebuild_catalog_tag(tag, **kwargs):
+        rebuilt_tags.append(tag)
+        return rebuild_catalog_tag(tag, **kwargs)
+
+    monkeypatch.setattr(replay, "_rebuild_catalog_tag", recording_rebuild_catalog_tag)
+    _replay_rebuild(catalog, tmp_path / "tgt")
+    assert rebuilt_tags
+    assert len(set(rebuilt_tags)) == len(rebuilt_tags)
+
+
+def _register_passthrough_handler():
+    def reemit(tag_node, rebuild_subexpr):
+        return rebuild_subexpr(tag_node.parent.to_expr()).tag("passthrough")
+
+    register_tag_handler(
+        TagHandler(
+            tag_names=("passthrough",),
+            extract_metadata=lambda tag_node: {"type": "passthrough"},
+            reemit=reemit,
+        )
+    )
+
+
+@pytest.mark.parametrize("tagged_first", (False, True))
+def test_rebuild_a_source_under_a_builder_tag_and_beside_it(
+    tmp_path, saved_registry, tagged_first
+):
+    """Which of the two the walk reaches first depends on the join's order."""
+    _register_threshold_handler(0)
+    _register_passthrough_handler()
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    catalog.add(source_expr.tag("threshold_handler"), aliases=("s",))
+    loaded = catalog.load("s")
+    tagged = _negate_amount(loaded).tag("passthrough")
+    plain = loaded.rename(amount2="amount")
+    joined = (
+        tagged.join(plain, "user_id", how="right")
+        if tagged_first
+        else plain.join(tagged, "user_id", how="left")
+    )
+    catalog.add(joined, aliases=("c",))
+
+    _register_threshold_handler(15, override=True)
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("c", maybe_alias=True)
+    assert _catalog_entry_names(rebuilt.lazy_expr) <= set(target.list())
+    assert sorted(rebuilt.load_expr().execute()["user_id"]) == [2, 3]
+
+
+def _join_renamed(left, right, right_first):
+    left = left.rename(amount2="amount")
+    if right_first:
+        return right.join(left, "user_id", how="right")
+    return left.join(right, "user_id", how="left")
+
+
+@pytest.mark.parametrize("inner_right_first", (False, True))
+def test_rebuild_splices_a_tag_an_earlier_step_rebuilt(
+    tmp_path: Path, saved_registry: None, inner_right_first: bool
+) -> None:
+    """A step over the source joined to a step over the source and a step
+    over it: the source the first step's rebuild put in the memo must also
+    replace the copy the walk finds only inside the later step's sibling."""
+    _register_threshold_handler(0)
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    catalog.add(source_expr.tag("threshold_handler"), aliases=("s",))
+    unbound = ops.UnboundTable(name="p", schema=source_expr.schema()).to_expr()
+    transform = catalog.add(
+        unbound.filter(unbound.user_id > 0).select("user_id", "amount"),
+        aliases=("t",),
+    )
+    loaded = catalog.load("s")
+    plain = bind(loaded, transform)
+    step = bind(_negate_amount(loaded), transform)
+    inner = _join_renamed(loaded, step, inner_right_first).select("user_id", "amount")
+    catalog.add(_join_renamed(plain, bind(inner, transform), True), aliases=("c",))
+
+    _register_threshold_handler(15, override=True)
+    target = _replay_rebuild(catalog, tmp_path / "tgt")
+    rebuilt = target.get_catalog_entry("c", maybe_alias=True)
+    assert _catalog_entry_names(rebuilt.lazy_expr) <= set(target.list())
+    assert {c["entry_name"] for c in rebuilt.composed_from} <= set(target.list())
+    assert sorted(set(rebuilt.load_expr().execute()["user_id"])) == [2, 3]
+
+
+def test_rebuild_skips_a_tag_only_inside_a_selected_source(
+    tmp_path: Path, saved_registry: None
+) -> None:
+    """A builder tag with no rebuild protocol, stored only inside a loaded
+    source: replaying its own entry warns once, and the composition over the
+    source must not select it again (a second warning) once the SOURCE tag
+    above it is selected."""
+
+    class Bare:
+        pass
+
+    register_tag_handler(
+        TagHandler(tag_names=("test_bare",), from_tag_node=lambda tag_node: Bare())
+    )
+    catalog = Catalog.from_repo_path(tmp_path / "src", init=True)
+    source_expr = xo.memtable({"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]})
+    catalog.add(source_expr.tag("test_bare"), aliases=("s",))
+    loaded = catalog.load("s")
+    catalog.add(loaded.filter(loaded.user_id > 1), aliases=("c",))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _replay_rebuild(catalog, tmp_path / "tgt", on_unrebuilt_builder="warn")
+    messages = [
+        str(w.message) for w in caught if "'test_bare' has no rebuild" in str(w.message)
+    ]
+    assert len(messages) == 1
+
+
 def test_rebuild_preserves_outer_builder_wrapping(
     tmp_path: Path, saved_registry: None
 ) -> None:
@@ -323,7 +864,6 @@ def test_rebuild_preserves_outer_builder_wrapping(
 
 def test_rebuild_pure_builder_without_catalog_refs(tmpdir, saved_registry):
     from xorq.common.utils.dasher import tokenize  # noqa: PLC0415
-    from xorq.expr.builders import TagHandler, register_tag_handler  # noqa: PLC0415
 
     register_tag_handler(
         TagHandler(
@@ -350,18 +890,14 @@ def test_rebuild_pure_builder_without_catalog_refs(tmpdir, saved_registry):
 
 def test_rebuild_handles_dag_shared_catalog_tag(source_catalog, target_path):
     """Same catalog-tagged subexpression reached via multiple paths in one
-    rebuild input. ``walk_nodes`` dedupes by node equality and ``claimed``
-    uses identity; ``replace_nodes`` then replaces every occurrence by
-    identity. The contract holds *because* an identity-shared tag is also
-    equality-shared, so both walk-side dedupe and splice-side replacement
-    converge on the same node.
+    rebuild input. ``walk_nodes`` dedupes by node equality, and the splice
+    replaces every occurrence by equality, so both converge on the same node.
 
     Note: when source/transform content is unchanged, the rebuilt entry
     hashes equal the originals (content-addressing). So we can't assert
     "old names absent"; we assert "every catalog tag in the rebuilt
     expression resolves to a real target entry, with no orphans."
     """
-    from xorq.catalog.replay import RebuildContext, _rebuild_subexpr  # noqa: PLC0415
 
     catalog, *_ = source_catalog
     _, _, _, bound_entry = source_catalog
@@ -380,7 +916,7 @@ def test_rebuild_handles_dag_shared_catalog_tag(source_catalog, target_path):
     shared = bound.filter(bound.amount > 0).union(bound.filter(bound.amount > 1))
 
     ctx = RebuildContext(rebuild=True, remap=src_to_tgt)
-    rebuilt = _rebuild_subexpr(shared, from_catalog=catalog, to_catalog=target, ctx=ctx)
+    rebuilt = _rebuild_subexpr(shared, to_catalog=target, ctx=ctx)
 
     rebuilt_tag_names = {
         ht.metadata.get("entry_name")
@@ -399,7 +935,6 @@ def test_rebuild_handles_dag_shared_catalog_tag(source_catalog, target_path):
 def test_rebuild_raises_when_recipe_references_unknown_target_entry(
     source_catalog, target_path
 ):
-    from xorq.catalog.replay import AddEntry, RebuildContext  # noqa: PLC0415
 
     catalog, _source, _transform, bound_entry = source_catalog
     target = Catalog.from_repo_path(target_path, init=True)
@@ -407,6 +942,22 @@ def test_rebuild_raises_when_recipe_references_unknown_target_entry(
     op = AddEntry(entry_hash=bound_entry.name, aliases=("bound1",))
     with pytest.raises(RuntimeError, match="not been rebuilt in target"):
         op.do(catalog, target, RebuildContext(rebuild=True))
+
+
+def test_rebuild_raises_when_a_transform_was_not_rebuilt_in_target(
+    source_catalog, target_path
+):
+    """The source is in the target and the transform is not."""
+    catalog, source_entry, _transform, bound_entry = source_catalog
+    target = Catalog.from_repo_path(target_path, init=True)
+    ctx = RebuildContext(rebuild=True)
+    AddEntry(entry_hash=source_entry.name, aliases=("my-source",)).do(
+        catalog, target, ctx
+    )
+
+    op = AddEntry(entry_hash=bound_entry.name, aliases=("bound1",))
+    with pytest.raises(RuntimeError, match="not been rebuilt in target"):
+        op.do(catalog, target, ctx)
 
 
 def test_rebuild_preserves_aliases(source_catalog, target_path):
@@ -419,8 +970,39 @@ def test_rebuild_preserves_aliases(source_catalog, target_path):
         assert target_entry.name in target.list()
 
 
+def test_replay_fetches_cached_pointer_content_before_copying(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XORQ_CONTENT_CACHE_MAX_BYTES", str(10**9))
+    source = Catalog.from_repo_path(
+        tmp_path / "source",
+        init=True,
+        content_store_config=directory_store_config(tmp_path / "source-store"),
+    )
+    entry = source.add(xo.memtable({"value": [1, 2, 3]}), aliases=("source",))
+    sha256, _size = parse_pointer(source.backend._pointer_path(entry.catalog_path))
+    key = compute_content_key(source.backend.catalog_id, sha256)
+    source.backend.cache.put(key, entry.catalog_path)
+    entry.catalog_path.unlink()
+
+    assert source.backend.cache.contains(key)
+    assert not entry.is_content_local
+
+    target = Catalog.from_repo_path(tmp_path / "target", init=True)
+    AddEntry(entry_hash=entry.name, aliases=("replayed",)).do(
+        source,
+        target,
+        RebuildContext(),
+    )
+
+    assert entry.catalog_path.exists()
+    replayed = target.get_catalog_entry("replayed", maybe_alias=True)
+    assert replayed.exists()
+    assert replayed.catalog_path.exists()
+
+
 def test_remove_entry_translates_via_remap(tmpdir):
-    from xorq.catalog.replay import RebuildContext, RemoveEntry  # noqa: PLC0415
 
     src_repo = Catalog.init_repo_path(Path(tmpdir).joinpath("src"))
     src = Catalog(backend=GitBackend(repo=src_repo))
@@ -434,7 +1016,6 @@ def test_remove_entry_translates_via_remap(tmpdir):
 
 
 def test_add_alias_translates_via_remap(tmpdir):
-    from xorq.catalog.replay import AddAlias, RebuildContext  # noqa: PLC0415
 
     src_repo = Catalog.init_repo_path(Path(tmpdir).joinpath("src"))
     src = Catalog(backend=GitBackend(repo=src_repo))
@@ -478,7 +1059,6 @@ def test_rebuild_raises_on_unknown_op_touching_catalog_paths(tmpdir):
 
 
 def test_rebuild_applies_non_catalog_unknown_op(tmpdir):
-    from xorq.catalog.replay import RebuildContext, UnknownOp  # noqa: PLC0415
 
     repo = Catalog.init_repo_path(Path(tmpdir).joinpath("src"))
     catalog = Catalog(backend=GitBackend(repo=repo))
@@ -518,7 +1098,6 @@ def test_rebuild_applies_changed_reemit(tmpdir, saved_registry):
     records the old → new translation, (c) the rebuilt entry executes with
     the v2 behavior. This is the only test where rebuild is not a no-op.
     """
-    from xorq.expr.builders import TagHandler, register_tag_handler  # noqa: PLC0415
 
     # v1 handler: reemit keeps every row with amount > 0.
     def reemit_v1(tag_node, rebuild_subexpr):
@@ -553,7 +1132,6 @@ def test_rebuild_applies_changed_reemit(tmpdir, saved_registry):
     )
 
     # Drive replay manually so we can inspect the remap built during rebuild.
-    from xorq.catalog.replay import RebuildContext  # noqa: PLC0415
 
     target_path = Path(tmpdir).joinpath("tgt")
     target = Catalog.from_repo_path(target_path, init=True)
@@ -598,7 +1176,6 @@ def test_cli_replay_rebuild_is_not_silently_ignored(tmpdir, saved_registry):
     executed output would still match v1 behavior. Rebuild must re-emit the
     expression under the v2 handler, so the target executes with v2 rows.
     """
-    from xorq.expr.builders import TagHandler, register_tag_handler  # noqa: PLC0415
 
     def reemit_v1(tag_node, rebuild_subexpr):
         inner = tag_node.parent.to_expr()
@@ -656,7 +1233,6 @@ def test_rebuild_collision_records_remap_to_existing_entry(tmpdir, saved_registr
     `to_catalog.add(...)` returned None and `new_entry.name` raised
     AttributeError; even patched, an unrecorded remap would break any later
     AddAlias for the colliding source."""
-    from xorq.expr.builders import TagHandler, register_tag_handler  # noqa: PLC0415
 
     # v1 reemit preserves the parent expression, so distinct source data
     # produces distinct rebuilt content.
@@ -696,7 +1272,6 @@ def test_rebuild_collision_records_remap_to_existing_entry(tmpdir, saved_registr
     )
 
     # Drive replay manually so we can inspect the remap.
-    from xorq.catalog.replay import RebuildContext  # noqa: PLC0415
 
     target_path = Path(tmpdir).joinpath("tgt")
     target = Catalog.from_repo_path(target_path, init=True)
@@ -712,3 +1287,116 @@ def test_rebuild_collision_records_remap_to_existing_entry(tmpdir, saved_registr
     assert ctx.remap[src_a.name] == tgt_a.name
     assert ctx.remap[src_b.name] == tgt_b.name
     assert {"ca", "cb"} <= set(target.list_aliases())
+
+
+def _register_filter_handler(threshold, override=False):
+    def reemit(tag_node, rebuild_subexpr):
+        inner = tag_node.parent.to_expr()
+        return inner.filter(inner.a > threshold)
+
+    register_tag_handler(
+        TagHandler(
+            tag_names=("rebased_handler",),
+            extract_metadata=lambda tag_node: {"type": "rebased_handler"},
+            reemit=reemit,
+        ),
+        override=override,
+    )
+
+
+@pytest.fixture
+def rebased_catalog(tmp_path, saved_registry):
+    # The ancestor rebuilds to a new hash (its handler changes before replay),
+    # so a correct stamp must name the ancestor's target hash, not its source one.
+    _register_filter_handler(0)
+    catalog = Catalog(backend=GitBackend(repo=Catalog.init_repo_path(tmp_path / "src")))
+    ancestor = catalog.add(
+        xo.memtable({"a": [1, 2]}).tag("rebased_handler"), aliases=("old",)
+    )
+    with build_expr_context(xo.memtable({"a": [1, 2, 3]})) as build_path:
+        stamp_rebased_from(build_path, ancestor.name)
+        catalog.add(build_path, aliases=("new",))
+    _register_filter_handler(1, override=True)
+    return catalog
+
+
+def test_rebuild_keeps_rebased_from(rebased_catalog, target_path):
+    target = _replay_rebuild(rebased_catalog, target_path)
+
+    rebased = target.get_catalog_entry("new", maybe_alias=True)
+    ancestor = target.get_catalog_entry("old", maybe_alias=True)
+    source_ancestor = rebased_catalog.get_catalog_entry("old", maybe_alias=True)
+    assert ancestor.name != source_ancestor.name
+    assert rebased.rebased_from == ancestor.name
+
+
+def test_rebuild_warns_on_unreplayed_ancestor(tmp_path, target_path):
+    catalog = Catalog(backend=GitBackend(repo=Catalog.init_repo_path(tmp_path / "src")))
+    with build_expr_context(xo.memtable({"a": [1]})) as build_path:
+        stamp_rebased_from(build_path, "not-in-this-catalog")
+        catalog.add(build_path, aliases=("new",))
+
+    descendant = catalog.get_catalog_entry("new", maybe_alias=True)
+    with pytest.warns(UserWarning, match=f"{descendant.name}.*not-in-this-catalog"):
+        target = _replay_rebuild(catalog, target_path)
+
+    rebased = target.get_catalog_entry("new", maybe_alias=True)
+    assert rebased.rebased_from == "not-in-this-catalog"
+
+
+def test_rebuild_maps_rebased_from_through_remap(rebased_catalog, target_path):
+    target = Catalog.from_repo_path(target_path, init=True)
+    moved = target.add(xo.memtable({"b": [1]}))
+    source = rebased_catalog.get_catalog_entry("new", maybe_alias=True)
+    remap = {source.rebased_from: moved.name}
+
+    AddEntry(entry_hash=source.name, aliases=("new",)).do(
+        rebased_catalog, target, RebuildContext(rebuild=True, remap=remap)
+    )
+
+    rebased = target.get_catalog_entry("new", maybe_alias=True)
+    assert rebased.rebased_from == moved.name
+
+
+def test_rebuild_keeps_swapped_sources(tmp_path, target_path):
+    swap = SwappedSource(SourceAt("t1", "p1"), SourceAt("t2", "p2"))
+    catalog = Catalog(backend=GitBackend(repo=Catalog.init_repo_path(tmp_path / "src")))
+    ancestor = catalog.add(xo.memtable({"a": [1]}), aliases=("old",))
+    with build_expr_context(xo.memtable({"a": [1, 2]})) as build_path:
+        stamp_rebased_from(build_path, ancestor.name, swaps=(swap,))
+        catalog.add(build_path, aliases=("new",))
+
+    target = _replay_rebuild(catalog, target_path)
+
+    rebased = target.get_catalog_entry("new", maybe_alias=True)
+    assert rebased.swapped_sources == (swap,)
+
+
+def test_rebuild_names_the_entry_when_add_fails(rebased_catalog, target_path):
+    target = Catalog.from_repo_path(target_path, init=True)
+    source = rebased_catalog.get_catalog_entry("new", maybe_alias=True)
+
+    with pytest.raises(RuntimeError, match=f"failed to rebuild entry '{source.name}'"):
+        AddEntry(entry_hash=source.name, aliases=("a/b",)).do(
+            rebased_catalog, target, RebuildContext(rebuild=True)
+        )
+
+
+def test_rebuild_does_not_warn_when_the_target_holds_the_ancestor(
+    tmp_path, target_path
+):
+    target = Catalog.from_repo_path(target_path, init=True)
+    ancestor = target.add(xo.memtable({"a": [1]}))
+    catalog = Catalog(backend=GitBackend(repo=Catalog.init_repo_path(tmp_path / "src")))
+    with build_expr_context(xo.memtable({"a": [1, 2]})) as build_path:
+        stamp_rebased_from(build_path, ancestor.name)
+        source = catalog.add(build_path, aliases=("new",))
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="rebuild:")
+        AddEntry(entry_hash=source.name, aliases=("new",)).do(
+            catalog, target, RebuildContext(rebuild=True)
+        )
+
+    rebased = target.get_catalog_entry("new", maybe_alias=True)
+    assert rebased.rebased_from == ancestor.name

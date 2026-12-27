@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import operator
 import pathlib
 import re
 from collections.abc import Callable
@@ -24,7 +25,7 @@ from xorq_dasher.rules.expr import (
 
 from xorq.common.constants import (
     DATAFUSION_BACKEND_NAMES,
-    READ_IDENTITY_KEYS,
+    READ_NON_IDENTITY_KEYS,
     REMOTE_SCHEMES,
 )
 from xorq.common.enums import BackendName
@@ -43,6 +44,9 @@ from xorq.common.utils.dasher._paths import (
     _normalize_path_stat,
     _stat_or_canonical,
 )
+from xorq.common.utils.redact_utils import redact_location
+from xorq.common.utils.redshift_utils import normalize_redshift_databasetable
+from xorq.vendor.ibis.expr.schema import Schema
 
 
 if TYPE_CHECKING:
@@ -51,9 +55,9 @@ if TYPE_CHECKING:
 
 # Per-outer-call memo for ``_databasetable_dispatcher``.  Cross-engine nested
 # expressions cause the same underlying ``DatabaseTable`` to be normalized
-# many times (``walk_nodes(DatabaseTable, op)`` descends through opaque
-# sub-expressions, so each recursive ``_normalize_expr_xorq`` invocation
-# returns the same deep DTs again).  Each call hits ``to_pyarrow_batches``
+# many times (``_decompose_expr``'s ``visit_order(op)`` walk descends through
+# opaque sub-expressions, so each recursive ``_normalize_expr_xorq``
+# invocation returns the same deep DTs again).  Each call hits ``to_pyarrow_batches``
 # on the underlying table — for an 8-level ``into_backend`` chain this is
 # 1280 conversions of the same data.  The memo collapses it back to one
 # per unique DT, per outer tokenize call.
@@ -91,14 +95,14 @@ def _normalize_read_xorq(read):
             tpls = tuple(
                 _normalize_single_path(str(p), read_kwargs, read) for p in path
             )
-            tpls += _read_extra_kwargs(read)
+            tpls += read_identity_kwargs(read)
             return ("xorq.Read", read.schema, tpls)
         case str() | pathlib.Path():
             path = str(path)
         case _:
             raise NotImplementedError(f"Don't know how to deal with path {path!r}")
     tpls = (_normalize_single_path(path, read_kwargs, read),)
-    tpls += _read_extra_kwargs(read)
+    tpls += read_identity_kwargs(read)
     return ("xorq.Read", read.schema, tpls)
 
 
@@ -113,11 +117,40 @@ def _normalize_single_path(path, read_kwargs, read):
     elif (p := pathlib.Path(path)).exists():
         return read.normalize_method(p)
     else:
-        raise FileNotFoundError(f"local path does not exist: {path!r}")
+        raise FileNotFoundError(f"local path does not exist: {redact_location(path)!r}")
 
 
-def _read_extra_kwargs(read):
-    return tuple((k, v) for k, v in read.read_kwargs if k in READ_IDENTITY_KEYS)
+def _declarative(value):
+    """A kwarg value as the build dumps it: a Schema becomes ``{name: str(dtype)}``
+    and a path its string, so a Read and its yaml round trip, which loads a plain
+    mapping and a plain string, tokenize alike.
+
+    Spelling shared with ``_to_yaml_safe`` in ``xorq.ibis_yaml.compiler``; a
+    shared helper is out, since that one falls back to ``str()`` for anything
+    else and identity must raise instead."""
+    match value:
+        case Schema():
+            return {name: str(dtype) for name, dtype in value.items()}
+        case pathlib.PurePath():
+            return str(value)
+        case _:
+            return value
+
+
+def read_identity_kwargs(read) -> tuple:
+    """The read kwargs that bear identity, for the global tokenizer here and the
+    snapshot normalizer in ``xorq.caching.strategy``."""
+    # sorted by key: the order of a Read's kwargs is a call-site accident
+    return tuple(
+        sorted(
+            (
+                (k, _declarative(v))
+                for k, v in read.read_kwargs
+                if k not in READ_NON_IDENTITY_KEYS
+            ),
+            key=operator.itemgetter(0),
+        )
+    )
 
 
 def _normalize_duckdb_databasetable_xorq(dt):
@@ -172,6 +205,24 @@ def _normalize_duckdb_databasetable_xorq(dt):
     raise NotImplementedError(scan_line)
 
 
+def _datafusion_initial_scan_plan(dt):
+    """The scan plan as EXPLAIN VERBOSE prints it before optimization.
+
+    The optimized plan splits a file into byte ranges (``f.parquet:0..111005``),
+    and its default display stops after five file groups; the verbose initial
+    plan lists every file, whole.
+    """
+
+    import sqlglot as sg  # noqa: PLC0415
+
+    name = sg.table(dt.name, quoted=True).sql(dialect=dt.source.compiler.dialect)
+    rows = dt.source.con.sql(f"EXPLAIN VERBOSE SELECT * FROM {name}").to_pylist()
+    (plan,) = (
+        row["plan"] for row in rows if row["plan_type"] == "initial_physical_plan"
+    )
+    return plan
+
+
 def _normalize_datafusion_databasetable_xorq(dt):
     """Datafusion DT normalizer that stats Parquet/CSV files for content sensitivity.
 
@@ -188,7 +239,7 @@ def _normalize_datafusion_databasetable_xorq(dt):
         r"DataSourceExec:.+file_type=(csv|parquet)", ep_str
     )
     if is_file:
-        paths = _extract_datafusion_plan_paths(ep_str)
+        paths = _extract_datafusion_plan_paths(_datafusion_initial_scan_plan(dt))
         if paths:
             file_metadata = tuple((p, _stat_or_canonical(p)) for p in sorted(paths))
             return (
@@ -201,7 +252,8 @@ def _normalize_datafusion_databasetable_xorq(dt):
         )
     if ep_str.startswith(("MemoryExec:", "DataSourceExec:")):
         return normalize_memory_databasetable_canonical(dt)
-    if "PyRecordBatchProviderExec" in ep_str:
+    # DataFusion 55 plans a registered record batch reader as StreamingTableExec
+    if ep_str.startswith("StreamingTableExec") or "PyRecordBatchProviderExec" in ep_str:
         return (
             "ibis.DatabaseTable.datafusion.recordbatch",
             normalize_ibis_schema(dt.schema),
@@ -461,6 +513,20 @@ def _dispatch_databasetable(dt: ops.DatabaseTable) -> tuple:
     normalizer = lookup_view_normalizer(dt, snapshot=False)
     if normalizer is not None:
         return normalizer(dt)
+    from xorq.expr.relations import snapshot_pin  # noqa: PLC0415
+
+    # A pinned iceberg scan reads one immutable snapshot: key on it, not on
+    # dasher's list of every snapshot id, which grows with each commit and
+    # carries no pin (an unpinned read of the same table would share it).
+    if (snapshot_id := snapshot_pin(dt)) is not None:
+        return (
+            "ibis.DatabaseTable.pyiceberg.snapshot",
+            dt.name,
+            normalize_ibis_schema(dt.schema),
+            dt.namespace,
+            dt.source,
+            snapshot_id,
+        )
     # For datafusion-backed file tables, dasher's normalize_datafusion_
     # databasetable stops at ep_str — which captures the path but no stat —
     # so file edits don't invalidate the cache key. _normalize_datafusion_
@@ -473,6 +539,15 @@ def _dispatch_databasetable(dt: ops.DatabaseTable) -> tuple:
     # column label and crashes on every table; use the fixed xorq version.
     if dt.source.name == BackendName.BIGQUERY:
         return _normalize_bigquery_databasetable_xorq(dt)
+    # Redshift is absent from dasher's dispatch dict, which is a bare lookup
+    # with no default -- so without this it raises KeyError: 'redshift' before
+    # any SQL is sent. It must not fall through to the postgres normalizer
+    # either: that one calls get_postgres_n_reltuples, which issues CHECKPOINT
+    # (not Redshift syntax) and ANALYZE (a write-privileged operation Redshift
+    # does accept). The rule refuses instead: see redshift_utils for why no
+    # Redshift catalog read can serve as a freshness signal.
+    if dt.source.name == BackendName.REDSHIFT:
+        return normalize_redshift_databasetable(dt)
     # pandas-backend tables and in-memory sqlite are memory-resident:
     # xorq_dasher's dispatch hashes the IPC bytes of their
     # ``to_pyarrow_batches()`` stream, which is pyarrow-version-coupled
@@ -513,6 +588,7 @@ __all__ = [
     "lookup_view_normalizer",
     "normalize_flight_expr",
     "normalize_flight_udxf",
+    "read_identity_kwargs",
     "unhandled_view_op_types",
     "view_rules",
 ]

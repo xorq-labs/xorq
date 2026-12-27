@@ -1,11 +1,11 @@
 ---
 title: 'Connect to a backend'
-description: "Create a connection to the embedded backend, DuckDB, PostgreSQL, Snowflake, Trino, or SQLite"
+description: "Create a connection to any of Xorq's twelve backends: Snowflake, Databricks, BigQuery, Redshift, PostgreSQL, Trino, DuckDB, DataFusion, SQLite, PyIceberg, GizmoSQL, or pandas"
 execute:
   eval: true
 ---
 
-This guide shows you how to create a connection for each backend Xorq supports. Every connection object exposes the same expression API, so the code you write after connecting doesn't change between engines.
+This guide shows you how to create a connection for each backend Xorq supports; [Supported backends](../api_reference/backends/supported_backends.qmd) lists them with the extra each one needs. Every connection object exposes the same expression API, so the code you write after connecting doesn't change between engines.
 
 For picking which backend a pipeline step should run on, see [Route a step to a specific backend](switch_backends.qmd).
 
@@ -123,6 +123,111 @@ sqlite_con = xo.sqlite.connect(database=str(db_path))
 ```
 
 `connect` creates the database file if it doesn't exist. Point `database` at any path you like; this example uses a temporary one.
+
+#### Databricks
+
+Install the `databricks` extra. Set `DATABRICKS_SERVER_HOSTNAME`,
+`DATABRICKS_HTTP_PATH` (the SQL warehouse's HTTP path) and `DATABRICKS_TOKEN`,
+then connect with `connect_env`:
+
+```python
+import xorq.api as xo
+
+dbx_con = xo.databricks.connect_env()
+```
+
+Or pass them directly. `catalog` and `schema` select the Unity Catalog
+location; `schema` defaults to `default`:
+
+```python
+dbx_con = xo.databricks.connect(
+    server_hostname="dbc-a1b2c3d4-e5f6.cloud.databricks.com",
+    http_path="/sql/1.0/warehouses/your_warehouse_id",
+    access_token="your_token",
+    catalog="your_catalog",
+    schema="your_schema",
+)
+```
+
+Writing into Databricks with `into_backend` uses the Databricks ADBC driver;
+install it once with `dbc install databricks`.
+
+#### BigQuery
+
+Install the `bigquery` extra. Unless you pass `credentials`, the connection
+uses your default Google credentials, set with
+`gcloud auth application-default login`, and otherwise opens a browser
+sign-in:
+
+```python
+import xorq.api as xo
+
+bq_con = xo.bigquery.connect(
+    project_id="your_project",
+    dataset_id="your_dataset",
+)
+```
+
+Writing into BigQuery with `into_backend` uses the BigQuery ADBC driver;
+install it once with `dbc install bigquery`.
+
+#### Redshift
+
+Install the `redshift` extra. The connection takes the same arguments as
+PostgreSQL, with port 5439 by default:
+
+```python
+import xorq.api as xo
+
+rs_con = xo.redshift.connect(
+    host="your-cluster.abc123.us-east-1.redshift.amazonaws.com",
+    database="your_database",
+    user="your_user",
+    password="your_password",
+)
+```
+
+#### DataFusion
+
+Install the `datafusion` extra. This is upstream DataFusion, separate from the
+embedded engine:
+
+```python
+import xorq.api as xo
+
+df_con = xo.datafusion.connect()
+```
+
+#### GizmoSQL
+
+Install the `gizmosql` extra. GizmoSQL serves DuckDB over Arrow Flight SQL:
+
+```python
+import xorq.api as xo
+
+gizmo_con = xo.gizmosql.connect(
+    host="localhost",
+    port=31337,
+    user="your_user",
+    password="your_password",
+    use_encryption=True,
+)
+```
+
+#### PyIceberg
+
+Install the `pyiceberg` extra. By default the catalog is a local SQLite file
+under `warehouse_path`, which `connect` creates; pass `uri` to use a SQL
+catalog elsewhere:
+
+```python
+import xorq.api as xo
+
+ice_con = xo.pyiceberg.connect(
+    warehouse_path="warehouse",
+    namespace="default",
+)
+```
 
 #### Pandas
 

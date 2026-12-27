@@ -71,6 +71,7 @@ from xorq.common.utils.dasher._gap_rules import (  # noqa: E402
     normalize_lru_cache,
     normalize_methodcaller,
     normalize_numpy_dtype,
+    normalize_object_or_attrs,
     normalize_pandas_dataframe,
     normalize_pandas_series,
     normalize_property,
@@ -109,6 +110,9 @@ from xorq.common.utils.dasher._relations import (  # noqa: E402, F401
     _databasetable_dispatcher,
     _normalize_read_xorq,
 )
+from xorq.common.utils.redshift_utils import (  # noqa: E402
+    normalize_redshift_backend,
+)
 
 
 _EXTRA_RULES: tuple[tuple[str, object], ...] = (
@@ -126,6 +130,13 @@ _EXTRA_RULES: tuple[tuple[str, object], ...] = (
         _databasetable_dispatcher,
     ),
     ("xorq.expr.relations.Read", _normalize_read_xorq),
+    # xorq_dasher's BaseBackend rule is a ``match con.name`` with no
+    # ``redshift`` case and a raising default, and rule lookup walks the MRO,
+    # so a Redshift connection would resolve to it and die with "no
+    # normalization rule for backend 'redshift'". Keyed on the concrete class
+    # so it wins that MRO walk; ``override`` prepends, so it also outranks the
+    # base rule on position.
+    ("xorq.backends.redshift.Backend", normalize_redshift_backend),
     ("xorq.vendor.ibis.expr.types.core.Expr", _normalize_expr_xorq),
     ("xorq.vendor.ibis.expr.schema.Schema", normalize_ibis_schema),
     ("xorq.vendor.ibis.expr.operations.udf.ScalarUDF", _normalize_scalar_udf_xorq),
@@ -136,6 +147,7 @@ _EXTRA_RULES: tuple[tuple[str, object], ...] = (
     ("xorq.common.utils.toolz_utils.curry", normalize_toolz_curry),
     ("sklearn.utils._param_validation._Constraint", normalize_sklearn_constraint),
     ("sklearn.utils._param_validation.Hidden", normalize_sklearn_hidden),
+    ("builtins.object", normalize_object_or_attrs),
 )
 
 HASHER: Hasher = DEFAULT_HASHER.override(*validate_rule_pairs(_EXTRA_RULES))
@@ -156,6 +168,7 @@ def _install_per_call_memos():
     cooperatively installs the same memos via :func:`with_caches`).
     """
     from xorq.common.utils.dasher._opaque import (  # noqa: PLC0415
+        _cke_normalize_memo,
         _expr_normalize_memo,
         _parent_token_memo,
     )
@@ -168,6 +181,8 @@ def _install_per_call_memos():
         tokens.append((_dt_normalize_memo, _dt_normalize_memo.set({})))
     if _expr_normalize_memo.get() is None:
         tokens.append((_expr_normalize_memo, _expr_normalize_memo.set({})))
+    if _cke_normalize_memo.get() is None:
+        tokens.append((_cke_normalize_memo, _cke_normalize_memo.set({})))
     return tokens
 
 

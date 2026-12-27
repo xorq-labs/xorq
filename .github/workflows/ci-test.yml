@@ -9,6 +9,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -19,6 +23,46 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+
+  # The ops in test_node_token_goldens.py's PER_PYTHON keep one golden per
+  # Python version. On a pull request the module otherwise runs on 3.12 (the
+  # linux core job; its 3.10 row selects xorq_datafusion, which deselects it)
+  # and 3.10 (ci-test-lowest-direct; 3.13 too when a PR changes dependencies):
+  # run it on every supported Python, so a stale golden fails here.
+  node-token-goldens:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install the project
+        run: uv sync --locked --group dev --group test
+        working-directory: ${{ github.workspace }}
+
+      # no -m: the core marker comes from python/xorq/backends/conftest.py,
+      # which this path alone does not load
+      - name: pytest
+        timeout-minutes: 10
+        run: >
+          uv run --no-sync pytest
+          --import-mode=importlib
+          python/xorq/common/utils/tests/test_node_token_goldens.py
+          -v
+        working-directory: ${{ github.workspace }}
 
   linux:
     needs: changes
@@ -53,11 +97,19 @@ jobs:
             extras:
               - --extra postgres
               - --extra examples
-            sys-deps:
-              - libpq5
+              - --extra pyiceberg  # test_pyiceberg_catalog: an iceberg catalog in postgres
           - name: pandas
             services: false
             extras: []
+          - name: xorq_flight
+            services: postgres
+            parallel: true
+            extras:
+              - --extra duckdb
+              - --extra sqlite
+              - --extra postgres
+              - --extra examples
+              - --extra datafusion  # tests parametrize over the datafusion backend
           - name: core
             services: postgres
             parallel: true
@@ -91,24 +143,14 @@ jobs:
           git config --global user.name "CI"
           git config --global user.email "ci@xorq.dev"
 
-      - uses: extractions/setup-just@v4
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-just
 
-      - name: update and install system dependencies
-        if: matrix.backend.sys-deps != null
-        run: |
-          set -euo pipefail
+      - uses: ./.github/actions/ibis-testing-data
 
-          sudo apt-get update -qq -y
-          sudo apt-get install -qq -y build-essential ${{ join(matrix.backend.sys-deps, ' ') }}
-
-      - name: download test data
-        run: just download-data
-
+      # A backend entry may pin its own Python (xorq_datafusion on 3.10).
       - uses: actions/setup-python@v6
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ matrix.backend.python-version || matrix.python-version }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -119,43 +161,94 @@ jobs:
         run: uv sync --locked ${{ join(matrix.backend.extras, ' ') }} --group dev --group test
         working-directory: ${{ github.workspace }}
 
-      - name: Set up Docker Buildx
-        if: ${{ matrix.backend.services }}
-        uses: docker/setup-buildx-action@v4
+      # The gizmosql package downloads its server binary from GitHub releases
+      # at test time, into a directory named after the package version.
+      - name: Read the gizmosql server version
+        id: gizmosql
+        if: matrix.backend.name == 'gizmosql'
+        run: echo "version=$(uv run --no-sync python -c 'import gizmosql; print(gizmosql.__version__)')" >> "$GITHUB_OUTPUT"
 
-      - name: Build postgres image with GHA layer cache
-        if: ${{ contains(matrix.backend.services, 'postgres') }}
-        uses: docker/bake-action@v7
+      - name: Cache the gizmosql server binary
+        if: matrix.backend.name == 'gizmosql'
+        uses: actions/cache@v5
         with:
-          files: compose.yaml
-          targets: postgres
-          load: true
-          set: |
-            postgres.cache-from=type=gha,scope=docker-postgres
-            postgres.cache-to=type=gha,scope=docker-postgres,mode=max
+          path: ~/.cache/gizmosql/v${{ steps.gizmosql.outputs.version }}
+          key: gizmosql-${{ steps.gizmosql.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+      # test_snowflake_keypair_utils.py checks its dotenv reader against
+      # direnv. Pinned by version and digest: direnv's dotenv grammar changes
+      # between releases. The download is not retried: a failed one fails the
+      # job, and a rerun clears it.
+      - name: install direnv
+        if: matrix.backend.name == 'core'
+        run: |
+          mkdir -p "$RUNNER_TEMP/direnv-bin"
+          curl -fsSL -o "$RUNNER_TEMP/direnv-bin/direnv" \
+            https://github.com/direnv/direnv/releases/download/v2.37.1/direnv.linux-amd64
+          echo "1f1b93dd6f38523fde26dfac96151ef9d31a374e3005cd3345fb93555ae0c9b5  $RUNNER_TEMP/direnv-bin/direnv" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/direnv-bin/direnv"
+          "$RUNNER_TEMP/direnv-bin/direnv" version
+          echo "$RUNNER_TEMP/direnv-bin" >> "$GITHUB_PATH"
+
+      # The action also exports POSTGRES_* and XORQ_EXAMPLES_POSTGRES_*, so
+      # any entry that names postgres among its services goes through it;
+      # up-ci then starts the rest (a running postgres is left alone).
+      - uses: ./.github/actions/postgres
+        if: ${{ contains(matrix.backend.services, 'postgres') }}
 
       - name: start services
-        if: ${{ matrix.backend.services }}
+        if: ${{ matrix.backend.services && matrix.backend.services != 'postgres' }}
         run: just up-ci ${{ matrix.backend.services }}
 
+      # Leaves out what other steps already run: bare_install (the bare-install
+      # step below), scripts/tests (ci-adr) and scripts/style_tests (ci-lint),
+      # the last two on every pull request.
       - name: pytest
         timeout-minutes: 20
+        # an entry that runs the direnv-oracle tests without the install
+        # step above fails them rather than skipping them
+        env:
+          XORQ_TEST_REQUIRE_DIRENV: "1"
         run: >
           uv run --no-sync pytest
           --import-mode=importlib
           --cov --cov-report=xml
-          -m ${{ matrix.backend.name }}
+          -m '${{ matrix.backend.name }} and not slow and not bare_install'
           --ignore=python/xorq/catalog
-          -k 'not script_execution and not slow'
+          --ignore=scripts/tests
+          --ignore=scripts/style_tests
+          -k 'not script_execution'
           -v --durations=20
           ${{ matrix.backend.parallel && '-n auto --dist=loadfile' || '' }}
         working-directory: ${{ github.workspace }}
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_USER: postgres
-          POSTGRES_HOST: localhost
-          POSTGRES_PORT: 5432
-          POSTGRES_DATABASE: ibis_testing
+
+      # ci-benchmark times these on push to main only; run them once per PR as
+      # plain tests so a broken one fails here, not on main. The trino one runs
+      # in the trino job, the catalog ones in ci-test-catalog.
+      - name: pytest benchmark-marked tests
+        if: matrix.backend.name == 'core'
+        timeout-minutes: 10
+        run: >
+          uv run --no-sync pytest
+          --import-mode=importlib
+          -m 'benchmark and not trino'
+          --ignore=python/xorq/catalog
+          --benchmark-disable
+          -v -n auto --dist=loadfile
+        working-directory: ${{ github.workspace }}
+
+      # Builds its own wheel and isolated env, so the dev/test groups installed
+      # here cannot mask a missing declaration.
+      - name: bare-install CLI round trip
+        if: matrix.backend.name == 'core'
+        timeout-minutes: 10
+        run: >
+          uv run --no-sync pytest
+          --import-mode=importlib
+          python/xorq/tests/test_bare_install.py
+          -m bare_install
+          -v --durations=20
+        working-directory: ${{ github.workspace }}
 
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@v5.5.4

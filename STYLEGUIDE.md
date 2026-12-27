@@ -304,7 +304,7 @@ Make link text descriptive. Don't use "click here" or raw URLs. ([Google guidanc
 | Good | Bad |
 |------|-----|
 | See the CLI reference for xorq build. | Click here. |
-| Read about deferred execution in the Concepts guide. | More info at https://docs.xorq.dev/concepts |
+| Read about deferred execution in the Concepts guide. | More info at https://xorq.dev/opensource/concepts |
 
 Link to related tutorials and how-to guides, concept pages that explain jargon, and reference pages for flags, options, and API details.
 

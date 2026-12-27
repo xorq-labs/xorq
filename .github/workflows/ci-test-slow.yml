@@ -10,6 +10,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -36,12 +40,9 @@ jobs:
             python-version: "3.12"
     steps:
       - uses: actions/checkout@v6
-      - uses: extractions/setup-just@v4
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-just
 
-      - name: download test data
-        run: just download-data
+      - uses: ./.github/actions/ibis-testing-data
 
       - uses: actions/setup-python@v6
         with:
@@ -56,19 +57,14 @@ jobs:
         run: uv sync --locked --extra examples --extra postgres --extra pyiceberg --extra ibis --extra datafusion --group dev --group test
         working-directory: ${{ github.workspace }}
 
-      - name: start services
+      - uses: ./.github/actions/postgres
         if: matrix.slow-level != 3
-        run: docker compose up postgres --build --wait
+        with:
+          layer-cache: "false"
 
       - name: pytest
         run: uv run --no-sync -- pytest --verbose --import-mode=importlib --numprocesses auto --dist loadgroup --cov --cov-report=xml -m 'slow(level=${{ matrix.slow-level }})' --durations=70
         working-directory: ${{ github.workspace }}
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_USER: postgres
-          POSTGRES_HOST: localhost
-          POSTGRES_PORT: 5432
-          POSTGRES_DATABASE: ibis_testing
 
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@v5.5.4

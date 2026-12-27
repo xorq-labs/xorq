@@ -22,7 +22,7 @@ from xorq.vendor import ibis
 from xorq.vendor.ibis import util
 from xorq.vendor.ibis.common.deferred import Deferred, Resolver
 from xorq.vendor.ibis.common.selectors import Expandable, Selector
-from xorq.vendor.ibis.expr.rewrites import DerefMap
+from xorq.vendor.ibis.expr.rewrites import DerefMap, bind_earlier_chain_fields
 from xorq.vendor.ibis.expr.types.core import Expr, _FixedTextJupyterMixin
 from xorq.vendor.ibis.expr.types.generic import Value, literal
 from xorq.vendor.ibis.expr.types.temporal import TimestampColumn
@@ -153,7 +153,7 @@ class Table(Expr, _FixedTextJupyterMixin):
     """An immutable and lazy dataframe.
 
     Analogous to a SQL table or a pandas DataFrame. A table expression contains
-    an [ordered set of named columns](./schemas.qmd#ibis.expr.schema.Schema),
+    an [ordered set of named columns](./schemas.qmd#xorq.vendor.ibis.expr.schema.Schema),
     each with a single known type. Unless explicitly ordered with an
     `.order_by()`,
     the order of rows is undefined.
@@ -284,10 +284,14 @@ class Table(Expr, _FixedTextJupyterMixin):
         """
         values = self._fast_bind(*args, **kwargs)
         # dereference the values to `self`
-        dm = DerefMap.from_targets(self.op())
+        node = self.op()
+        dm = DerefMap.from_targets(node)
         result = []
         for original in values:
-            value = dm.dereference(original.op()).to_expr()
+            value = original.op()
+            if isinstance(node, ops.JoinChain):
+                value = bind_earlier_chain_fields(value, node)
+            value = dm.dereference(value).to_expr()
             value = value.name(original.get_name())
             result.append(value)
         return tuple(result)
@@ -773,7 +777,7 @@ class Table(Expr, _FixedTextJupyterMixin):
         return list(self.schema().names)
 
     def schema(self) -> sch.Schema:
-        """Return the [Schema](./schemas.qmd#ibis.expr.schema.Schema) for this table.
+        """Return the [Schema](./schemas.qmd#xorq.vendor.ibis.expr.schema.Schema) for this table.
 
         Returns
         -------
@@ -1137,7 +1141,7 @@ class Table(Expr, _FixedTextJupyterMixin):
         │ …       │ …         │              … │             … │                 … │ … │
         └─────────┴───────────┴────────────────┴───────────────┴───────────────────┴───┘
 
-        The only valid values of `keep` are `"first"`, `"last"` and [](`None`).
+        The only valid values of `keep` are `"first"`, `"last"` and `None`.
 
         >>> t.distinct(on="species", keep="second")  # quartodoc: +EXPECTED_FAILURE
         Traceback (most recent call last):
@@ -1269,7 +1273,7 @@ class Table(Expr, _FixedTextJupyterMixin):
         """Select `n` rows from `self` starting at `offset`.
 
         ::: {.callout-note}
-        ## The result set is not deterministic without a call to [`order_by`](#ibis.expr.types.relations.Table.order_by).
+        ## The result set is not deterministic without a call to `order_by`.
         :::
 
         Parameters
@@ -1324,7 +1328,7 @@ class Table(Expr, _FixedTextJupyterMixin):
 
         See Also
         --------
-        [`Table.order_by`](#ibis.expr.types.relations.Table.order_by)
+        `Table.order_by`
         """
         return ops.Limit(self, n, offset).to_expr()
 
@@ -1332,7 +1336,7 @@ class Table(Expr, _FixedTextJupyterMixin):
         """Select the first `n` rows of a table.
 
         ::: {.callout-note}
-        ## The result set is not deterministic without a call to [`order_by`](#ibis.expr.types.relations.Table.order_by).
+        ## The result set is not deterministic without a call to `order_by`.
         :::
 
         Parameters
@@ -1372,8 +1376,8 @@ class Table(Expr, _FixedTextJupyterMixin):
 
         See Also
         --------
-        [`Table.limit`](#ibis.expr.types.relations.Table.limit)
-        [`Table.order_by`](#ibis.expr.types.relations.Table.order_by)
+        `Table.limit`
+        `Table.order_by`
         """
         return self.limit(n=n)
 
@@ -1532,7 +1536,7 @@ class Table(Expr, _FixedTextJupyterMixin):
         │  2009 │ Biscoe    │                60 │
         └───────┴───────────┴───────────────────┘
 
-        Use the [`across`](./selectors.qmd#ibis.selectors.across) selector to
+        Use the [`across`](./selectors.qmd) selector to
         apply a specific order to multiple columns
 
         >>> penguins[["year", "island"]].value_counts().order_by(
@@ -3161,7 +3165,7 @@ class Table(Expr, _FixedTextJupyterMixin):
 
         This method is useful for exposing an ibis expression to the underlying
         backend for use in the
-        [`Table.sql`](#ibis.expr.types.relations.Table.sql) method.
+        `Table.sql` method.
 
         ::: {.callout-note}
         ## `.alias` will create a temporary view
@@ -3271,7 +3275,7 @@ class Table(Expr, _FixedTextJupyterMixin):
         └───────────┴─────────────────┘
 
         Because ibis expressions aren't named, they aren't visible to
-        subsequent `.sql` calls. Use the [`alias`](#ibis.expr.types.relations.Table.alias) method
+        subsequent `.sql` calls. Use the `alias` method
         to assign a name to an expression.
 
         >>> expr.alias("b").sql("SELECT * FROM b WHERE avg_bill_length > 40") # quartodoc: +SKIP # doctest: +SKIP
@@ -3286,7 +3290,7 @@ class Table(Expr, _FixedTextJupyterMixin):
 
         See Also
         --------
-        [`Table.alias`](#ibis.expr.types.relations.Table.alias)
+        `Table.alias`
         '''
         op = self.op()
         backend = self._find_backend()
@@ -3295,28 +3299,34 @@ class Table(Expr, _FixedTextJupyterMixin):
             # only transpile if dialect was passed
             query = backend._transpile_sql(query, dialect=dialect)
 
-        if isinstance(op, ops.View):
-            name = op.name
-            expr = op.child.to_expr()
-        else:
-            name = util.gen_name("sql_query")
-            expr = self
-
         from xorq.expr.api import _remove_tee_nodes, remote_table_scope
+        from xorq.expr.relations import RemoteTable
+
+        # The query names a table that only exists as a CTE over the child:
+        # an alias, or a backend hop, whose payload lands under a placeholder
+        # name at execution. Keep that view as the child so the CTE compiles.
+        match op:
+            case ops.View():
+                view = op
+            case RemoteTable():
+                view = ops.View(child=op, name=op.name)
+            case _:
+                view = None
+        name = view.name if view else util.gen_name("sql_query")
+        expr = view.child.to_expr() if view else self
 
         # Strip tee nodes first: defining a SQL view is a non-executing path, so
         # it must not register a pass-through table or fire the side-effect
         # write. Tee is schema-preserving, so the view schema is unaffected.
         # full close (placeholder drops included) on exit: only the schema
-        # probe runs while the scope is open.  The returned SQLStringView
-        # embeds the transformed child, but executing it over RemoteTables
-        # already fails at alias-name resolution before the released
-        # resources could matter; closing here at least stops the leak.
+        # probe runs while the scope is open.
         with remote_table_scope(_remove_tee_nodes(expr)) as expr:
             schema = backend._get_sql_string_view_schema(
                 name=name, table=expr, query=query
             )
-            node = ops.SQLStringView(child=expr.op(), query=query, schema=schema)
+            node = ops.SQLStringView(
+                child=view or expr.op(), query=query, schema=schema
+            )
             return node.to_expr()
 
     def to_pandas(self, **kwargs) -> pd.DataFrame:
@@ -3512,7 +3522,7 @@ class Table(Expr, _FixedTextJupyterMixin):
         Attaches a name (plus keyword values) without changing the rows
         produced. The node is stripped before the content hash is computed, so
         a tagged expression hashes and caches identically to its untagged form.
-        Use [`hashing_tag`](#hashing_tag) when the metadata should change the
+        Use `hashing_tag` when the metadata should change the
         hash.
 
         Parameters
@@ -3553,7 +3563,7 @@ class Table(Expr, _FixedTextJupyterMixin):
     def hashing_tag(self, tag: Hashable, **kwargs: Hashable) -> Table:
         """Wrap this table in a `HashingTag` node carrying arbitrary metadata.
 
-        Like [`tag`](#tag), this attaches a name (plus keyword values) without
+        Like `tag`, this attaches a name (plus keyword values) without
         changing the rows produced. Unlike `tag`, the node is preserved when the
         content hash is computed, so expressions differing only by hashing-tag
         metadata hash — and cache — distinctly. Use `tag` when the metadata is
@@ -3953,7 +3963,7 @@ class Table(Expr, _FixedTextJupyterMixin):
             argument will be used to join their values together into a single
             string to use as a column name.
         names_sort
-            If [](`True`) columns are sorted. If [](`False`) column names are
+            If `True` columns are sorted. If `False` column names are
             ordered by appearance.
         names
             An explicit sequence of values to look for in columns matching
@@ -4477,7 +4487,7 @@ class Table(Expr, _FixedTextJupyterMixin):
         └────────┴───────┴───────┴───────┴────────┴────────┘
 
         You can relocate based on any predicate selector, such as
-        [`of_type`](./selectors.qmd#ibis.selectors.of_type)
+        [`of_type`](./selectors.qmd)
 
         >>> t.relocate(s.of_type("string"))
         ┏━━━━━━━━┳━━━━━━━━┳━━━━━━━━┳━━━━━━━┳━━━━━━━┳━━━━━━━┓

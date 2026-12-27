@@ -1,100 +1,123 @@
 ---
 title: "What is Xorq?"
-description: "Understand what Xorq is, why it exists, and how it fits into your ML infrastructure"
+description: "Define a pipeline once. Build on that exact version."
 icon: "info-circle"
-headline: "Learn what Xorq is and why it exists"
+headline: "How a team reuses a calculation"
 ---
 
-Xorq is an open source compute catalog for AI. It helps teams catalog, compose, reuse, and observe transformations, features, models, and pipelines across multiple engines.
+Xorq is an open source Python library and command-line tool for data and
+machine learning pipelines. You can save a calculation in Git, run it by
+name and see exactly which version each report uses.
 
-Think of it this way—Apache Iceberg standardized data. Xorq standardizes compute.
+<span id="who-xorq-is-for"></span>
 
-## What's Xorq?
+## Which disputes count?
 
-Xorq is an open source compute catalog for reusing, shipping, and observing ML pipelines across multiple engines.
+Two reports disagree about the same five payments. Customers disputed three
+of them. The bank upheld one dispute on an online payment, dismissed one on
+a store payment and left one on an online payment open.
 
-::: {.callout-note}
-Data has standards like Iceberg and Delta. Xorq is the missing analog to Apache Iceberg, but for compute.
-:::
+Support counts every filing and reports **three disputes**. Finance counts
+only upheld disputes and reports **one**.
 
-## ML pipeline problems
+Now a teammate needs to know how many disputed payments were online. Which
+rule should they build on, and how can a reviewer tell which one they chose?
 
-Data infrastructure has standards. Iceberg and Delta solved how teams store and version data. But compute remains fragmented.
+[Try it with five payments](../../getting_started/five_minute_quickstart.qmd)
 
-ML pipelines suffer from four problems:
+## What a ledger records {#the-ledger}
 
-- **Leakage prone**: Feature generation on historical data causes silent temporal leakage. Models train on information they shouldn't have access to at prediction time.
-- **Disjointed**: Pipelines communicate through runtime artifacts. Monitoring gets bolted on as an afterthought rather than built in from the start.
-- **Research-only**: Features trapped in notebooks require complete rewrites for batch and online serving. What works in Jupyter fails in production.
-- **Undecipherable**: ML pipelines become black boxes with no lineage or computation visibility. When something breaks, there is no way to trace back to the root cause.
+You save the rule that counts every filing in a **ledger**, a Git repository
+of runnable pipelines. Each saved pipeline is an **entry**, identified by an
+**entry hash** such as `bdb9c7f99972`. You also give it a readable name,
+`disputes`, called an **alias**.
 
-These problems compound over time. A single invisible imputation in opaque preprocessing can run undetected for months, breaking model assumptions and invalidating predictions.
+Your teammate runs `disputes` and sees that it counts every filing. To
+answer the question for support, they add one filter for online payments
+and save the result as a new entry: their report.
 
-## The solution: Xorq
+Xorq records which version your teammate built on and which filter they
+added. Three lines picked from the commit that saved the report show both:
 
-Traditional approaches force a choice between the expressiveness of pandas and the scalability of SQL engines. This creates SQL-pandas impedance mismatches, wasteful recomputation, and pipelines that work in notebooks but fail in production.
+```diff
++    - entry_name: bdb9c7f99972
++      alias: disputes
++          code: source.filter(source.channel == "online")
+```
 
-Xorq provides a compute catalog with five core capabilities:
+`entry_name` is the hash of the rule they built on, and `source` refers to
+that saved calculation. A reviewer can follow the hash back to the rule.
 
-- **Multi-engine workflows**: Combine Snowflake, DuckDB, and Python in a single declarative pipeline. No engine-specific rewrites.
-- **Portable UDFs**: Define user-defined functions once and run them across supported engines. Xorq serializes logic to YAML artifacts for reproducibility.
-- **Automatic caching**: Cache intermediate results to avoid recomputing expensive joins after every change.
-- **Dev-to-prod consistency**: A pipeline that works locally runs in production without code changes. Compile-time validation catches errors early.
-- **Built-in lineage**: Automatic column-level lineage tracking and fail-fast execution provide visibility for production systems.
+## What happens when the rule changes?
 
+Suppose your team decides to count only upheld disputes. You save that
+definition as a new entry and move the `disputes` alias to it. Your
+teammate's report still refers to the earlier hash.
 
-## Core features
+| Online report | Rule | Payment IDs | Count |
+|---|---|---|---:|
+| Existing report | All filings | 1 and 3 | 2 |
+| New report built from `disputes` | Upheld only | 3 | 1 |
 
-Xorq's architecture provides six core capabilities that work together with:
+Payment 1 is still open, so it drops out of the second report. To move a
+report onto the new rule, build it again from `disputes`.
 
-- **Deferred execution**: Builds expression graphs before computation. Execution happens when explicitly triggered, allowing optimization of the full pipeline.
-- **Automatic caching**: Caches intermediate results and invalidates cache when source data changes. Avoids unnecessary recomputation.
-- **Multi-engine execution**: A single typed plan (YAML manifest) executes on DuckDB, Snowflake, DataFusion, BigQuery, Pandas, PostgreSQL, PyIceberg, and Trino.
-- **Content-addressed artifacts**: Features, models, and pipelines are versioned by content hash. Identical computation produces identical hashes.
-- **Composable catalog**: Catalog entries act as contracts between teams. Teams discover existing computations, compose on previous work, and share validated logic.
-- **Built-in governance**: Column-level lineage tracking and compile-time schema validation. Policies enforce through compiled plans, not runtime checks.
+[Change the definition and run both reports](../../how_to/change_a_definition.qmd)
 
+### Can the same report return different results?
 
-## Where Xorq fits
+Yes, if its data changes. This example bundles the five payments into the
+entry, and a local file is copied in when you build, so those results stay
+fixed. A report that reads a live warehouse table sees the rows available
+when it runs. If an upstream [dbt model changes](../../tutorials/core_tutorials/build_on_a_dbt_model.qmd),
+the same Xorq definition can return a different count.
+[Pin a result](../../how_to/reproduce_and_pin_results.qmd) when you need
+to preserve the rows behind a published number.
 
-Xorq sits between your data sources and your ML applications. It's not a replacement for your data warehouse or your model serving infrastructure, it's the layer that connects them.
+## How an agent uses the ledger {#why-a-ledger-steers-agents}
 
-The architecture image here illustrates this positioning. Expressions and UDFs flow through the manifest layer into stateless, Arrow-native execution across any supported engine.
+An AI agent can inspect and extend the same entries as your teammates.
+In the [Claude Code example](../../claude/index.qmd), you ask the agent to
+find `disputes`, explain what it counts and build the online report.
+You can check the agent's choice against the hash in the Git diff.
 
-![](/images/introduction/architecture-dark.png){fig-alt="Architecture diagram showing expressions and UDFs flowing through manifest to stateless Arrow-native execution"}
+Reusing a calculation can save work even when an agent already gets the
+answer right. A [DABStep experiment](https://xorq.dev/blog/orientation-over-reasoning/#reuse)
+compared Claude Haiku and Claude Sonnet on 450 questions about payments,
+with and without a prepared ledger. On the 166 questions all four setups
+answered correctly, **median agent turns fell from 11 to 4** for both
+models. The comparison excludes the work of preparing the ledger.
 
-Teams use Xorq for feature stores, semantic layers, ML pipelines, batch scoring, and data CI. In each case, the value comes from the same properties: reproducibility, multi-engine portability, and full lineage.
+## How Xorq runs a pipeline {#the-ir}
 
+In Python, you describe the work with an **expression**, written with the
+[Ibis](https://ibis-project.org/) dataframe API. Xorq records operations
+like filtering payments as an expression graph
+[before it runs them](why_deferred_execution.qmd).
 
-## Who Xorq is for
+<span id="built-on-open-standards"></span>
 
-Xorq is designed for data scientists, data engineers, and ML engineers who:
+Xorq uses that graph to trace a result back to its inputs and
+[cache intermediate results](intelligent_caching_system.qmd). It can also
+[run steps on different engines](multi_engine_execution.qmd), passing data
+between them as Apache Arrow record batches.
 
-- Work with SQL-heavy pipelines but need Python for ML.
-- Run pipelines across multiple engines such as DuckDB locally and Snowflake in production.
-- Need reproducibility and lineage for compliance or debugging.
-- Want to share and reuse validated computations across teams.
+A **build** packages the expression with its metadata and Python
+dependencies. Adding a build to a ledger creates a runnable entry. The
+[entry hash](why_content_addressed_artifacts.qmd) identifies the pipeline
+definition, including bundled data. Changing a third-party package version
+alone leaves the hash unchanged, but upgrading Xorq can change it.
 
-If you are comfortable with pandas and SQL, then the Xorq API feels familiar.
+### A catalog is a ledger {#the-command-line}
 
-## Built on open standards
+The command line, the Python API and many of these docs call a ledger a
+**catalog**, so you'll see `xorq catalog` in the quickstart.
 
-Xorq builds on battle-tested foundations:
-
-- **Apache Arrow Flight**: Zero-copy data transfer between processes.
-- **Ibis**: Cross-engine expression trees serialized to YAML.
-- **Apache DataFusion**: Embedded engine for stateless Arrow-native execution.
-- **uv**: Reproducible Python environment management.
-
-The core expression and build logic remains open source.
+Xorq is open source under Apache 2.0 and pre-1.0. Expect breaking changes;
+the changelog marks them.
 
 ## Next steps
 
-Now that you understand what Xorq is and why it exists, choose your path:
-
-- [Quickstart](/getting_started/quickstart.qmd) to build your first pipeline in under five minutes
-- [GitHub](https://github.com/xorq-labs/xorq) to star the repo and contribute
-- [Discord](https://discord.gg/8Kma9DhcJG) to join the community
-
-
-
+- [Try Xorq in five minutes](../../getting_started/five_minute_quickstart.qmd) to build and inspect the online report.
+- [Share a ledger](../../how_to/share_a_ledger.qmd) so a teammate can build on your work.
+- [Use your own data](../../getting_started/use_your_own_data.qmd) to replace the five payments with a file or a warehouse table.

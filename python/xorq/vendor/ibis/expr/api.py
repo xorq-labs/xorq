@@ -261,7 +261,7 @@ def schema(
     names: Iterable[str] | None = None,
     types: Iterable[str | dt.DataType] | None = None,
 ) -> sch.Schema:
-    """Validate and return a [`Schema`](./schemas.qmd#ibis.expr.schema.Schema) object.
+    """Validate and return a [`Schema`](./schemas.qmd#xorq.vendor.ibis.expr.schema.Schema) object.
 
     Parameters
     ----------
@@ -390,10 +390,10 @@ def memtable(
         Do not depend on the underlying storage type (e.g., pyarrow.Table),
         it's subject to change across non-major releases.
     columns
-        Optional [](`typing.Iterable`) of [](`str`) column names. If provided,
+        Optional `typing.Iterable` of `str` column names. If provided,
         must match the number of columns in `data`.
     schema
-        Optional [`Schema`](./schemas.qmd#ibis.expr.schema.Schema).
+        Optional [`Schema`](./schemas.qmd#xorq.vendor.ibis.expr.schema.Schema).
         The functions use `data` to infer a schema if not passed.
     name
         Optional name of the table.
@@ -709,7 +709,7 @@ def or_(*predicates: ir.BooleanValue) -> ir.BooleanValue:
 def random() -> ir.FloatingScalar:
     """Return a random floating point number in the range [0.0, 1.0).
 
-    Similar to [](`random.random`) in the Python standard library.
+    Similar to `random.random` in the Python standard library.
 
     ::: {.callout-note}
     ## Repeated use of `random`
@@ -1165,6 +1165,7 @@ def case() -> bl.SearchedCaseBuilder:
     return bl.SearchedCaseBuilder()
 
 
+@deferrable
 def cases(
     branch: tuple[Any, Any], *branches: tuple[Any, Any], else_: Any | None = None
 ) -> ir.Value:
@@ -1888,7 +1889,7 @@ def range(start, stop, step) -> ir.ArrayValue:
 
     ::: {.callout-note}
     `start` is inclusive and `stop` is exclusive, just like Python's builtin
-    [](`range`).
+    `range`.
 
     When `step` equals 0, however, this function will return an empty array.
 
@@ -1902,7 +1903,15 @@ def range(start, stop, step) -> ir.ArrayValue:
     stop
         Upper bound of the range, exclusive.
     step
-        Step value. Optional, defaults to 1.
+        Step value. For integer ranges it is optional and defaults to 1;
+        timestamp ranges require an interval. For timezone-aware
+        timestamps, day and month steps add calendar units in the
+        timestamps' own time zone on the xorq_datafusion backend (pandas
+        does the same for day steps), so each value keeps its local
+        wall-clock time across a DST change. DuckDB adds them in the
+        session time zone (UTC by default), so values shift by the DST
+        offset unless the session time zone matches. Hour and smaller
+        steps are elapsed time on both.
 
     Returns
     -------
@@ -2194,8 +2203,8 @@ def coalesce(*args: Any) -> ir.Value:
 
     See Also
     --------
-    [`Value.coalesce()`](#ibis.expr.types.generic.Value.coalesce)
-    [`Value.fill_null()`](#ibis.expr.types.generic.Value.fill_null)
+    `Value.coalesce()`
+    `Value.fill_null()`
 
     Examples
     --------

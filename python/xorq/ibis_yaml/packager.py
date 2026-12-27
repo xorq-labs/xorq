@@ -161,14 +161,32 @@ def _read_requires_python(path):
         )
 
 
-def _python_minor_from_metadata_text(text):
-    """Return a `==X.Y.*` specifier from build_metadata.json text, or None."""
+def parse_python_minor(text: str) -> tuple[int, int] | None:
+    """Return the `(major, minor)` build_metadata.json text records.
+
+    None when it records no version; raises when the text is malformed.
+    """
+    metadata = json.loads(text)
+    if not isinstance(metadata, dict):
+        raise ValueError(f"expected a JSON object, got {type(metadata).__name__}")
+    if (info := metadata.get("sys-version_info")) is None:
+        return None
+    return int(info[0]), int(info[1])
+
+
+def python_minor_from_metadata_text(text: str) -> tuple[int, int] | None:
+    """Return the `(major, minor)` build_metadata.json text records, or None."""
     try:
-        info = json.loads(text).get("sys-version_info")
-        major, minor = int(info[0]), int(info[1])
+        return parse_python_minor(text)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
         return None
-    return f"=={major}.{minor}.*"
+
+
+def _python_minor_from_metadata_text(text: str) -> str | None:
+    """Return a `==X.Y.*` specifier from build_metadata.json text, or None."""
+    if (minor := python_minor_from_metadata_text(text)) is None:
+        return None
+    return "=={}.{}.*".format(*minor)
 
 
 def _read_build_python_minor(build_path):
@@ -396,7 +414,7 @@ class WheelPackager:
                     f"or re-export manually with `uv export --locked --no-dev "
                     f"--no-emit-project --no-header --no-annotate > {existing.name}`."
                 )
-            (self.tmpdir / DumpFiles.requirements).write_text(exported)
+            (self.tmpdir / DumpFiles.requirements).write_text(exported, newline="\n")
         else:
             shutil.copy2(existing, self.tmpdir / DumpFiles.requirements)
 
@@ -900,7 +918,15 @@ def uv_tool_run(
     with_requirements=None,
     check=True,
     capture_output=True,
+    env_overrides: tuple[tuple[str, str], ...] = (),
+    capture_stdout=False,
 ):
+    """Run ``uv tool run ...``.
+
+    ``env_overrides`` are set in the child's environment, built from this
+    process's (``os.environ`` itself is left alone). ``capture_stdout``
+    captures stdout alone, as text, leaving stderr to this process's.
+    """
     from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
 
     match with_:
@@ -931,10 +957,22 @@ def uv_tool_run(
         span.set_attribute("args", " ".join(run_args))
         span.set_attribute("python_version", python_version or "")
         span.set_attribute("isolated", isolated)
-        kwargs = {"capture_output": True, "text": True} if capture_output else {}
-        env = _nix_env()
-        if env is not None:
-            kwargs["env"] = env
+        match (capture_output, capture_stdout):
+            case (True, _):
+                kwargs = {"capture_output": True, "text": True}
+            case (False, True):
+                kwargs = {"stdout": subprocess.PIPE, "text": True}
+            case _:
+                kwargs = {}
+        match (_nix_env(), env_overrides):
+            case (None, ()):
+                pass
+            case (None, overrides):
+                # the child needs the whole environment, not one variable
+                inherited = os.environ.copy()  # xorq-style: disable=os-environ
+                kwargs["env"] = inherited | dict(overrides)
+            case (env, overrides):
+                kwargs["env"] = env | dict(overrides)
         try:
             return subprocess.run(run_args, check=check, **kwargs)
         except subprocess.CalledProcessError as e:

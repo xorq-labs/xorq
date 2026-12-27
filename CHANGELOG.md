@@ -8,6 +8,540 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Details
 
+## [0.5.4] - 2026-12-19
+### Details
+#### Added
+- Add "Share a ledger" continuing the payments quickstart by @hussainsultan in [#2820](https://github.com/xorq-labs/xorq/pull/2820)
+
+#### Changed
+- Share connections across Catalog.load with con_cache by @hussainsultan in [#2800](https://github.com/xorq-labs/xorq/pull/2800)
+- Walk each subtree once per decomposition by @hussainsultan in [#2808](https://github.com/xorq-labs/xorq/pull/2808)
+- One connection per connection content via an opt-in SessionPool by @hussainsultan in [#2806](https://github.com/xorq-labs/xorq/pull/2806)
+- Lead with a runnable five-payment walkthrough by @hussainsultan in [#2795](https://github.com/xorq-labs/xorq/pull/2795)
+- Say the build hash covers the pipeline, not its environment by @hussainsultan in [#2811](https://github.com/xorq-labs/xorq/pull/2811)
+- Organize navigation around what developers want to do by @hussainsultan in [#2812](https://github.com/xorq-labs/xorq/pull/2812)
+- Say where the docs mean a ledger when they say catalog by @hussainsultan in [#2813](https://github.com/xorq-labs/xorq/pull/2813)
+- Make "Your first build" run on a clean install; payments example for Claude Code by @hussainsultan in [#2817](https://github.com/xorq-labs/xorq/pull/2817)
+- Examples extra on onboarding pages; lead What's Xorq? with work saved by @hussainsultan in [#2821](https://github.com/xorq-labs/xorq/pull/2821)
+- Footer Quickstart points at the five-minute quickstart by @hussainsultan in [#2819](https://github.com/xorq-labs/xorq/pull/2819)
+- Sync plugin page with the current Claude Code plugin by @hussainsultan in [#2818](https://github.com/xorq-labs/xorq/pull/2818)
+- Document all twelve backends, including Databricks by @hussainsultan in [#2824](https://github.com/xorq-labs/xorq/pull/2824)
+- Extract a build's lineage from its expr.yaml translation by @hussainsultan in [#2797](https://github.com/xorq-labs/xorq/pull/2797)
+
+#### Fixed
+- Cancel an exchange whose input fails instead of hanging by @hussainsultan in [#2793](https://github.com/xorq-labs/xorq/pull/2793)
+- Clone a backend for a profile without reconnecting by @hussainsultan in [#2802](https://github.com/xorq-labs/xorq/pull/2802)
+- Don't fuse or pick a backend across two databases by @hussainsultan in [#2804](https://github.com/xorq-labs/xorq/pull/2804)
+- Raise when registered leaves share a name but not content by @hussainsultan in [#2803](https://github.com/xorq-labs/xorq/pull/2803)
+- Don't share an in-memory duckdb connection through con_cache by @hussainsultan in [#2807](https://github.com/xorq-labs/xorq/pull/2807)
+- Fix the install check, penguins quickstart and reference links by @hussainsultan in [#2810](https://github.com/xorq-labs/xorq/pull/2810)
+- A pooled single-entry catalog run re-invokes when its pinned xorq has the pool by @hussainsultan in [#2809](https://github.com/xorq-labs/xorq/pull/2809)
+- Stack the footer above the sticky sidebars by @hussainsultan in [#2823](https://github.com/xorq-labs/xorq/pull/2823)
+
+## [0.5.3] - 2026-12-16
+### Details
+#### Changed
+- Record an integer build format version and refuse newer ones by @dlovell in [#2778](https://github.com/xorq-labs/xorq/pull/2778)
+- Style-check Python written through Bash by @dlovell in [#2787](https://github.com/xorq-labs/xorq/pull/2787)
+- Stop an entry's lineage and SQL at its catalog sources by @hussainsultan in [#2790](https://github.com/xorq-labs/xorq/pull/2790)
+- Join an entry's lineage to its upstreams with --upstreams by @hussainsultan in [#2791](https://github.com/xorq-labs/xorq/pull/2791)
+- Open a catalog source's upstream lineage with `u` by @hussainsultan in [#2792](https://github.com/xorq-labs/xorq/pull/2792)
+- Move the docs onto xorq.dev's light retheme by @hussainsultan in [#2794](https://github.com/xorq-labs/xorq/pull/2794)
+
+#### Fixed
+- Run-unbound accepts the hash serve-unbound accepts by @dlovell in [#2773](https://github.com/xorq-labs/xorq/pull/2773)
+- Build literals holding nested temporals or binary values by @dlovell in [#2774](https://github.com/xorq-labs/xorq/pull/2774)
+- Pin a golden node_token per op type by @dlovell in [#2779](https://github.com/xorq-labs/xorq/pull/2779)
+- Return an empty array for a zero integer range step by @mesejo in [#2784](https://github.com/xorq-labs/xorq/pull/2784)
+- Reject unknown insert modes instead of appending by @mesejo in [#2785](https://github.com/xorq-labs/xorq/pull/2785)
+- Raise TypeError for non-table data in insert and upsert by @mesejo in [#2783](https://github.com/xorq-labs/xorq/pull/2783)
+- Deferred reads record dict and list reader kwargs by @mesejo in [#2470](https://github.com/xorq-labs/xorq/pull/2470)
+- Stop reading an exchange's input once the call has ended by @mesejo in [#2517](https://github.com/xorq-labs/xorq/pull/2517)
+- Write keypair env files in a form direnv can load by @dlovell in [#2786](https://github.com/xorq-labs/xorq/pull/2786)
+- Refuse two sessions' same-named tables on one ref by @dlovell in [#2782](https://github.com/xorq-labs/xorq/pull/2782)
+- List each backend once in the sidecar by @hussainsultan in [#2788](https://github.com/xorq-labs/xorq/pull/2788)
+- A composed-entry fixture and a sidecar size probe by @hussainsultan in [#2789](https://github.com/xorq-labs/xorq/pull/2789)
+
+## [0.5.2] - 2026-12-03
+### Details
+#### Changed
+- Reach fonts and the wordmark relative to the stylesheet by @hussainsultan in [#2744](https://github.com/xorq-labs/xorq/pull/2744)
+- Serve the docs at xorq.dev/opensource by @hussainsultan in [#2745](https://github.com/xorq-labs/xorq/pull/2745)
+- Move to xorq-datafusion 0.4.0 native TeeTableProvider by @mesejo in [#2765](https://github.com/xorq-labs/xorq/pull/2765)
+- Compile asof joins to DataFusion's native ASOF JOIN by @mesejo in [#2767](https://github.com/xorq-labs/xorq/pull/2767)
+- Compile argmax and argmin via ordered first_value by @mesejo in [#2768](https://github.com/xorq-labs/xorq/pull/2768)
+- Compile RowID as a zero-based row number by @mesejo in [#2769](https://github.com/xorq-labs/xorq/pull/2769)
+- Compile TimestampRange to DataFusion range() by @mesejo in [#2770](https://github.com/xorq-labs/xorq/pull/2770)
+- Compile ArrayZip to DataFusion arrays_zip by @mesejo in [#2772](https://github.com/xorq-labs/xorq/pull/2772)
+- Compile multi-quantiles as make_array of percentiles by @mesejo in [#2775](https://github.com/xorq-labs/xorq/pull/2775)
+- Document tz-aware calendar steps in range by @mesejo in [#2776](https://github.com/xorq-labs/xorq/pull/2776)
+
+#### Fixed
+- Quote database and catalog names in DDL by @mesejo in [#2723](https://github.com/xorq-labs/xorq/pull/2723)
+- Name the command when an exchange is unknown by @mesejo in [#2722](https://github.com/xorq-labs/xorq/pull/2722)
+- Cast to int8 and unsigned ints via arrow_cast by @mesejo in [#2725](https://github.com/xorq-labs/xorq/pull/2725)
+- Pin create_table from a zero-row DataFrame by @mesejo in [#2726](https://github.com/xorq-labs/xorq/pull/2726)
+- Raise TypeError for geography instead of asserting by @mesejo in [#2730](https://github.com/xorq-labs/xorq/pull/2730)
+- Keep nulls in month delta by @mesejo in [#2729](https://github.com/xorq-labs/xorq/pull/2729)
+- Drop duplicate self in FlightClient.upload by @mesejo in [#2728](https://github.com/xorq-labs/xorq/pull/2728)
+- Pass table name to pragma_table_info as a string literal by @mesejo in [#2727](https://github.com/xorq-labs/xorq/pull/2727)
+- List tables of the given database in list_tables by @mesejo in [#2731](https://github.com/xorq-labs/xorq/pull/2731)
+- Pin create_table into a second database by @mesejo in [#2732](https://github.com/xorq-labs/xorq/pull/2732)
+- Read the insert target's schema from its database by @mesejo in [#2733](https://github.com/xorq-labs/xorq/pull/2733)
+- Resolve the session's default catalog and schema by @mesejo in [#2734](https://github.com/xorq-labs/xorq/pull/2734)
+- Cover default-catalog drop and runtime SET by @mesejo in [#2735](https://github.com/xorq-labs/xorq/pull/2735)
+- Arrow_cast nested and try casts to int8/unsigned by @mesejo in [#2736](https://github.com/xorq-labs/xorq/pull/2736)
+- Raise on unknown command in get_exchange by @mesejo in [#2737](https://github.com/xorq-labs/xorq/pull/2737)
+- Arrow_cast uuid, json, inet and macaddr leaves as Utf8 by @mesejo in [#2738](https://github.com/xorq-labs/xorq/pull/2738)
+- Name the view on a qualified insert by @mesejo in [#2739](https://github.com/xorq-labs/xorq/pull/2739)
+- Arrow_try_cast to large string, decimal, timestamp by @mesejo in [#2740](https://github.com/xorq-labs/xorq/pull/2740)
+- Cast to struct, map, uuid, json, inet; emit TRY_CAST by @mesejo in [#2741](https://github.com/xorq-labs/xorq/pull/2741)
+- Make insert overwrite=True replace rows by @mesejo in [#2742](https://github.com/xorq-labs/xorq/pull/2742)
+- Abort upload_batches when the reader raises by @mesejo in [#2743](https://github.com/xorq-labs/xorq/pull/2743)
+- Compile DateDelta to the date_delta UDF by @mesejo in [#2747](https://github.com/xorq-labs/xorq/pull/2747)
+- Refuse distinct exchangers sharing a command by @mesejo in [#2748](https://github.com/xorq-labs/xorq/pull/2748)
+- Return the table written to database= from create_table and upsert by @mesejo in [#2746](https://github.com/xorq-labs/xorq/pull/2746)
+- Raise ValueError from create_table without obj or schema by @mesejo in [#2749](https://github.com/xorq-labs/xorq/pull/2749)
+- Compile date literals to Date32 by @mesejo in [#2751](https://github.com/xorq-labs/xorq/pull/2751)
+- Unpack a (catalog, database) tuple in table() by @mesejo in [#2750](https://github.com/xorq-labs/xorq/pull/2750)
+- Count whole weeks in week delta like duckdb by @mesejo in [#2752](https://github.com/xorq-labs/xorq/pull/2752)
+- Keep the table when create_table(overwrite=True) fails by @mesejo in [#2753](https://github.com/xorq-labs/xorq/pull/2753)
+- Cast create_table obj to the given schema by @mesejo in [#2754](https://github.com/xorq-labs/xorq/pull/2754)
+- Compute epoch_seconds on dates from day counts by @mesejo in [#2755](https://github.com/xorq-labs/xorq/pull/2755)
+- Raise on create_table(temp=True) by @mesejo in [#2756](https://github.com/xorq-labs/xorq/pull/2756)
+- Drop the pandas index when writing a DataFrame by @mesejo in [#2757](https://github.com/xorq-labs/xorq/pull/2757)
+- Execute a foreign expr on its own backend in writes by @mesejo in [#2758](https://github.com/xorq-labs/xorq/pull/2758)
+- Overwrite create_table in place in one commit by @mesejo in [#2759](https://github.com/xorq-labs/xorq/pull/2759)
+- Hash value nodes children-first without recursion by @mesejo in [#2762](https://github.com/xorq-labs/xorq/pull/2762)
+- Pin NULL integer to interval yields NULL by @mesejo in [#2760](https://github.com/xorq-labs/xorq/pull/2760)
+- Write train_test_splits unique_key in column order by @dlovell in [#2766](https://github.com/xorq-labs/xorq/pull/2766)
+- Pin Sample as a random() filter, not TABLESAMPLE by @mesejo in [#2771](https://github.com/xorq-labs/xorq/pull/2771)
+- Name nodes by their serialized form, not a SQL compile by @mesejo in [#2399](https://github.com/xorq-labs/xorq/pull/2399)
+- Bracket bitwise NOT so arithmetic on it is correct by @mesejo in [#2777](https://github.com/xorq-labs/xorq/pull/2777)
+- Bracket day-of-week index so arithmetic on it is correct by @mesejo in [#2780](https://github.com/xorq-labs/xorq/pull/2780)
+
+## [0.5.1] - 2026-11-24
+### Details
+#### Changed
+- Expose Profile and Profiles as xorq.profiles and on xorq.api by @mesejo in [#2684](https://github.com/xorq-labs/xorq/pull/2684)
+- Drop the no-op uncommitted-changes guard by @mesejo in [#2701](https://github.com/xorq-labs/xorq/pull/2701)
+- Tokenize attrs classes without __dasher_tokenize__ by their fields by @mesejo in [#2704](https://github.com/xorq-labs/xorq/pull/2704)
+- Stop re-running bare_install and scripts/ tests in the core runs by @mesejo in [#2707](https://github.com/xorq-labs/xorq/pull/2707)
+- Build without importing sklearn by @mesejo in [#2708](https://github.com/xorq-labs/xorq/pull/2708)
+- Cut the annex job's wall time by @mesejo in [#2706](https://github.com/xorq-labs/xorq/pull/2706)
+- Key deferred local reads on content md5 by default by @mesejo in [#2716](https://github.com/xorq-labs/xorq/pull/2716)
+
+#### Fixed
+- Run each exchange task on its own thread by @mesejo in [#2687](https://github.com/xorq-labs/xorq/pull/2687)
+- Flight_serve names the tables unless exactly one unbinds by @mesejo in [#2685](https://github.com/xorq-labs/xorq/pull/2685)
+- Write catalog state files atomically by @mesejo in [#2686](https://github.com/xorq-labs/xorq/pull/2686)
+- Map large_string and binary_view columns to SQL types by @mesejo in [#2541](https://github.com/xorq-labs/xorq/pull/2541)
+- Keep LargeString when inferring a parquet schema by @mesejo in [#2507](https://github.com/xorq-labs/xorq/pull/2507)
+- Create schema-only tables with LargeString columns by @mesejo in [#2697](https://github.com/xorq-labs/xorq/pull/2697)
+- Keep an entry's mtime when staging and getting it by @mesejo in [#2690](https://github.com/xorq-labs/xorq/pull/2690)
+- Stream on a cursor when every relation is allow-listed by @mesejo in [#2699](https://github.com/xorq-labs/xorq/pull/2699)
+- Create_table honours database= by @mesejo in [#2702](https://github.com/xorq-labs/xorq/pull/2702)
+- Bound the concurrent-writers test's process wait by @mesejo in [#2705](https://github.com/xorq-labs/xorq/pull/2705)
+- Give loaded sklearn estimators their list params back by @mesejo in [#2709](https://github.com/xorq-labs/xorq/pull/2709)
+- Build nested sklearn estimators with numpy params by @mesejo in [#2710](https://github.com/xorq-labs/xorq/pull/2710)
+- Stream LargeString columns at their declared width by @mesejo in [#2698](https://github.com/xorq-labs/xorq/pull/2698)
+- Replay --rebuild keeps rebased_from by @mesejo in [#2692](https://github.com/xorq-labs/xorq/pull/2692)
+- Key udxf command on its schemas by @mesejo in [#2711](https://github.com/xorq-labs/xorq/pull/2711)
+- Hash the training expr in Pipeline.fit by @mesejo in [#2712](https://github.com/xorq-labs/xorq/pull/2712)
+- Stamp cache keys from the table's own database by @mesejo in [#2713](https://github.com/xorq-labs/xorq/pull/2713)
+- Build test_complex tables in-test, not from R2 by @mesejo in [#2717](https://github.com/xorq-labs/xorq/pull/2717)
+- Tokenize numpy array-function dispatchers by @mesejo in [#2714](https://github.com/xorq-labs/xorq/pull/2714)
+- Key post_process_fn and udwf function in cache key by @mesejo in [#2715](https://github.com/xorq-labs/xorq/pull/2715)
+
+#### Removed
+- Remove a python UDF by its function name before re-registering by @mesejo in [#2703](https://github.com/xorq-labs/xorq/pull/2703)
+
+## [0.5.0] - 2026-11-17
+### Details
+#### Changed
+- Cancel superseded pull request runs by @mesejo in [#2632](https://github.com/xorq-labs/xorq/pull/2632)
+- Start only postgres, from the cached build, in examples and ibis-compat by @mesejo in [#2633](https://github.com/xorq-labs/xorq/pull/2633)
+- Keep Hacker News items between examples runs by @mesejo in [#2634](https://github.com/xorq-labs/xorq/pull/2634)
+- Run benchmarks only on push to main by @mesejo in [#2635](https://github.com/xorq-labs/xorq/pull/2635)
+- Drop the apt step that installs nothing the tests use by @mesejo in [#2640](https://github.com/xorq-labs/xorq/pull/2640)
+- Run the examples job under xdist by @mesejo in [#2639](https://github.com/xorq-labs/xorq/pull/2639)
+- Cache the ibis testing data between runs by @mesejo in [#2642](https://github.com/xorq-labs/xorq/pull/2642)
+- Run lowest-direct on the floor Python only for pull requests by @mesejo in [#2643](https://github.com/xorq-labs/xorq/pull/2643)
+- Stop starting postgres in the ibis compatibility jobs by @mesejo in [#2647](https://github.com/xorq-labs/xorq/pull/2647)
+- Start the test postgres from one composite action by @mesejo in [#2648](https://github.com/xorq-labs/xorq/pull/2648)
+- Restore test coverage the throughput changes dropped by @mesejo in [#2649](https://github.com/xorq-labs/xorq/pull/2649)
+- Select floor-sensitive flight tests by a dep_floor marker by @mesejo in [#2651](https://github.com/xorq-labs/xorq/pull/2651)
+- Resolve only declared backend names on xorq.api by @mesejo in [#2654](https://github.com/xorq-labs/xorq/pull/2654)
+- Run the flight tests in their own xorq_flight job by @mesejo in [#2652](https://github.com/xorq-labs/xorq/pull/2652)
+- Measure coverage with sys.monitoring by @mesejo in [#2658](https://github.com/xorq-labs/xorq/pull/2658)
+- Tee RemoteTable streams on datafusion with batchcorder-datafusion by @mesejo in [#2660](https://github.com/xorq-labs/xorq/pull/2660)
+- Stop presenting devcontainer as contributor setup by @dlovell in [#2668](https://github.com/xorq-labs/xorq/pull/2668)
+- Sync fragments with xorq-labs/xorq-envrcs by @dlovell in [#2670](https://github.com/xorq-labs/xorq/pull/2670)
+- Document the ls accessor by @mesejo in [#2688](https://github.com/xorq-labs/xorq/pull/2688)
+- Bump batchcorder to 0.1.4 by @mesejo in [#2695](https://github.com/xorq-labs/xorq/pull/2695)
+
+#### Fixed
+- Run the cached-fetcher template end to end once per push by @mesejo in [#2636](https://github.com/xorq-labs/xorq/pull/2636)
+- Run TUI tests on one storage backend by @mesejo in [#2637](https://github.com/xorq-labs/xorq/pull/2637)
+- Point example postgres connections at the job's own postgres by @mesejo in [#2638](https://github.com/xorq-labs/xorq/pull/2638)
+- Run the uv end-to-end catalog tests on git only by @mesejo in [#2641](https://github.com/xorq-labs/xorq/pull/2641)
+- Run storage-invariant catalog CLI tests on git only by @mesejo in [#2644](https://github.com/xorq-labs/xorq/pull/2644)
+- Run the build-and-run tests in-process by @mesejo in [#2645](https://github.com/xorq-labs/xorq/pull/2645)
+- Install git-annex from the annex extra in the catalog job by @mesejo in [#2646](https://github.com/xorq-labs/xorq/pull/2646)
+- Run ibis_utils tests in core by declaring ibis's duckdb extra by @mesejo in [#2650](https://github.com/xorq-labs/xorq/pull/2650)
+- Refuse a repeated -a and warn on a conflicting consumed --rename by @mesejo in [#2655](https://github.com/xorq-labs/xorq/pull/2655)
+- Drive the unfinished exchange from one thread by @mesejo in [#2653](https://github.com/xorq-labs/xorq/pull/2653)
+- Refuse a repeated -a on compose, join and union by @mesejo in [#2656](https://github.com/xorq-labs/xorq/pull/2656)
+- Say where rebase --profile looks for a stored profile by @mesejo in [#2657](https://github.com/xorq-labs/xorq/pull/2657)
+- Read a query's schema from its plan, not a temporary view by @mesejo in [#2661](https://github.com/xorq-labs/xorq/pull/2661)
+- Render a qualified table location in the backend's dialect by @mesejo in [#2662](https://github.com/xorq-labs/xorq/pull/2662)
+- Keep Table.sql's own WITH RECURSIVE ahead of the hoisted CTEs by @mesejo in [#2664](https://github.com/xorq-labs/xorq/pull/2664)
+- Register memtables before Table.sql probes the query schema by @mesejo in [#2665](https://github.com/xorq-labs/xorq/pull/2665)
+- Keep CTE options when Table.sql hoists a query's CTEs by @mesejo in [#2666](https://github.com/xorq-labs/xorq/pull/2666)
+- Follow only string node_refs, and none inside literal data by @mayuriphad in [#2667](https://github.com/xorq-labs/xorq/pull/2667)
+- A fitted model's key carries its training relations by @dlovell in [#2671](https://github.com/xorq-labs/xorq/pull/2671)
+- Accept temp=True in create_table by @mesejo in [#2679](https://github.com/xorq-labs/xorq/pull/2679)
+- Read csv through the default backend by @mesejo in [#2680](https://github.com/xorq-labs/xorq/pull/2680)
+- Read_record_batches returns the table it ingested into by @mesejo in [#2681](https://github.com/xorq-labs/xorq/pull/2681)
+- Ingest record batches through a staged parquet file by @mesejo in [#2682](https://github.com/xorq-labs/xorq/pull/2682)
+- Leave sources on separate connections unfused by @mesejo in [#2683](https://github.com/xorq-labs/xorq/pull/2683)
+- Keep a scalar UDF's config through build and load by @mesejo in [#2678](https://github.com/xorq-labs/xorq/pull/2678)
+- Cast narrow-integer UDF arguments to their declared type by @mesejo in [#2689](https://github.com/xorq-labs/xorq/pull/2689)
+- Rebuild asof join links through asof_join by @mesejo in [#2694](https://github.com/xorq-labs/xorq/pull/2694)
+
+## [0.4.12] - 2026-11-11
+### Details
+#### Changed
+- Stream uploads into ADBC-ingesting backends by @mesejo in [#2568](https://github.com/xorq-labs/xorq/pull/2568)
+- Give check-sources --json leaves a node_ref, profile and paths by @mesejo in [#2571](https://github.com/xorq-labs/xorq/pull/2571)
+- Cache just and the gizmosql server binary instead of downloading them by @mesejo in [#2573](https://github.com/xorq-labs/xorq/pull/2573)
+- Name each entry on stderr while check-sources --json sweeps by @mesejo in [#2572](https://github.com/xorq-labs/xorq/pull/2572)
+- Record the check-sources and rebase design by @mesejo in [#2598](https://github.com/xorq-labs/xorq/pull/2598)
+- Check-sources help no longer says pinned bytes are archived by @mesejo in [#2599](https://github.com/xorq-labs/xorq/pull/2599)
+- Rebase --swap re-points a table source by @mesejo in [#2610](https://github.com/xorq-labs/xorq/pull/2610)
+- Refuse a swap beside an unswapped source that drifted by @mesejo in [#2613](https://github.com/xorq-labs/xorq/pull/2613)
+- Rebase --swap re-points an external read to a new path by @mesejo in [#2616](https://github.com/xorq-labs/xorq/pull/2616)
+- Let --rename combine with --swap, by the old name by @mesejo in [#2615](https://github.com/xorq-labs/xorq/pull/2615)
+- Record each --swap in the rebased entry by @mesejo in [#2619](https://github.com/xorq-labs/xorq/pull/2619)
+- Rebase --swap carries a new file into a bundled read by @mesejo in [#2617](https://github.com/xorq-labs/xorq/pull/2617)
+- Move swapped sources to a stored --profile connection by @mesejo in [#2620](https://github.com/xorq-labs/xorq/pull/2620)
+- Compile a rebased entry per backend before cataloging it by @mesejo in [#2622](https://github.com/xorq-labs/xorq/pull/2622)
+
+#### Fixed
+- Accept a list of paths in deferred_read_parquet/csv by @mesejo in [#2369](https://github.com/xorq-labs/xorq/pull/2369)
+- Pin that an ingesting backend's type mapping is not drift by @mesejo in [#2574](https://github.com/xorq-labs/xorq/pull/2574)
+- Check-sources footer counts a table-missing entry as drifted by @mayuriphad in [#2466](https://github.com/xorq-labs/xorq/pull/2466)
+- Count check-sources footer entries by their rolled-up state by @mesejo in [#2597](https://github.com/xorq-labs/xorq/pull/2597)
+- Serialize an expression in one post-order pass by @mesejo in [#2397](https://github.com/xorq-labs/xorq/pull/2397)
+- Load_expr no longer recurses once per node by @mesejo in [#2350](https://github.com/xorq-labs/xorq/pull/2350)
+- Check-sources counts a relocated pin as pinned by @mesejo in [#2600](https://github.com/xorq-labs/xorq/pull/2600)
+- Cache key works on tables without an id column by @mesejo in [#2601](https://github.com/xorq-labs/xorq/pull/2601)
+- Cache key works on views and WITHOUT ROWID tables by @mesejo in [#2602](https://github.com/xorq-labs/xorq/pull/2602)
+- Compile strftime, string parsing, as_interval and bucket by @mesejo in [#2603](https://github.com/xorq-labs/xorq/pull/2603)
+- Group by a key that shadows a column without hiding it by @mesejo in [#2608](https://github.com/xorq-labs/xorq/pull/2608)
+- A rebase refused once its hash is derived reports it by @mesejo in [#2605](https://github.com/xorq-labs/xorq/pull/2605)
+- Give each catalog test its own content cache by @mesejo in [#2606](https://github.com/xorq-labs/xorq/pull/2606)
+- A synced rebase, pin or unpin that stops says what is left to push by @mesejo in [#2607](https://github.com/xorq-labs/xorq/pull/2607)
+- Refuse a swap under a SQL view by @mesejo in [#2611](https://github.com/xorq-labs/xorq/pull/2611)
+- Pin that a rebase copies a bundled read from the old archive by @mesejo in [#2612](https://github.com/xorq-labs/xorq/pull/2612)
+- Rebase --swap --json prints its document by @mesejo in [#2614](https://github.com/xorq-labs/xorq/pull/2614)
+- Pin that a swap re-points a namespaced table by @mesejo in [#2618](https://github.com/xorq-labs/xorq/pull/2618)
+- Open a --profile destination without creating its sqlite database by @mesejo in [#2621](https://github.com/xorq-labs/xorq/pull/2621)
+- Key a bundled read apart from an external read at its member path by @mesejo in [#2623](https://github.com/xorq-labs/xorq/pull/2623)
+- Refuse a --profile move that only re-points a read's connection by @mesejo in [#2624](https://github.com/xorq-labs/xorq/pull/2624)
+- Build the bundled-read keying entry on one connection by @mesejo in [#2628](https://github.com/xorq-labs/xorq/pull/2628)
+- Pin that a swap re-points every binding sharing one key by @mesejo in [#2627](https://github.com/xorq-labs/xorq/pull/2627)
+- Compile a UDF's computed argument in the rebase compile check by @mesejo in [#2625](https://github.com/xorq-labs/xorq/pull/2625)
+- Allow a --profile move beside a payload that runs on its own by @mesejo in [#2626](https://github.com/xorq-labs/xorq/pull/2626)
+- Close the --profile connection when a rebase returns by @mesejo in [#2630](https://github.com/xorq-labs/xorq/pull/2630)
+- Move every source off a gone database with --profile by @mesejo in [#2629](https://github.com/xorq-labs/xorq/pull/2629)
+
+#### Removed
+- Delete four tests that duplicate another test verbatim by @mesejo in [#2569](https://github.com/xorq-labs/xorq/pull/2569)
+
+## New Contributors
+* @mayuriphad made their first contribution in [#2466](https://github.com/xorq-labs/xorq/pull/2466)
+## [0.4.11] - 2026-11-03
+### Details
+#### Added
+- Add xorq catalog rebase --json by @mesejo in [#2356](https://github.com/xorq-labs/xorq/pull/2356)
+
+#### Changed
+- Drop the Ibis mentions by @mesejo in [#2549](https://github.com/xorq-labs/xorq/pull/2549)
+- Describe Xorq as an IR, a ledger and a CLI by @mesejo in [#2552](https://github.com/xorq-labs/xorq/pull/2552)
+- Rebase --dry-run, --no-add, and rebased_from provenance by @mesejo in [#2354](https://github.com/xorq-labs/xorq/pull/2354)
+- Rebase reports every outcome explicitly by @mesejo in [#2358](https://github.com/xorq-labs/xorq/pull/2358)
+- Refresh_schemas follows a renamed column under a mark by @mesejo in [#2554](https://github.com/xorq-labs/xorq/pull/2554)
+- Rebase --rename for a source bound once by @mesejo in [#2359](https://github.com/xorq-labs/xorq/pull/2359)
+- Report rebase renames in --json by @mesejo in [#2555](https://github.com/xorq-labs/xorq/pull/2555)
+- Rebase --rename across a source's bindings by @mesejo in [#2556](https://github.com/xorq-labs/xorq/pull/2556)
+- Gate formatting on the merge path by @mesejo in [#2280](https://github.com/xorq-labs/xorq/pull/2280)
+- Record that cache storage is not build identity by @mesejo in [#2511](https://github.com/xorq-labs/xorq/pull/2511)
+
+#### Fixed
+- Never match a null join key with a null key by @mesejo in [#2544](https://github.com/xorq-labs/xorq/pull/2544)
+- Rebase reports a failed push as its own outcome, exit 5 by @mesejo in [#2551](https://github.com/xorq-labs/xorq/pull/2551)
+- Name the hash or tag when no node matches by @mesejo in [#2524](https://github.com/xorq-labs/xorq/pull/2524)
+- Run the self-join properties on pandas and sqlite by @mesejo in [#2565](https://github.com/xorq-labs/xorq/pull/2565)
+- EntryReport reports an unreadable record instead of raising by @theluckystrike in [#2553](https://github.com/xorq-labs/xorq/pull/2553)
+- EntryReport covers every probed leaf, one verdict rule by @mesejo in [#2566](https://github.com/xorq-labs/xorq/pull/2566)
+- Deferred_read_csv infers the schema with the reader kwargs by @mesejo in [#2478](https://github.com/xorq-labs/xorq/pull/2478)
+- Fold every read kwarg but path, location and name into Read identity by @mesejo in [#2480](https://github.com/xorq-labs/xorq/pull/2480)
+- Let ctx.exit and Abort through the CLI error handlers by @mesejo in [#2526](https://github.com/xorq-labs/xorq/pull/2526)
+- Key and write a same-cache stack once, as its innermost node by @mesejo in [#2386](https://github.com/xorq-labs/xorq/pull/2386)
+- Pin key agreement across every CachedNode keying site by @mesejo in [#2385](https://github.com/xorq-labs/xorq/pull/2385)
+
+## New Contributors
+* @theluckystrike made their first contribution in [#2553](https://github.com/xorq-labs/xorq/pull/2553)
+## [0.4.10] - 2026-10-27
+### Details
+#### Added
+- Add ShutdownAction so a served process can be stopped remotely by @mesejo in [#2506](https://github.com/xorq-labs/xorq/pull/2506)
+- Add reads accessor listing Read nodes by @mesejo in [#2508](https://github.com/xorq-labs/xorq/pull/2508)
+- Add read_record_batches to the datafusion backend by @mesejo in [#2514](https://github.com/xorq-labs/xorq/pull/2514)
+- Add Hypothesis and a pandas-vs-duckdb numeric property by @mesejo in [#2520](https://github.com/xorq-labs/xorq/pull/2520)
+
+#### Changed
+- Explicit write mode for uploads by @mesejo in [#2515](https://github.com/xorq-labs/xorq/pull/2515)
+- Open with the IR, ledger and CLI, and refresh the walkthrough by @hussainsultan in [#2502](https://github.com/xorq-labs/xorq/pull/2502)
+- Rebase moves no alias unless asked; pin/unpin refuse -a on another entry by @mesejo in [#2348](https://github.com/xorq-labs/xorq/pull/2348)
+- Merge the duplicate table translate arms by @mesejo in [#2522](https://github.com/xorq-labs/xorq/pull/2522)
+- Document the review gate, draft publish and PyPI check
+
+#### Fixed
+- Accept non-identifier column names in pandas UDF schemas by @mesejo in [#2494](https://github.com/xorq-labs/xorq/pull/2494)
+- Keep column order in schema and struct registry refs by @mesejo in [#2495](https://github.com/xorq-labs/xorq/pull/2495)
+- Render zero-arg window functions and xorq relations by @mesejo in [#2503](https://github.com/xorq-labs/xorq/pull/2503)
+- Round-trip window functions and stop crashing on FlightExpr by @mesejo in [#2504](https://github.com/xorq-labs/xorq/pull/2504)
+- Compile exact Quantile on the datafusion backend by @mesejo in [#2505](https://github.com/xorq-labs/xorq/pull/2505)
+- Order make_udxf output by the declared schema out by @mesejo in [#2509](https://github.com/xorq-labs/xorq/pull/2509)
+- Name the view when inserting into one by @mesejo in [#2510](https://github.com/xorq-labs/xorq/pull/2510)
+- Pin serve and build-stability hashes in per-file snapshots by @mesejo in [#2513](https://github.com/xorq-labs/xorq/pull/2513)
+- Re-bind a closed server's port with SO_REUSEADDR by @mesejo in [#2516](https://github.com/xorq-labs/xorq/pull/2516)
+- Log generator handler errors and name a rejected input schema by @mesejo in [#2518](https://github.com/xorq-labs/xorq/pull/2518)
+- Connect_env reads the environment when it connects by @mesejo in [#2530](https://github.com/xorq-labs/xorq/pull/2530)
+- Convert time columns to datetime.time values by @mesejo in [#2393](https://github.com/xorq-labs/xorq/pull/2393)
+- Write less to disk during a test run by @mesejo in [#2529](https://github.com/xorq-labs/xorq/pull/2529)
+- Compare test_date_now against the UTC date by @mesejo in [#2523](https://github.com/xorq-labs/xorq/pull/2523)
+- Execute table() against its own database and catalog by @mesejo in [#2535](https://github.com/xorq-labs/xorq/pull/2535)
+- Ignore line endings when compose compares requirements.txt by @mesejo in [#2525](https://github.com/xorq-labs/xorq/pull/2525)
+- Keep the snapshot pin through build and load by @mesejo in [#2536](https://github.com/xorq-labs/xorq/pull/2536)
+- Bind a join chain's computed key left when joined to itself by @mesejo in [#2540](https://github.com/xorq-labs/xorq/pull/2540)
+- Bind fields of an earlier join chain to the extended chain by @mesejo in [#2545](https://github.com/xorq-labs/xorq/pull/2545)
+- Bind nullable memtable columns as Python scalars by @mesejo in [#2543](https://github.com/xorq-labs/xorq/pull/2543)
+- Harden release.sh breaking-change check and argument handling
+
+## [0.4.9] - 2026-10-20
+### Details
+#### Changed
+- Judge pull requests against a same-runner baseline by @mesejo in [#2435](https://github.com/xorq-labs/xorq/pull/2435)
+- Drop dead expected_tables from the xorq_datafusion conftest by @mesejo in [#2456](https://github.com/xorq-labs/xorq/pull/2456)
+- Replace the common/utils conftest symlink with the three fixtures it uses by @mesejo in [#2468](https://github.com/xorq-labs/xorq/pull/2468)
+- One psycopg batch loop for the vendored reader and the ADBC fallback by @mesejo in [#2469](https://github.com/xorq-labs/xorq/pull/2469)
+- One default-binding rule for params when recording SQL by @mesejo in [#2475](https://github.com/xorq-labs/xorq/pull/2475)
+- Compile date minus date to a day interval by @mesejo in [#2486](https://github.com/xorq-labs/xorq/pull/2486)
+- Run refresh_schemas through replace_nodes by @mesejo in [#2490](https://github.com/xorq-labs/xorq/pull/2490)
+- Start the gated pre-release publish from a release-* push by @mesejo in [#2379](https://github.com/xorq-labs/xorq/pull/2379)
+- Describe the push-triggered release flow and recovery
+
+#### Fixed
+- Sort over a subquery when an output alias shadows a sort column by @mesejo in [#2444](https://github.com/xorq-labs/xorq/pull/2444)
+- Order the outer select by the sort keys of its subquery by @mesejo in [#2452](https://github.com/xorq-labs/xorq/pull/2452)
+- Join on a column selected over a join chain by @mesejo in [#2446](https://github.com/xorq-labs/xorq/pull/2446)
+- Load unordered window functions nested in other ops by @mesejo in [#2445](https://github.com/xorq-labs/xorq/pull/2445)
+- Weight CTE scans by reference count when sizing the stream cache by @mesejo in [#2454](https://github.com/xorq-labs/xorq/pull/2454)
+- Spell out the columns of a star selection over a physical table by @mesejo in [#2455](https://github.com/xorq-labs/xorq/pull/2455)
+- Refuse DISTINCT ordered by a column the projection drops by @mesejo in [#2451](https://github.com/xorq-labs/xorq/pull/2451)
+- Skip output metrics when the output path is not a regular file by @mesejo in [#2453](https://github.com/xorq-labs/xorq/pull/2453)
+- Round() keeps nulls and rounds ties away from zero by @mesejo in [#2459](https://github.com/xorq-labs/xorq/pull/2459)
+- Make between yield null for a null operand by @mesejo in [#2460](https://github.com/xorq-labs/xorq/pull/2460)
+- Postgres execute imports the vendored pandas converter by @mesejo in [#2461](https://github.com/xorq-labs/xorq/pull/2461)
+- Round() keeps NA on nullable floats and rounds digit ties away from zero by @mesejo in [#2463](https://github.com/xorq-labs/xorq/pull/2463)
+- Filter drops the rows of a null-bearing string predicate by @mesejo in [#2464](https://github.com/xorq-labs/xorq/pull/2464)
+- Round(digits) converts integers once and survives digit counts outside the float range by @mesejo in [#2465](https://github.com/xorq-labs/xorq/pull/2465)
+- A null string stays null through a negated predicate and the regex kernels by @mesejo in [#2467](https://github.com/xorq-labs/xorq/pull/2467)
+- One ingest_kwargs route for ADBC options on read_csv and read_parquet by @mesejo in [#2462](https://github.com/xorq-labs/xorq/pull/2462)
+- Leave the cache unbounded for a PARTITION BY-only window on duckdb by @mesejo in [#2471](https://github.com/xorq-labs/xorq/pull/2471)
+- Key HTTP modification-time reads on ETag as well by @mesejo in [#2473](https://github.com/xorq-labs/xorq/pull/2473)
+- Discover defaulted params behind into_backend when recording SQL by @Jah-yee in [#2375](https://github.com/xorq-labs/xorq/pull/2375)
+- Bound the exchange error message so it fits gRPC's status metadata by @mesejo in [#2479](https://github.com/xorq-labs/xorq/pull/2479)
+- Parse largestring, binaryview, unknown and geospatial from their own str() by @mesejo in [#2472](https://github.com/xorq-labs/xorq/pull/2472)
+- Pin three fixes already on main for the issues they close by @mesejo in [#2482](https://github.com/xorq-labs/xorq/pull/2482)
+- Pin fixes already on main for the issues they close by @mesejo in [#2483](https://github.com/xorq-labs/xorq/pull/2483)
+- Resolve deferred reads when scanning a registered cross-backend table by @mesejo in [#2484](https://github.com/xorq-labs/xorq/pull/2484)
+- Restore the UDF namespace when a scalar UDF is loaded from yaml by @mesejo in [#2477](https://github.com/xorq-labs/xorq/pull/2477)
+- Pin that an empty UDF namespace writes no yaml key by @mesejo in [#2487](https://github.com/xorq-labs/xorq/pull/2487)
+- Keep the named view so Table.sql resolves over into_backend and alias by @mesejo in [#2485](https://github.com/xorq-labs/xorq/pull/2485)
+- Record attached databases in the profile so a build loads by @mesejo in [#2488](https://github.com/xorq-labs/xorq/pull/2488)
+- Recognize truncated RemoteTable names in get_uid_prefix by @mesejo in [#2491](https://github.com/xorq-labs/xorq/pull/2491)
+- Name pandas_df aggregate nodes from the stable UDF name by @mesejo in [#2489](https://github.com/xorq-labs/xorq/pull/2489)
+
+#### Removed
+- Delete small dead symbols by @mesejo in [#2439](https://github.com/xorq-labs/xorq/pull/2439)
+
+## New Contributors
+* @Jah-yee made their first contribution in [#2375](https://github.com/xorq-labs/xorq/pull/2375)
+## [0.4.8] - 2026-10-15
+### Details
+#### Added
+- Add hosted presigned content store by @dlovell in [#2403](https://github.com/xorq-labs/xorq/pull/2403)
+
+#### Changed
+- Drop _build_insert_template, identical to the base by @mesejo in [#2400](https://github.com/xorq-labs/xorq/pull/2400)
+- Consolidate duplicated executor visits by @mesejo in [#2406](https://github.com/xorq-labs/xorq/pull/2406)
+- Drop udf.py, import the vendored vectorized decorators by @mesejo in [#2423](https://github.com/xorq-labs/xorq/pull/2423)
+- Drop from_dataframe, tests build the table via connect by @mesejo in [#2426](https://github.com/xorq-labs/xorq/pull/2426)
+- Merge BasePandasBackend into Backend, delete dead members by @mesejo in [#2429](https://github.com/xorq-labs/xorq/pull/2429)
+- Drop the cache and memtable hook overrides by @mesejo in [#2441](https://github.com/xorq-labs/xorq/pull/2441)
+- Rebase reports a conflict as its own outcome by @mesejo in [#2349](https://github.com/xorq-labs/xorq/pull/2349)
+  - A conflict is now returned as `RebaseStatus.CONFLICT` instead of raised, and `UnmatchedSourceError` exits 1 (was 4).
+
+#### Fixed
+- Key a CachedNode once, from the parent as written by @mesejo in [#2381](https://github.com/xorq-labs/xorq/pull/2381)
+- Register the Table conversion under its real module path by @mesejo in [#2401](https://github.com/xorq-labs/xorq/pull/2401)
+- Execute SelfReference, so Table.view() runs on pandas by @mesejo in [#2404](https://github.com/xorq-labs/xorq/pull/2404)
+- Keep csv reader options out of the ADBC ingest call by @mesejo in [#2405](https://github.com/xorq-labs/xorq/pull/2405)
+- Rank over a null key, honouring direction and null placement by @mesejo in [#2412](https://github.com/xorq-labs/xorq/pull/2412)
+- Group_concat joins non-strings and skips nulls when filtered by @mesejo in [#2413](https://github.com/xorq-labs/xorq/pull/2413)
+- Percent_rank is 0 on a single-row partition, not NaN by @mesejo in [#2410](https://github.com/xorq-labs/xorq/pull/2410)
+- Cume_dist counts rows at or below the key, as SQL does by @mesejo in [#2411](https://github.com/xorq-labs/xorq/pull/2411)
+- Rank-family window functions follow the window's order by @mesejo in [#2414](https://github.com/xorq-labs/xorq/pull/2414)
+- Hoist the shared sqlite world fixture to conftest by @mesejo in [#2424](https://github.com/xorq-labs/xorq/pull/2424)
+- Share the UDWF evaluators between both API tests by @mesejo in [#2425](https://github.com/xorq-labs/xorq/pull/2425)
+- Import the udxf test helpers from the flight conftest by @mesejo in [#2428](https://github.com/xorq-labs/xorq/pull/2428)
+- One fit_scaled fixture replaces fourteen inline pipeline fits by @mesejo in [#2427](https://github.com/xorq-labs/xorq/pull/2427)
+- Has_operation reports reductions and visitor-handled ops by @mesejo in [#2431](https://github.com/xorq-labs/xorq/pull/2431)
+- Drop_table(force=True) before the schema was ever read by @mesejo in [#2432](https://github.com/xorq-labs/xorq/pull/2432)
+- TimestampTruncate and DateTruncate accept a scalar operand by @mesejo in [#2434](https://github.com/xorq-labs/xorq/pull/2434)
+- Create_table(overwrite=True) drops the stale cached schema by @mesejo in [#2433](https://github.com/xorq-labs/xorq/pull/2433)
+- One into_backend fan-out suite over duckdb and xorq_datafusion by @mesejo in [#2437](https://github.com/xorq-labs/xorq/pull/2437)
+- Dedupe helpers copied between test modules by @mesejo in [#2438](https://github.com/xorq-labs/xorq/pull/2438)
+- Test_into_backend stops shadowing the root pg fixture by @mesejo in [#2440](https://github.com/xorq-labs/xorq/pull/2440)
+- One xorq connection fixture family in the root conftest by @mesejo in [#2442](https://github.com/xorq-labs/xorq/pull/2442)
+- Drop dead fixture aliases, memoize executed frames, register the frame tables by @mesejo in [#2443](https://github.com/xorq-labs/xorq/pull/2443)
+
+#### Removed
+- Remove the downstream boring-semantic-layer workflow by @mesejo in [#2416](https://github.com/xorq-labs/xorq/pull/2416)
+- Delete core test_numeric.py, a copy of the xorq_datafusion suite by @mesejo in [#2417](https://github.com/xorq-labs/xorq/pull/2417)
+- Delete the test_filtering_join copy in test_execute by @mesejo in [#2418](https://github.com/xorq-labs/xorq/pull/2418)
+- Delete four fixtures and a helper nothing requests by @mesejo in [#2419](https://github.com/xorq-labs/xorq/pull/2419)
+- Delete the unreferenced pretrained_model fixture files by @mesejo in [#2420](https://github.com/xorq-labs/xorq/pull/2420)
+- Delete the twelve scaler tests the parametrized one covers by @mesejo in [#2422](https://github.com/xorq-labs/xorq/pull/2422)
+- Remove kernel entries dispatch can never reach by @mesejo in [#2436](https://github.com/xorq-labs/xorq/pull/2436)
+
+## [0.4.7] - 2026-10-13
+### Details
+#### Added
+- Add scripts/release.sh for steps 1-6 of the release flow by @mesejo in [#2378](https://github.com/xorq-labs/xorq/pull/2378)
+
+#### Changed
+- Restore autolabeler and label breaking changes by @mesejo in [#2364](https://github.com/xorq-labs/xorq/pull/2364)
+- Match categories by title, label fork PRs by @mesejo in [#2366](https://github.com/xorq-labs/xorq/pull/2366)
+
+#### Fixed
+- Render compile() from a copy so shared sqlglot nodes are not mutated by @mesejo in [#2380](https://github.com/xorq-labs/xorq/pull/2380)
+- Uniform type handling across read_csv and read_json by @mesejo in [#2368](https://github.com/xorq-labs/xorq/pull/2368)
+- Stop TimestampBucket editing the shared offset node by @mesejo in [#2388](https://github.com/xorq-labs/xorq/pull/2388)
+- Read_csv honours the schema deferred_read_csv records by @mesejo in [#2363](https://github.com/xorq-labs/xorq/pull/2363)
+- Bucket offsets shift the date_bin origin forward by @mesejo in [#2389](https://github.com/xorq-labs/xorq/pull/2389)
+- Read_csv accepts schema=, csv readers spell it once by @mesejo in [#2390](https://github.com/xorq-labs/xorq/pull/2390)
+- CASE accepts conditions from nullable columns by @mesejo in [#2392](https://github.com/xorq-labs/xorq/pull/2392)
+- Csv intervals convert integers apart from fractions by @mesejo in [#2391](https://github.com/xorq-labs/xorq/pull/2391)
+
+## [0.4.6] - 2026-10-06
+### Details
+#### Changed
+- Minimal Redshift backend over a psycopg baseline by @dlovell in [#2332](https://github.com/xorq-labs/xorq/pull/2332)
+- Put the Unreleased placeholder in the git-cliff header by @mesejo in [#2376](https://github.com/xorq-labs/xorq/pull/2376)
+
+#### Fixed
+- Compile Redshift as Redshift, not as PostgreSQL by @dlovell in [#2333](https://github.com/xorq-labs/xorq/pull/2333)
+- Refuse Redshift freshness keys and make its snapshot key schema-aware by @dlovell in [#2335](https://github.com/xorq-labs/xorq/pull/2335)
+- Introspect through svv_all_columns, not pg_catalog by @dlovell in [#2336](https://github.com/xorq-labs/xorq/pull/2336)
+
+## [0.4.5] - 2026-09-29
+### Details
+#### Added
+- Add xorq catalog rebase by @mesejo in [#2346](https://github.com/xorq-labs/xorq/pull/2346)
+
+#### Changed
+- Apply the new xorq.dev Quarto theme by @mesejo in [#2328](https://github.com/xorq-labs/xorq/pull/2328)
+- Refresh a loaded build over its drifted sources by @mesejo in [#2337](https://github.com/xorq-labs/xorq/pull/2337)
+- New landing page + header parity with xorq.dev, social cards, mobile logo fix by @hussainsultan in [#2343](https://github.com/xorq-labs/xorq/pull/2343)
+
+#### Fixed
+- The GCS example and its CI path were never exercised by @dlovell in [#2334](https://github.com/xorq-labs/xorq/pull/2334)
+- Give each cache writer its own temp path by @dlovell in [#2329](https://github.com/xorq-labs/xorq/pull/2329)
+- Don't treat a failed introspection probe as a missing table by @dlovell in [#2330](https://github.com/xorq-labs/xorq/pull/2330)
+- Pin that refresh leaves bundled sources as loaded by @mesejo in [#2344](https://github.com/xorq-labs/xorq/pull/2344)
+- Clone() and the module-level connect() both raised TypeError by @dlovell in [#2345](https://github.com/xorq-labs/xorq/pull/2345)
+
+## [0.4.4] - 2026-09-22
+### Details
+#### Added
+- Add check-sources for database-table drift by @mesejo in [#2304](https://github.com/xorq-labs/xorq/pull/2304)
+
+#### Changed
+- Check-sources reports drift for file and object-store reads by @mesejo in [#2307](https://github.com/xorq-labs/xorq/pull/2307)
+- Check-sources --json emits a machine-readable drift report by @mesejo in [#2312](https://github.com/xorq-labs/xorq/pull/2312)
+- Read a source-drift report by @mesejo in [#2317](https://github.com/xorq-labs/xorq/pull/2317)
+
+#### Fixed
+- Reattach the one dead style pragma and gate style on the merge path by @mesejo in [#2278](https://github.com/xorq-labs/xorq/pull/2278)
+- Keep check-sources from creating a database file by @mesejo in [#2306](https://github.com/xorq-labs/xorq/pull/2306)
+
+## [0.4.3] - 2026-09-17
+### Details
+#### Added
+- Add read_delta, fix the deltalake install hint by @mesejo in [#2289](https://github.com/xorq-labs/xorq/pull/2289)
+
+#### Changed
+- Drop dead xorq-style pragmas, ignore reformat in blame by @mesejo in [#2279](https://github.com/xorq-labs/xorq/pull/2279)
+- Name the serialized node keys with enums by @mesejo in [#2302](https://github.com/xorq-labs/xorq/pull/2302)
+- Read build dump files through one helper by @mesejo in [#2303](https://github.com/xorq-labs/xorq/pull/2303)
+- Extract source leaves from an unloadable build record by @mesejo in [#2301](https://github.com/xorq-labs/xorq/pull/2301)
+
+#### Fixed
+- Drop pandas schema metadata on registration by @mesejo in [#2277](https://github.com/xorq-labs/xorq/pull/2277)
+- Fix vale prose findings by @mesejo in [#2292](https://github.com/xorq-labs/xorq/pull/2292)
+
+## [0.4.2] - 2026-09-10
+### Details
+#### Changed
+- Correct three defects in the Release Flow steps by @dlovell in [#2272](https://github.com/xorq-labs/xorq/pull/2272)
+- Make blame.ignoreRevsFile discoverable and automatic by @dlovell in [#2275](https://github.com/xorq-labs/xorq/pull/2275)
+- Format with ruff by @ray1097 in [#2274](https://github.com/xorq-labs/xorq/pull/2274)
+
+## New Contributors
+* @ray1097 made their first contribution in [#2274](https://github.com/xorq-labs/xorq/pull/2274)
+
+## [0.4.1] - 2026-09-01
+### Details
+#### Fixed
+- Make cases deferrable by @hussainsultan in [#2265](https://github.com/xorq-labs/xorq/pull/2265)
+- Declare packaging, numpy, pygments and xxhash as runtime dependencies by @dlovell in [#2268](https://github.com/xorq-labs/xorq/pull/2268)
+
+## [0.4.0] - 2026-08-25
+### Details
+#### Added
+- Add Xorq in 60 seconds README guide by @kannandreams in [#2256](https://github.com/xorq-labs/xorq/pull/2256)
+- Add join/union commands for combining build artifacts and catalog entries by @dlovell in [#2258](https://github.com/xorq-labs/xorq/pull/2258)
+
+#### Changed
+- Declarative secret keys via Backend._secret_key_sources by @dlovell in [#2184](https://github.com/xorq-labs/xorq/pull/2184)
+- Top up tier 2 from an imported backend's static _secret_keys by @dlovell in [#2226](https://github.com/xorq-labs/xorq/pull/2226)
+- Update comparison section by @hussainsultan in [#2245](https://github.com/xorq-labs/xorq/pull/2245)
+
+#### Fixed
+- Surface exchange failures instead of hanging or returning empty by @dlovell in [#2231](https://github.com/xorq-labs/xorq/pull/2231)
+- Drop MetricComputation.__module__ property so builds can load by @dlovell in [#2233](https://github.com/xorq-labs/xorq/pull/2233)
+- Exclude FlightExpr/FlightUDXF names from the snapshot hash by @dlovell in [#2230](https://github.com/xorq-labs/xorq/pull/2230)
+- **Breaking:** Failing splits abort the exchange — excepts_print_exc defaults to reraise by @dlovell in [#2242](https://github.com/xorq-labs/xorq/pull/2242)
+- Record query relations in build metadata and order the SQL DAG from them by @hussainsultan in [#2225](https://github.com/xorq-labs/xorq/pull/2225)
+
+## New Contributors
+* @kannandreams made their first contribution in [#2256](https://github.com/xorq-labs/xorq/pull/2256)
+
 ## [0.3.39] - 2026-08-11
 ### Details
 #### Changed

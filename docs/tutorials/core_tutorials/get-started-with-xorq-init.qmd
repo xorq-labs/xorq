@@ -138,7 +138,7 @@ You'll get a new directory next to the old one:
 ls -1 builds
 ```
 
-Nothing is overwritten. Re-running `xorq uv build` with no changes returns the same hash, no new directory.
+Editing the pipeline never overwrites an earlier build. Re-running `xorq uv build` with no changes returns the same hash, no new directory. A change to dependencies alone also keeps the hash, because the hash covers the pipeline and not the environment, so that rebuild replaces `requirements.txt` in the existing directory.
 
 ## Inspect
 

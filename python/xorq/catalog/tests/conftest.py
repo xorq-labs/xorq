@@ -1,9 +1,19 @@
+from __future__ import annotations
+
+import errno
 import shutil
 import uuid
+import zipfile
+from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
+import pyarrow as pa
 import pytest
 import toolz
+from attr import evolve, field, frozen
+from attr.validators import instance_of
 from click.testing import CliRunner
 from git import (
     Blob,
@@ -12,6 +22,7 @@ from git import (
 
 import xorq.api as xo
 import xorq.catalog.catalog as catalog_mod
+from xorq.backends.sqlite import Backend as SqliteBackend
 from xorq.catalog.annex import LOCAL_ANNEX, Annex, _do_inside
 from xorq.catalog.backend import GitAnnexBackend, GitBackend, GitPointerBackend
 from xorq.catalog.catalog import (
@@ -31,12 +42,11 @@ from xorq.catalog.expr_utils import build_expr_context_zip
 from xorq.catalog.replay import Replayer
 from xorq.catalog.zip_utils import with_pure_suffix
 from xorq.ibis_yaml.enums import DumpFiles
-from xorq.ibis_yaml.packager import (
-    PYPROJECT_NAME,
-    WheelPackager,
-    find_file_upwards,
-)
+from xorq.ibis_yaml.packager import WheelPackager
 from xorq.vendor.ibis.expr import operations as ops
+
+
+RECORDED = pa.table({"a": pa.array([1, 2], pa.int64()), "b": ["x", "y"]})
 
 
 def _replay_rebuild(source_catalog_obj, target_path, on_unrebuilt_builder="raise"):
@@ -53,26 +63,127 @@ def _replay_rebuild(source_catalog_obj, target_path, on_unrebuilt_builder="raise
 TEST_WHEEL_NAME = "pkg-0.0.0-py3-none-any.whl"
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _cached_wheel_artifacts():
-    """Build the wheel once per test session and patch _ensure_wheel_artifacts to reuse it."""
-    pyproject_path = find_file_upwards(Path.cwd(), PYPROJECT_NAME)
-    packager = WheelPackager(pyproject_path.parent)
-    bundle = packager.build()
+def dist_info_only_wheel(wheel_path: Path, out_dir: Path) -> Path:
+    """A copy of ``wheel_path`` holding only its ``.dist-info`` members.
 
-    original = catalog_mod._ensure_wheel_artifacts
+    Same file name and metadata, a few KB instead of the 2 MB package. Catalog
+    tests carry an entry's wheel but, unless marked ``installs_entry_wheel``,
+    never install it: ``run`` and ``compose`` get ``--use-this-venv`` and
+    ``uv tool run`` is stubbed.
+    """
+    out_path = out_dir / wheel_path.name
+    with (
+        zipfile.ZipFile(wheel_path) as src,
+        zipfile.ZipFile(out_path, "w") as dst,
+    ):
+        for info in src.infolist():
+            if ".dist-info/" in info.filename:
+                dst.writestr(info, src.read(info))
+    return out_path
 
-    def _fast_ensure(build_dir, project_path=None):
+
+@frozen
+class EntryWheel:
+    """The wheel and requirements an entry's build carries, instead of a fresh build."""
+
+    wheel_path: Path = field(validator=instance_of(Path))
+    requirements_path: Path = field(validator=instance_of(Path))
+
+    def ensure_wheel_artifacts(self, build_dir, project_path=None):
+        """Stands in for ``catalog._ensure_wheel_artifacts``: copy, never build."""
         build_dir = Path(build_dir)
         reqs_path = build_dir / DumpFiles.requirements
-        if not list(build_dir.glob("*.whl")):
-            shutil.copy2(bundle.wheel_path, build_dir / bundle.wheel_path.name)
+        if not tuple(build_dir.glob("*.whl")):
+            shutil.copy2(self.wheel_path, build_dir / self.wheel_path.name)
         if not reqs_path.exists():
-            shutil.copy2(bundle.requirements_path, reqs_path)
+            shutil.copy2(self.requirements_path, reqs_path)
 
-    catalog_mod._ensure_wheel_artifacts = _fast_ensure
-    yield
-    catalog_mod._ensure_wheel_artifacts = original
+    def metadata_only(self, out_dir: Path) -> EntryWheel:
+        return evolve(self, wheel_path=dist_info_only_wheel(self.wheel_path, out_dir))
+
+
+@pytest.fixture(scope="session")
+def _installable_wheel(tmp_path_factory, root_dir) -> EntryWheel:
+    """xorq's wheel, built once per test session.
+
+    Copied out of the bundle, whose temporary dir goes with it.
+    """
+    bundle = WheelPackager(root_dir).build()
+    out_dir = tmp_path_factory.mktemp("wheel")
+    return EntryWheel(
+        wheel_path=Path(shutil.copy2(bundle.wheel_path, out_dir)),
+        requirements_path=Path(shutil.copy2(bundle.requirements_path, out_dir)),
+    )
+
+
+@pytest.fixture(scope="session")
+def _metadata_only_wheel(tmp_path_factory, _installable_wheel) -> EntryWheel:
+    """The wheel entries carry unless a test is marked ``installs_entry_wheel``.
+
+    A fixture wider than function scope that adds entries requests this, so
+    an ``installs_entry_wheel`` test that uses it is refused by ``_entry_wheel``.
+    """
+    return _installable_wheel.metadata_only(
+        tmp_path_factory.mktemp("wheel-metadata-only")
+    )
+
+
+@contextmanager
+def entry_wheel_artifacts(entry_wheel: EntryWheel):
+    """Entries added inside carry ``entry_wheel`` instead of a fresh build.
+
+    For fixtures wider than function scope that add entries; tests get it
+    from ``_entry_wheel``. Patched only for the block, so nothing outside the
+    catalog tests sees it.
+    """
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            catalog_mod, "_ensure_wheel_artifacts", entry_wheel.ensure_wheel_artifacts
+        )
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _content_cache_dir(tmp_path, monkeypatch):
+    # ContentCache.default() is ~/.cache/xorq/content, shared across xdist
+    # workers and with the developer: each test gets an empty one of its own
+    monkeypatch.setenv("XORQ_CONTENT_CACHE_DIR", str(tmp_path / "content-cache"))
+
+
+@pytest.fixture(autouse=True)
+def _entry_wheel(request, monkeypatch):
+    # autouse, so it is in place before the test's catalog fixtures add entries;
+    # the wheel is requested here, not as a parameter, so _metadata_only_wheel
+    # is in the test's closure only when a wider fixture added entries with it
+    installs = request.node.get_closest_marker("installs_entry_wheel") is not None
+    match (installs, "_metadata_only_wheel" in request.fixturenames):
+        case (True, True):
+            pytest.fail(
+                "installs_entry_wheel cannot use a fixture that requests "
+                "_metadata_only_wheel: its entries carry the metadata-only wheel",
+                pytrace=False,
+            )
+        case (True, False):
+            entry_wheel = request.getfixturevalue("_installable_wheel")
+        case _:
+            entry_wheel = request.getfixturevalue("_metadata_only_wheel")
+    # the test's own monkeypatch: a test that patches the function again, a
+    # spy say, is undone first, then this
+    monkeypatch.setattr(
+        catalog_mod, "_ensure_wheel_artifacts", entry_wheel.ensure_wheel_artifacts
+    )
+
+
+def crash_mid_write(monkeypatch, cls, name):
+    """Make cls.name write half its payload, then fail like a full disk."""
+    original = getattr(cls, name)
+
+    def half_then_fail(*args, **kwargs):
+        *head, data = args
+        original(*head, data[: len(data) // 2], **kwargs)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(cls, name, half_then_fail)
 
 
 def get_split_tree(repo):
@@ -148,24 +259,43 @@ def compare_repo_and_catalog(repo, catalog):
 
 _annex_available = shutil.which("git-annex") is not None
 
-requires_annex = pytest.mark.skipif(
-    not _annex_available, reason="git-annex not installed"
+# CI routes tests to its annex shard by this marker; collection below skips
+# them where the binary is missing.
+requires_annex = pytest.mark.annex
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    if _annex_available:
+        return
+    skip = pytest.mark.skip(reason="git-annex not installed")
+    for item in items:
+        if item.get_closest_marker("annex"):
+            item.add_marker(skip)
+
+
+# Every storage backend, once: the session fixture below and the marks that
+# re-parametrize `backend_type` all read it.
+STORAGE_BACKENDS = ("git", pytest.param("annex", marks=requires_annex), "pointer")
+
+# Eight modules pin `backend_type` to git (test_tui, test_cli_inspect_git,
+# test_cli_lineage, test_cli_params, test_drift_connections, test_drift_json,
+# test_drift_reads, test_rebase), so a new test there runs on git alone unless
+# marked with this. Mark any test
+# whose outcome depends on how the backend stores an entry or alias: adding,
+# removing or re-pointing one, pushing, pulling, or fetching content that no
+# per-backend test in test_catalog.py already reads.
+every_storage_backend = pytest.mark.parametrize(
+    "backend_type", STORAGE_BACKENDS, scope="session"
+)
+
+# For tests whose outcome cannot depend on the storage backend. Session scope,
+# like every_storage_backend, so session templates can request backend_type.
+git_storage_only = pytest.mark.parametrize(
+    "backend_type", (pytest.param("git", id="git"),), scope="session"
 )
 
 
-@pytest.fixture(
-    scope="session",
-    params=[
-        "git",
-        pytest.param(
-            "annex",
-            marks=pytest.mark.skipif(
-                not _annex_available, reason="git-annex not installed"
-            ),
-        ),
-        "pointer",
-    ],
-)
+@pytest.fixture(scope="session", params=STORAGE_BACKENDS)
 def backend_type(request: pytest.FixtureRequest) -> str:
     return request.param
 
@@ -242,11 +372,13 @@ _DATA_DICT_NAMES = tuple(
 
 
 @pytest.fixture(scope="session")
-def _data_dict_template(tmp_path_factory):
+def _data_dict_template(tmp_path_factory, _metadata_only_wheel):
     root = tmp_path_factory.mktemp("data-dict-template")
-    return {
-        (target := make_build_zip(root, name)).name: target for name in _DATA_DICT_NAMES
-    }
+    with entry_wheel_artifacts(_metadata_only_wheel):
+        return {
+            (target := make_build_zip(root, name)).name: target
+            for name in _DATA_DICT_NAMES
+        }
 
 
 @pytest.fixture
@@ -259,14 +391,17 @@ def data_dict(tmpdir, _data_dict_template):
 
 
 @pytest.fixture(scope="session")
-def _catalog_populated_template(tmp_path_factory, backend_type, _data_dict_template):
+def _catalog_populated_template(
+    tmp_path_factory, backend_type, _data_dict_template, _metadata_only_wheel
+):
     root = tmp_path_factory.mktemp(f"catalog-populated-template-{backend_type}")
     repo_path = root / "repo"
     store_dir = root / "content-store"
     repo = _init_catalog_repo(repo_path, backend_type, store_dir=store_dir)
     catalog = _make_catalog_from_repo(repo, backend_type, store_dir=store_dir)
-    for path in _data_dict_template.values():
-        catalog.add(path)
+    with entry_wheel_artifacts(_metadata_only_wheel):
+        for path in _data_dict_template.values():
+            catalog.add(path)
     return repo_path, store_dir
 
 
@@ -285,6 +420,33 @@ def catalog(repo, backend_type):
 @pytest.fixture
 def catalog_path(catalog):
     yield str(catalog.repo_path)
+
+
+@pytest.fixture
+def world_aliases() -> tuple[str, ...]:
+    """Aliases the shared `world` entry is added under; override per module."""
+    return ("live",)
+
+
+@pytest.fixture
+def world(
+    tmp_path: Path, catalog_path: str, world_aliases: tuple[str, ...]
+) -> SimpleNamespace:
+    """A sqlite table `t` holding RECORDED, and a catalog entry built over it."""
+    db_path = tmp_path / "live.sqlite"
+    con = SqliteBackend().connect(str(db_path))
+    con.create_table("t", RECORDED.to_pandas())
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = con.table("t")
+    entry = catalog.add(t.filter(t.a > 1), aliases=world_aliases)
+    return SimpleNamespace(
+        db_path=db_path,
+        con=con,
+        catalog=catalog,
+        catalog_path=catalog_path,
+        name=entry.name,
+        tmp_path=tmp_path,
+    )
 
 
 @pytest.fixture
@@ -312,7 +474,8 @@ def root_repo(tmpdir):
 
 class _AutoVenvCliRunner(CliRunner):
     """CliRunner that auto-injects ``--use-this-venv`` on ``run`` /
-    ``run-cached`` / ``compose`` invocations.
+    ``run-cached`` / ``compose`` / ``pin`` / ``unpin`` / ``rebase``
+    invocations.
 
     These commands default to spawning ``uv tool run`` for isolated execution.
     Under CliRunner the subprocess writes to OS fd 1, which bypasses
@@ -342,10 +505,11 @@ class _AutoVenvCliRunner(CliRunner):
             if any(a.startswith(f"{opt}=") for opt in catalog_opts_with_value):
                 i += 1
                 continue
-            if a.startswith("-"):
+            # `xorq catalog ...` through the top-level CLI: look past the group.
+            if a.startswith("-") or a == "catalog":
                 i += 1
                 continue
-            if a in ("run", "run-cached", "compose"):
+            if a in ("run", "run-cached", "compose", "pin", "unpin", "rebase"):
                 args = args[: i + 1] + ["--use-this-venv"] + args[i + 1 :]
             break
         return super().invoke(cli, args, **kwargs)
@@ -356,9 +520,8 @@ def runner():
     yield _AutoVenvCliRunner()
 
 
-@pytest.fixture
-def catalog_with_source_and_transform(catalog_path):
-    """Populate a catalog with a source entry and an unbound transform entry."""
+def _add_source_and_transform(catalog_path: str) -> tuple[str, str]:
+    """Add a source entry and an unbound transform entry; return their names."""
     catalog = Catalog.from_kwargs(path=catalog_path, init=False)
 
     source = xo.memtable(
@@ -371,7 +534,78 @@ def catalog_with_source_and_transform(catalog_path):
     transform = unbound.filter(unbound.amount > 0).select("user_id", "amount")
     transform_entry = catalog.add(transform, aliases=("trn",))
 
-    return catalog_path, source_entry.name, transform_entry.name
+    return source_entry.name, transform_entry.name
+
+
+@pytest.fixture(scope="session")
+def _source_and_transform_template(
+    tmp_path_factory: pytest.TempPathFactory,
+    backend_type: str,
+    _metadata_only_wheel: EntryWheel,
+) -> tuple[Path, str, str]:
+    # a pointer repo records its store's absolute path: every copy would share it
+    if backend_type == "pointer":
+        raise ValueError("a pointer catalog cannot be copied from a template")
+    root = tmp_path_factory.mktemp(f"source-and-transform-template-{backend_type}")
+    repo_path = root / "repo"
+    _init_catalog_repo(repo_path, backend_type)
+    # built inside whichever test asks first: pin env and cwd to the template's
+    # own root so that test's tmp_path state never ends up in the template
+    with (
+        entry_wheel_artifacts(_metadata_only_wheel),
+        pytest.MonkeyPatch.context() as mp,
+    ):
+        mp.setenv("XORQ_CONTENT_CACHE_DIR", str(root / "content-cache"))
+        mp.chdir(root)
+        return repo_path, *_add_source_and_transform(str(repo_path))
+
+
+@pytest.fixture
+def catalog_with_source_and_transform(
+    request: pytest.FixtureRequest, tmp_path: Path, backend_type: str
+) -> tuple[str, str, str]:
+    """Populate a catalog with a source entry and an unbound transform entry.
+
+    Copied from a per-session template: adding the two entries costs most of
+    an annex test's time. Built in place instead for a pointer catalog, whose
+    repo records its store's absolute path (a copy would share the template's
+    store), and for an ``installs_entry_wheel`` test, whose entries must carry
+    the installable wheel rather than the template's metadata-only one.
+
+    The template is session-scoped, so a module that overrides ``backend_type``
+    with a function-scoped fixture gets ScopeMismatch here: mark its tests
+    ``git_storage_only`` instead. Annex copies share the template's annex
+    UUID; a test moving content between two of them must ``git annex reinit``
+    one first.
+    """
+    installs = request.node.get_closest_marker("installs_entry_wheel") is not None
+    if installs or backend_type == "pointer":
+        catalog_path = request.getfixturevalue("catalog_path")
+        return catalog_path, *_add_source_and_transform(catalog_path)
+    template_path, source_name, transform_name = request.getfixturevalue(
+        "_source_and_transform_template"
+    )
+    dst = tmp_path / "source-and-transform"
+    shutil.copytree(template_path, dst, symlinks=True)
+    return str(dst), source_name, transform_name
+
+
+@pytest.fixture
+def catalog_with_two_sources(catalog_path: str) -> tuple[str, str, str]:
+    """Populate a catalog with two independent, joinable/unionable source entries."""
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+
+    left = xo.memtable(
+        {"user_id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]}, name="left_source"
+    )
+    left_entry = catalog.add(left, aliases=("left-src",))
+
+    right = xo.memtable(
+        {"user_id": [1, 2, 4], "name": ["a", "b", "d"]}, name="right_source"
+    )
+    right_entry = catalog.add(right, aliases=("right-src",))
+
+    return catalog_path, left_entry.name, right_entry.name
 
 
 @pytest.fixture
@@ -408,8 +642,34 @@ def remove_alias(catalog, alias):
     CatalogAlias.from_name(alias, catalog).remove()
 
 
-def alias_target_hash(catalog, alias):
+def alias_target_hash(catalog: Catalog, alias: str) -> str:
     return CatalogAlias.from_name(alias, catalog).catalog_entry.name
+
+
+def fail_nth_alias_move(
+    monkeypatch: pytest.MonkeyPatch, n: int, after_write: bool = False
+) -> None:
+    """Fail the ``n``th alias move; ``after_write`` fails it once the symlink is
+    written, as a failed commit would."""
+    add = CatalogAlias.add
+    calls = []
+
+    def failing_add(self: CatalogAlias) -> None:
+        calls.append(self.alias)
+        if len(calls) == n:
+            if after_write:
+                self._add()
+            raise RuntimeError("alias move failed")
+        return add(self)
+
+    monkeypatch.setattr(CatalogAlias, "add", failing_add)
+
+
+def pull_then(
+    monkeypatch: pytest.MonkeyPatch, change: Callable[[Catalog], object]
+) -> None:
+    """Stand in for a sync whose pull applies ``change`` to the catalog."""
+    monkeypatch.setattr(Catalog, "pull", change)
 
 
 @pytest.fixture

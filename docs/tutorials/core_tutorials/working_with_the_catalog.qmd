@@ -5,7 +5,7 @@ icon: "code-branch"
 headline: "A catalog is just a git repo"
 ---
 
-In [Build a semantic catalog](build_a_semantic_catalog.qmd) you tagged a BSL flights model and dropped it into a local catalog. That catalog is a regular git repository—every entry, alias, and revision is a git commit. The moment you push it to a remote, anyone with access can clone it, query the model, propose changes, and run the model against their own backend.
+In [Build a semantic catalog](build_a_semantic_catalog.qmd) you tagged a BSL flights model and dropped it into a local catalog. That catalog, which the docs also call a **ledger**, is a regular Git repository—every entry, alias, and revision is a git commit. The moment you push it to a remote, anyone with access can clone it, query the model, propose changes, and run the model against their own backend.
 
 This tutorial walks you through the collaboration loop end-to-end, driven from the `xorq` command line (`xorq uv build`, `xorq catalog ...`) rather than the Python API. You'll play both sides:
 

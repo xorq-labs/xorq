@@ -157,7 +157,9 @@ class SQLBackend(BaseBackend, _DatabaseSchemaHandler):
     ):
         """Compile an Ibis expression to a SQL string."""
         query = self.compiler.to_sqlglot(expr, limit=limit, params=params)
-        sql = query.sql(dialect=self.dialect, pretty=pretty, copy=False)
+        # Render a copy: the tree shares nodes and the generator mutates in
+        # place; see `SQLGlotCompiler.to_sqlglot`.
+        sql = query.sql(dialect=self.dialect, pretty=pretty)
         get_current_span().add_event("compile.sql", {"sql": sql})
         self._log(sql)
         return sql
@@ -202,6 +204,7 @@ class SQLBackend(BaseBackend, _DatabaseSchemaHandler):
         self, *, name: str, table: ir.Table, query: str
     ) -> sch.Schema:
         sql = self.compiler.add_query_to_expr(name=name, table=table, query=query)
+        self._register_in_memory_tables(table)
         return self._get_schema_using_query(sql)
 
     def _register_udfs(self, expr: ir.Expr) -> None:
@@ -426,7 +429,7 @@ class SQLBackend(BaseBackend, _DatabaseSchemaHandler):
         # Compare the columns between the target table and the object to be inserted
         # If source is a subset of target, use source columns for insert list
         # Otherwise, assume auto-generated column names and use positional ordering.
-        target_cols = self.get_schema(target).keys()
+        target_cols = self.get_schema(target, catalog=catalog, database=db).keys()
 
         columns = (
             source_cols
@@ -546,6 +549,12 @@ class SQLBackend(BaseBackend, _DatabaseSchemaHandler):
         )
 
     def disconnect(self):
+        # A backend a SessionPool handed out shares the pool's connection,
+        # which the pool closes when it exits: closing it here would close
+        # it under every other backend sharing it. One that has reconnected
+        # since holds a connection of its own and closes it.
+        if self.con is vars(self).get("_session_pool_con"):
+            return
         # This is part of the Python DB-API specification so should work for
         # _most_ sqlglot backends
         self.con.close()
@@ -553,10 +562,10 @@ class SQLBackend(BaseBackend, _DatabaseSchemaHandler):
     def _to_catalog_db_tuple(self, table_loc: sge.Table):
         if (sg_cat := table_loc.args["catalog"]) is not None:
             sg_cat.args["quoted"] = False
-            sg_cat = sg_cat.sql(self.name)
+            sg_cat = sg_cat.sql(self.dialect)
         if (sg_db := table_loc.args["db"]) is not None:
             sg_db.args["quoted"] = False
-            sg_db = sg_db.sql(self.name)
+            sg_db = sg_db.sql(self.dialect)
 
         return sg_cat, sg_db
 

@@ -3,12 +3,13 @@ from __future__ import annotations
 import functools
 import weakref
 from collections import Counter
-from typing import Any, Callable, NamedTuple
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
 import pyarrow as pa
 from batchcorder import StreamCache
 
 from xorq.common.compat import raise_collected_errors
+from xorq.common.utils.arrow_utils import drop_pandas_schema_metadata
 from xorq.common.utils.logging_utils import get_logger
 from xorq.common.utils.otel_utils import get_current_span
 from xorq.expr.enums import Traversal
@@ -18,6 +19,15 @@ from xorq.vendor.ibis import Expr
 from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.expr import operations as ops
 from xorq.writes import DrainingIterator
+
+
+if TYPE_CHECKING:
+    import batchcorder_datafusion
+    import xorq_datafusion
+
+    TeeTableProvider = (
+        batchcorder_datafusion.TeeTableProvider | xorq_datafusion.TeeTableProvider
+    )
 
 
 logger = get_logger(__name__)
@@ -48,6 +58,11 @@ def project_and_cast_reader(
     )
 
 
+# dialects whose optimiser re-scans a PARTITION BY-only window's input below
+# the SQL layer (a GROUP BY self-join), where counting Table nodes undercounts
+RESCANNING_DIALECTS = frozenset({"DuckDB"})
+
+
 def count_remote_table_readers(expr: Expr) -> dict[RemoteTable, int]:
     """Best-effort count of how many times each ``RemoteTable`` is scanned.
 
@@ -56,15 +71,23 @@ def count_remote_table_readers(expr: Expr) -> dict[RemoteTable, int]:
     one ``RemoteTable``). Each ``RemoteTable`` is rewritten to a placeholder
     table under a freshly generated, unique name, the placeholder expression is
     compiled to a sqlglot AST, and the ``Table`` nodes bearing that name are
-    counted. Counting ``Table`` AST nodes (rather than substrings of the
-    rendered SQL) ignores column references, aliases, and string literals, so
-    even a short or shared user-supplied table name cannot inflate the count.
+    counted. A CTE's body counts once however often it is referenced: the
+    counted backends (duckdb) materialise it, and an overcount would keep every
+    batch buffered waiting for a reader that never comes (eviction starts only
+    once ``max_readers`` readers exist). DataFusion targets are not counted:
+    they register a ``TeeTableProvider``, which reserves a reader per planned
+    scan (see ``tees_stream_scans``). Counting
+    ``Table`` AST nodes (rather than substrings of the rendered SQL) ignores
+    column references, aliases, and string literals, so even a short or shared
+    user-supplied table name cannot inflate the count.
 
     This is a *lower bound*, not the exact physical scan count: it sees only the
     scans the compiled SQL spells out, and cannot see re-scans the backend's
-    optimiser introduces below the SQL layer. The known gap is a
-    ``PARTITION BY``-only aggregate window on DuckDB, lowered to a ``GROUP BY``
-    self-join that scans its input twice while the AST shows one ``Table`` node.
+    optimiser introduces below the SQL layer. The known such shape, a
+    ``PARTITION BY``-only window on DuckDB (lowered to a ``GROUP BY`` self-join
+    that scans its input twice while the AST shows one ``Table`` node), yields
+    no count for the tables that window reads, so their caches are built
+    unbounded (see ``tables_under_rescans`` and ``RESCANNING_DIALECTS``).
 
     The counts become each ``StreamCache``'s ``max_readers``, which both bounds
     memory (batches are evicted once all readers advance past them) and is a
@@ -79,9 +102,11 @@ def count_remote_table_readers(expr: Expr) -> dict[RemoteTable, int]:
     without eviction. Omitting the count is safe; deriving one too low is not.
     See ADR-0013 ("Counting accuracy").
     """
-    import sqlglot as sg  # noqa: PLC0415
-
     op = expr.op()
+    # a backend that tees its own scans counts them from the query plan; a SQL
+    # count for it would undercount a CTE its planner inlines at each reference
+    if all(tees_stream_scans(node.source) for node in op.find(RemoteTable)):
+        return {}
     sentinels = {}
 
     def replacer(node, kwargs):
@@ -94,12 +119,17 @@ def count_remote_table_readers(expr: Expr) -> dict[RemoteTable, int]:
         return node
 
     placeholder = op.replace(replacer).to_expr()
+    sentinels = {
+        node: name
+        for node, name in sentinels.items()
+        if not tees_stream_scans(node.source)
+    }
     if not sentinels:
         return {}
     try:
-        provider = placeholder._find_backend(
+        provider = placeholder._find_backend(  # xorq-style: disable=protected-access
             use_default=True
-        )  # xorq-style: disable=protected-access
+        )
         compiler = getattr(provider, "compiler", None)
         if compiler is None:
             return {}
@@ -107,11 +137,96 @@ def count_remote_table_readers(expr: Expr) -> dict[RemoteTable, int]:
     except Exception:
         return {}
 
+    # dialects are matched by name: backends carry their own dialect classes
+    dialect = compiler.dialect.__name__
+    queries = out if isinstance(out, list) else [out]
+    rescanned = (
+        set().union(*map(tables_under_rescans, queries))
+        if dialect in RESCANNING_DIALECTS
+        else set()
+    )
     counts = Counter()
-    for query in out if isinstance(out, list) else [out]:
-        for table in query.find_all(sg.exp.Table):
-            counts[table.name] += 1
-    return {node: max(1, counts[name]) for node, name in sentinels.items()}
+    for query in queries:
+        counts.update(_count_table_scans(query))
+    return {
+        node: max(1, counts[name])
+        for node, name in sentinels.items()
+        if name not in rescanned
+    }
+
+
+def tables_under_rescans(query) -> set[str]:
+    """The names of the tables read by a shape duckdb re-scans below the SQL
+    layer, so that counting their ``Table`` nodes undercounts: a window with
+    a ``PARTITION BY`` and no ``ORDER BY``, which duckdb lowers to a
+    ``GROUP BY`` self-join for an aggregate. A table is read by the window
+    when it sits under the window's enclosing ``SELECT``, directly or through
+    a CTE reference. The rule over-approximates: any such window, aggregate or
+    ranking, over any input, counts. Which of those duckdb re-scans is its
+    optimiser's rule, not the AST's; the cost of a false positive is eviction,
+    not correctness."""
+    import sqlglot as sg  # noqa: PLC0415
+
+    def read_by(node) -> set[str]:
+        # a CTE reference stands for the tables its body reads; each CTE is
+        # resolved once, in definition order, since a CTE can only reference
+        # the ones before it (a name not yet seen is a plain table)
+        return set().union(
+            *(
+                sources.get(table.name, {table.name})
+                for table in node.find_all(sg.exp.Table)
+            )
+        )
+
+    sources: dict[str, set[str]] = {}
+    for cte in query.find_all(sg.exp.CTE):
+        sources[cte.alias_or_name] = read_by(cte.this)
+
+    return set().union(
+        *(
+            read_by(select)
+            for window in query.find_all(sg.exp.Window)
+            if window.args.get("partition_by") and not window.args.get("order")
+            if (select := window.find_ancestor(sg.exp.Select)) is not None
+        )
+    )
+
+
+def _count_table_scans(query) -> Counter:
+    """Count ``Table`` nodes by name, each referenced CTE's body once.
+
+    The compilers hoist windows and joins into CTEs, which duckdb materialises:
+    a CTE referenced by both sides of a self cross join scans its body once,
+    and an unreferenced one not at all. The walk only
+    descends (the compiled AST shares nodes, so a node's parent pointer does
+    not say where it was reached from) and stops at each scope: a CTE body, or
+    a nested query with a WITH of its own (an embedded raw-SQL query, whose CTE
+    names may shadow the generated ones). Nested queries are folded in as
+    scanned once; CTE bodies last-to-first, so a later CTE's references to an
+    earlier one are already in ``counts`` when the earlier one's body is
+    counted.
+    """
+    import sqlglot as sg  # noqa: PLC0415
+
+    def is_scope(node):
+        return isinstance(node, sg.exp.CTE) or (
+            node is not query and isinstance(node, sg.exp.Query) and node.ctes
+        )
+
+    counts = Counter()
+    ctes = []
+    for node in query.walk(prune=is_scope):
+        if isinstance(node, sg.exp.Table):
+            counts[node.name] += 1
+        elif isinstance(node, sg.exp.CTE):
+            ctes.append(node)
+        elif is_scope(node):
+            counts.update(_count_table_scans(node))
+    for cte in reversed(ctes):
+        weight = min(counts.pop(cte.alias_or_name, 0), 1)
+        for name, n in _count_table_scans(cte.this).items():
+            counts[name] += weight * n
+    return counts
 
 
 def drop_placeholder(con: BaseBackend, table_name: str) -> None:
@@ -156,7 +271,8 @@ class _ScopeEntry(NamedTuple):
 
 class RemoteTableScope:
     """Owns resources materialized while replacing ``RemoteTable`` nodes:
-    upstream readers, ``StreamCache``s, placeholder tables, and write-through
+    upstream readers, ``StreamCache``s or ``TeeTableProvider``s, placeholder
+    tables, and write-through
     drains (folded in from tee transforms).
 
     ``close()`` is idempotent and tears down in dependency order: drains first
@@ -206,7 +322,9 @@ class RemoteTableScope:
         self._readers.append(_ScopeEntry("reader", type(reader).__name__, reader.close))
         return reader
 
-    def adopt_cache(self, cache: StreamCache) -> StreamCache:
+    def adopt_cache(
+        self, cache: StreamCache | TeeTableProvider
+    ) -> StreamCache | TeeTableProvider:
         self._caches.append(_ScopeEntry("cache", type(cache).__name__, cache.close))
         return cache
 
@@ -320,6 +438,24 @@ def bind_scope_to_reader(
     return out
 
 
+def tee_provider_class(con: BaseBackend) -> type[TeeTableProvider] | None:
+    """The ``TeeTableProvider`` class ``con`` takes, or ``None``.
+
+    A backend that sets ``tee_provider_class`` takes that provider in
+    ``read_record_batches``: the provider reserves a reader per scan its query
+    plans, so no ``max_readers`` is counted up front. Each backend names its
+    own class because a provider registers over datafusion-ffi, which only
+    works within one DataFusion major. Every other backend gets a
+    ``StreamCache`` bounded by ``count_remote_table_readers``.
+    """
+    return getattr(con, "tee_provider_class", None)
+
+
+def tees_stream_scans(con: BaseBackend) -> bool:
+    """Whether ``con`` fans one stream out to every scan itself."""
+    return tee_provider_class(con) is not None
+
+
 def _make_remote_replacer(
     expr: Expr, scope: RemoteTableScope, read_record_batches_kwargs: dict
 ) -> Replacer:
@@ -337,7 +473,11 @@ def _make_remote_replacer(
     # SQL AST because one graph reference can become several physical scans (a
     # self-join over one RemoteTable). So it cannot be merged into the
     # materializing walk. REMOTE_PASS's ``when`` keeps it (and this walk) from
-    # running at all when no RemoteTable is reachable at this boundary.
+    # running at all when no RemoteTable is reachable at this boundary. A
+    # RemoteTable on a backend that tees its own scans gets a TeeTableProvider,
+    # not a StreamCache; the count leaves it out, and compiles nothing when no
+    # other RemoteTable is left.
+    remote_tables = expr.op().find(RemoteTable)
     reader_counts = count_remote_table_readers(expr)
 
     # Emit the historical ``remote_table.replace`` event on the active
@@ -348,7 +488,7 @@ def _make_remote_replacer(
     # for a compiler-less backend or a failed SQL compile even when RemoteTables
     # are present, so gating on it would silently drop the event in exactly that
     # case (see gh-2160).
-    remote_table_count = len(expr.op().find(RemoteTable))
+    remote_table_count = len(remote_tables)
     if remote_table_count:
         get_current_span().add_event(
             "remote_table.replace", {"remote_table.count": remote_table_count}
@@ -357,14 +497,17 @@ def _make_remote_replacer(
     def replacer(node, kwargs):
         if isinstance(node, RemoteTable):
             remote_expr = node.remote_expr
-            raw_reader = scope.adopt_reader(remote_expr.to_pyarrow_batches())
+            raw_reader = scope.adopt_reader(
+                remote_expr.to_pyarrow_batches(isolated=True)
+            )
             logical_schema = node.schema.to_pyarrow()
             casting_reader = project_and_cast_reader(raw_reader, logical_schema)
             cache = scope.adopt_cache(
-                StreamCache(
-                    casting_reader,
-                    max_readers=reader_counts.get(node),
-                )
+                # the provider is registered as is, past the backends' own
+                # pandas-metadata stripping (#2266)
+                tee(drop_pandas_schema_metadata(casting_reader))
+                if (tee := tee_provider_class(node.source)) is not None
+                else StreamCache(casting_reader, max_readers=reader_counts.get(node))
             )
             # adopt before registering: a partial failure inside
             # read_record_batches (register, then raise) can't strand the

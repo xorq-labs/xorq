@@ -15,21 +15,30 @@ IMPORTANT — populating the catalog tree in pilot tests:
 """
 
 import asyncio
-import importlib
+import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from attr import evolve
 from textual.containers import VerticalScroll
 from textual.pilot import Pilot
 from textual.widgets import DataTable, Input, Select, Static, Tree
 
 import xorq.api as xo
-import xorq.config
+import xorq.common.utils.lineage_utils as lineage_utils
 from xorq.caching import ParquetSnapshotCache
 from xorq.catalog.bind import _eval_code
 from xorq.catalog.catalog import Catalog, CatalogAlias, CatalogEntry
 from xorq.catalog.exceptions import CatalogPushError
+from xorq.catalog.tests.conftest import every_storage_backend
+from xorq.catalog.tests.sidecar_fixture import (
+    ComposedCatalog,
+    build_composed_catalog,
+)
 from xorq.catalog.tests.testing import (
     Assert,
     Press,
@@ -61,6 +70,7 @@ from xorq.catalog.tui import (
     RemoveAliasScreen,
     RevisionRowData,
     _build_git_log_rows,
+    _dag_label,
     _entry_info,
     _find_project_path,
     _format_cached,
@@ -87,6 +97,7 @@ from xorq.common.utils.lineage_utils import (
     compact_lineage_rows,
 )
 from xorq.config import TUI, options
+from xorq.ibis_yaml.compiler import _extract_sql_queries
 from xorq.ibis_yaml.enums import ExprKind
 
 
@@ -98,6 +109,17 @@ def _run(coro):
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def backend_type() -> str:
+    """Pin the TUI tests to git storage.
+
+    Some of them add entries and execute ``entry.expr``, which goes through
+    the storage backend; that path runs per backend in test_catalog.py
+    (test_catalog_entry_roundtrip_execute), so here git alone is enough.
+    """
+    return "git"
 
 
 @pytest.fixture
@@ -277,7 +299,8 @@ def test_lineage_text_renders_compact_boundary_tree(entry_a):
     lines = row.lineage_text.splitlines()
 
     assert "→" not in lines[0], "root should not be a flattened arrow chain"
-    assert any("InMemoryTable" in line for line in lines), row.lineage_text
+    # the in-memory table, stored as a Read of its parquet
+    assert any("Read[" in line for line in lines), row.lineage_text
 
 
 def test_lineage_text_shows_cache_boundary(entry_cached: CatalogEntry) -> None:
@@ -293,7 +316,7 @@ def test_lineage_rich_styles_each_boundary_kind(entry_udxf: CatalogEntry) -> Non
 
     assert row.lineage_text == rich.plain
     assert BOUNDARY_STYLES["flight_udxf"].icon in rich.plain
-    assert BOUNDARY_STYLES["table"].icon in rich.plain
+    assert BOUNDARY_STYLES["ingestion"].icon in rich.plain
 
     styles = {str(span.style) for span in rich.spans}
     assert any(BOUNDARY_STYLES["flight_udxf"].color in s for s in styles), styles
@@ -453,6 +476,7 @@ def test_quit_exits_app(catalog):
     _run(_test())
 
 
+@every_storage_backend
 def test_add_entry_from_build_directory_with_alias(catalog, entry_a, entry_b, tmp_path):
     async def _test():
         zip_path = catalog.get_zip(entry_b.name, dir_path=tmp_path)
@@ -501,6 +525,7 @@ def test_add_entry_rejects_zip_path(catalog, tmp_path):
     _run(_test())
 
 
+@every_storage_backend
 def test_add_alias_to_selected_entry(catalog, entry_a):
     async def _test():
         app = _make_tui(catalog)
@@ -562,6 +587,7 @@ def test_delete_entry_can_be_cancelled(catalog, entry_a):
     _run(_test())
 
 
+@every_storage_backend
 def test_delete_entry_removes_entry_and_aliases(catalog, entry_a):
     async def _test():
         catalog.add_alias(entry_a.name, "to-delete")
@@ -588,6 +614,7 @@ def test_delete_entry_removes_entry_and_aliases(catalog, entry_a):
     _run(_test())
 
 
+@every_storage_backend
 def test_remove_alias_keeps_entry_and_other_aliases(catalog, entry_a):
     async def _test():
         catalog.add_alias(entry_a.name, "keep-me")
@@ -664,6 +691,7 @@ def test_find_project_path_returns_none_when_absent(tmp_path: Path) -> None:
     assert _find_project_path(build_dir) is None
 
 
+@every_storage_backend
 def test_add_entry_forwards_project_path_anchored_on_build_dir(
     catalog: Catalog,
     entry_a: CatalogEntry,
@@ -710,6 +738,7 @@ def test_add_entry_forwards_project_path_anchored_on_build_dir(
     _run(_test())
 
 
+@every_storage_backend
 def test_delete_push_failure_warns_and_keeps_local_change(
     catalog: Catalog, entry_a: CatalogEntry, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1044,6 +1073,7 @@ def _leaf_label_for(screen: CatalogScreen, entry_hash: str) -> str:
     )
 
 
+@every_storage_backend
 def test_refresh_attaches_alias_added_after_entry_cached(
     catalog: Catalog, entry_a: CatalogEntry
 ) -> None:
@@ -1071,6 +1101,7 @@ def test_refresh_attaches_alias_added_after_entry_cached(
     _run(_test())
 
 
+@every_storage_backend
 def test_refresh_moves_alias_repointed_to_new_entry(
     catalog: Catalog, entry_a: CatalogEntry
 ) -> None:
@@ -1105,6 +1136,7 @@ def _alias_target(aliases: tuple, alias: str) -> str:
     return next(ca.catalog_entry.name for ca in aliases if ca.alias == alias)
 
 
+@every_storage_backend
 def test_get_catalog_aliases_sees_pure_repoint(
     catalog: Catalog, entry_a: CatalogEntry, entry_b: CatalogEntry
 ) -> None:
@@ -1126,6 +1158,7 @@ def test_get_catalog_aliases_sees_pure_repoint(
     assert _alias_target(after, "latest") == entry_b.name
 
 
+@every_storage_backend
 def test_refresh_moves_alias_repointed_between_existing_entries(
     catalog: Catalog, entry_a: CatalogEntry, entry_b: CatalogEntry
 ) -> None:
@@ -1324,6 +1357,7 @@ def test_v_toggles_revisions(catalog: Catalog) -> None:
     _run(_test())
 
 
+@every_storage_backend
 def test_list_revisions_cached_hits_and_invalidates(catalog, entry_a, alias_for_a):
     """Same (alias, HEAD sha) hits cache; a new commit invalidates it."""
     _list_revisions_cached.cache_clear()
@@ -1384,6 +1418,7 @@ def test_git_log_row_data_is_frozen():
         row.hash = "new"
 
 
+@every_storage_backend
 def test_builds_from_real_catalog_commits(catalog, entry_a, entry_b):
     rows = _build_git_log_rows(catalog.repo, max_count=50)
     # init + add catalog.yaml + add entry_a + add entry_b = at least 4 commits
@@ -1399,6 +1434,7 @@ def test_max_count_limits_output(catalog, entry_a, entry_b):
     assert len(one_row) == 1
 
 
+@every_storage_backend
 def test_empty_catalog_has_initial_commit(catalog):
     rows = _build_git_log_rows(catalog.repo)
     assert len(rows) >= 1
@@ -1486,6 +1522,7 @@ def test_render_git_log_populates_table(catalog):
     _run(_test())
 
 
+@every_storage_backend
 def test_toggle_triggers_load_from_real_repo(catalog, entry_a):
     async def _test():
         app = _make_tui(catalog)
@@ -2073,23 +2110,29 @@ def test_row_limit_clamp_and_default(
     monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: int
 ) -> None:
     # Exercise the real TUI.row_limit field definition in config.py: the field
-    # default is evaluated at import time against env_config, so reload the
-    # module with XORQ_TUI_ROW_LIMIT set to re-run the class body. Reading
-    # TUI().row_limit or options.tui({...}) would NOT hit the parse/clamp path
-    # (import-time eval, and context-manager overrides bypass the max(...,1)
-    # floor). Guards the floor (1) + default (10000) contract against drift.
+    # default is evaluated at import time against env_config, so import the
+    # module fresh with XORQ_TUI_ROW_LIMIT set. Reading TUI().row_limit or
+    # options.tui({...}) would NOT hit the parse/clamp path (import-time eval,
+    # and context-manager overrides bypass the max(..., 1) floor). Guards the
+    # floor (1) + default (10000) contract against drift. A subprocess, not
+    # importlib.reload: a reload replaces this worker's env_config and options,
+    # which other test modules imported at collection.
     if raw is None:
         monkeypatch.delenv("XORQ_TUI_ROW_LIMIT", raising=False)
     else:
         monkeypatch.setenv("XORQ_TUI_ROW_LIMIT", raw)
-    try:
-        reloaded = importlib.reload(xorq.config)
-        assert reloaded.TUI().row_limit == expected
-    finally:
-        # restore module-global env_config/options to the unset-env defaults so
-        # later tests in this worker see the original config singletons.
-        monkeypatch.undo()
-        importlib.reload(xorq.config)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import xorq.config; print(xorq.config.TUI().row_limit)",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert int(result.stdout) == expected
 
 
 def test_tui_options_apply_column_widths(catalog):
@@ -2170,6 +2213,7 @@ def test_render_highlighted_node_noop_when_detached():
     assert screen._highlight_timer is None
 
 
+@every_storage_backend
 def test_load_revisions_preview_renders_rows(catalog, entry_a, alias_for_a):
     """Highlighting an aliased entry runs the worker: resolve HEAD, walk, render."""
     _list_revisions_cached.cache_clear()
@@ -2274,28 +2318,28 @@ def test_render_sql_text_disabled_at_exact_boundary():
 # ---------------------------------------------------------------------------
 
 
-def test_render_sql_dag_empty():
+def test_render_sql_dag_empty() -> None:
     assert _render_sql_dag(()) == ""
 
 
-def test_render_sql_dag_single():
-    result = _render_sql_dag((("main", "duckdb", "SELECT 1"),))
+def test_render_sql_dag_single() -> None:
+    result = _render_sql_dag((("main", "duckdb", "SELECT 1", ()),))
     assert "-- [main] (duckdb)" in result
     assert "SELECT 1" in result
     assert "↓" not in result
 
 
-def test_render_sql_dag_single_non_main_name():
+def test_render_sql_dag_single_non_main_name() -> None:
     name = "abcdef1234567890abcdef12"
-    result = _render_sql_dag(((name, "duckdb", "SELECT 1"),))
+    result = _render_sql_dag(((name, "duckdb", "SELECT 1", ()),))
     assert f"-- [{name[:12]}]" in result
     assert "-- [main]" not in result
 
 
-def test_render_sql_dag_multiple_no_deps():
+def test_render_sql_dag_multiple_no_deps() -> None:
     sqls = (
-        ("main", "duckdb", "SELECT * FROM t"),
-        ("abcdef1234567890abcdef12", "duckdb", "SELECT 1"),
+        ("main", "duckdb", "SELECT * FROM t", ()),
+        ("abcdef1234567890abcdef12", "duckdb", "SELECT 1", ()),
     )
     result = _render_sql_dag(sqls)
     assert "↓" in result
@@ -2303,17 +2347,114 @@ def test_render_sql_dag_multiple_no_deps():
     assert "-- [abcdef123456]" in result
 
 
-def test_render_sql_dag_dep_ordered_before_main():
-    dep_hash = "ab" * 10  # 20 hex chars — matches FROM "..." regex
-    main_sql = f'SELECT x FROM "{dep_hash}"'
+def test_render_sql_dag_deps_order_before_main() -> None:
+    """Queries named in main's recorded relations render above main."""
+    r1 = f"ibis_xorq-read_parquet_{'a1' * 16}"
+    r2 = f"ibis_xorq-read_parquet_{'b2' * 16}"
     sqls = (
-        ("main", "duckdb", main_sql),
-        (dep_hash, "duckdb", "SELECT 1 AS x"),
+        ("main", "xorq_datafusion", "SELECT * FROM ...", (r1, r2)),
+        (r1, "xorq_datafusion", f'SELECT * FROM "{r1}"', (r1,)),
+        (r2, "xorq_datafusion", f'SELECT * FROM "{r2}"', (r2,)),
     )
     result = _render_sql_dag(sqls)
-    dep_pos = result.index(dep_hash[:12])
     main_pos = result.index("-- [main]")
-    assert dep_pos < main_pos
+    assert result.index(f"-- [{_dag_label(r1)}]") < main_pos
+    assert result.index(f"-- [{_dag_label(r2)}]") < main_pos
+
+
+def test_render_sql_dag_ignores_self_and_unknown_relations() -> None:
+    """Relations also list plain source tables (not queries) and, for reads,
+    the read's own name; neither may become an edge. The unknown ref sits on
+    a mid-chain query that something depends on: if the not-a-query guard is
+    dropped, that query is stuck at nonzero in-degree and the cycle fallback
+    emits main first, so this ordering assertion actually fails (a two-node
+    fixture passes with or without the guard)."""
+    r1 = f"ibis_xorq-read_parquet_{'a1' * 16}"
+    rt = f"ibis_rbr-placeholder_{'b2' * 16}"
+    sqls = (
+        ("main", "duckdb", "SELECT * FROM ...", (rt,)),
+        (rt, "duckdb", f'SELECT * FROM "{r1}"', (r1, "batting")),
+        (r1, "duckdb", f'SELECT * FROM "{r1}"', (r1,)),
+    )
+    result = _render_sql_dag(sqls)
+    positions = tuple(
+        result.index(f"-- [{_dag_label(name)}]") for name in (r1, rt, "main")
+    )
+    assert positions == tuple(sorted(positions))
+
+
+def test_dag_label_keeps_hex_ending_user_prefixes_apart() -> None:
+    """The hash match must not eat a user-chosen prefix that happens to end in
+    hex characters; a greedy [a-f0-9]{20,}$ collapsed these two names to the
+    same label. Names with a hash-like suffix that is not the generated
+    32-hex shape stay whole rather than being silently truncated."""
+    a = f"read_deadbeefdeadbeef{'1' * 32}"
+    b = f"read_deadbeefdeadbeef{'2' * 32}"
+    assert _dag_label(a) != _dag_label(b)
+    sha_named = f"events_{'0123456789abcdef' * 2}01234567"  # 40-hex git SHA
+    assert _dag_label(sha_named) == sha_named
+
+
+def test_dag_label_truncates_unsanitized_gen_name_uids() -> None:
+    """Reads that skip hex sanitization (e.g. pinned leaves) keep their raw
+    26-char base32 gen_name uid, which never matches the hex-token pattern;
+    the label truncates it too, so pinned and unpinned siblings render at
+    the same width."""
+    uid = "mfqz3kwbygvhnwuqioxbhmvdgu"
+    assert _dag_label(f"ibis_xorq-read_parquet_{uid}") == (
+        f"ibis_xorq-read_parquet_{uid[:12]}"
+    )
+
+
+def test_render_sql_dag_truncates_remote_table_uid() -> None:
+    """into_backend names its RemoteTable with relations.gen_name, which cuts
+    the uid to 14 chars; the label must still truncate it to the read width."""
+    expr = xo.memtable({"a": [1]}).into_backend(xo.duckdb.connect())
+    sqls = _extract_sql_queries(expr, ExprKind.Expr)
+    (name,) = (name for name, *_ in sqls if name != "main")
+    prefix = "ibis_rbr-placeholder_"
+    assert re.findall(r"-- \[([^\]]+)\]", _render_sql_dag(sqls)) == [
+        f"{prefix}{name[len(prefix) :][:12]}",
+        "main",
+    ]
+
+
+def test_render_sql_dag_labels_distinguish_sibling_reads() -> None:
+    """Truncating only the trailing hash keeps sibling reads apart; a flat
+    name[:12] collapsed them all to `ibis_xorq-re`."""
+    r1 = f"ibis_xorq-read_parquet_{'a1' * 16}"
+    r2 = f"ibis_xorq-read_parquet_{'b2' * 16}"
+    sqls = ((r1, "duckdb", "SELECT 1", ()), (r2, "duckdb", "SELECT 2", ()))
+    result = _render_sql_dag(sqls)
+    labels = re.findall(r"-- \[([^\]]+)\]", result)
+    assert len(set(labels)) == 2
+
+
+def test_render_sql_dag_legacy_entries_fall_back_to_sql_scan() -> None:
+    """Entries recorded before relations existed parse with all relations
+    empty; the renderer then falls back to the old quoted-hex SQL scan so a
+    user-named into_backend sub-query still orders above main."""
+    dep_hash = "ab" * 10
+    sqls = (
+        ("main", "duckdb", f'SELECT x FROM "{dep_hash}"', ()),
+        (dep_hash, "duckdb", "SELECT 1 AS x", ()),
+    )
+    result = _render_sql_dag(sqls)
+    assert result.index(dep_hash[:12]) < result.index("-- [main]")
+
+
+def test_render_sql_dag_relation_named_main_is_not_an_edge() -> None:
+    """A source table literally named "main" (e.g. duckdb's default schema)
+    must not read as a dependency on the main query: the resulting cycle
+    would break the ordering."""
+    r1 = f"ibis_xorq-read_parquet_{'a1' * 16}"
+    sqls = (
+        ("main", "duckdb", "SELECT * FROM ...", (r1,)),
+        (r1, "duckdb", "SELECT * FROM main.t", (r1, "main")),
+    )
+    result = _render_sql_dag(sqls)
+    r1_pos = result.index(f"-- [{_dag_label(r1)}]")
+    assert r1_pos < result.index("-- [main]")
 
 
 # ---------------------------------------------------------------------------
@@ -2452,7 +2593,9 @@ async def _select_lineage_entry(
     screen._render_refresh(catalog.repo.working_dir, rows)
     await settle(pilot)
     wanted = rows[0].row_key
-    for _ in range(2 * len(rows) + 2):
+    # the refresh worker may already have loaded the whole catalog, so walk
+    # far enough to pass a leaf and a group for every entry it holds
+    for _ in range(2 * max(len(rows), len(catalog.list())) + 2):
         await pilot.press("j")
         await settle(pilot)
         selected = screen._selected_row_data()
@@ -3015,5 +3158,330 @@ def test_data_view_load_error_shows_in_status(
             assert isinstance(data_screen, DataViewScreen)
             status = data_screen.query_one("#data-view-status", Static)
             await wait_until(pilot, lambda: "Error" in str(status.content))
+
+    _run(_test())
+
+
+# ---------------------------------------------------------------------------
+# Lineage panel: an upstream entry's lineage, opened with `u`
+#
+# From lineage version 4 an entry's lineage stops at its catalog sources. The
+# panel shows that cut lineage; `u` on a source's row (its tag or the
+# RemoteTable under it) opens that upstream entry's own lineage, one entry level
+# per press. The fixture is test_sidecar_size's composed catalog: `composed`
+# reads `accounts`, `event-totals` and `customers`; `event-totals` reads
+# `events`.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def composed_catalog(tmp_path_factory):
+    return build_composed_catalog(tmp_path_factory.mktemp("tui-upstreams") / "c")
+
+
+def _row_nodes(screen: CatalogScreen) -> tuple[dict, ...]:
+    """The lineage node behind each rendered row, in the joined graph."""
+    row_data = screen._selected_row_data()
+    joined = screen._lineage_joined.get(row_data.row_key)
+    by_id = row_data.lineage_dag(joined).by_id
+    return tuple(by_id[row.node_id] for row in screen._lineage_rows)
+
+
+def _source_row_id(screen: CatalogScreen, alias: str) -> str:
+    (node_id,) = {
+        node["id"]
+        for node in _row_nodes(screen)
+        if node.get("tag_metadata", {}).get("alias") == alias
+    }
+    return node_id
+
+
+async def _press_upstream_on(pilot: Pilot, node_id: str) -> None:
+    """Seat the lineage cursor on *node_id*'s row and press `u`."""
+    # _move_cursor_to walks down only: start from the top row.
+    for _ in pilot.app.screen._lineage_rows:
+        await pilot.press("k")
+    await settle(pilot)
+    await _move_cursor_to(pilot, node_id)
+    await pilot.press("u")
+    await settle(pilot)
+
+
+def test_lineage_upstream_key_opens_one_entry_level(composed_catalog) -> None:
+    composed = composed_catalog
+
+    async def _test():
+        app = _make_tui(composed.catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(
+                pilot, composed.catalog, composed.entry
+            )
+            await _focus_lineage_panel(pilot)
+            own_rows = screen._lineage_rows
+
+            # the cut lineage: one row per source, nothing from inside one
+            nodes = _row_nodes(screen)
+            assert {
+                n["tag_metadata"]["alias"]
+                for n in nodes
+                if n.get("tag_metadata", {}).get("tag") == "catalog-source"
+            } == {"accounts", "event-totals", "customers"}
+            assert "Read" not in {n["type"] for n in nodes}
+
+            await _press_upstream_on(pilot, _source_row_id(screen, "event-totals"))
+
+            totals = f"{composed.entry_name('event-totals')}:"
+            events = f"{totals}{composed.entry_name('events')}:"
+            ids = {n["id"] for n in _row_nodes(screen)}
+            assert any(i.startswith(totals) for i in ids)
+            # one level: event-totals' own source stays a leaf
+            assert not any(i.startswith(events) for i in ids)
+            assert _source_row_id(screen, "events").startswith(totals)
+            one_level_rows = screen._lineage_rows
+
+            await _press_upstream_on(pilot, _source_row_id(screen, "events"))
+            assert any(
+                i.startswith(events) for i in (n["id"] for n in _row_nodes(screen))
+            )
+            assert "Read[" in _lineage_body(screen)
+
+            # `u` again on event-totals closes it, and with it what was under it
+            await _press_upstream_on(pilot, _source_row_id(screen, "event-totals"))
+            assert screen._lineage_rows == own_rows
+            assert screen._lineage_upstreams[composed.entry.name] == frozenset()
+
+            # so opening it again opens one level, not the two it had
+            await _press_upstream_on(pilot, _source_row_id(screen, "event-totals"))
+            assert screen._lineage_rows == one_level_rows
+
+    _run(_test())
+
+
+def test_lineage_upstream_key_names_an_absent_upstream(
+    composed_catalog, tmp_path
+) -> None:
+    path = tmp_path / "catalog"
+    shutil.copytree(composed_catalog.catalog.repo_path, path, symlinks=True)
+    catalog = Catalog.from_kwargs(path=str(path), init=False)
+    accounts = composed_catalog.entry_name("accounts")
+    catalog.remove(accounts)
+    composed = catalog.get_catalog_entry("composed", maybe_alias=True)
+
+    async def _test():
+        app = _make_tui(catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(pilot, catalog, composed)
+            await _focus_lineage_panel(pilot)
+            own_rows = screen._lineage_rows
+
+            await _press_upstream_on(pilot, _source_row_id(screen, "accounts"))
+
+            assert screen._lineage_rows == own_rows
+            assert (
+                f"upstream accounts ({accounts}): not in this catalog, not expanded"
+                in _lineage_body(screen)
+            )
+
+    _run(_test())
+
+
+def test_lineage_upstream_reopened_shows_the_new_join(
+    composed_catalog: ComposedCatalog,
+) -> None:
+    """Reopening a source whose upstream reads differently now (absent at first,
+    present later) shows the new join's rows, not the first join's."""
+    composed = composed_catalog
+    real = CatalogRowData.upstream_lineage
+    absent = {"yes": True}
+
+    def flaky(self: CatalogRowData, entry_name: str) -> "LineageDAG | None":
+        return None if absent["yes"] else real(self, entry_name)
+
+    async def _test():
+        app = _make_tui(composed.catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(
+                pilot, composed.catalog, composed.entry
+            )
+            await _focus_lineage_panel(pilot)
+            own_rows = screen._lineage_rows
+            leaf = _source_row_id(screen, "customers")
+
+            await _press_upstream_on(pilot, leaf)
+            assert screen._lineage_rows == own_rows
+            assert "not in this catalog" in _lineage_body(screen)
+
+            # close it, the upstream becomes readable, open it again
+            await _press_upstream_on(pilot, leaf)
+            absent["yes"] = False
+            await _press_upstream_on(pilot, leaf)
+
+            customers = f"{composed.entry_name('customers')}:"
+            assert screen._lineage_rows != own_rows
+            assert any(n["id"].startswith(customers) for n in _row_nodes(screen))
+            assert "not in this catalog" not in _lineage_body(screen)
+
+    with patch.object(CatalogRowData, "upstream_lineage", flaky):
+        _run(_test())
+
+
+def test_lineage_cursor_reads_no_upstream_until_u(composed_catalog) -> None:
+    """Selecting an entry and moving over its rows reads only its own sidecar;
+    an upstream's is read when `u` opens it, and only that one."""
+    composed = composed_catalog
+    read: list[str] = []
+    real = CatalogRowData.upstream_lineage
+
+    def recording(self, entry_name):
+        read.append(entry_name)
+        return real(self, entry_name)
+
+    async def _test():
+        app = _make_tui(composed.catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(
+                pilot, composed.catalog, composed.entry
+            )
+            await _focus_lineage_panel(pilot)
+            for key in ("j", "k"):
+                for _ in screen._lineage_rows:
+                    await pilot.press(key)
+                    await settle(pilot)
+            assert read == []
+
+            await _press_upstream_on(pilot, _source_row_id(screen, "customers"))
+            assert read == [composed.entry_name("customers")]
+            opened_rows = screen._lineage_rows
+
+            # a refresh that rebuilds the row (its aliases changed) reads nothing
+            key = composed.entry.name
+            screen._row_cache[key] = evolve(
+                screen._row_cache[key], aliases=("composed", "renamed")
+            )
+            screen._apply_alias_changes({key})
+            await pilot.press("j")
+            await settle(pilot)
+            assert read == [composed.entry_name("customers")]
+            assert screen._lineage_rows == opened_rows
+
+            # closing, as a refresh does when the entries change, reads nothing
+            # (test_lineage_refresh_closes_upstreams_when_entries_change drives
+            # the refresh itself)
+            screen._close_upstreams()
+            await settle(pilot)
+            assert screen._lineage_upstreams == {}
+            assert "Read[" not in _lineage_body(screen)
+            assert read == [composed.entry_name("customers")]
+
+    with patch.object(CatalogRowData, "upstream_lineage", recording):
+        _run(_test())
+
+
+def test_lineage_refresh_closes_upstreams_when_entries_change(
+    composed_catalog: ComposedCatalog, tmp_path: Path
+) -> None:
+    """A refresh that finds the same entries keeps opened upstreams; one that
+    finds an entry added, or one removed, closes them without reading any
+    sidecar, so no join stays as it was read."""
+    path = tmp_path / "catalog"
+    shutil.copytree(composed_catalog.catalog.repo_path, path, symlinks=True)
+    catalog = Catalog.from_kwargs(path=str(path), init=False)
+    composed = catalog.get_catalog_entry("composed", maybe_alias=True)
+    customers = f"{composed_catalog.entry_name('customers')}:"
+    read: list[str] = []
+    real = CatalogRowData.upstream_lineage
+
+    def recording(self: CatalogRowData, entry_name: str) -> LineageDAG | None:
+        read.append(entry_name)
+        return real(self, entry_name)
+
+    def opened(screen: CatalogScreen) -> bool:
+        return any(n["id"].startswith(customers) for n in _row_nodes(screen))
+
+    async def refresh(pilot: Pilot) -> None:
+        await asyncio.to_thread(pilot.app.screen._do_refresh_locked)
+        await settle(pilot)
+
+    async def _test():
+        app = _make_tui(catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            screen = await _select_lineage_entry(pilot, catalog, composed)
+            # the first refresh learns every entry, so the next ones compare
+            await refresh(pilot)
+            await _focus_lineage_panel(pilot)
+            await _press_upstream_on(pilot, _source_row_id(screen, "customers"))
+            assert opened(screen)
+            assert len(read) == 1
+
+            await refresh(pilot)
+            assert opened(screen)
+
+            late = catalog.add(xo.memtable({"x": [1]}, name="late"), aliases=("late",))
+            await refresh(pilot)
+            assert screen._lineage_upstreams == {}
+            assert not opened(screen)
+
+            await _press_upstream_on(pilot, _source_row_id(screen, "customers"))
+            assert opened(screen)
+            assert len(read) == 2
+
+            catalog.remove(late.name)
+            await refresh(pilot)
+            assert screen._lineage_upstreams == {}
+            # closing reads nothing: only the two `u` presses did
+            assert len(read) == 2
+
+    with patch.object(CatalogRowData, "upstream_lineage", recording):
+        _run(_test())
+
+
+@pytest.fixture
+def version_3_catalog(tmp_path, monkeypatch) -> Catalog:
+    """`old` is a version 3 entry over `base`, uncut as xorq 0.5.2 wrote it,
+    though by today's writer, so its leaves are today's (a bundled table is a
+    ``Read``); `top` (the current version) reads `old`."""
+    catalog = Catalog.from_kwargs(path=str(tmp_path / "catalog"), init=True)
+    catalog.add(xo.memtable({"k": [1, 2]}, name="base_data"), aliases=("base",))
+    with monkeypatch.context() as patched:
+        patched.setattr(lineage_utils, "LINEAGE_VERSION", 3)
+        patched.setattr(
+            lineage_utils, "catalog_source_remote_tables", lambda expr: frozenset()
+        )
+        base = catalog.load("base")
+        catalog.add(base.filter(base.k > 1), aliases=("old",))
+    old = catalog.load("old")
+    catalog.add(old.filter(old.k > 0), aliases=("top",))
+    return catalog
+
+
+def test_lineage_upstream_key_on_version_3(version_3_catalog) -> None:
+    catalog = version_3_catalog
+    old = catalog.get_catalog_entry("old", maybe_alias=True)
+    top = catalog.get_catalog_entry("top", maybe_alias=True)
+    assert old.metadata.lineage.version == 3
+
+    async def _test():
+        app = _make_tui(catalog)
+        async with app.run_test(size=(120, 60)) as pilot:
+            # a version 3 entry renders as today, its upstream inline; `u` does nothing
+            screen = await _select_lineage_entry(pilot, catalog, old, top)
+            await _focus_lineage_panel(pilot)
+            before = screen._lineage_rows
+            assert "Read[" in _lineage_body(screen)
+            await _press_upstream_on(pilot, _source_row_id(screen, "base"))
+            assert screen._lineage_rows == before
+            assert old.name not in screen._lineage_upstreams
+
+            # a version 3 upstream of a version 4 entry opens as written
+            screen = await _select_lineage_entry(pilot, catalog, top, old)
+            await _focus_lineage_panel(pilot)
+            assert "Read[" not in _lineage_body(screen)
+            await _press_upstream_on(pilot, _source_row_id(screen, "old"))
+            opened = screen._lineage_rows
+            assert _lineage_body(screen).count("Read[") == 1
+            assert "upstream" not in _lineage_body(screen)
+            # and its own source, already inline, does not open a second time
+            await _press_upstream_on(pilot, _source_row_id(screen, "base"))
+            assert screen._lineage_rows == opened
 
     _run(_test())

@@ -37,53 +37,29 @@ class ExprComposer:
     )
     code = field(default=None, validator=optional(instance_of(str)))
     alias = field(default=None, validator=optional(instance_of(str)))
+    # How ``source`` hydrates its connections (a dict or a SessionPool, see
+    # ``bind``); not part of the recipe.
+    con_cache = field(default=None, eq=False, repr=False)
 
     @cached_property
     def expr(self):
         if self.transforms:
-            current = bind(self.source, *self.transforms, alias=self.alias)
+            current = bind(
+                self.source,
+                *self.transforms,
+                alias=self.alias,
+                con_cache=self.con_cache,
+            )
         else:
-            current = _make_source_expr(self.source, alias=self.alias)
+            current = _make_source_expr(
+                self.source, alias=self.alias, con_cache=self.con_cache
+            )
 
         if self.code is not None:
             current = _eval_code(self.code, current)
             current = current.hashing_tag(CatalogTag.CODE, code=self.code)
 
         return current
-
-    def with_inputs_translated(self, remap, to_catalog):
-        """Return a new ExprComposer with catalog inputs translated through *remap*.
-
-        ``source`` and each entry in ``transforms`` is rewritten to the
-        corresponding entry in *to_catalog* (following *remap*). ``code``
-        is preserved byte-for-byte. ``alias`` is pinned explicitly when
-        the original was ``None`` so the rebuilt source tag's alias
-        metadata is independent of aliases-list ordering drift across
-        catalogs.
-        """
-
-        def lookup(old_name):
-            new_name = remap.get(old_name, old_name) if remap else old_name
-            if new_name not in to_catalog.list():
-                raise RuntimeError(
-                    f"rebuild: recipe references {old_name!r} which has not been "
-                    f"rebuilt in target (translated to {new_name!r}). This indicates "
-                    f"a reference to an entry outside the source catalog, or — "
-                    f"less commonly — a non-topological op ordering."
-                )
-            return to_catalog.get_catalog_entry(new_name)
-
-        new_source = lookup(self.source.name)
-        pinned_alias = self.alias
-        if pinned_alias is None and new_source.aliases:
-            pinned_alias = new_source.aliases[0].alias
-
-        return ExprComposer(
-            source=new_source,
-            transforms=tuple(lookup(t.name) for t in self.transforms),
-            code=self.code,
-            alias=pinned_alias,
-        )
 
     @classmethod
     def from_expr(cls, expr, catalog):
@@ -92,6 +68,10 @@ class ExprComposer:
         Walks the HashingTag nodes embedded by a prior ``ExprComposer.expr``
         call and reconstructs the original ``source``, ``transforms``,
         ``code``, and ``alias`` fields.
+
+        Only the tags are read: an op between two of them that no entry holds
+        (``bind(loaded.mutate(...), transform)``) is not in the recipe, and
+        nothing says so. Do not rebuild an arbitrary expression from it.
 
         Parameters
         ----------

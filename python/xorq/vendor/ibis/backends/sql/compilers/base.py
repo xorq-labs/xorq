@@ -60,6 +60,29 @@ if TYPE_CHECKING:
 ALL_OPERATIONS = frozenset(get_subclasses(ops.Node))
 
 
+# the With node's arg key: "with_" from sqlglot 28, "with" before
+_WITH = "with_" if "with_" in sge.Select.arg_types else "with"
+
+
+def _prepend_ctes(
+    query: sge.Expression, ctes: Iterable[sge.CTE], *, recursive: bool = False
+) -> sge.Expression:
+    # One WITH: `ctes` ahead of the query's own, every CTE node kept whole
+    # (MATERIALIZED, USING KEY), recursive if either side was. `with_` would
+    # rebuild each CTE from alias and body, append it after the query's own
+    # and reset RECURSIVE. Edits `query` in place: pass a tree no one else holds.
+    own = query.args.get(_WITH) or sge.With(expressions=[])
+    if expressions := [*ctes, *own.expressions]:
+        query.set(
+            _WITH,
+            sge.With(
+                expressions=expressions,
+                recursive=recursive or own.args.get("recursive"),
+            ),
+        )
+    return query
+
+
 class AggGen:
     """A descriptor for compiling aggregate functions.
 
@@ -559,6 +582,15 @@ class SQLGlotCompiler(abc.ABC):
         limit: str | None = None,
         params: Mapping[ir.Expr, Any] | None = None,
     ):
+        """Translate an ibis expression to a sqlglot expression.
+
+        The returned tree is a DAG: `translate` memoizes per op, so every
+        reference to the same field is one shared `sge.Column`, and its
+        `.parent` is the last parent that took it. Do not edit the result in
+        place (`.replace`, `.transform(copy=False)`, `.sql(copy=False)`), or
+        the edit lands on the wrong parent. Render or transform a copy, as
+        `.sql()` does by default.
+        """
         from xorq.vendor import ibis
 
         table_expr = expr.as_table()
@@ -649,13 +681,18 @@ class SQLGlotCompiler(abc.ABC):
             out = out.this
 
         # add cte definitions to the select statement
-        for cte in ctes:
-            alias = sg.to_identifier(aliases[cte], quoted=self.quoted)
-            out = out.with_(
-                alias, as_=results[cte].this, dialect=self.dialect, copy=False
-            )
-
-        return out
+        return _prepend_ctes(
+            out,
+            [
+                sge.CTE(
+                    this=results[cte].this,
+                    alias=sge.TableAlias(
+                        this=sg.to_identifier(aliases[cte], quoted=self.quoted)
+                    ),
+                )
+                for cte in ctes
+            ],
+        )
 
     def visit_node(self, op: ops.Node, **kwargs):
         if isinstance(op, ops.ScalarUDF):
@@ -1270,7 +1307,19 @@ class SQLGlotCompiler(abc.ABC):
             #
             # using STAR in that case would lead to an extra column, so in that
             # case we have to spell out the columns
-            if op.is_star_selection() and (not qualified or self.supports_qualify):
+            #
+            # over a bound table STAR expands to the stored columns, which the
+            # op's schema need not match (a table bound to a subset of them),
+            # so spell out the columns there; an unbound table keeps STAR, so
+            # the normalized form behind build hashes does not move
+            if (
+                op.is_star_selection()
+                and not (
+                    isinstance(op.parent, ops.PhysicalTable)
+                    and not isinstance(op.parent, ops.UnboundTable)
+                )
+                and (not qualified or self.supports_qualify)
+            ):
                 fields = [STAR]
             else:
                 fields = self._cleanup_names(selections)
@@ -1545,25 +1594,19 @@ class SQLGlotCompiler(abc.ABC):
 
         compiled_ibis_expr = self.to_sqlglot(table)
 
-        # pull existing CTEs from the compiled Ibis expression and combine them
-        # with the new query
-        parsed = reduce(
-            lambda parsed, cte: parsed.with_(cte.args["alias"], as_=cte.args["this"]),
-            compiled_ibis_expr.ctes,
+        # hoist the compiled expression's CTEs and put them, then the
+        # expression itself under `name`, ahead of the query's own
+        hoisted = compiled_ibis_expr.args.get(_WITH) or sge.With(expressions=[])
+        compiled_ibis_expr.set(_WITH, None)
+        view = sge.CTE(
+            this=compiled_ibis_expr,
+            alias=sge.TableAlias(this=sg.to_identifier(name, quoted=self.quoted)),
+        )
+        return _prepend_ctes(
             sg.parse_one(query, read=dialect),
-        )
-
-        # remove all ctes from the compiled expression, since they're now in
-        # our larger expression
-        compiled_ibis_expr.args.pop("with", None)
-
-        # add the new str query as a CTE
-        parsed = parsed.with_(
-            sg.to_identifier(name, quoted=self.quoted), as_=compiled_ibis_expr
-        )
-
-        # generate the SQL string
-        return parsed.sql(dialect)
+            [*hoisted.expressions, view],
+            recursive=hoisted.args.get("recursive"),
+        ).sql(dialect)
 
     def _make_sample_backwards_compatible(self, *, sample, parent):
         # sample was changed to be owned by the table being sampled in 25.17.0

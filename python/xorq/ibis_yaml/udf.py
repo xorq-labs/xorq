@@ -6,19 +6,22 @@ import xorq.expr.datatypes as dt
 import xorq.expr.udf as udf
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.rules as rlz
+from xorq.common.utils.dasher import tokenize
 from xorq.expr.relations import FlightExpr, FlightUDXF
 from xorq.ibis_yaml.common import (
     TranslationContext,
-    deserialize_callable,
+    pickled_callable,
     register_from_yaml_handler,
     serialize_callable,
     translate_from_yaml,
     translate_to_yaml,
+    unpickled_callable,
 )
 from xorq.ibis_yaml.enums import RefEnum, RegistryEnum
-from xorq.ibis_yaml.utils import freeze
+from xorq.ibis_yaml.utils import Pickled, freeze, to_yaml_name
 from xorq.vendor import ibis
 from xorq.vendor.ibis.common.annotations import Argument
+from xorq.vendor.ibis.common.collections import FrozenDict
 
 
 @translate_to_yaml.register(ops.ScalarUDF)
@@ -29,12 +32,21 @@ def _scalar_udf_to_yaml(op: ops.ScalarUDF, compiler: Any) -> dict:
         raise NotImplementedError(
             f"Translation of UDFs with input type {getattr(op.__class__, '__input_type__', None)} is not supported"
         )
-    arg_names = [
-        name
-        for name in dir(op)
-        if not name.startswith("__") and name not in op.__class__.__slots__
-    ]
-
+    # an empty namespace is not written, so expr.yaml of a UDF without
+    # database/catalog (and its build hash) is unchanged
+    namespace = (
+        {"namespace": compiler.translate_to_yaml(op.__udf_namespace__)}
+        if op.__udf_namespace__ != ops.Namespace()
+        else {}
+    )
+    # of the config only volatility is kept, and only when set; AggUDF and
+    # ExprScalarUDF write their whole meta, but converging would change
+    # the expr.yaml (and build hash) of existing scalar UDF builds
+    volatility = (
+        {"volatility": volatility}
+        if (volatility := op.__config__.get("volatility")) is not None
+        else {}
+    )
     return freeze(
         {
             "op": "ScalarUDF",
@@ -42,11 +54,15 @@ def _scalar_udf_to_yaml(op: ops.ScalarUDF, compiler: Any) -> dict:
             "input_type": str(input_type),
             "args": [compiler.translate_to_yaml(arg) for arg in op.args],
             "type": translate_to_yaml(op.dtype, None),
-            "pickle": serialize_callable(op.__func__),
+            "pickle": pickled_callable(op.__func__, compiler),
             "module": op.__module__,
             "class_name": op.__func_name__,
-            "arg_names": arg_names,
+            # no arg_names: the loader names fields after the args, so a
+            # stored op.__argnames__ would not survive load (and dir(op)
+            # would rehash every UDF node on a new Node method)
         }
+        | namespace
+        | volatility
     )
 
 
@@ -55,7 +71,7 @@ def _scalar_udf_from_yaml(yaml_dict: dict, compiler: any) -> any:
     encoded_fn = yaml_dict.get("pickle")
     if not encoded_fn:
         raise ValueError("Missing pickle data for ScalarUDF")
-    fn = deserialize_callable(encoded_fn)
+    fn = unpickled_callable(encoded_fn, compiler)
 
     args_yaml = yaml_dict.get("args", [])
     args = [translate_from_yaml(arg, compiler) for arg in args_yaml]
@@ -96,8 +112,16 @@ def _scalar_udf_from_yaml(yaml_dict: dict, compiler: any) -> any:
         "dtype": dtype,
         "__input_type__": input_type,
         "__func__": udf.property_wrap_fn(fn),
-        "__config__": {"volatility": "immutable"},
-        "__udf_namespace__": None,
+        "__config__": (
+            FrozenDict(volatility=yaml_dict["volatility"])
+            if "volatility" in yaml_dict
+            else FrozenDict()
+        ),
+        "__udf_namespace__": (
+            translate_from_yaml(yaml_dict["namespace"], compiler)
+            if "namespace" in yaml_dict
+            else ops.Namespace()
+        ),
         "__module__": yaml_dict.get("module", "__main__"),
         "__func_name__": yaml_dict["func_name"],
     }
@@ -177,9 +201,11 @@ def make_op_kwargs(op):
     return kwargs
 
 
-def kwargs_to_schema(kwargs):
-    schema = ibis.schema({argname: arg.type() for argname, arg in kwargs.items()})
-    return schema
+def kwargs_to_schema(kwargs, names=None):
+    # names keeps the column order: the schema registry does not
+    return ibis.schema(
+        dict(zip(names or kwargs, (arg.type() for arg in kwargs.values())))
+    )
 
 
 @translate_to_yaml.register(ops.udf.AggUDF)
@@ -224,13 +250,18 @@ def _aggudf_from_yaml(yaml_dict: dict, compiler: any) -> any:
     config = meta["__config__"]
     if "fn" in config:
         # pass Schema, not dict, to match the live agg.pandas_df build path (see ExprScalarUDF below)
-        kwds["__func__"] = udf.make_dunder_func(config["fn"], kwargs_to_schema(kwargs))
-    elif {
-        "evaluate",
-        "evaluate_all",
-        "evaluate_all_with_rank",
-    } & config.keys():
-        kwds["__func__"] = property(fget=toolz.functoolz.return_none)
+        kwds["__func__"] = udf.make_dunder_func(
+            config["fn"], kwargs_to_schema(kwargs, config.get("names"))
+        )
+    elif evaluate := next(
+        (
+            config[key]
+            for key in ("evaluate", "evaluate_all", "evaluate_all_with_rank")
+            if key in config
+        ),
+        None,
+    ):
+        kwds["__func__"] = udf.property_wrap_fn(evaluate)
 
     node = type(
         class_name,
@@ -282,7 +313,9 @@ def _aggudf_from_yaml(yaml_dict: dict, compiler: any) -> any:
         | meta
         | {
             "__func__": udf.make_expr_scalar_udf_dunder_func(
-                meta["__config__"]["fn"], kwargs_to_schema(kwargs), meta["dtype"]
+                meta["__config__"]["fn"],
+                kwargs_to_schema(kwargs, meta["__config__"].get("names")),
+                meta["dtype"],
             )
         }
     )
@@ -298,12 +331,12 @@ def _aggudf_from_yaml(yaml_dict: dict, compiler: any) -> any:
 def flight_expr_to_yaml(op: FlightExpr, context: any) -> dict:
     input_expr_yaml = context.translate_to_yaml(op.input_expr)
     unbound_expr_yaml = context.translate_to_yaml(op.unbound_expr)
-    make_server_pickle = serialize_callable(op.make_server)
-    make_connection_pickle = serialize_callable(op.make_connection)
+    make_server_pickle = pickled_callable(op.make_server, context)
+    make_connection_pickle = pickled_callable(op.make_connection, context)
     return freeze(
         {
             "op": "FlightExpr",
-            "name": op.name,
+            "name": to_yaml_name(op.name),
             "input_expr": input_expr_yaml,
             "unbound_expr": unbound_expr_yaml,
             "make_server": make_server_pickle,
@@ -327,10 +360,12 @@ def flight_expr_from_yaml(yaml_dict: Dict, context: Any) -> Any:
     unbound_expr = context.translate_from_yaml(unbound_expr_yaml)
 
     make_server = (
-        deserialize_callable(make_server_pickle) if make_server_pickle else None
+        unpickled_callable(make_server_pickle, context) if make_server_pickle else None
     )
     make_connection = (
-        deserialize_callable(make_connection_pickle) if make_connection_pickle else None
+        unpickled_callable(make_connection_pickle, context)
+        if make_connection_pickle
+        else None
     )
 
     return FlightExpr.from_exprs(
@@ -346,14 +381,22 @@ def flight_expr_from_yaml(yaml_dict: Dict, context: Any) -> Any:
 @translate_to_yaml.register(FlightUDXF)
 def flight_udxf_to_yaml(op: FlightUDXF, context: any) -> dict:
     input_expr_yaml = context.translate_to_yaml(op.input_expr)
-    udxf_pickle = serialize_callable(op.udxf)
-    make_server_pickle = serialize_callable(op.make_server)
-    make_connection_pickle = serialize_callable(op.make_connection)
+    # identified as dasher's normalize_flight_udxf does: op.udxf is the
+    # exchanger class (its type is the metaclass), and two exchangers that
+    # inherit exchange_f differ by qualname alone
+    udxf_pickle = context.registry.register_pickle(
+        Pickled(
+            serialize_callable(op.udxf),
+            tokenize((op.udxf.__qualname__, getattr(op.udxf, "exchange_f", None))),
+        )
+    )
+    make_server_pickle = pickled_callable(op.make_server, context)
+    make_connection_pickle = pickled_callable(op.make_connection, context)
 
     return freeze(
         {
             "op": "FlightUDXF",
-            "name": op.name,
+            "name": to_yaml_name(op.name),
             "input_expr": input_expr_yaml,
             "udxf": udxf_pickle,
             "make_server": make_server_pickle,
@@ -374,12 +417,14 @@ def flight_udxf_from_yaml(yaml_dict: Dict, context: Any) -> Any:
     do_instrument_reader = yaml_dict.get("do_instrument_reader", False)
 
     input_expr = context.translate_from_yaml(input_expr_yaml)
-    udxf = deserialize_callable(udxf_pickle)
+    udxf = unpickled_callable(udxf_pickle, context)
     make_server = (
-        deserialize_callable(make_server_pickle) if make_server_pickle else None
+        unpickled_callable(make_server_pickle, context) if make_server_pickle else None
     )
     make_connection = (
-        deserialize_callable(make_connection_pickle) if make_connection_pickle else None
+        unpickled_callable(make_connection_pickle, context)
+        if make_connection_pickle
+        else None
     )
 
     return FlightUDXF.from_expr(

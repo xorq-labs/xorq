@@ -471,6 +471,33 @@ class Unknown(DataType, Singleton):
 
 
 @public
+class NamedUnknown(Unknown):
+    """An unknown type that keeps the backend's own name for it.
+
+    A column typed this way binds, so its table stays usable through its
+    other columns, and an error refusing a read of it can say what the
+    backend called it.
+
+    ``name`` is ``Unknown``'s, so code keyed on the name treats the two alike,
+    and ``SqlglotType.from_ibis`` walks the class's MRO, so a backend's
+    ``_from_ibis_Unknown`` reaches this class too. Dispatch keyed on the exact
+    class does not: the Arrow conversion maps ``Unknown`` to ``string`` and has
+    no entry for this class, so it raises rather than handing the backend's
+    data back as strings.
+    """
+
+    raw_type: str
+
+    @property
+    def name(self) -> str:
+        return "Unknown"
+
+    @property
+    def _pretty_piece(self) -> str:
+        return f"({self.raw_type!r})"
+
+
+@public
 class Primitive(DataType, Singleton):
     """Values with known size."""
 
@@ -496,7 +523,7 @@ class Null(Primitive):
 
 @public
 class Boolean(Primitive):
-    """[](`True`) or [](`False`) values."""
+    """`True` or `False` values."""
 
     scalar = "BooleanScalar"
     column = "BooleanColumn"

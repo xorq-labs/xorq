@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import operator
 from numbers import Real
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -9,6 +10,7 @@ import pytest
 
 import xorq.api as xo
 import xorq.expr.datatypes as dt
+from xorq.caching import ParquetCache
 from xorq.common.utils.graph_utils import walk_nodes
 from xorq.expr.ml.enums import ResponseMethod
 from xorq.expr.ml.pipeline_lib import Pipeline, Step, make_estimator_typ
@@ -1233,13 +1235,6 @@ def test_pipeline_set_params_original_unchanged(xorq_pipeline):
 # --- Pipeline.remap_columns ---------------------------------------------
 
 
-def test_pipeline_remap_columns_returns_pipeline(ct_pipeline):
-    remapped = ct_pipeline.remap_columns(
-        {"preprocessor/num": ["a", "b"], "preprocessor/cat": ["c"]}
-    )
-    assert isinstance(remapped, Pipeline)
-
-
 def test_pipeline_remap_columns_updates_columns(ct_pipeline):
     remapped = ct_pipeline.remap_columns({"preprocessor/num": ["distance"]})
     refs = ColumnRemapper.list_column_refs(remapped.instance)
@@ -1276,3 +1271,57 @@ def test_fitted_step_predict_raw_explicit_name(t):
     fitted = step.fit(t, features=(feature0, feature1), target=TARGET)
     col = fitted.predict_raw(t, name="my_pred")
     assert col.get_name() == "my_pred"
+
+
+def test_cached_predictions_follow_the_training_filter(tmp_path: Path) -> None:
+    """Models fit on two filters of one table, with opposite relationships
+    between x and y, must not share cached predictions."""
+    x = np.random.default_rng(0).normal(size=400)
+    ids = np.arange(400)
+    frame = pd.DataFrame(
+        {"id": ids, "x": x, "y": np.where(ids < 200, x > 0, x < 0).astype(int)}
+    )
+    con = xo.connect()
+    t = con.register(frame, "t")
+    cache = ParquetCache.from_kwargs(source=con, base_path=tmp_path)
+
+    def _predictions(train: Expr) -> Expr:
+        return (
+            Pipeline.from_instance(SklearnPipeline([("lr", LogisticRegression())]))
+            .fit(train, features=("x",), target="y", cache=cache)
+            .predict(t.filter(t.id >= 380))
+        )
+
+    first = _predictions(t.filter(t.id < 200)).cache(cache).execute()
+    second = _predictions(t.filter((t.id >= 200) & (t.id < 380))).cache(cache).execute()
+    assert (first.predict != second.predict).all()
+
+
+def test_two_predictions_fit_each_step_once(monkeypatch):
+    fits = []
+    for cls in (StandardScaler, LinearRegression):
+
+        def fit(self, *args, _fit=cls.fit, **kwargs):
+            fits.append(type(self).__name__)
+            return _fit(self, *args, **kwargs)
+
+        monkeypatch.setattr(cls, "fit", fit)
+    data = xo.connect().create_table(
+        "data", pd.DataFrame({"a": [1.0, 2.0, 3.0, 4.0], "y": [2.0, 4.0, 6.0, 8.0]})
+    )
+    fitted = Pipeline.from_instance(
+        sklearn.pipeline.make_pipeline(StandardScaler(), LinearRegression())
+    ).fit(data, features=("a",), target="y")
+    # each multi-step prediction has a connection of its own
+    other = xo.connect()
+    baseline, stressed = (
+        fitted.predict(table).into_backend(other)
+        for table in (data, data.mutate(a=data.a + 10))
+    )
+
+    result = baseline.union(stressed).execute()
+
+    assert sorted(result[ResponseMethod.PREDICT]) == pytest.approx(
+        [2, 4, 6, 8, 22, 24, 26, 28]
+    )
+    assert sorted(fits) == ["LinearRegression", "StandardScaler"]

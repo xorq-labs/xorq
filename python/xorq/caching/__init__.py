@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from typing import TYPE_CHECKING
 
 from attr import field, frozen
 from attr.validators import instance_of
@@ -18,6 +19,10 @@ from xorq.caching.strategy import (
     SnapshotStrategy,
 )
 from xorq.common.exceptions import XorqError
+
+
+if TYPE_CHECKING:
+    from xorq.vendor.ibis import Expr
 
 
 __all__ = [
@@ -38,6 +43,10 @@ class Cache:
 
     strategy_typ = None
     storage_typ = None
+    # a cache a build uses only to project a key for its metadata, so it is
+    # not refused. The exemption is the class's: used as a real .cache(), such
+    # a cache serves rows and is still not refused.
+    projects_keys_only = False
 
     def __attrs_post_init__(self):
         if not isinstance(self.strategy, self.strategy_typ):
@@ -51,12 +60,33 @@ class Cache:
                 f"got {type(self.storage).__name__}"
             )
 
-    def calc_key(self, expr):
+    def _keyed(self, expr: Expr) -> tuple[Expr, str]:
         # the order here matters: must check is_cached before calling maybe_prevent_cross_source_caching
-        if expr.ls.is_cached and expr.ls.cache is self:
+        # every level of a same-cache stack keys as its innermost node: they
+        # hold the same rows, so they share one artifact
+        while expr.ls.is_cached and expr.ls.cache == self:
             expr = expr.ls.uncached_one
         expr = maybe_prevent_cross_source_caching(expr, self)
-        return self.strategy.calc_key(expr)
+        if not self.projects_keys_only:
+            self.strategy.refuse_unkeyable(expr)
+        return expr, self.strategy.calc_key(expr)
+
+    def project_key(self, expr: Expr) -> str:
+        """The key :meth:`calc_key` gives *expr*, without claiming it.
+
+        A build projects its root's key for its metadata from a copy of the
+        expression whose session tables it has moved into sessions of its
+        own, so claiming that key would refuse the build against the very
+        session it copied.
+        """
+        _, key = self._keyed(expr)
+        return key
+
+    def calc_key(self, expr: Expr) -> str:
+        expr, key = self._keyed(expr)
+        if not self.projects_keys_only:
+            self.strategy.claim_key(key, expr)
+        return key
 
     def key_exists(self, key):
         return self.storage.exists(key)
@@ -66,8 +96,33 @@ class Cache:
         return self.storage.exists(key)
 
     def get(self, expr):
+        """Return the cached node for *expr*.
+
+        Raises
+        ------
+        KeyError
+            The key holds nothing, or holds an artifact past its TTL.
+        CacheIntegrityError
+            The key holds an artifact that cannot be read. **This is a
+            behaviour change**: before integrity checking, a corrupt artifact
+            raised `KeyError` like an absent one, so a caller doing
+            ``try: cache.get(expr) except KeyError: recompute()`` silently
+            recomputed over the damage. It now says which of the two it is.
+            Catch `xorq.common.exceptions.CacheIntegrityError` alongside
+            `KeyError` to restore the old control flow -- but prefer
+            `Cache.drop`, which clears the artifact rather than papering over
+            it.
+        OSError
+            The artifact could not be read for a reason that says nothing
+            about it -- EMFILE, a stale handle, a permission change. Also new,
+            and deliberately loud: reporting one of these as a miss recomputes
+            the expression and overwrites a file that was never bad.
+        """
         key = self.calc_key(expr)
         if not self.key_exists(key):
+            # A corrupt artifact is not an absent one: say which it is, rather
+            # than reporting a key that is sitting right there as missing.
+            self.storage.check_integrity(key)
             raise KeyError(key)
         else:
             return self.storage.get(key)
@@ -97,7 +152,9 @@ class Cache:
 
     def drop(self, expr):
         key = self.calc_key(expr)
-        if not self.key_exists(key):
+        # is_present, not key_exists: dropping is how a corrupt or expired
+        # artifact gets cleared, and `exists` refuses to acknowledge both.
+        if not self.storage.is_present(key):
             raise KeyError(key)
         else:
             self.storage.drop(key)
@@ -197,6 +254,7 @@ class ParquetTTLSnapshotCache(Cache):
 @frozen
 class ParquetDummySnapshotCache(ParquetSnapshotCache):
     storage_typ = ParquetDummyStorage
+    projects_keys_only = True
 
 
 @frozen

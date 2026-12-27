@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import importlib.util
 import itertools
+import re
 
 import _pytest
 import pytest
@@ -92,10 +93,39 @@ def pytest_ignore_collect(collection_path, config):
     if not mark_expr:
         return False
     expr = _pytest.mark.expression.Expression.compile(mark_expr)
+    # at directory level only backend markers are known; any other marker
+    # (dep_floor, slow, ...) is decided per test. Keep the directory when the
+    # expression holds with every unknown marker off, as before, or when this
+    # backend's marker is what makes it satisfiable: `xorq_flight and
+    # dep_floor` keeps the flight directory, while `slow` (satisfiable with no
+    # backend at all) still skips every backend directory
+    unknown = sorted(
+        set(re.findall(r"[A-Za-z_]\w*", mark_expr))
+        - {"and", "or", "not", "core", "backend", *_get_backend_names()}
+    )
+    assignments = tuple(
+        itertools.chain.from_iterable(
+            itertools.combinations(unknown, n) for n in range(len(unknown) + 1)
+        )
+    )
+
+    def satisfiable(known):
+        return any(
+            expr.evaluate(lambda s, on=on, **_kw: s in (*known, *on))
+            for on in assignments
+        )
+
     # we check the "backend" marker as well since if that's passed
     # any file matching a backend should be skipped
-    keep = expr.evaluate(lambda s, **_kw: s in (backend, "backend"))
+    on_backend = (backend, "backend")
+    keep = expr.evaluate(lambda s, **_kw: s in on_backend) or (
+        satisfiable(on_backend) and not satisfiable(())
+    )
     return not keep
+
+
+# Markers that opt a test out of the default `core` selection entirely.
+RESERVED_MARKERS = ("benchmark", "gcs", "s3")
 
 
 def pytest_collection_modifyitems(session, config, items):
@@ -115,8 +145,14 @@ def pytest_collection_modifyitems(session, config, items):
                 item.iter_markers(name="backend"),
             )
         ):
-            # anything else is a "core" test and is run by default
-            if not any(item.iter_markers(name="benchmark")):
+            # anything else is a "core" test and is run by default, unless
+            # it is in a reserved category. A reserved test is one the repo
+            # keeps off the default PR path on purpose: benchmarks, and the
+            # cloud suites that are only run deliberately (`gcs`, `s3`).
+            # Without this, marking a test `gcs` outside python/xorq/tests/
+            # categorises it without reserving it -- it still collects `core`
+            # here and still runs on every PR.
+            if not any(m.name in RESERVED_MARKERS for m in item.iter_markers()):
                 item.add_marker(pytest.mark.core)
 
     if unrecognized_backends:
@@ -157,37 +193,7 @@ def get_cache_uncached(expr):
     return (cache, uncached)
 
 
-@pytest.fixture(scope="session")
-def xo_con(parquet_dir):
-    conn = xo.connect()
-
-    for name in ("astronauts", "functional_alltypes", "awards_players", "batting"):
-        conn.read_parquet(parquet_dir / f"{name}.parquet", name)
-
-    return conn
-
-
-@pytest.fixture(scope="session")
-def alltypes(xo_con):
-    return xo_con.table("functional_alltypes")
-
-
-@pytest.fixture(scope="session")
-def alltypes_df(alltypes):
-    return alltypes.execute()
-
-
-@pytest.fixture(scope="session")
-def awards_players(xo_con):
-    return xo_con.table("awards_players")
-
-
-@pytest.fixture(scope="session")
-def batting(xo_con):
-    return xo_con.table("batting")
-
-
-@pytest.fixture(scope="session")
+@pytest.fixture
 def con_snapshot(xo_con, alltypes_df):
     def _con_snapshot(_alltypes_df, _xo_con, df_con):
         group_by = "year"
@@ -220,7 +226,7 @@ def con_snapshot(xo_con, alltypes_df):
     return functools.partial(_con_snapshot, alltypes_df, xo_con)
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def con_cross_source_snapshot(xo_con, alltypes_df):
     def _con_cross_source_snapshot(_alltypes_df, _con, expr_con):
         group_by = "year"

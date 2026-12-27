@@ -172,11 +172,120 @@ def test_range_start_stop_step(con, start, stop, step):
     assert list(result) == list(range(start, stop, step))
 
 
+@pytest.mark.parametrize(
+    ("start", "stop"),
+    [param(1, 5, id="up"), param(5, 1, id="down"), param(3, 3, id="equal")],
+)
+def test_range_zero_step(con: xo.Backend, start: int, stop: int) -> None:
+    # Python's range rejects a zero step; ibis.range documents an empty array
+    assert list(con.execute(xo.range(start, stop, 0))) == []
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [param((None, 5), id="null-start"), param((1, None), id="null-stop")],
+)
+@pytest.mark.parametrize(
+    "step", [param(1, id="nonzero-step"), param(0, id="zero-step")]
+)
+def test_range_null_bound(
+    con: xo.Backend, bounds: tuple[int | None, int | None], step: int
+) -> None:
+    start, stop = (xo.literal(b, type="int64") for b in bounds)
+    assert con.execute(xo.range(start, stop, step)) is None
+
+
+def test_range_zero_step_columns(con: xo.Backend) -> None:
+    # column inputs reach DataFusion unfolded, so the guard must hold per row
+    t = xo.memtable(
+        {"start": [1, 5, None, 1], "stop": [5, 1, 3, 5], "step": [0, 0, 0, None]},
+        schema={"start": "int64", "stop": "int64", "step": "int64"},
+    )
+    result = con.execute(xo.range(t.start, t.stop, t.step).name("r"))
+    assert [None if r is None else list(r) for r in result] == [[], [], None, None]
+
+
 @pytest.mark.parametrize("n", [-2, 0, 2])
 def test_range_single_argument(con, n):
     expr = xo.range(n)
     result = con.execute(expr)
     assert list(result) == list(range(n))
+
+
+@pytest.mark.parametrize(
+    ("start", "stop", "step"),
+    [
+        param("2024-01-01", "2024-01-02", pd.Timedelta(hours=6), id="positive"),
+        param("2024-01-01", "2024-01-02 00:00:01", pd.Timedelta(hours=6), id="ragged"),
+        param("2024-01-02", "2024-01-01", pd.Timedelta(hours=-6), id="negative"),
+        param("2024-01-01", "2024-01-02", pd.Timedelta(hours=-6), id="away"),
+        param("2024-01-01", "2024-01-01", pd.Timedelta(hours=6), id="empty"),
+        param(
+            pd.Timestamp("2024-03-10", tz="America/New_York"),
+            pd.Timestamp("2024-03-13", tz="America/New_York"),
+            pd.Timedelta(days=1),
+            id="tz-dst-day",
+        ),
+        param(
+            pd.Timestamp("2024-03-10", tz="America/New_York"),
+            pd.Timestamp("2024-03-10 12:00", tz="America/New_York"),
+            pd.Timedelta(hours=3),
+            id="tz-dst-hours",
+        ),
+    ],
+)
+def test_timestamp_range(
+    con: xo.Backend,
+    start: str | pd.Timestamp,
+    stop: str | pd.Timestamp,
+    step: pd.Timedelta,
+) -> None:
+    start, stop = pd.Timestamp(start), pd.Timestamp(stop)
+    expr = xo.range(xo.literal(start), xo.literal(stop), step)
+    # pandas keeps start when start == stop even with inclusive="left";
+    # ibis follows Python's range, which is empty there
+    expected = pd.date_range(start, stop, freq=step, inclusive="left").drop(
+        stop, errors="ignore"
+    )
+    assert list(con.execute(expr)) == list(expected)
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        param((None, "2024-01-02"), id="null-start"),
+        param(("2024-01-01", None), id="null-stop"),
+    ],
+)
+@pytest.mark.parametrize(
+    "step",
+    [
+        param(xo.interval(hours=6), id="nonzero-step"),
+        param(xo.interval(seconds=0), id="zero-step"),
+    ],
+)
+def test_timestamp_range_null_bound(
+    con: xo.Backend, bounds: tuple[str | None, str | None], step: ir.IntervalValue
+) -> None:
+    # pandas cannot build a range from NaT; SQL propagates the NULL bound
+    start, stop = (xo.literal(b, type="timestamp") for b in bounds)
+    assert con.execute(xo.range(start, stop, step)) is None
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        param(xo.interval(seconds=0), id="literal"),
+        param(xo.literal(0).as_interval("h"), id="from-integer"),
+    ],
+)
+def test_timestamp_range_zero_step(con: xo.Backend, step: ir.IntervalValue) -> None:
+    # pandas rejects a zero freq; ibis.range documents an empty array
+    start, stop = (
+        xo.literal(pd.Timestamp("2024-01-01")),
+        xo.literal(pd.Timestamp("2024-01-02")),
+    )
+    assert list(con.execute(xo.range(start, stop, step))) == []
 
 
 @pytest.mark.parametrize(
@@ -441,3 +550,65 @@ def test_array_concat_with_null_non_constant(con):
     expr = t.a + t.a
     result = con.execute(expr)
     assert all(pd.isna(result))
+
+
+@pytest.mark.parametrize(
+    ("method", "expected"),
+    [
+        pytest.param("sums", [6, 4, None, None], id="sum"),
+        pytest.param("means", [2.0, 4.0, None, None], id="mean"),
+        pytest.param("mins", [1, 4, None, None], id="min"),
+        pytest.param("maxs", [3, 4, None, None], id="max"),
+    ],
+)
+def test_array_reduction(con, method, expected):
+    t = xo.memtable(
+        {"a": [[1, 2, 3], [4, None], [], None]}, schema={"a": "array<int64>"}
+    )
+    result = con.execute(getattr(t.a, method)())
+    assert [None if pd.isna(v) else v for v in result] == expected
+
+
+ZIP_DATA = {
+    "a": [[1, 2], [1, 2, 3], [1, None], None, [1], [], []],
+    "b": [["x", "y"], ["x"], ["x", None], ["x"], None, ["x"], []],
+    "c": [[True, False], [True], [None], [True], [False], [], [True]],
+}
+
+
+def _zip_rows(*arrays: list | None) -> list[dict] | None:
+    # ibis pads the shorter arrays with NULL and returns NULL for a NULL array
+    if any(array is None for array in arrays):
+        return None
+    return [
+        {
+            f"f{i}": array[j] if j < len(array) else None
+            for i, array in enumerate(arrays, start=1)
+        }
+        for j in range(max(map(len, arrays)))
+    ]
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        pytest.param(("a", "b"), id="two"),
+        pytest.param(("a", "b", "c"), id="three"),
+    ],
+)
+def test_array_zip(con: xo.Backend, columns: tuple[str, ...]) -> None:
+    t = xo.memtable(
+        ZIP_DATA,
+        schema={"a": "array<int64>", "b": "array<string>", "c": "array<boolean>"},
+    )
+    first, *rest = (t[column] for column in columns)
+    result = con.execute(first.zip(*rest))
+    expected = [
+        _zip_rows(*row) for row in zip(*(ZIP_DATA[column] for column in columns))
+    ]
+    assert [None if value is None else list(value) for value in result] == expected
+
+
+def test_array_zip_field_access(con: xo.Backend) -> None:
+    expr = xo.array([1, 2]).zip(xo.array(["x"]))[0].f2
+    assert con.execute(expr) == "x"

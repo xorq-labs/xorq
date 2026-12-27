@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import calendar
 import math
-from functools import partial
 from itertools import starmap
 
 import sqlglot as sg
@@ -14,13 +13,16 @@ import xorq.vendor.ibis.expr.operations as ops
 from xorq.vendor.ibis.backends.sql.compilers.base import (
     FALSE,
     NULL,
-    STAR,
     AggGen,
     SQLGlotCompiler,
 )
 from xorq.vendor.ibis.backends.sql.datatypes import DataFusionType
 from xorq.vendor.ibis.backends.sql.dialects import DataFusion
-from xorq.vendor.ibis.backends.sql.rewrites import split_select_distinct_with_order_by
+from xorq.vendor.ibis.backends.sql.rewrites import (
+    hoist_sort_keys_out_of_subquery,
+    split_select_distinct_with_order_by,
+    split_select_with_shadowed_sort_key,
+)
 from xorq.vendor.ibis.common.temporal import IntervalUnit, TimestampUnit
 from xorq.vendor.ibis.expr.operations.udf import InputType
 
@@ -33,7 +35,11 @@ class DataFusionCompiler(SQLGlotCompiler):
 
     agg = AggGen(supports_filter=True, supports_order_by=True)
 
-    post_rewrites = (split_select_distinct_with_order_by,)
+    post_rewrites = (
+        hoist_sort_keys_out_of_subquery,
+        split_select_with_shadowed_sort_key,
+        split_select_distinct_with_order_by,
+    )
 
     UNSUPPORTED_OPS = (
         ops.ArgMax,
@@ -116,7 +122,7 @@ class DataFusionCompiler(SQLGlotCompiler):
         elif dtype.is_timestamp():
             return self._to_timestamp(value, dtype, literal=True)
         elif dtype.is_date():
-            return self.f.date_trunc("day", value.isoformat())
+            return self.cast(value.isoformat(), dt.date)
         elif dtype.is_binary():
             return sg.exp.HexString(this=value.hex())
         elif dtype.is_uuid():
@@ -444,53 +450,6 @@ class DataFusionCompiler(SQLGlotCompiler):
             cond = arg.is_(sg.not_(NULL, copy=False))
             where = cond if where is None else sge.And(this=cond, expression=where)
         return self.agg.last_value(arg, where=where, order_by=order_by)
-
-    def visit_Aggregate(self, op, *, parent, groups, metrics):
-        """Support `GROUP BY` expressions in `SELECT` since DataFusion does not."""
-        quoted = self.quoted
-        metrics = tuple(self._cleanup_names(metrics))
-
-        if groups:
-            # datafusion doesn't support count distinct aggregations alongside
-            # computed grouping keys so create a projection of the key and all
-            # existing columns first, followed by the usual group by
-            #
-            # analogous to a user calling mutate -> group_by
-            cols = list(
-                map(
-                    partial(
-                        sg.column,
-                        table=sg.to_identifier(parent.alias, quoted=quoted),
-                        quoted=quoted,
-                    ),
-                    # can't use set subtraction here since the schema keys'
-                    # order matters and set subtraction doesn't preserve order
-                    (k for k in op.parent.schema.keys() if k not in groups),
-                )
-            )
-            table = (
-                sg.select(*cols, *self._cleanup_names(groups))
-                .from_(parent)
-                .subquery(parent.alias)
-            )
-
-            # datafusion lower cases all column names internally unless quoted so
-            # quoted=True is required here for correctness
-            by_names_quoted = tuple(
-                sg.column(key, table=getattr(value, "table", None), quoted=quoted)
-                for key, value in groups.items()
-            )
-            selections = by_names_quoted + metrics
-        else:
-            selections = metrics or (STAR,)
-            table = parent
-
-        sel = sg.select(*selections).from_(table)
-
-        if groups:
-            sel = sel.group_by(*by_names_quoted)
-
-        return sel
 
     def visit_StructColumn(self, op, *, names, values):
         args = []

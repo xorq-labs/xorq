@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -21,6 +24,8 @@ from click.testing import CliRunner
 
 import xorq
 import xorq.api as xo
+import xorq.expr.relations as rel
+import xorq.vendor.ibis.expr.operations as ops
 from xorq.caching.strategy import SnapshotStrategy
 from xorq.catalog.cli import cli as catalog_cli
 from xorq.cli import (
@@ -40,10 +45,14 @@ from xorq.cli_options import (
     serve_options,
     unbind_options,
 )
+from xorq.common.utils.defer_utils import deferred_read_parquet
+from xorq.common.utils.graph_utils import walk_nodes
 from xorq.common.utils.io_utils import Peeker
 from xorq.common.utils.logging_utils import Run, Runs
 from xorq.common.utils.node_utils import (
+    compute_expr_hash,
     find_node,
+    replace_typs,
 )
 from xorq.common.utils.process_utils import (
     remove_ansi_escape,
@@ -56,7 +65,9 @@ from xorq.ibis_yaml.compiler import (
     build_expr,
     load_expr,
 )
+from xorq.ibis_yaml.enums import DumpFiles
 from xorq.init_templates import InitTemplates
+from xorq.tests.util import OFFLINE_TEMPLATES, examples_remote_marks
 
 
 build_run_examples_expr_names = (
@@ -269,155 +280,447 @@ def test_run_command_raises_on_unbound_expr(tmp_path):
         run_command(build_dir)
 
 
-@pytest.mark.slow(level=1)
-def test_run_command_default(tmp_path, fixture_dir):
-    target_dir = tmp_path / "build"
-    script_path = fixture_dir / "pipeline.py"
+def _build_joinable_sources(tmp_path: Path) -> tuple[Path, Path]:
+    left = xo.memtable({"id": [1, 2, 3], "amount": [10.0, 20.0, 30.0]}, name="left_t")
+    right = xo.memtable({"id": [1, 2, 4], "name": ["a", "b", "d"]}, name="right_t")
+    left_path = build_expr(left, builds_dir=tmp_path / "builds")
+    right_path = build_expr(right, builds_dir=tmp_path / "builds")
+    return left_path, right_path
 
-    args = [
+
+def test_join_command_default(tmp_path: Path) -> None:
+    left_path, right_path = _build_joinable_sources(tmp_path)
+    test_args = [
         "xorq",
+        "join",
+        str(left_path),
+        str(right_path),
+        "--on",
+        "id",
+        "--builds-dir",
+        str(tmp_path / "joined-builds"),
+    ]
+    (returncode, stdout, stderr) = subprocess_run(test_args)
+    assert returncode == 0, stderr
+
+    result_path = stdout.decode("ascii").strip().splitlines()[-1]
+    assert Path(result_path).is_dir()
+    loaded = load_expr(result_path)
+    assert set(loaded.columns) == {"id", "amount", "name"}
+
+
+def test_join_command_left_on_right_on(tmp_path: Path) -> None:
+    left_path, right_path = _build_joinable_sources(tmp_path)
+    test_args = [
+        "xorq",
+        "join",
+        str(left_path),
+        str(right_path),
+        "--left-on",
+        "id",
+        "--right-on",
+        "id",
+        "--how",
+        "left",
+        "--builds-dir",
+        str(tmp_path / "joined-builds"),
+    ]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode == 0, stderr
+
+
+def test_join_command_missing_predicate_fails(tmp_path: Path) -> None:
+    left_path, right_path = _build_joinable_sources(tmp_path)
+    test_args = ["xorq", "join", str(left_path), str(right_path)]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"must specify --on" in stderr
+
+
+def test_join_command_empty_on_fails_instead_of_cross_joining(tmp_path: Path) -> None:
+    """An empty --on (e.g. from an unset shell variable) must not silently
+    fall through to a predicate-less (cartesian-product) join."""
+    left_path, right_path = _build_joinable_sources(tmp_path)
+    test_args = ["xorq", "join", str(left_path), str(right_path), "--on", ""]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"at least one non-empty column" in stderr
+
+
+def test_join_command_cross_with_on_fails(tmp_path: Path) -> None:
+    """--how=cross takes no predicates; combining it with --on must be
+    rejected up front rather than building an artifact that always fails
+    at `xorq run` time."""
+    left_path, right_path = _build_joinable_sources(tmp_path)
+    test_args = [
+        "xorq",
+        "join",
+        str(left_path),
+        str(right_path),
+        "--how",
+        "cross",
+        "--on",
+        "id",
+    ]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"takes no predicates" in stderr
+
+
+def test_join_command_typo_column_fails_cleanly(tmp_path: Path) -> None:
+    left_path, right_path = _build_joinable_sources(tmp_path)
+    test_args = ["xorq", "join", str(left_path), str(right_path), "--on", "nope"]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"Traceback (most recent call last)" not in stderr
+    assert b"nope" in stderr
+
+
+def test_join_command_bad_rname_template_fails_cleanly(tmp_path: Path) -> None:
+    # Needs an overlapping non-join column for --rname's template to ever be
+    # applied -- _build_joinable_sources's only shared column is the join key.
+    left = xo.memtable({"id": [1, 2, 3], "val": [10, 20, 30]}, name="left_t")
+    right = xo.memtable({"id": [1, 2, 4], "val": [1, 2, 3]}, name="right_t")
+    left_path = build_expr(left, builds_dir=tmp_path / "builds")
+    right_path = build_expr(right, builds_dir=tmp_path / "builds")
+
+    test_args = [
+        "xorq",
+        "join",
+        str(left_path),
+        str(right_path),
+        "--on",
+        "id",
+        "--rname",
+        "{bogus}",
+    ]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"Traceback (most recent call last)" not in stderr
+    assert b"unknown placeholder" in stderr
+
+
+def test_join_command_rname_collision_fails_cleanly(tmp_path: Path) -> None:
+    """--rname "{name}" collides overlapping right columns back onto the
+    left's names; the join is well-formed enough to build a schema (so the
+    collision doesn't surface at predicate-validation time) but must not
+    silently drop the colliding column through the build/YAML round-trip."""
+    left = xo.memtable({"id": [1, 2, 3], "val": [10, 20, 30]}, name="left_t")
+    right = xo.memtable({"id": [1, 2, 4], "val": [1, 2, 3]}, name="right_t")
+    left_path = build_expr(left, builds_dir=tmp_path / "builds")
+    right_path = build_expr(right, builds_dir=tmp_path / "builds")
+
+    test_args = [
+        "xorq",
+        "join",
+        str(left_path),
+        str(right_path),
+        "--on",
+        "id",
+        "--rname",
+        "{name}",
+    ]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"Traceback (most recent call last)" not in stderr
+    assert b"Name collisions" in stderr
+
+
+def test_join_command_nonexistent_path_fails_cleanly(tmp_path: Path) -> None:
+    _, right_path = _build_joinable_sources(tmp_path)
+    test_args = [
+        "xorq",
+        "join",
+        str(tmp_path / "does-not-exist"),
+        str(right_path),
+        "--on",
+        "id",
+    ]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"Traceback (most recent call last)" not in stderr
+    assert b"cannot read build metadata" in stderr
+
+
+def test_join_command_nonexistent_path_fails_cleanly_with_ignore_flag(
+    tmp_path: Path,
+) -> None:
+    """`--ignore-library-version-mismatch` skips the metadata read that
+    normally turns a missing path into a clean error -- `combine_errors`
+    must still catch the `OSError` that `load_expr` then raises (the
+    Rust-backed YAML reader raises a bare `OSError`, not
+    `FileNotFoundError`, for a missing file)."""
+    _, right_path = _build_joinable_sources(tmp_path)
+    test_args = [
+        "xorq",
+        "join",
+        str(tmp_path / "does-not-exist"),
+        str(right_path),
+        "--on",
+        "id",
+        "--ignore-library-version-mismatch",
+    ]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"Traceback (most recent call last)" not in stderr
+    assert b"cannot load build" in stderr
+
+
+def test_union_command_default(tmp_path: Path) -> None:
+    left = xo.memtable({"id": [1, 2], "amount": [10.0, 20.0]}, name="jan")
+    right = xo.memtable({"id": [3, 4], "amount": [30.0, 40.0]}, name="feb")
+    left_path = build_expr(left, builds_dir=tmp_path / "builds")
+    right_path = build_expr(right, builds_dir=tmp_path / "builds")
+
+    test_args = [
+        "xorq",
+        "union",
+        str(left_path),
+        str(right_path),
+        "--builds-dir",
+        str(tmp_path / "union-builds"),
+    ]
+    (returncode, stdout, stderr) = subprocess_run(test_args)
+    assert returncode == 0, stderr
+
+    result_path = stdout.decode("ascii").strip().splitlines()[-1]
+    loaded = load_expr(result_path)
+    assert loaded.count().execute() == 4
+
+
+def test_union_command_requires_two_paths(tmp_path: Path) -> None:
+    left_path, _ = _build_joinable_sources(tmp_path)
+    test_args = ["xorq", "union", str(left_path)]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+
+
+def test_union_command_schema_mismatch(tmp_path: Path) -> None:
+    """left/right sources have different schemas -- union must fail cleanly.
+
+    A nonzero exit code alone would also pass on an uncaught traceback, so
+    assert on the clean-failure shape too: no traceback, and the expected
+    RelationError message surfaced via click.ClickException.
+    """
+    left_path, right_path = _build_joinable_sources(tmp_path)
+    test_args = ["xorq", "union", str(left_path), str(right_path)]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"Traceback (most recent call last)" not in stderr
+    assert b"schemas must be equal" in stderr.lower()
+
+
+def test_join_command_version_mismatch(tmp_path: Path) -> None:
+    left_path, right_path = _build_joinable_sources(tmp_path)
+    metadata_path = right_path / DumpFiles.build_metadata
+    metadata = json.loads(metadata_path.read_text())
+    metadata["current_library_version"] = "0.0.0-test-mismatch"
+    metadata_path.write_text(json.dumps(metadata))
+
+    test_args = ["xorq", "join", str(left_path), str(right_path), "--on", "id"]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"different xorq library versions" in stderr
+
+
+def test_join_command_ignore_library_version_mismatch(tmp_path: Path) -> None:
+    left_path, right_path = _build_joinable_sources(tmp_path)
+    metadata_path = right_path / DumpFiles.build_metadata
+    metadata = json.loads(metadata_path.read_text())
+    metadata["current_library_version"] = "0.0.0-test-mismatch"
+    metadata_path.write_text(json.dumps(metadata))
+
+    test_args = [
+        "xorq",
+        "join",
+        str(left_path),
+        str(right_path),
+        "--on",
+        "id",
+        "--ignore-library-version-mismatch",
+        "--builds-dir",
+        str(tmp_path / "joined-builds"),
+    ]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode == 0, stderr
+
+
+def _build_unionable_sources(tmp_path: Path) -> tuple[Path, Path]:
+    left = xo.memtable({"id": [1, 2], "amount": [10.0, 20.0]}, name="jan")
+    right = xo.memtable({"id": [3, 4], "amount": [30.0, 40.0]}, name="feb")
+    left_path = build_expr(left, builds_dir=tmp_path / "builds")
+    right_path = build_expr(right, builds_dir=tmp_path / "builds")
+    return left_path, right_path
+
+
+def test_union_command_version_mismatch(tmp_path: Path) -> None:
+    left_path, right_path = _build_unionable_sources(tmp_path)
+    metadata_path = right_path / DumpFiles.build_metadata
+    metadata = json.loads(metadata_path.read_text())
+    metadata["current_library_version"] = "0.0.0-test-mismatch"
+    metadata_path.write_text(json.dumps(metadata))
+
+    test_args = ["xorq", "union", str(left_path), str(right_path)]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"different xorq library versions" in stderr
+
+
+def test_union_command_ignore_library_version_mismatch(tmp_path: Path) -> None:
+    left_path, right_path = _build_unionable_sources(tmp_path)
+    metadata_path = right_path / DumpFiles.build_metadata
+    metadata = json.loads(metadata_path.read_text())
+    metadata["current_library_version"] = "0.0.0-test-mismatch"
+    metadata_path.write_text(json.dumps(metadata))
+
+    test_args = [
+        "xorq",
+        "union",
+        str(left_path),
+        str(right_path),
+        "--ignore-library-version-mismatch",
+        "--builds-dir",
+        str(tmp_path / "unioned-builds"),
+    ]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode == 0, stderr
+
+
+def _build_file_backed_joinable_sources(tmp_path: Path) -> tuple[Path, Path]:
+    """Two builds reading the *same* parquet file via *separate* connections.
+
+    Each `xo.duckdb.connect()` call constructs a fresh connection object even
+    with identical params, so loading these two builds independently (as
+    `join`/`union` always do) produces two distinct backend connections for
+    what is physically the same data source -- exactly the case
+    `--rebind-backends` (on by default) is meant to fix.
+    """
+    pq_path = tmp_path / "shared.parquet"
+    pd.DataFrame({"id": [1, 2, 3], "a": ["x", "y", "z"]}).to_parquet(pq_path)
+    left = deferred_read_parquet(pq_path, xo.duckdb.connect(), table_name="t")
+    right = deferred_read_parquet(pq_path, xo.duckdb.connect(), table_name="t").rename(
+        b="a"
+    )
+    left_path = build_expr(left, builds_dir=tmp_path / "builds")
+    right_path = build_expr(right, builds_dir=tmp_path / "builds")
+    return left_path, right_path
+
+
+def test_join_command_rebinds_same_profile_file_backed_sources_by_default(
+    tmp_path: Path,
+) -> None:
+    """Two independently-built/loaded reads of the same file, same backend
+    class, same connection params -- previously always failed with an
+    unhandled `XorqError` regardless; now succeeds by default."""
+    left_path, right_path = _build_file_backed_joinable_sources(tmp_path)
+    test_args = [
+        "xorq",
+        "join",
+        str(left_path),
+        str(right_path),
+        "--on",
+        "id",
+        "--builds-dir",
+        str(tmp_path / "joined-builds"),
+    ]
+    (returncode, stdout, stderr) = subprocess_run(test_args)
+    assert returncode == 0, stderr
+
+    result_path = stdout.decode("ascii").strip().splitlines()[-1]
+    run_args = ["xorq", "run", result_path, "-o", "-", "-f", "csv"]
+    (run_returncode, run_stdout, run_stderr) = subprocess_run(run_args)
+    assert run_returncode == 0, run_stderr
+    output = run_stdout.decode("ascii")
+    assert "id" in output and "a" in output and "b" in output
+
+
+def test_join_command_no_rebind_backends_fails_cleanly(tmp_path: Path) -> None:
+    left_path, right_path = _build_file_backed_joinable_sources(tmp_path)
+    test_args = [
+        "xorq",
+        "join",
+        str(left_path),
+        str(right_path),
+        "--on",
+        "id",
+        "--no-rebind-backends",
+        "--builds-dir",
+        str(tmp_path / "joined-builds"),
+    ]
+    (returncode, _, stderr) = subprocess_run(test_args)
+    assert returncode != 0
+    assert b"Traceback (most recent call last)" not in stderr
+    assert b"different backend" in stderr
+
+
+def invoke_cli(*args):
+    """Run ``xorq`` in-process; the subprocess boundary is under test only in
+    ``test_run_command_stdout``."""
+    result = CliRunner().invoke(cli, [str(arg) for arg in args], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+def build_pipeline(fixture_dir, builds_dir):
+    output = invoke_cli(
         "build",
-        str(script_path),
+        fixture_dir / "pipeline.py",
         "--expr-name",
         "expr",
         "--builds-dir",
-        str(target_dir),
-    ]
-    (returncode, stdout, stderr) = subprocess_run(args)
-    assert returncode == 0, stderr
+        builds_dir,
+    )
+    match = re.search(f"{builds_dir}/[0-9a-f]+", output)
+    assert match, f"no expression hash in build output: {output}"
+    return match.group()
 
-    if match := re.search(f"{target_dir}/([0-9a-f]+)", stdout.decode("ascii")):
-        expression_path = match.group()
-        test_args = [
-            "xorq",
-            "run",
-            expression_path,
-        ]
-        (returncode, _, _) = subprocess_run(test_args)
 
-        # test with problematic name (see https://github.com/xorq-labs/xorq/issues/1116)
-        test_args = [
-            "xorq",
-            "run",
-            str(
-                shutil.move(
-                    expression_path,
-                    Path(expression_path).parent.joinpath("becb4e71406b.bak"),
-                )
-            ),
-        ]
-        (returncode, _, stderr) = subprocess_run(test_args)
-
-        assert returncode == 0, stderr
-    else:
-        raise AssertionError("No expression hash")
+@pytest.mark.slow(level=1)
+def test_run_command_default(tmp_path, fixture_dir):
+    expression_path = build_pipeline(fixture_dir, tmp_path / "build")
+    invoke_cli("run", expression_path)
+    # test with problematic name (see https://github.com/xorq-labs/xorq/issues/1116)
+    invoke_cli(
+        "run",
+        shutil.move(
+            expression_path, Path(expression_path).parent.joinpath("becb4e71406b.bak")
+        ),
+    )
 
 
 @pytest.mark.slow(level=1)
 @pytest.mark.parametrize("output_format", OutputFormats)
 def test_run_command(tmp_path, fixture_dir, output_format):
-    target_dir = tmp_path / "build"
-    script_path = fixture_dir / "pipeline.py"
-
-    build_args = [
-        "xorq",
-        "build",
-        str(script_path),
-        "--expr-name",
-        "expr",
-        "--builds-dir",
-        str(target_dir),
-    ]
-    (returncode, stdout, stderr) = subprocess_run(build_args)
-    assert returncode == 0, stderr
-
-    if match := re.search(f"{target_dir}/([0-9a-f]+)", stdout.decode("ascii")):
-        output_path = tmp_path / f"test.{output_format}"
-        expression_path = match.group()
-        test_args = [
-            "xorq",
-            "run",
-            expression_path,
-            "--output-path",
-            str(output_path),
-            "--format",
-            output_format,
-        ]
-        (returncode, _, stderr) = subprocess_run(test_args)
-        assert returncode == 0, stderr
-        assert output_path.exists()
-        assert output_path.stat().st_size > 0
-
-    else:
-        raise AssertionError("No expression hash")
+    output_path = tmp_path / f"test.{output_format}"
+    invoke_cli(
+        "run",
+        build_pipeline(fixture_dir, tmp_path / "build"),
+        "--output-path",
+        output_path,
+        "--format",
+        output_format,
+    )
+    assert output_path.stat().st_size > 0
 
 
 @pytest.mark.slow(level=1)
 @pytest.mark.parametrize("output_format", ["csv", "json", "parquet"])
 def test_run_cached_command(tmp_path, fixture_dir, output_format):
-    target_dir = tmp_path / "build"
-    script_path = fixture_dir / "pipeline.py"
-
-    build_args = [
-        "xorq",
-        "build",
-        str(script_path),
-        "--expr-name",
-        "expr",
-        "--builds-dir",
-        str(target_dir),
-    ]
-    (returncode, stdout, stderr) = subprocess_run(build_args)
-    assert returncode == 0, stderr
-
-    if match := re.search(f"{target_dir}/([0-9a-f]+)", stdout.decode("ascii")):
-        output_path = tmp_path / f"test.{output_format}"
-        expression_path = match.group()
-        test_args = [
-            "xorq",
-            "run-cached",
-            expression_path,
-            "--output-path",
-            str(output_path),
-            "--format",
-            output_format,
-        ]
-        (returncode, _, stderr) = subprocess_run(test_args)
-        assert returncode == 0, stderr
-        assert output_path.exists()
-        assert output_path.stat().st_size > 0
-    else:
-        raise AssertionError("No expression hash")
+    output_path = tmp_path / f"test.{output_format}"
+    invoke_cli(
+        "run-cached",
+        build_pipeline(fixture_dir, tmp_path / "build"),
+        "--output-path",
+        output_path,
+        "--format",
+        output_format,
+    )
+    assert output_path.stat().st_size > 0
 
 
 @pytest.mark.slow(level=1)
 def test_run_cached_command_default(tmp_path, fixture_dir):
-    target_dir = tmp_path / "build"
-    script_path = fixture_dir / "pipeline.py"
-
-    build_args = [
-        "xorq",
-        "build",
-        str(script_path),
-        "--expr-name",
-        "expr",
-        "--builds-dir",
-        str(target_dir),
-    ]
-    (returncode, stdout, stderr) = subprocess_run(build_args)
-    assert returncode == 0, stderr
-
-    if match := re.search(f"{target_dir}/([0-9a-f]+)", stdout.decode("ascii")):
-        expression_path = match.group()
-        test_args = [
-            "xorq",
-            "run-cached",
-            expression_path,
-        ]
-        (returncode, _, stderr) = subprocess_run(test_args)
-        assert returncode == 0, stderr
-    else:
-        raise AssertionError("No expression hash")
+    invoke_cli("run-cached", build_pipeline(fixture_dir, tmp_path / "build"))
 
 
 @pytest.mark.slow(level=1)
@@ -430,44 +733,19 @@ def test_run_cached_command_default(tmp_path, fixture_dir):
     ],
 )
 def test_run_cached_command_cache_types(tmp_path, fixture_dir, cache_type, ttl):
-    target_dir = tmp_path / "build"
-    cache_dir = tmp_path / "cache"
-    script_path = fixture_dir / "pipeline.py"
-
-    build_args = [
-        "xorq",
-        "build",
-        str(script_path),
-        "--expr-name",
-        "expr",
-        "--builds-dir",
-        str(target_dir),
-    ]
-    (returncode, stdout, stderr) = subprocess_run(build_args)
-    assert returncode == 0, stderr
-
-    if match := re.search(f"{target_dir}/([0-9a-f]+)", stdout.decode("ascii")):
-        output_path = tmp_path / "test.parquet"
-        expression_path = match.group()
-        test_args = [
-            "xorq",
-            "run-cached",
-            expression_path,
-            "--cache-dir",
-            str(cache_dir),
-            "--cache-type",
-            cache_type,
-            "--output-path",
-            str(output_path),
-        ]
-        if ttl is not None:
-            test_args.extend(["--ttl", ttl])
-        (returncode, _, stderr) = subprocess_run(test_args)
-        assert returncode == 0, stderr
-        assert output_path.exists()
-        assert output_path.stat().st_size > 0
-    else:
-        raise AssertionError("No expression hash")
+    output_path = tmp_path / "test.parquet"
+    invoke_cli(
+        "run-cached",
+        build_pipeline(fixture_dir, tmp_path / "build"),
+        "--cache-dir",
+        tmp_path / "cache",
+        "--cache-type",
+        cache_type,
+        "--output-path",
+        output_path,
+        *(("--ttl", ttl) if ttl is not None else ()),
+    )
+    assert output_path.stat().st_size > 0
 
 
 @pytest.mark.slow(level=1)
@@ -475,7 +753,9 @@ def test_run_cached_command_cache_types(tmp_path, fixture_dir, cache_type, ttl):
 @pytest.mark.parametrize(
     "host,port,cache_dir", [(None, None, None), ("localhost", None, "cache")]
 )
-def test_serve_command(tmp_path, fixture_dir, cache_dir, host, port):
+def test_serve_command(tmp_path, fixture_dir, cache_dir, host, port, monkeypatch):
+    # serve writes xorq_serve.db into its cwd
+    monkeypatch.chdir(tmp_path)
     target_dir = tmp_path / "build"
     script_path = fixture_dir / "udxf_pipeline.py"
 
@@ -709,6 +989,29 @@ def test_run_logger_multiple_runs(tmp_path):
         assert run_ids[0] != run_ids[1]
 
 
+@pytest.mark.parametrize("command", ["run", "run-cached"])
+def test_run_command_dev_null_output(tmp_path, command):
+    # https://github.com/xorq-labs/xorq/issues/2409
+    (tmp_path / "expr.py").write_text(
+        "import xorq.api as xo\n\nexpr = xo.memtable({'a': [1, 2, 3]})\n"
+    )
+    (returncode, stdout, stderr) = subprocess_run(
+        ["xorq", "build", "expr.py", "-e", "expr"], cwd=tmp_path
+    )
+    assert returncode == 0, stderr
+    match = re.search(r"builds/[0-9a-f]+", stdout.decode("ascii"))
+    assert match, "No expression hash"
+    build_path = match.group()
+
+    for format_args in ([], ["-f", "arrow"]):
+        (returncode, _, stderr) = subprocess_run(
+            ["xorq", command, build_path, "-o", "/dev/null", *format_args],
+            cwd=tmp_path,
+        )
+        assert returncode == 0, stderr
+        assert b"Traceback" not in stderr
+
+
 @pytest.mark.parametrize(
     "expression,message",
     [
@@ -737,7 +1040,10 @@ def test_build_command_bad_expr_name(tmp_path, fixture_dir, expression, message)
 
 @pytest.mark.parametrize(
     ("example", "expr_name"),
-    build_run_examples_expr_names,
+    [
+        pytest.param(example, expr_name, marks=examples_remote_marks(example))
+        for example, expr_name in build_run_examples_expr_names
+    ],
 )
 @pytest.mark.slow(level=2)
 def test_examples(
@@ -745,7 +1051,10 @@ def test_examples(
     expr_name,
     examples_dir,
     tmp_path,
+    monkeypatch,
 ):
+    # the examples write caches and warehouses into the subprocesses' cwd
+    monkeypatch.chdir(tmp_path)
     # build
     builds_dir = tmp_path / "builds"
     example_path = examples_dir / example
@@ -837,11 +1146,24 @@ def test_init_command_path_exists(template, tmpdir):
     assert returncode != 0
 
 
+def uv_build_args(script_path, root, *options):
+    """``xorq uv build`` args that build under ``root``, not ``./builds``."""
+    return (
+        "xorq",
+        "uv",
+        "build",
+        "--builds-dir",
+        str(Path(root) / "builds"),
+        str(script_path),
+        *options,
+    )
+
+
 @pytest.mark.slow(level=2)
 @pytest.mark.skipif(
     sys.version_info < (3, 11), reason="requirements.txt issues for python3.10"
 )
-@pytest.mark.parametrize("template", InitTemplates)
+@pytest.mark.parametrize("template", OFFLINE_TEMPLATES)
 def test_init_uv_build_uv_run(template, tmpdir):
     tmpdir = Path(tmpdir)
     path = tmpdir.joinpath(f"xorq-template-{template}")
@@ -863,12 +1185,7 @@ def test_init_uv_build_uv_run(template, tmpdir):
     # exported with a different uv version than CI, causing a sync-check failure.
     path.joinpath("requirements.txt").unlink()
 
-    build_args = (
-        "xorq",
-        "uv",
-        "build",
-        str(path.joinpath("expr.py")),
-    )
+    build_args = uv_build_args(path.joinpath("expr.py"), tmpdir)
     (returncode, stdout, stderr) = subprocess_run(build_args, text=True)
     assert returncode == 0, stderr
     build_path = Path(stdout.strip().split("\n")[-1])
@@ -909,14 +1226,7 @@ def test_uv_build_with_project_path(tmpdir):
     script_path = tmpdir / "expr.py"
     shutil.copy2(path / "expr.py", script_path)
 
-    build_args = (
-        "xorq",
-        "uv",
-        "build",
-        str(script_path),
-        "--project-path",
-        str(path),
-    )
+    build_args = uv_build_args(script_path, tmpdir, "--project-path", str(path))
     (returncode, stdout, stderr) = subprocess_run(build_args, text=True)
     assert returncode == 0, stderr
     build_path = Path(stdout.strip().split("\n")[-1])
@@ -933,13 +1243,7 @@ def test_uv_build_no_all_extras(tmpdir):
     (returncode, _, stderr) = subprocess_run(("xorq", "init", "--path", str(path)))
     assert returncode == 0, stderr
     (path / "requirements.txt").unlink(missing_ok=True)
-    build_args = (
-        "xorq",
-        "uv",
-        "build",
-        str(path / "expr.py"),
-        "--no-all-extras",
-    )
+    build_args = uv_build_args(path / "expr.py", tmpdir, "--no-all-extras")
     (returncode, stdout, stderr) = subprocess_run(build_args, text=True)
     assert returncode == 0, stderr
     build_path = Path(stdout.strip().split("\n")[-1])
@@ -964,14 +1268,8 @@ def test_uv_build_with_extra(tmpdir):
     pyproject.write_text(tomlkit.dumps(data))
     subprocess_run(("uv", "lock", "--directory", str(path)))
     (path / "requirements.txt").unlink(missing_ok=True)
-    build_args = (
-        "xorq",
-        "uv",
-        "build",
-        str(path / "expr.py"),
-        "--no-all-extras",
-        "--extra",
-        "testgroup",
+    build_args = uv_build_args(
+        path / "expr.py", tmpdir, "--no-all-extras", "--extra", "testgroup"
     )
     (returncode, stdout, stderr) = subprocess_run(build_args, text=True)
     assert returncode == 0, stderr
@@ -979,14 +1277,14 @@ def test_uv_build_with_extra(tmpdir):
     assert build_path.exists()
 
 
-# hand-maintained expr hashes from the pipeline_https build -- not
-# pytest-snapshot files, so --snapshot-update does not reach them
-serve_hashes = (
-    "74cb251c1f21ee5582635555511b89de",  # batting, rel.Read
-    "d906ac84789bfcc55348cc308123f7c6",  # awards_players, rel.Read
-    "87cf59fbf985ecbc80127ffdc47884b9",  # left, ops.Filter
-    "c0fb27e82cb99ea21d17642a7758674b",  # right, ops.DropColumns
-)
+# nodes of the pipeline_https build picked by type and role; their hashes are
+# snapshot files, so a normalization change is regenerated by --snapshot-update
+serve_roles = {
+    "batting": (rel.Read, lambda node: node.name == "batting"),
+    "awards_players": (rel.Read, lambda node: node.name == "awards_players"),
+    "left": (ops.Filter, lambda node: node.parent.tag == "read-batting"),
+    "right": (ops.DropColumns, lambda node: True),
+}
 
 
 @pytest.fixture(scope="session")
@@ -1051,17 +1349,15 @@ def hit_server(port, expr):
 
 @pytest.mark.slow(level=3)
 @pytest.mark.xdist_group(name="serve")
-@pytest.mark.parametrize("serve_hash", serve_hashes)
-def test_serve_unbound_hash(serve_hash, pipeline_https_build):
-    lookup = {
-        "c0fb27e82cb99ea21d17642a7758674b": "xorq.vendor.ibis.expr.operations.DropColumns",
-        "87cf59fbf985ecbc80127ffdc47884b9": "xorq.vendor.ibis.expr.operations.Filter",
-    }
+@pytest.mark.snapshot_check
+@pytest.mark.parametrize("role", tuple(serve_roles))
+def test_serve_unbound_hash(role, pipeline_https_build, snapshot):
+    (typ, matches) = serve_roles[role]
     expr = load_expr(pipeline_https_build)
-    typ = lookup.get(serve_hash)
-    subexpr = find_node(
-        expr, hash=serve_hash, tag=None, typs=typ, strategy=SnapshotStrategy()
-    ).to_expr()
+    (node,) = filter(matches, walk_nodes(typ, expr))
+    serve_hash = compute_expr_hash(node, strategy=SnapshotStrategy())
+    snapshot.assert_match(serve_hash, "serve_hash.txt")
+    subexpr = node.to_expr()
 
     serve_args = (
         "xorq",
@@ -1069,7 +1365,7 @@ def test_serve_unbound_hash(serve_hash, pipeline_https_build):
         str(pipeline_https_build),
         "--to-unbind-hash",
         serve_hash,
-    ) + (("--typ", typ) if typ else ())
+    ) + (() if typ in replace_typs else ("--typ", f"{typ.__module__}.{typ.__name__}"))
     with serve_process(serve_args) as (proc, peeker):
         port = peek_port(proc, peeker)
         actual = hit_server(port=port, expr=subexpr)
@@ -1213,8 +1509,9 @@ def test_serve_penguins_template(tmpdir, tmp_path):
     assert returncode == 0, stderr
 
     if match := re.search(f"{target_dir}/([0-9a-f]+)", stdout.decode("ascii")):
-        # see serve_hashes above: a hand-maintained literal, not a snapshot
-        serve_hash = "f6bac73b04c52568518121e950435371"  # CachedNode (test split)
+        # a hand-maintained literal, not a snapshot: the two CachedNode splits
+        # differ only in their split predicate, so there is no role to pick by
+        serve_hash = "3d5498b45e7748a902088cf4374a5575"  # CachedNode (test split)
 
         serve_args = (
             "xorq",
@@ -1349,7 +1646,7 @@ def test_uv_run_cached_roundtrip(tmpdir):
     path.joinpath("requirements.txt").unlink(missing_ok=True)
 
     (returncode, stdout, stderr) = subprocess_run(
-        ("xorq", "uv", "build", str(path / "expr.py")), text=True
+        uv_build_args(path / "expr.py", tmpdir), text=True
     )
     assert returncode == 0, stderr
     # build_command prints the build directory path as the last line of stdout
@@ -1449,7 +1746,7 @@ def uv_unbound_build(tmp_path_factory, fixture_dir):
     shutil.copy2(fixture_dir / "pipeline_unbound.py", path / "expr.py")
 
     (returncode, stdout, stderr) = subprocess_run(
-        ("xorq", "uv", "build", str(path / "expr.py")), text=True
+        uv_build_args(path / "expr.py", tmpdir), text=True
     )
     assert returncode == 0, stderr
     build_path = Path(stdout.strip().split("\n")[-1])
@@ -1733,3 +2030,17 @@ def test_maybe_unzip_invalid_zip_raises(tmp_path: Path) -> None:
     with pytest.raises(zipfile.BadZipFile):
         with maybe_unzip(str(zip_path)) as _:
             pass
+
+
+def test_run_command_without_limit_has_no_otel_warning(tmp_path):
+    """GH #1940: xorq run without --limit does not print the OTel 'Invalid type NoneType' warning."""
+    build_dir = build_expr(
+        xo.memtable({"a": [1, 2, 3]}), builds_dir=tmp_path / "builds"
+    )
+    output_path = tmp_path / "out.parquet"
+    (returncode, _, stderr) = subprocess_run(
+        ["xorq", "run", str(build_dir), "-o", str(output_path)]
+    )
+    assert returncode == 0, stderr
+    assert "Invalid type NoneType" not in stderr.decode()
+    assert pq.read_table(output_path).num_rows == 3

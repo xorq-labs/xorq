@@ -19,11 +19,12 @@ import pyarrow as pa
 import sqlglot as sg
 import sqlglot.expressions as sge
 from batchcorder import StreamCache
-from sqlglot import exp, parse_one
+from xorq_datafusion import TeeTableProvider
 
 import xorq
 import xorq.common.exceptions as com
 import xorq.expr.datatypes as dt
+import xorq.expr.udf as expr_udf
 import xorq.internal as df
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.schema as sch
@@ -31,10 +32,18 @@ import xorq.vendor.ibis.expr.types as ir
 from xorq.backends.xorq_datafusion.compiler import compiler
 from xorq.backends.xorq_datafusion.provider import IbisTableProvider
 from xorq.common.utils import classproperty
+from xorq.common.utils.arrow_utils import (
+    drop_pandas_schema_metadata,
+    refuse_pandas_schema_metadata,
+)
 from xorq.common.utils.aws_utils import make_s3_connection
+from xorq.common.utils.datafusion_utils import (
+    deregister_temporary_table,
+    table_kind,
+)
+from xorq.common.utils.deltalake_utils import import_delta_table
 from xorq.expr import Expr
 from xorq.expr.pyaggregator import PyAggregator, make_struct_type
-from xorq.expr.udf import ExprScalarUDF
 from xorq.internal import (
     DataFrame,
     SessionConfig,
@@ -64,6 +73,10 @@ __all__ = [
 ]
 
 
+_DEFAULT_CATALOG = "datafusion.catalog.default_catalog"
+_DEFAULT_SCHEMA = "datafusion.catalog.default_schema"
+
+
 def _select_and_cast(batch: pa.RecordBatch, schema: pa.Schema) -> pa.RecordBatch:
     missing = set(schema.names) - set(batch.schema.names)
     if missing:
@@ -83,6 +96,24 @@ def _casting_reader(
     return pa.RecordBatchReader.from_batches(
         schema, (_select_and_cast(batch, schema) for batch in batches)
     )
+
+
+def _target_schema(schema: pa.Schema | None, default: pa.Schema) -> pa.Schema:
+    """Pick the schema to cast to, without pandas' schema metadata.
+
+    DataFusion's schema equality is metadata-sensitive, so a table registered
+    with the ``{"pandas": ...}`` blob cannot join one registered without it
+    (xorq #2266). Batches are cast to the returned schema, so dropping it here
+    strips the blob from the whole registration.
+
+    A caller-supplied ``schema`` is normalized too, not just the source's own:
+    an explicit schema is as likely to come from ``pa.Table.from_pandas`` as an
+    inferred one, and honoring the blob there would reopen the bug for exactly
+    the callers being explicit about their types. Every other metadata key and
+    all field-level metadata survive, so an extension type declared through
+    ``schema`` still round-trips.
+    """
+    return drop_pandas_schema_metadata(schema if schema is not None else default)
 
 
 def _compile_pyarrow_udwf(udwf_node: Any) -> WindowUDF:
@@ -187,8 +218,10 @@ def _compile_pyarrow_udaf(udaf_node):
 class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, NoUrl):
     name = "xorq_datafusion"
     supports_in_memory_tables = True
-    supports_arrays = True
     compiler = compiler
+    # the remote pass hands read_record_batches a TeeTableProvider, which
+    # reserves one reader per planned scan; no reader count is needed
+    tee_provider_class = TeeTableProvider
 
     @staticmethod
     def _translate_sort(exprs: list[ir.Expr]) -> list[Expr]:
@@ -297,10 +330,11 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
             )
             self.con.register_udf(udf)
 
+    @expr_udf.share_trainings()
     def _register_udfs(self, expr: ir.Expr) -> None:
         for udf_node in expr.op().find(ops.ScalarUDF):
             if udf_node.__input_type__ == InputType.PYARROW:
-                if isinstance(udf_node, ExprScalarUDF):
+                if isinstance(udf_node, expr_udf.ExprScalarUDF):
                     udf = self._compile_pyarrow_expr_udf(udf_node)
                 else:
                     udf = self._compile_pyarrow_udf(udf_node)
@@ -320,18 +354,10 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
                     self.con.register_udaf(udaf)
 
     def _compile_pyarrow_expr_udf(self, udf_node):
-        import pandas as pd  # noqa: PLC0415
-
-        value = udf_node.computed_kwargs_expr.execute()
-        if isinstance(value, pd.DataFrame):
-            if value.shape != (1, 1):
-                raise ValueError(
-                    f"Expected scalar (1,1) DataFrame, got shape {value.shape}"
-                )
-            ((value,),) = value.values
-        computed_arg = udf_node.post_process_fn(value)
         return df.udf(
-            functools.partial(udf_node.__func__, computed_arg=computed_arg),
+            functools.partial(
+                udf_node.__func__, computed_arg=expr_udf.compute_arg(udf_node)
+            ),
             input_types=[PyArrowType.from_ibis(arg.dtype) for arg in udf_node.args],
             return_type=PyArrowType.from_ibis(udf_node.dtype),
             volatility=getattr(udf_node, "__config__", {}).get(
@@ -367,15 +393,61 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         self._log(query)
         return self.con.sql(query)
 
+    def insert(self, table_name, obj, schema=None, database=None, overwrite=False):
+        # datafusion's own error for a view is "Insert into not implemented for
+        # this table"; check the target's namespace and name the view instead
+        catalog, db = self._to_catalog_db_tuple(
+            self._warn_and_create_table_loc(database, schema)
+        )
+        if table_kind(lambda: self._schema(catalog, db), table_name) == "view":
+            raise ValueError(f"cannot insert into {table_name!r}: it is a view")
+        if not overwrite:
+            super().insert(table_name, obj, database=(catalog, db))
+            return
+        # nothing is transactional here: run the insert into a scratch table of
+        # the target's schema first, so a source that reads the target, or one
+        # that fails to plan or cast, raises before any rows are deleted
+        staged = gen_name("insert_overwrite")
+        self.create_table(
+            staged, schema=self.get_schema(table_name, catalog=catalog, database=db)
+        )
+        try:
+            super().insert(
+                staged, obj.to_pyarrow() if isinstance(obj, ir.Table) else obj
+            )
+            self.truncate_table(table_name, database=(catalog, db))
+            super().insert(table_name, self.table(staged), database=(catalog, db))
+        finally:
+            self.drop_table(staged)
+
+    def truncate_table(
+        self, name: str, database: str | None = None, schema: str | None = None
+    ) -> None:
+        # datafusion rejects TRUNCATE and INSERT OVERWRITE for a memory table;
+        # DELETE FROM empties it in place
+        catalog, db = self._to_catalog_db_tuple(
+            self._warn_and_create_table_loc(database, schema)
+        )
+        target = sg.table(name, db=db, catalog=catalog, quoted=self.compiler.quoted)
+        with self._safe_raw_sql(sge.delete(target)):
+            pass
+
+    def _settings(self, *names: str) -> dict[str, str]:
+        query = (
+            sg.select(C.name, C.value)
+            .from_(sg.table("df_settings", db="information_schema"))
+            .where(C.name.isin(*names))
+        )
+        result = self.con.sql(query.sql(self.dialect)).to_pydict()
+        return dict(zip(result["name"], result["value"]))
+
     @property
     def current_catalog(self) -> str:
-        raise NotImplementedError("DataFusion backend does not support current_catalog")
+        return self._settings(_DEFAULT_CATALOG)[_DEFAULT_CATALOG]
 
     @property
     def current_database(self) -> str:
-        raise NotImplementedError(
-            "DataFusion backend does not support current_database"
-        )
+        return self._settings(_DEFAULT_SCHEMA)[_DEFAULT_SCHEMA]
 
     def list_catalogs(self, like: str | None = None) -> list[str]:
         code = (
@@ -388,7 +460,11 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
 
     def create_catalog(self, name: str, force: bool = False) -> None:
         with self._safe_raw_sql(
-            sge.Create(kind="DATABASE", this=sg.to_identifier(name), exists=force)
+            sge.Create(
+                kind="DATABASE",
+                this=sg.to_identifier(name, quoted=self.compiler.quoted),
+                exists=force,
+            )
         ):
             pass
 
@@ -401,44 +477,58 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         self, like: str | None = None, catalog: str | None = None
     ) -> list[str]:
         return self._filter_with_like(
-            self.con.catalog(catalog if catalog is not None else "datafusion").names(),
+            self.con.catalog(
+                self.current_catalog if catalog is None else catalog
+            ).names(),
             like=like,
         )
 
     def create_database(
         self, name: str, catalog: str | None = None, force: bool = False
     ) -> None:
-        db_name = sg.table(name, db=catalog)
+        db_name = sg.table(name, db=catalog, quoted=self.compiler.quoted)
         with self._safe_raw_sql(sge.Create(kind="SCHEMA", this=db_name, exists=force)):
             pass
 
     def drop_database(
         self, name: str, catalog: str | None = None, force: bool = False
     ) -> None:
-        db_name = sg.table(name, db=catalog)
+        db_name = sg.table(name, db=catalog, quoted=self.compiler.quoted)
         with self._safe_raw_sql(sge.Drop(kind="SCHEMA", this=db_name, exists=force)):
             pass
 
     def list_tables(
         self,
         like: str | None = None,
-        database: str | None = None,
+        database: tuple[str, str] | str | None = None,
     ) -> list[str]:
-        """Return the list of table names in the current database.
+        """Return the list of table names in a database.
 
         Parameters
         ----------
         like
             A pattern in Python's regex format.
         database
-            Unused in the datafusion backend.
+            The database to list, as ``"db"``, ``"catalog.db"`` or
+            ``("catalog", "db")``. Defaults to the current database.
 
         Returns
         -------
         list[str]
-            The list of the table names that match the pattern `like`.
+            The table names in `database` that match the pattern `like`.
         """
-        return self._filter_with_like(self.con.tables(), like)
+        catalog, db = (
+            (None, None)
+            if database is None
+            else self._to_catalog_db_tuple(self._to_sqlglot_table(database))
+        )
+        try:
+            names = self._schema(catalog, db).names()
+        except KeyError:
+            # an absent catalog or database holds no tables, as on the
+            # information_schema backends
+            names = ()
+        return self._filter_with_like(names, like)
 
     def get_schema(
         self,
@@ -447,18 +537,7 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         catalog: str | None = None,
         database: str | None = None,
     ) -> sch.Schema:
-        if catalog is not None:
-            catalog = self.con.catalog(catalog)
-        else:
-            catalog = self.con.catalog()
-
-        if database is not None:
-            database = catalog.database(database)
-        else:
-            database = catalog.database()
-
-        table = database.table(table_name)
-        return sch.schema(table.schema)
+        return sch.schema(self._schema(catalog, database).table(table_name).schema)
 
     def register(
         self,
@@ -512,26 +591,40 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
                 [col for col in source.column_names if col.startswith("__index_level_")]
             )
 
-        # Phase 4: dispatch to the DataFusion registration API.
+        # Phase 4: dispatch to the DataFusion registration API. Arrow sources get
+        # their pandas schema metadata dropped: DataFusion's schema equality is
+        # metadata-sensitive, so two tables carrying different blobs cannot join.
         self.con.deregister_table(table_ident)
         match source:
             case pa.Table():
+                source = drop_pandas_schema_metadata(source)
                 self.con.register_record_batches(table_ident, [source.to_batches()])
             case pa.RecordBatch():
+                source = drop_pandas_schema_metadata(source)
                 self.con.register_record_batches(table_ident, [[source]])
             case pa.RecordBatchReader():
                 if "ordering" in kwargs:
                     kwargs["sort_order"] = self._translate_sort(kwargs.pop("ordering"))
+                source = drop_pandas_schema_metadata(source)
                 self.con.register_record_batch_reader(table_ident, source, **kwargs)
             case ds.Dataset():
+                source = drop_pandas_schema_metadata(source)
                 self.con.register_dataset(table_ident, source)
             case ir.Table():
-                # Cross-backend expr: IbisTableProvider executes via source's own backend.
+                # Cross-backend expr: IbisTableProvider declares a schema rebuilt
+                # from the ibis schema, which never carries the blob, and strips
+                # its scan output so the two agree.
                 self.con.register_table_provider(table_ident, IbisTableProvider(source))
             case ir.Expr():
-                # Cross-backend non-table expr: materialize via source's own backend.
+                # Cross-backend non-table expr: materialize via source's own
+                # backend. The pandas backend's to_pyarrow_batches does leak the
+                # blob (it builds the result with pa.Table.from_pandas and the
+                # convert_table cast is skipped when the types already match), so
+                # the strip is what keeps the reader agreeing with the schema
+                # DataFusion records here.
                 self.con.register_record_batch_reader(
-                    table_ident, source.to_pyarrow_batches()
+                    table_ident,
+                    drop_pandas_schema_metadata(source.to_pyarrow_batches()),
                 )
             case Table():
                 self.con.register_table(table_ident, source)
@@ -604,13 +697,10 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         schema = op.schema
 
         self.con.deregister_table(name)
-        if batches := op.data.to_pyarrow(schema).to_batches():
-            self.con.register_record_batches(name, [batches])
-        else:
-            import pyarrow.dataset as ds  # noqa: PLC0415
-
-            empty_dataset = ds.dataset([], schema=schema.to_pyarrow())
-            self.con.register_dataset(name=name, dataset=empty_dataset)
+        table = drop_pandas_schema_metadata(op.data.to_pyarrow(schema))
+        self.con.register_record_batches(
+            name, [table.to_batches() or [pa.RecordBatch.from_pylist([], table.schema)]]
+        )
 
     def _register_in_memory_tables(self, expr: ir.Expr) -> None:
         if self.supports_in_memory_tables:
@@ -713,14 +803,7 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
 
         self.con.deregister_table(table_name)
 
-        try:
-            from deltalake import DeltaTable  # noqa: PLC0415
-        except ImportError as err:
-            raise ImportError(
-                "The deltalake extra is required to use the "
-                "read_delta method. You can install it using pip:\n\n"
-                "pip install 'ibis-framework[deltalake]'\n"
-            ) from err
+        DeltaTable = import_delta_table()
 
         delta_table = DeltaTable(source_table, **kwargs)
 
@@ -731,6 +814,7 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         source: pa.Table
         | pa.RecordBatchReader
         | StreamCache
+        | TeeTableProvider
         | Iterable[pa.RecordBatch],
         table_name: str | None = None,
         schema: pa.Schema | None = None,
@@ -750,6 +834,10 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
 
             - ``StreamCache`` — multi-scan capable; batches are cast and
               re-ingested into a new inner cache.
+            - ``TeeTableProvider`` — registered as is: every scan in the next
+              query replays its stream, read at most once. It serves a single
+              query and cannot cast, so ``schema`` must be ``None`` or equal
+              to its schema.
             - ``pa.Table`` — converted to batches via ``to_batches()``.
             - ``pa.RecordBatchReader`` — consumed directly; schema taken from
               the reader.
@@ -781,7 +869,9 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
             If ``source`` is not a ``pa.Table``, ``pa.RecordBatchReader``, or iterable.
         ValueError
             If ``source`` is an iterable with no rows (schema cannot be inferred),
-            or if a batch is missing columns required by the declared schema.
+            or if a batch is missing columns required by the declared schema,
+            or if a ``TeeTableProvider`` carries pandas schema metadata or a
+            schema differing from ``schema``.
             Cast errors from type incompatibilities are deferred: they surface
             during ``.execute()``, not at this call site, because batches are
             cast lazily as DataFusion consumes the reader.
@@ -802,11 +892,18 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         """
         table_name = table_name or gen_name("read_record_batches")
         table_ident = str(sg.to_identifier(table_name, quoted=self.compiler.quoted))
-        self.con.deregister_table(table_ident)
         registered: Any = None
         match source:
+            case TeeTableProvider():
+                refuse_pandas_schema_metadata(source.schema)
+                if schema is not None and not schema.equals(source.schema):
+                    raise ValueError(
+                        "a TeeTableProvider cannot be cast; cast its upstream "
+                        "reader before building it"
+                    )
+                registered = source
             case StreamCache():
-                target_schema = schema if schema is not None else source.schema
+                target_schema = _target_schema(schema, source.schema)
                 # source.cast returns a CastingStreamCache: a replayable view
                 # over the *same* cache that retypes on each read, so DataFusion's
                 # repeated scans share one buffer and the source's max_readers
@@ -819,10 +916,10 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
                 # mismatch rather than accommodate it.
                 registered = source.cast(target_schema)
             case pa.Table():
-                target_schema = schema if schema is not None else source.schema
+                target_schema = _target_schema(schema, source.schema)
                 batches = source.to_batches()
             case pa.RecordBatchReader():
-                target_schema = schema if schema is not None else source.schema
+                target_schema = _target_schema(schema, source.schema)
                 batches = source
             case str() | bytes():
                 raise TypeError(f"unsupported source type: {type(source).__name__}")
@@ -832,21 +929,58 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
                     first = next(it)
                 except StopIteration:
                     raise ValueError("source has no rows") from None
-                target_schema = schema if schema is not None else first.schema
+                target_schema = _target_schema(schema, first.schema)
                 batches = itertools.chain([first], it)
             case _:
-                raise TypeError(f"unsupported source type: {type(source).__name__}")
+                # module-qualified: batchcorder_datafusion's TeeTableProvider
+                # shares the name of the one this backend takes
+                raise TypeError(
+                    "unsupported source type: "
+                    f"{type(source).__module__}.{type(source).__qualname__}"
+                )
         if registered is None:
             registered = _casting_reader(target_schema, batches)
         # Build the ir.Table after registering; if that build fails, deregister
         # so a failed call never leaves a half-registered table behind. Applies
         # to every source type, not just the lazy StreamCache path.
-        self.con.register_record_batch_reader(table_ident, registered)
+        # replace an existing table only once the source has been accepted
+        self.con.deregister_table(table_ident)
+        if isinstance(registered, TeeTableProvider):
+            self.con.register_table_provider(table_ident, registered)
+        else:
+            self.con.register_record_batch_reader(table_ident, registered)
         try:
             return self.table(table_name)
         except Exception:
             self.con.deregister_table(table_ident)
             raise
+
+    def _schema(self, catalog: str | None = None, database: str | None = None) -> Any:
+        """The session schema `catalog.database`, each part defaulting to the
+        session's configured default, read in one settings query."""
+        defaults = (
+            self._settings(_DEFAULT_CATALOG, _DEFAULT_SCHEMA)
+            if catalog is None or database is None
+            else {}
+        )
+        return self.con.catalog(
+            defaults[_DEFAULT_CATALOG] if catalog is None else catalog
+        ).database(defaults[_DEFAULT_SCHEMA] if database is None else database)
+
+    def drop_table(
+        self,
+        name: str,
+        database: tuple[str, str] | str | None = None,
+        force: bool = False,
+    ) -> None:
+        # DROP TABLE skips a temporary table (a TeeTableProvider), so one in
+        # the default schema is deregistered here. With ``database`` given the
+        # call goes to DROP, which leaves a temporary table in place.
+        if database is None and deregister_temporary_table(
+            self.con, self._schema, name, quoted=self.compiler.quoted
+        ):
+            return
+        super().drop_table(name, database=database, force=force)
 
     def execute(self, expr: ir.Expr, **kwargs: Any):
         batch_reader = self.to_pyarrow_batches(expr, **kwargs)
@@ -907,7 +1041,7 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         obj: pd.DataFrame | pa.Table | ir.Table | None = None,
         *,
         schema: sch.Schema | None = None,
-        database: str | None = None,
+        database: tuple[str, str] | str | None = None,
         temp: bool = False,
         overwrite: bool = False,
     ) -> ir.Table:
@@ -927,7 +1061,8 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
             The name of the database in which to create the table; if not
             passed, the current database is used.
         temp
-            Create a temporary table
+            Accepted for API compatibility; DataFusion tables already live
+            only as long as the session, so no TEMPORARY clause is emitted
         overwrite
             If `True`, replace the table if it already exists, otherwise fail
             if the table exists
@@ -936,64 +1071,45 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         if obj is None and schema is None:
             raise ValueError("Either `obj` or `schema` must be specified")
 
-        properties = []
-
-        if temp:
-            properties.append(sge.TemporaryProperty())
-
         quoted = self.compiler.quoted
+        catalog, db = self._to_catalog_db_tuple(self._to_sqlglot_table(database))
+        target = sg.table(name, db=db, catalog=catalog, quoted=quoted)
+        if obj is None:
+            # registered as arrow, not DDL: SQL types can't spell LargeUtf8,
+            # int8, timestamp time zones or structs
+            ident = target.sql(self.dialect)
+            empty = pa.RecordBatch.from_pylist([], schema.to_pyarrow())
+            if overwrite:
+                self.con.deregister_table(ident)
+            self.con.register_record_batches(ident, [[empty]])
+            return self.table(name, database=database)
 
-        if obj is not None:
-            if not isinstance(obj, ir.Expr):
-                table = ibis.memtable(obj, schema=schema)
-            else:
-                table = obj
+        table = obj if isinstance(obj, ir.Expr) else ibis.memtable(obj, schema=schema)
 
-            self._run_pre_execute_hooks(table)
-            compiler = self.compiler
+        self._run_pre_execute_hooks(table)
+        compiler = self.compiler
 
-            relname = "_"
-            query = sg.select(
-                *(
-                    compiler.cast(
-                        sg.column(col, table=relname, quoted=quoted), dtype
-                    ).as_(col, quoted=quoted)
-                    if not isinstance(dtype, dt.LargeString)
-                    else compiler.f.arrow_cast(
-                        sg.column(col, table=relname, quoted=quoted), "LargeUtf8"
-                    ).as_(col, quoted=quoted)
-                    for col, dtype in table.schema().items()
+        relname = "_"
+        query = sg.select(
+            *(
+                compiler.cast(sg.column(col, table=relname, quoted=quoted), dtype).as_(
+                    col, quoted=quoted
                 )
-            ).from_(
-                compiler.to_sqlglot(table).subquery(
-                    sg.to_identifier(relname, quoted=quoted)
-                )
+                if not isinstance(dtype, dt.LargeString)
+                else compiler.f.arrow_cast(
+                    sg.column(col, table=relname, quoted=quoted), "LargeUtf8"
+                ).as_(col, quoted=quoted)
+                for col, dtype in table.schema().items()
             )
-        else:
-            query = None
-
-        table_ident = sg.to_identifier(name, quoted=quoted)
-        if query is None:
-            column_defs = [
-                sge.ColumnDef(
-                    this=sg.to_identifier(colname, quoted=quoted),
-                    kind=self.compiler.type_mapper.from_ibis(typ),
-                    constraints=(
-                        None
-                        if typ.nullable
-                        else [sge.ColumnConstraint(kind=sge.NotNullColumnConstraint())]
-                    ),
-                )
-                for colname, typ in (schema or table.schema()).items()
-            ]
-            target = sge.Schema(this=table_ident, expressions=column_defs)
-        else:
-            target = table_ident
+        ).from_(
+            compiler.to_sqlglot(table).subquery(
+                sg.to_identifier(relname, quoted=quoted)
+            )
+        )
 
         create_stmt = sge.Create(
             kind="TABLE",
             this=target,
-            properties=sge.Properties(expressions=properties),
             expression=query,
             replace=overwrite,
         )
@@ -1017,10 +1133,6 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
             with pq.ParquetWriter(path, batch_reader.schema, **kwargs) as writer:
                 for batch in batch_reader:
                     writer.write_batch(batch)
-
-    def _extract_catalog(self, query: str) -> dict[str, ir.Table]:
-        tables = parse_one(query).find_all(exp.Table)
-        return {table.name: self.table(table.name) for table in tables}
 
     def register_udwf(self, func: WindowUDF) -> None:
         self.con.register_udwf(func)

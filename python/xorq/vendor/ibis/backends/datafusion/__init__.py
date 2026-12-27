@@ -19,6 +19,7 @@ import xorq.vendor.ibis.expr.datatypes as dt
 import xorq.vendor.ibis.expr.operations as ops
 import xorq.vendor.ibis.expr.schema as sch
 import xorq.vendor.ibis.expr.types as ir
+from xorq.common.utils.deltalake_utils import import_delta_table
 from xorq.vendor import ibis
 from xorq.vendor.ibis import util
 from xorq.vendor.ibis.backends import (
@@ -165,27 +166,21 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         yield self.raw_sql(sql).collect()
 
     def _get_schema_using_query(self, query: str) -> sch.Schema:
-        name = gen_name("datafusion_metadata_view")
-        table = sg.table(name, quoted=self.compiler.quoted)
-        src = sge.Create(
-            this=table,
-            kind="VIEW",
-            expression=sg.parse_one(query, read=self.dialect),
-            properties=sge.Properties(expressions=[sge.TemporaryProperty()]),
+        # planning is lazy: the DataFrame's schema needs no view and no
+        # execution. SessionContext.sql runs DDL eagerly, so a probe must not
+        # accept DDL, DML or session statements.
+        read_only = (
+            df.SQLOptions()
+            .with_allow_ddl(False)
+            .with_allow_dml(False)
+            .with_allow_statements(False)
+        )
+        return PyArrowSchema.to_ibis(
+            self.con.sql_with_options(query, read_only).schema()
         )
 
-        with self._safe_raw_sql(src):
-            pass
-
-        try:
-            df = self.con.table(name)
-        finally:
-            self.drop_view(name)
-
-        return PyArrowSchema.to_ibis(df.schema())
-
     def _register_builtin_udfs(self):
-        from xorq.vendor.ibis.backends.datafusion import udfs
+        from xorq.backends.xorq_datafusion import udfs  # noqa: PLC0415
 
         for name, func in inspect.getmembers(
             udfs,
@@ -202,13 +197,9 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
                 for arg_name in argnames
             ]
             return_type = PyArrowType.from_ibis(dt.dtype(annotations["return"]))
-            udf = df.user_defined.udf(
-                func,
-                input_types=input_types,
-                return_type=return_type,
-                volatility="immutable",
-                name=name,
-            )
+            # positional: datafusion 52 renamed these keywords, and the ibis
+            # compatibility job still runs datafusion < 52
+            udf = df.user_defined.udf(func, input_types, return_type, "immutable", name)
             self.con.register_udf(udf)
 
     def _register_udfs(self, expr: ir.Expr) -> None:
@@ -224,21 +215,19 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
     def _compile_pyarrow_udf(self, udf_node):
         return df.user_defined.udf(
             udf_node.__func__,
-            input_types=[PyArrowType.from_ibis(arg.dtype) for arg in udf_node.args],
-            return_type=PyArrowType.from_ibis(udf_node.dtype),
-            volatility=getattr(udf_node, "__config__", {}).get(
-                "volatility", "volatile"
-            ),
-            name=udf_node.__func_name__,
+            [PyArrowType.from_ibis(arg.dtype) for arg in udf_node.args],
+            PyArrowType.from_ibis(udf_node.dtype),
+            getattr(udf_node, "__config__", {}).get("volatility", "volatile"),
+            udf_node.__func_name__,
         )
 
     def _compile_elementwise_udf(self, udf_node):
         return df.user_defined.udf(
             udf_node.func,
-            input_types=list(map(PyArrowType.from_ibis, udf_node.input_type)),
-            return_type=PyArrowType.from_ibis(udf_node.return_type),
-            volatility="volatile",
-            name=udf_node.func.__name__,
+            list(map(PyArrowType.from_ibis, udf_node.input_type)),
+            PyArrowType.from_ibis(udf_node.return_type),
+            "volatile",
+            udf_node.func.__name__,
         )
 
     def raw_sql(self, query: str | sge.Expression) -> Any:
@@ -522,14 +511,7 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         # Our other backends support overwriting views / tables when reregistering
         self.con.deregister_table(table_name)
 
-        try:
-            from deltalake import DeltaTable
-        except ImportError:
-            raise ImportError(
-                "The deltalake extra is required to use the "
-                "read_delta method. You can install it using pip:\n\n"
-                "pip install 'ibis-framework[deltalake]'\n"
-            )
+        DeltaTable = import_delta_table()
 
         delta_table = DeltaTable(source_table, **kwargs)
         self.con.register_dataset(table_name, delta_table.to_pyarrow_dataset())

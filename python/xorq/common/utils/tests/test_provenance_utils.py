@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import datetime
+from pathlib import Path
+from typing import Any
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -140,3 +143,58 @@ def test_parquet_ttl_storage_embeds_ttl():
     prov = read_parquet_provenance(path)
     assert prov is not None
     assert prov[F.cache_ttl_seconds] == "21600"
+
+
+def _users_build_id(con: Any) -> str:
+    t = con.create_table("users", pd.DataFrame({"user_id": [1, 2], "age": [25, 32]}))
+    return get_expr_hash(t.filter(t.age > 30))
+
+
+def test_in_memory_sqlite_build_id_does_not_depend_on_the_connection() -> None:
+    # both kept alive, so the second cannot reuse the first's address
+    first, second = xo.sqlite.connect(), xo.sqlite.connect()
+    assert _users_build_id(first) == _users_build_id(second)
+
+
+def _attached_build_id(tmp_path: Path, filename: str) -> str:
+    path = tmp_path / filename
+    if not path.exists():
+        xo.sqlite.connect(str(path)).create_table("t", pd.DataFrame({"x": [1]}))
+    con = xo.sqlite.connect()
+    con.attach("other", path)
+    return get_expr_hash(con.table("t", database="other"))
+
+
+def test_in_memory_sqlite_build_id_keeps_two_attached_files_apart(
+    tmp_path: Path,
+) -> None:
+    assert _attached_build_id(tmp_path, "a.db") != _attached_build_id(tmp_path, "b.db")
+
+
+def test_in_memory_sqlite_build_id_is_one_for_one_attached_file(
+    tmp_path: Path,
+) -> None:
+    assert _attached_build_id(tmp_path, "a.db") == _attached_build_id(tmp_path, "a.db")
+
+
+def _two_attached_build_id(tmp_path: Path, names: tuple[str, str]) -> str:
+    for name in ("first", "second"):
+        path = tmp_path / f"{name}.db"
+        if not path.exists():
+            xo.sqlite.connect(str(path)).create_table(name, pd.DataFrame({"x": [1]}))
+    con = xo.sqlite.connect()
+    for name in names:
+        con.attach(name, tmp_path / f"{name}.db")
+    return get_expr_hash(con.table("first", database="first"))
+
+
+def test_in_memory_sqlite_build_id_ignores_attach_order(tmp_path: Path) -> None:
+    assert _two_attached_build_id(
+        tmp_path, ("first", "second")
+    ) == _two_attached_build_id(tmp_path, ("second", "first"))
+
+
+def test_file_sqlite_build_id_keeps_the_database(tmp_path: Path) -> None:
+    first = xo.sqlite.connect(str(tmp_path / "first.db"))
+    second = xo.sqlite.connect(str(tmp_path / "second.db"))
+    assert _users_build_id(first) != _users_build_id(second)

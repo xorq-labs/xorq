@@ -1,16 +1,18 @@
+import functools
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, Union
 
 import pandas as pd
 import pyarrow as pa
 from pyiceberg.catalog import load_catalog
-from pyiceberg.table import ALWAYS_TRUE
+from pyiceberg.table import ALWAYS_TRUE, TableProperties
 from pyiceberg.table import Table as IcebergTable
+from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRefType
 
 import xorq.vendor.ibis.expr.operations as ops
 from xorq.backends.postgres.compiler import compiler as postgres_compiler
 from xorq.backends.pyiceberg.compiler import PyIceberg, translate
-from xorq.backends.pyiceberg.relations import PyIcebergTable
+from xorq.expr.relations import PyIcebergTable
 from xorq.vendor import ibis
 from xorq.vendor.ibis.backends.sql import SQLBackend
 from xorq.vendor.ibis.expr import schema as sch
@@ -45,10 +47,72 @@ def parse_url(url: str) -> Dict[str, Any]:
     }
 
 
+def _to_pyarrow_table(
+    obj: Union[pd.DataFrame, pa.Table, ir.Table], label: str
+) -> pa.Table:
+    match obj:
+        case pd.DataFrame():
+            return pa.Table.from_pandas(obj, preserve_index=False)
+        case ir.Table():
+            # drop the source table's field ids: pyiceberg maps columns by them
+            table = obj.to_pyarrow()
+            return table.cast(
+                pa.schema(field.remove_metadata() for field in table.schema)
+            )
+        case pa.Table():
+            return obj
+        case _:
+            raise TypeError(
+                f"{label} must be a DataFrame, pyarrow Table or ibis Table, got {type(obj).__name__}"
+            )
+
+
 def _overwrite_table_data(iceberg_table: IcebergTable, data: pa.Table):
     with iceberg_table.transaction() as tx:
         tx.delete(delete_filter=ALWAYS_TRUE)
         tx.append(data)
+
+
+def _replace_table(iceberg_table: IcebergTable, data: pa.Table) -> None:
+    # REPLACE TABLE in one commit: same table, new schema and rows, history kept;
+    # any failure commits nothing. Table state drop+create used to reset: name
+    # mapping, sort order and identifier fields are reset below; properties are
+    # kept, as REPLACE TABLE keeps them; partition specs and live branches are
+    # refused here, before anything is staged.
+    if any(not spec.is_unpartitioned() for spec in iceberg_table.specs().values()):
+        raise ValueError(
+            f"cannot overwrite {iceberg_table.name()} in place: it has a partition spec"
+        )
+    if branches := sorted(
+        name
+        for name, ref in iceberg_table.refs().items()
+        if ref.snapshot_ref_type == SnapshotRefType.BRANCH and name != MAIN_BRANCH
+    ):
+        raise ValueError(
+            f"cannot overwrite {iceberg_table.name()} in place: unpublished branches "
+            f"{branches}; publish or drop them first"
+        )
+    with iceberg_table.transaction() as tx:
+        # files without field ids read through the name mapping; reused names
+        # would remap them to the new ids and old snapshots would read as nulls,
+        # so drop it: such snapshots then raise, and new files carry field ids
+        tx.remove_properties(
+            *iceberg_table.properties.keys() & {TableProperties.DEFAULT_NAME_MAPPING}
+        )
+        # an empty sort order update resets the table to unsorted, freeing
+        # the old sort columns for deletion
+        with tx.update_sort_order():
+            pass
+        with tx.update_schema(allow_incompatible_changes=True) as update:
+            update.set_identifier_fields()
+            # top-level fields only: a nested list element or map key cannot be
+            # deleted on its own, and goes with its parent
+            for field in iceberg_table.schema().fields:
+                update.delete_column(field.name)
+        # required (non-nullable) columns are incompatible additions
+        with tx.update_schema(allow_incompatible_changes=True) as update:
+            update.union_by_name(data.schema)
+        tx.overwrite(data)
 
 
 class Backend(SQLBackend):
@@ -65,9 +129,9 @@ class Backend(SQLBackend):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.catalog = None
+        self._load_catalog = None
         self.namespace = "default"
         self.warehouse_path = None
-        self.duckdb_con = None
         self.catalog_params = None
         self.uri = None
 
@@ -100,7 +164,11 @@ class Backend(SQLBackend):
             "warehouse": f"file://{self.warehouse_path}",
         }
 
-        self.catalog = load_catalog(catalog_name, **self.catalog_params)
+        # one catalog per name for the life of the connection
+        self._load_catalog = functools.cache(
+            functools.partial(load_catalog, **self.catalog_params)
+        )
+        self.catalog = self._load_catalog(catalog_name)
 
         if self.namespace not in [n[0] for n in self.catalog.list_namespaces()]:
             self.catalog.create_namespace(self.namespace)
@@ -110,9 +178,22 @@ class Backend(SQLBackend):
         name: str,
         schema: str | None = None,
         database: tuple[str, str] | str | None = None,
-        snapshot_id: str | None = None,
+        snapshot_id: int | None = None,
     ) -> ir.Table:
-        table_schema = self.get_schema(name, catalog=schema, database=database)
+        # a (catalog, database) tuple, as other backends take it
+        match database:
+            case (None, database):
+                pass
+            case (catalog, database) if schema in (None, catalog):
+                schema = catalog
+            case tuple():
+                raise ValueError(
+                    "database= must be (catalog, database) agreeing with "
+                    f"schema={schema!r}"
+                )
+        table_schema = self.get_schema(
+            name, catalog=schema, database=database, snapshot_id=snapshot_id
+        )
 
         return PyIcebergTable(
             name=name,
@@ -132,21 +213,19 @@ class Backend(SQLBackend):
         temp: bool = False,
         overwrite: bool = False,
     ) -> ir.Table:
-        database = database or self.namespace
-        full_table_name = f"{database}.{name}"
+        if temp:
+            raise NotImplementedError("pyiceberg has no temporary tables")
+        match (obj, schema):
+            case (None, None):
+                raise ValueError("create_table requires obj")
+            case (None, _):
+                raise NotImplementedError(
+                    "Creating empty tables is not implemented yet"
+                )
 
-        if self.catalog.table_exists(full_table_name):
-            if not overwrite:
-                raise ValueError(f"Table {full_table_name} already exists")
-            self.drop_table(name, database=database)
+        full_table_name = f"{database or self.namespace}.{name}"
 
-        if obj is None and schema is not None:
-            raise NotImplementedError("Creating empty tables is not implemented yet")
-
-        if isinstance(obj, pd.DataFrame):
-            obj = pa.Table.from_pandas(obj)
-        elif isinstance(obj, ir.Table):
-            obj = self.to_pyarrow(obj)
+        obj = _to_pyarrow_table(obj, "create_table obj")
 
         # NEEDS this to reset the field_id
         obj = obj.cast(
@@ -156,32 +235,43 @@ class Backend(SQLBackend):
                     for name, typ in zip(obj.schema.names, obj.schema.types)
                 ]
             )
+            if schema is None
+            else sch.schema(schema).to_pyarrow()
         )
 
-        iceberg_table = self.catalog.create_table(
-            identifier=full_table_name, schema=obj.schema
-        )
-        iceberg_table.append(obj)
+        exists = self.catalog.table_exists(full_table_name)
+        if exists and not overwrite:
+            raise ValueError(f"Table {full_table_name} already exists")
 
-        return self.table(name)
+        if exists:
+            _replace_table(self.catalog.load_table(full_table_name), obj)
+        else:
+            with self.catalog.create_table_transaction(
+                identifier=full_table_name, schema=obj.schema
+            ) as create_tx:
+                create_tx.append(obj)
+
+        return self.table(name, database=database)
 
     def insert(
         self,
         table_name: str,
         data: Union[pd.DataFrame, pa.Table, ir.Table],
         database: Optional[str] = None,
-        mode: str = "append",
+        mode: Literal["append", "overwrite"] = "append",
     ) -> bool:
+        if mode not in (WriteMode.APPEND, "overwrite"):
+            raise ValueError(
+                f"Unsupported insert mode: {mode!r}; expected 'append' or 'overwrite'"
+            )
+
         database = database or self.namespace
         full_table_name = f"{database}.{table_name}"
 
         if not self.catalog.table_exists(full_table_name):
             raise ValueError(f"Table {full_table_name} does not exist")
 
-        if isinstance(data, pd.DataFrame):
-            data = pa.Table.from_pandas(data)
-        elif isinstance(data, ir.Table):
-            data = self.to_pyarrow(data)
+        data = _to_pyarrow_table(data, "insert data")
 
         iceberg_table = self.catalog.load_table(full_table_name)
         iceberg_table.refresh()
@@ -205,13 +295,9 @@ class Backend(SQLBackend):
         case_sensitive=True,
     ):
         """Wrapper around upsert"""
-        database = database or self.namespace
-        full_table_name = f"{database}.{table_name}"
+        full_table_name = f"{database or self.namespace}.{table_name}"
 
-        if isinstance(data, pd.DataFrame):
-            data = pa.Table.from_pandas(data)
-        elif isinstance(data, ir.Table):
-            data = self.to_pyarrow(data)
+        data = _to_pyarrow_table(data, "upsert data")
 
         iceberg_table = self.catalog.load_table(full_table_name)
         iceberg_table.upsert(
@@ -222,7 +308,7 @@ class Backend(SQLBackend):
             case_sensitive=case_sensitive,
         )
 
-        return self.table(table_name)
+        return self.table(table_name, database=database)
 
     def to_pyarrow(
         self,
@@ -244,7 +330,7 @@ class Backend(SQLBackend):
         chunk_size: int = 10_000,
         **_: Any,
     ) -> pa.ipc.RecordBatchReader:
-        query = translate(expr.op(), namespace=self.namespace, catalog=self.catalog)
+        query = translate(expr.op())
         return query.to_arrow_batch_reader()
 
     def list_tables(
@@ -274,22 +360,29 @@ class Backend(SQLBackend):
         if self.catalog.table_exists(full_table_name):
             self.catalog.drop_table(full_table_name)
 
+    def load_iceberg_table(
+        self,
+        name: str,
+        *,
+        catalog: Optional[str] = None,
+        database: Optional[str] = None,
+    ) -> IcebergTable:
+        ice_catalog = self.catalog if catalog is None else self._load_catalog(catalog)
+        return ice_catalog.load_table(f"{database or self.namespace}.{name}")
+
     def get_schema(
         self,
         table_name: str,
         *,
         catalog: Optional[str] = None,
         database: Optional[str] = None,
+        snapshot_id: Optional[int] = None,
     ) -> sch.Schema:
-        database = database or self.namespace
-        catalog = (
-            self.catalog
-            if catalog is None
-            else load_catalog(catalog, **self.catalog_params)
-        )
-
-        table = catalog.load_table(f"{database}.{table_name}")
-        return sch.Schema.from_pyarrow(table.schema().as_arrow())
+        table = self.load_iceberg_table(table_name, catalog=catalog, database=database)
+        # A scan's projection is the schema its snapshot was written with, which
+        # is what a pinned scan returns; unpinned, it is the current schema.
+        projection = table.scan(snapshot_id=snapshot_id).projection()
+        return sch.Schema.from_pyarrow(projection.as_arrow())
 
     def _get_schema_using_query(self, query: str) -> sch.Schema:
         raise NotImplementedError("_get_schema_using_query")
@@ -423,6 +516,16 @@ class Backend(SQLBackend):
         if data_files:
             self.catalog.load_table(full_final).add_files(data_files)
         self.drop_table(staging)
+
+    def has_snapshot(
+        self, name: str, snapshot_id: int, database: Optional[str] = None
+    ) -> bool:
+        """Whether table ``name`` still lists ``snapshot_id``; an expired one is gone.
+
+        Loads only ``name``, resolving ``database`` as ``table`` does.
+        """
+        table = self.load_iceberg_table(name, database=database)
+        return table.snapshot_by_id(snapshot_id) is not None
 
     def list_snapshots(self, database: Optional[str] = None) -> dict[str, int]:
         database = database or self.namespace

@@ -1,7 +1,7 @@
 """Convenient column selectors.
 
 ::: {.callout-tip}
-## Check out the [blog post on selectors](../posts/selectors) for examples!
+## Check out the [blog post on selectors](https://ibis-project.org/posts/selectors/) for examples!
 :::
 
 ## Rationale
@@ -21,7 +21,7 @@ Without selectors this becomes quite verbose and tedious to write:
 >>> expr.columns
 ['a', 'abcd']
 
-Compare that to the [`numeric`](#ibis.selectors.numeric) selector:
+Compare that to the `numeric` selector:
 
 >>> import ibis.selectors as s
 >>> expr = t.select(s.numeric())
@@ -135,7 +135,7 @@ def numeric() -> Selector:
 
     See Also
     --------
-    [`of_type`](#ibis.selectors.of_type)
+    `of_type`
 
     """
     return of_type(dt.Numeric)
@@ -189,7 +189,7 @@ def of_type(dtype: dt.DataType | str | type[dt.DataType]) -> Selector:
 
     See Also
     --------
-    [`numeric`](#ibis.selectors.numeric)
+    `numeric`
 
     """
     if isinstance(dtype, str):
@@ -251,7 +251,7 @@ def startswith(prefixes: str | tuple[str, ...]) -> Selector:
 
     See Also
     --------
-    [`endswith`](#ibis.selectors.endswith)
+    `endswith`
 
     """
     return StartsWith(prefixes)
@@ -276,7 +276,7 @@ def endswith(suffixes: str | tuple[str, ...]) -> Selector:
 
     See Also
     --------
-    [`startswith`](#ibis.selectors.startswith)
+    `startswith`
 
     """
     return EndsWith(suffixes)
@@ -330,7 +330,7 @@ def contains(
 
     See Also
     --------
-    [`matches`](#ibis.selectors.matches)
+    `matches`
 
     """
     return Contains(tuple(util.promote_list(needles)), how=how)
@@ -363,7 +363,7 @@ def matches(regex: str | re.Pattern) -> Selector:
 
     See Also
     --------
-    [`contains`](#ibis.selectors.contains)
+    `contains`
 
     """
     return Matches(re.compile(regex))
@@ -414,7 +414,7 @@ def cols(*names: str | ir.Column) -> Selector:
 
     See Also
     --------
-    [`index`](#ibis.selectors.cols)
+    `index`
     """
     names = frozenset(col if isinstance(col, str) else col.get_name() for col in names)
     return Cols(names)
@@ -712,7 +712,7 @@ Select a slice of columns by name:
 
 See Also
 --------
-[`cols`](#ibis.selectors.cols)
+`cols`
 """
 
 

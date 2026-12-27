@@ -264,9 +264,10 @@ def test_flight_serve_returns_serve_unbound_result(monkeypatch):
 
 @pytest.fixture
 def remote_table() -> Table:
+    # counted on duckdb: datafusion targets tee their own scans, uncounted
     src = xo.connect()
     t = src.register(pa.table({"a": [1, 2, 3], "k": [1, 1, 2]}), "tt")
-    return t.into_backend(xo.connect(), "rt")
+    return t.into_backend(xo.duckdb.connect(), "rt")
 
 
 def _only_count(expr: Table) -> int:
@@ -316,11 +317,102 @@ def test_count_union_all_three(remote_table: Table) -> None:
     assert _only_count(expr) == 3
 
 
+def test_count_window_cte_used_twice_is_one(remote_table: Table) -> None:
+    # the window is hoisted into a CTE referenced by both sides of the cross
+    # join; duckdb materialises the CTE, scanning the source once
+    r = remote_table.mutate(rn=remote_table.a.cumsum())
+    expr = (
+        r.filter(r.k == 1).select(x=r.rn).cross_join(r.filter(r.k == 2).select(y=r.rn))
+    )
+    assert _only_count(expr) == 1
+
+
+def test_count_self_join_cte_used_twice_is_two(remote_table: Table) -> None:
+    # two scans inside the CTE, which duckdb materialises once
+    r = remote_table.join(remote_table.view(), "k").select("a", "k")
+    expr = r.filter(r.k == 1).select(x=r.a).cross_join(r.filter(r.k == 2).select(y=r.a))
+    assert _only_count(expr) == 2
+
+
+def test_count_direct_plus_cte_used_twice_is_two(remote_table: Table) -> None:
+    # one direct scan plus a windowed CTE referenced twice; the compiled AST
+    # shares the placeholder node between the two, so the count must not rely
+    # on a node's single parent pointer
+    r = remote_table
+    w = r.mutate(rn=r.a.cumsum())
+    expr = r.select(x=r.a).union(
+        w.filter(w.k == 1).select(x=w.rn),
+        w.filter(w.k == 2).select(x=w.rn),
+        distinct=False,
+    )
+    assert _only_count(expr) == 2
+
+
+def test_count_embedded_sql_cte_shadowing_generated_alias(
+    remote_table: Table,
+) -> None:
+    # a raw-SQL subquery defines a CTE named like the generated outer CTE; its
+    # references belong to its own scope and must not consume the outer count
+    r = remote_table.join(remote_table.view(), "k").select("a", "k")
+    expr = r.filter(r.k == 1).select(x=r.a).cross_join(r.filter(r.k == 2).select(y=r.a))
+    con = remote_table.op().source
+    con.create_table("other", pa.table({"z": [1]}))
+    plain = expr.cross_join(con.sql('SELECT "z" FROM "other"'))
+    alias = xo.to_sql(plain).split('WITH "')[1].split('"')[0]
+    inner = con.sql(
+        f'WITH "{alias}" AS (SELECT "z" FROM "other") SELECT "z" FROM "{alias}"'
+    )
+    assert f'WITH "{alias}"' in xo.to_sql(expr.cross_join(inner))
+    assert _only_count(expr.cross_join(inner)) == 2
+
+
 def test_count_join_plus_scalar_subquery(remote_table: Table) -> None:
     # referenced in a scalar subquery and both sides of a self-join: 3 scans
     r = remote_table
     expr = r.mutate(mx=r.a.max().as_scalar()).join(r.view(), "k")
     assert _only_count(expr) == 3
+
+
+@pytest.mark.parametrize(
+    "connect",
+    [
+        pytest.param(xo.connect, id="xorq"),
+        pytest.param(lambda: xo.datafusion.connect(), id="datafusion"),
+    ],
+)
+def test_count_leaves_out_a_backend_that_tees_its_scans(connect) -> None:
+    # a datafusion target counts its scans from the plan; a SQL count for it
+    # would undercount a CTE the planner inlines twice
+    rt = xo.memtable({"a": [1, 2, 3]}).into_backend(connect(), "rt")
+    w = rt.mutate(rn=rt.a.cumsum(order_by="a"))
+    expr = w.select(x=w.rn).cross_join(w.select(y=w.rn))
+    assert count_remote_table_readers(expr) == {}
+
+
+@pytest.mark.parametrize(
+    "connect",
+    [
+        pytest.param(xo.connect, id="xorq"),
+        pytest.param(lambda: xo.datafusion.connect(), id="datafusion"),
+    ],
+)
+def test_count_compiles_nothing_when_every_target_tees(
+    connect, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # every RemoteTable lands on a backend that tees its scans, so there is
+    # nothing to count and no SQL to compile for it
+    target = connect()
+    compiled = []
+    real = type(target.compiler).to_sqlglot
+    monkeypatch.setattr(
+        type(target.compiler),
+        "to_sqlglot",
+        lambda self, *a, **k: compiled.append(a) or real(self, *a, **k),
+    )
+    rt = xo.memtable({"a": [1, 2, 3]}).into_backend(target, "rt")
+
+    assert count_remote_table_readers(rt.join(rt.view(), "a")) == {}
+    assert compiled == []
 
 
 def test_count_non_sql_backend_returns_empty() -> None:
@@ -333,7 +425,7 @@ def test_count_non_sql_backend_returns_empty() -> None:
 def test_count_name_collision_is_exact() -> None:
     # two distinct RemoteTables sharing one user-supplied name are still counted
     # independently: fresh sentinel names per table prevent any over-count
-    target = xo.connect()
+    target = xo.duckdb.connect()
     a = xo.memtable({"id": [1, 2, 3], "v": [10, 20, 30]}).into_backend(target, "t")
     b = xo.memtable({"id": [1, 2, 3], "v": [40, 50, 60]}).into_backend(target, "t")
     counts = count_remote_table_readers(a.join(b, "id"))
@@ -346,7 +438,7 @@ def test_count_deferred_read_fanout(tmp_path: pathlib.Path) -> None:
     path = tmp_path / "data.parquet"
     pd.DataFrame({"id": [1, 2, 3, 4], "k": ["a", "a", "b", "b"]}).to_parquet(path)
     read = xo.deferred_read_parquet(path, xo.connect(), table_name="dr")
-    rt = read.into_backend(xo.connect(), "rt")
+    rt = read.into_backend(xo.duckdb.connect(), "rt")
     assert _only_count(rt.filter(rt.id > 1)) == 1
     assert _only_count(rt.join(rt.view(), "k")) == 2
 
@@ -381,7 +473,7 @@ def test_count_compile_failure_returns_empty(monkeypatch: pytest.MonkeyPatch) ->
     # to_sqlglot failure -> empty mapping -> caller builds unbounded cache (safe)
     src = xo.connect()
     t = src.register(pa.table({"a": [1, 2, 3]}), "tt")
-    target = xo.connect()
+    target = xo.duckdb.connect()
     expr = t.into_backend(target, "rt")
 
     def boom(*a, **k):

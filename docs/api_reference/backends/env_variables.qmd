@@ -51,6 +51,18 @@ Snowflake data warehouse connection parameters.
 
 **Note**—Snowflake accounts can be identified by their account locator or account URL format.
 
+### Databricks configuration (`.env.databricks.template`)
+
+Databricks SQL warehouse connection parameters, read by
+`xo.databricks.connect_env()`.
+
+| Variable | Description | Required | 
+|----------|-------------|----------|
+| `DATABRICKS_SERVER_HOSTNAME` | Workspace hostname, for example `dbc-a1b2c3d4-e5f6.cloud.databricks.com` | Yes | 
+| `DATABRICKS_HTTP_PATH` | HTTP path of the SQL warehouse or cluster | Yes | 
+| `DATABRICKS_TOKEN` | Personal access token | Yes | 
+| `DATABRICKS_PORT` | Port | No | 
+
 ### Weather API configuration (`.env.weather.template`)
 
 OpenWeatherMap API integration settings.
@@ -91,6 +103,7 @@ Core Xorq app settings.
 | `XORQ_PROFILE_DIR` | Directory for storing profiles | No | `~/.config/xorq/profiles` | 
 | `XORQ_DEBUG` | Enable debug mode | No | `False` | 
 | `XORQ_CACHE_KEY_PREFIX` | Prefix for cache keys | No | `letsql_cache-` |
+| `XORQ_CACHE_VERIFY_WRITES` | Read each cache write back before publishing it, and refuse to publish one that does not decode to the rows streamed into it | No | `True` |
 | `XORQ_LOG_LEVEL` | Log level for file logging (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`, or `OFF` to turn off) | No | `INFO` |
 
 **Note**—These variables use `export` statements in the template, indicating they should be set as shell environment variables.
