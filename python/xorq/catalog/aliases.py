@@ -298,6 +298,10 @@ def add_with_aliases(
     """
     catalog = plan.old_entry.catalog
     name = build_path.name
+    if pulled:
+        # The add below is unsynced, so the caller's push uploads its content:
+        # refuse before the first write if that upload cannot succeed.
+        catalog.backend.preflight_content_write()
     # Planned again after the pull: a refusal here still comes before the
     # first write of our own, though after whatever the pull merged.
     landed = plan.evolved(new=name, targets=alias_targets(catalog), pulled=pulled)

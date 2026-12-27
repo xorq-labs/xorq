@@ -887,6 +887,9 @@ class Replayer:
 
     def replay(self, to_catalog, *, preserve_commits=True) -> None:
         _assert_target_pristine(to_catalog)
+        # Each op adds unsynced, which uploads nothing: refuse now, before any
+        # archive is read, if the upload at the end cannot succeed.
+        to_catalog.backend.preflight_content_write()
         ctx = RebuildContext(
             rebuild=self.rebuild,
             on_unrebuilt_builder=self.on_unrebuilt_builder,
@@ -905,3 +908,6 @@ class Replayer:
         if noop_ops:
             _rewrite_noop_commits(to_catalog.repo, noop_ops)
         to_catalog.assert_consistency()
+        # The target was pristine, so every entry at HEAD is the replay's: upload
+        # them all before a caller pushes the target with plain git.
+        to_catalog.backend.upload_unpushed_content(None)

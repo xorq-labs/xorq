@@ -12,6 +12,7 @@ from xorq.catalog.catalog import Catalog
 from xorq.catalog.cli import cli
 from xorq.catalog.constants import CONTENT_STORE_YAML
 from xorq.catalog.replay import Replayer
+from xorq.catalog.tests.conftest import make_build_zip
 
 
 CATALOG_ID = "11111111-1111-4111-8111-111111111111"
@@ -226,3 +227,28 @@ def test_missing_remote_url_is_a_usage_error_before_hosted_settings(
     assert result.exit_code == 2, result.output
     assert "--remote-url is required" in result.output
     assert not target.exists()
+
+
+def test_add_needs_a_token_only_when_it_syncs(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_hosted_env(monkeypatch)
+    monkeypatch.delenv("XORQ_CATALOG_TOKEN", raising=False)
+    target = tmp_path / "hosted"
+    assert _invoke_init(runner, target, "--remote-url", REMOTE_URL).exit_code == 0
+    repo = Repo(target)
+    head = repo.head.commit.hexsha
+    archive = make_build_zip(tmp_path, "t")
+
+    synced = runner.invoke(cli, ["--path", str(target), "add", str(archive)])
+
+    assert synced.exit_code != 0
+    assert "XORQ_CATALOG_TOKEN is required" in synced.output
+    assert repo.head.commit.hexsha == head
+
+    unsynced = runner.invoke(
+        cli, ["--path", str(target), "add", str(archive), "--no-sync"]
+    )
+
+    assert unsynced.exit_code == 0, unsynced.output
+    assert repo.head.commit.hexsha != head

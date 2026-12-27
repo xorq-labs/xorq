@@ -360,9 +360,11 @@ class Catalog:
         self.set_remote_config(embed_config)
 
     def _add_zip(self, path, sync=True, aliases=(), exist_ok=False):
-        # should we enable not syncing?
         with self.maybe_synchronizing(sync):
-            catalog_addition = CatalogAddition(BuildZip(path), self, aliases=aliases)
+            # Unsynced, the content waits in the local archive for push().
+            catalog_addition = CatalogAddition(
+                BuildZip(path), self, aliases=aliases, upload=sync
+            )
             catalog_entry = catalog_addition.add(exist_ok=exist_ok)
             self.assert_consistency()
             return catalog_entry
@@ -547,11 +549,14 @@ class Catalog:
     def push(self):
         """Push to the configured git remote after verifying consistency.
 
-        Pushes ``main``, then ``git-annex`` (if present). A branch with no
-        upstream yet is pushed with ``--set-upstream``. Both pushes are
-        always attempted — raises a single ``CatalogPushError`` listing
-        every rejection or transport failure across both. No-op when no
-        git remote is configured.
+        First uploads the content of every entry the remote branch lacks
+        (an unsynced ``add`` leaves it in the local archive), and pushes
+        nothing if an upload fails, so a pointer never reaches the remote
+        ahead of its content. Then pushes ``main``, then ``git-annex`` (if
+        present). A branch with no upstream yet is pushed with
+        ``--set-upstream``. Both pushes are always attempted — raises a
+        single ``CatalogPushError`` listing every rejection or transport
+        failure across both. No-op when no git remote is configured.
 
         Returns ``()``, ``(main_result,)``, or ``(main_result, annex_result)``.
         """
@@ -561,7 +566,13 @@ class Catalog:
         self.assert_consistency()
         (remote,) = remotes
         branch = self.repo.active_branch
-        if branch.tracking_branch() is None:
+        tracking = branch.tracking_branch()
+        self.backend.upload_unpushed_content(
+            tracking.commit.hexsha
+            if tracking is not None and tracking.is_valid()
+            else None
+        )
+        if tracking is None:
             # First push to this remote (e.g. a freshly created hosted
             # catalog): publish the branch and track it, as `git push -u`.
             main_result = remote.push(
@@ -1491,6 +1502,7 @@ class CatalogAddition:
         validator=optional(instance_of(tempfile._TemporaryFileWrapper)),
         default=None,
     )
+    upload = field(validator=instance_of(bool), default=True)
 
     def __attrs_post_init__(self) -> None:
         backend = self.catalog.backend
@@ -1555,7 +1567,8 @@ class CatalogAddition:
                 catalog_alias._add()
             return CatalogEntry(self.name, self.catalog, require_exists=True)
         backend = self.catalog.backend
-        backend.preflight_content_write()
+        if self.upload:
+            backend.preflight_content_write()
         metadata = yaml12.format_yaml(self.metadata)
         catalog_entry = self.catalog_entry
         created_dirs = tuple(
@@ -1575,7 +1588,9 @@ class CatalogAddition:
             with atomic_write(catalog_entry.metadata_path) as tmp:
                 tmp.write_text(metadata)
             catalog_yaml.add(self.name)
-            backend.stage_content(self.build_zip.path, catalog_entry.catalog_path)
+            backend.stage_content(
+                self.build_zip.path, catalog_entry.catalog_path, upload=self.upload
+            )
         except BaseException:
             if metadata_before is None:
                 catalog_entry.metadata_path.unlink(missing_ok=True)

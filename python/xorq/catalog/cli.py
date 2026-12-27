@@ -492,11 +492,15 @@ def add(ctx, paths, sync, aliases):
       xorq catalog add builds/f02d28198715 builds/c5a981ab43cd
       # Assign aliases at add time (applied to each added entry)
       xorq catalog add builds/f02d28198715 -a penguins-prod -a current
-      # Defer the push to a later `xorq catalog push`
+      # Defer the content upload and the push to a later `xorq catalog push`
       xorq catalog add builds/f02d28198715 --no-sync
     """
     with click_context_catalog(ctx):
         catalog = ctx.obj.make_catalog(init=False)
+        if sync:
+            # Each entry is added unsynced, and the outer push uploads them all:
+            # refuse before reading any archive if that upload cannot succeed.
+            catalog.backend.preflight_content_write()
         with catalog.maybe_synchronizing(sync):
             for path in map(Path, paths):
                 entry = catalog.add(path, sync=False, aliases=aliases)
