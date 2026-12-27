@@ -35,6 +35,9 @@ OUTER_BOUND_SECONDS = 360
 
 _CONTRACT_VERSION = 1
 _STDERR_MAX_CHARS = 4000
+# How long to collect stderr after the kill; a descendant that left the group
+# could otherwise hold the pipes open indefinitely.
+_DRAIN_SECONDS = 5
 _MAX_TOKEN_CHARS = 16 * 1024
 
 _cache_lock = threading.Lock()
@@ -108,11 +111,10 @@ def catalog_token(
     asks the tool to mint anew (``--fresh``), as after a 401.
     """
     key = (command, service_url, catalog_id, scope)
-    if not fresh:
-        with _cache_lock:
-            cached = _token_cache.get(key)
-        if cached is not None and time.time() < cached.expires_at:
-            return cached.token
+    with _cache_lock:
+        seen = _token_cache.get(key)
+    if not fresh and seen is not None and time.time() < seen.expires_at:
+        return seen.token
     argv = (
         *command,
         "token",
@@ -125,10 +127,13 @@ def catalog_token(
         *(("--fresh",) if fresh else ()),
     )
     completed = _run(argv)
-    cached = _read_token(completed, service_url=service_url, catalog_id=catalog_id)
+    minted = _read_token(completed, service_url=service_url, catalog_id=catalog_id)
     with _cache_lock:
-        _token_cache[key] = cached
-    return cached.token
+        # A --fresh mint that finished while this call ran replaced the token
+        # this call may have been asked to renew: never put the older back.
+        if fresh or _token_cache.get(key) is seen:
+            _token_cache[key] = minted
+    return minted.token
 
 
 def _run(argv: tuple[str, ...]) -> _Completed:
@@ -144,22 +149,36 @@ def _run(argv: tuple[str, ...]) -> _Completed:
             start_new_session=True,
         )
     except OSError as exc:
-        raise CredentialUnavailableError(
+        # uv's own failures exit with no error object; a command that cannot
+        # start at all is misconfigured, so a read must not hide it.
+        raise CredentialCommandError(
             f"the credential command {argv[0]!r} could not be started: {exc}"
         ) from None
     try:
         stdout, stderr = process.communicate(timeout=OUTER_BOUND_SECONDS)
     except subprocess.TimeoutExpired:
+        _kill_group(process)
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        _stdout, stderr = process.communicate()
+            _stdout, stderr = process.communicate(timeout=_DRAIN_SECONDS)
+        except subprocess.TimeoutExpired:
+            stderr = b""
         raise CredentialCommandError(
             f"the credential command did not finish within {OUTER_BOUND_SECONDS} s"
             + _stderr_suffix(stderr)
         ) from None
+    except BaseException:
+        # Ctrl-C included: its own session means the terminal's SIGINT never
+        # reached the command, which would otherwise keep the sign-in lock.
+        _kill_group(process)
+        raise
     return _Completed(process.returncode, stdout, stderr)
+
+
+def _kill_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def _stderr_suffix(stderr: bytes) -> str:

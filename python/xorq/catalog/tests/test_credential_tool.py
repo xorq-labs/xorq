@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import subprocess
 import time
 from pathlib import Path
 
@@ -309,16 +310,18 @@ def test_unknown_fields_are_ignored(stub_credential_tool: StubCredentialTool) ->
     assert _token(stub_credential_tool) == "t"
 
 
-def test_a_command_that_cannot_start_reads_as_tool_unavailable(
+def test_a_command_that_cannot_start_is_a_hard_failure(
     tmp_path: Path,
 ) -> None:
-    with pytest.raises(CredentialUnavailableError, match="could not be started"):
+    # misconfigured, not unavailable: a read must not go anonymous past it
+    with pytest.raises(CredentialCommandError, match="could not be started") as raised:
         catalog_token(
             (str(tmp_path / "no-such-tool"),),
             service_url=SERVICE_URL,
             catalog_id=CATALOG_ID,
             scope="read",
         )
+    assert not isinstance(raised.value, CredentialUnavailableError)
 
 
 def test_the_outer_bound_kills_the_command_and_its_children(
@@ -338,3 +341,56 @@ def test_the_outer_bound_kills_the_command_and_its_children(
 
     # the grandchild holds the pipes too: only killing the group returns early
     assert time.monotonic() - started < 30
+
+
+def _gone(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return True
+    return state == "Z"
+
+
+def test_an_interrupt_kills_the_command_and_its_children(
+    stub_credential_tool: StubCredentialTool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_credential_tool.answer({"sleep": 60, "grandchild": True})
+    pid_file = stub_credential_tool.directory / "grandchild.pid"
+
+    def interrupted(self: subprocess.Popen, *args: object, **kwargs: object) -> None:
+        deadline = time.monotonic() + 30
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        _token(stub_credential_tool)
+
+    grandchild = int(pid_file.read_text())
+    deadline = time.monotonic() + 10
+    while not _gone(grandchild) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert _gone(grandchild)
+
+
+def test_a_late_ordinary_answer_does_not_replace_a_fresh_token(
+    stub_credential_tool: StubCredentialTool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Call A (not fresh) runs the tool; while it runs, call B mints with
+    # --fresh, as after a 401, and caches that. A's answer must not replace it.
+    stub_credential_tool.answer_token("fresh", "late")
+    run = credential_tool._run
+
+    def run_with_a_fresh_mint_meanwhile(argv: tuple[str, ...]) -> object:
+        monkeypatch.setattr(credential_tool, "_run", run)
+        assert _token(stub_credential_tool, fresh=True) == "fresh"
+        return run(argv)
+
+    monkeypatch.setattr(credential_tool, "_run", run_with_a_fresh_mint_meanwhile)
+
+    assert _token(stub_credential_tool) == "late"
+    assert _token(stub_credential_tool) == "fresh"

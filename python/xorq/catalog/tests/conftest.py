@@ -179,7 +179,8 @@ sys.stderr.write(answer.get("stderr", ""))
 sys.stderr.flush()
 if answer.get("grandchild"):
     # holds the pipes open, as the tool does under uv
-    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    (here / "grandchild.pid").write_text(str(child.pid))
 time.sleep(answer.get("sleep", 0))
 sys.stdout.write(answer.get("stdout", ""))
 sys.exit(answer.get("exit", 0))
