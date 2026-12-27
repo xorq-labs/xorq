@@ -2,6 +2,7 @@ import json
 import logging
 import logging.handlers
 import pathlib
+import subprocess
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,6 +13,7 @@ from structlog.testing import LogCapture
 from xorq.common.utils.logging_utils import (
     RunLogger,
     _NullRunLogger,
+    get_git_state,
     get_log_path,
     log_initial_state,
 )
@@ -43,6 +45,30 @@ def test_logging_without_git(log_output, tmp_path):
 
     assert not _has_event(log_output.entries, "git state")
     assert _has_event(log_output.entries, "xorq version")
+
+
+@pytest.fixture(name="empty_git_repo")
+def fixture_empty_git_repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+def test_get_git_state_in_empty_repo(empty_git_repo, capfd):
+    git_state = get_git_state(hash_diffs=False)
+
+    assert git_state["commit"] is None
+    assert capfd.readouterr().err == ""
+
+
+def test_logging_in_empty_repo(log_output, empty_git_repo, capfd):
+    log_initial_state(cwd=empty_git_repo)
+
+    assert _has_event(log_output.entries, "git state")
+    assert not _has_event(log_output.entries, "failed to log git repo info")
+    assert capfd.readouterr().err == ""
 
 
 def test_temp_log_path():

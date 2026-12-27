@@ -3099,3 +3099,14 @@ def test_nested_sklearn_estimators_round_trip(tmp_path: pathlib.Path) -> None:
         (name, repr(step)) for name, step in numeric.steps
     ]
     pd.testing.assert_frame_equal(loaded.execute(), expr.execute())
+
+
+def test_build_metadata_in_empty_git_repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
+    monkeypatch.chdir(tmp_path)
+
+    metadata = json.loads(ExprDumper._make_build_metadata())
+
+    assert metadata["git_state"]["commit"] is None
