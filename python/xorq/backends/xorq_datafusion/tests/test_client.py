@@ -1,3 +1,6 @@
+import datetime
+import decimal
+
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -445,3 +448,66 @@ def test_default_schema_set_at_runtime():
     assert con.get_schema("t") == t.schema()
     assert con.list_tables() == ["t"]
     assert "t" not in con.list_tables(database="public")
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        param(pa.array([{"x": 1, "y": "a"}, None]), id="struct"),
+        param(pa.array([{"x": {"y": 1}}]), id="nested-struct"),
+        param(pa.array([[{"x": 1}], []]), id="list-of-struct"),
+        param(
+            pa.array([[("a", 1), ("b", 2)]], type=pa.map_(pa.string(), pa.int64())),
+            id="map-int-values",
+        ),
+        param(
+            pa.array([[("a", "x")]], type=pa.map_(pa.string(), pa.string())),
+            id="map-string-values",
+        ),
+        param(
+            pa.array([1_700_000_000_000_000], type=pa.timestamp("us", tz="UTC")),
+            id="timestamp-tz",
+        ),
+        param(
+            pa.array([1_700_000_000_000_000_000], type=pa.timestamp("ns")),
+            id="timestamp-ns",
+        ),
+        param(
+            pa.array([decimal.Decimal("1.50")], type=pa.decimal128(10, 2)), id="decimal"
+        ),
+        param(pa.array(["a"], type=pa.large_string()), id="largestring"),
+    ],
+)
+def test_create_table_from_data_keeps_types(column):
+    con = xo.connect()
+    data = pa.table({"c": column})
+
+    t = con.create_table("t", data)
+
+    assert t.schema() == ibis.schema({"c": xo.schema(data.schema)["c"]})
+    assert t.to_pyarrow().column("c").to_pylist() == column.to_pylist()
+
+
+def test_create_table_keeps_nanoseconds_of_an_unscaled_timestamp():
+    # coalesce types its result as a timestamp with no scale, but DataFusion
+    # evaluates it at the ns column's precision
+    con = xo.connect()
+    value = pd.Timestamp("2021-01-01 01:02:03.123456789")
+    t = xo.memtable(pa.table({"ts": pa.array([value], type=pa.timestamp("ns"))}))
+    expr = t.select(c=t.ts.coalesce(xo.literal(datetime.datetime(2020, 1, 1))))
+    assert expr.schema()["c"].scale is None
+
+    stored = con.create_table("ns", expr)
+
+    assert stored.to_pyarrow().column("c").to_pylist() == [value]
+
+
+def test_create_table_from_dataframe_nested_array_of_struct():
+    # an array of structs holding an array, loaded from pandas, failed on SQL CAST
+    con = xo.connect()
+    df = pd.DataFrame({"l": [[{"a": 1, "b": [2]}], []]})
+
+    t = con.create_table("s", df)
+
+    assert t.schema() == ibis.schema({"l": "array<struct<a: int64, b: array<int64>>>"})
+    assert t.to_pyarrow().column("l").to_pylist() == [[{"a": 1, "b": [2]}], []]
