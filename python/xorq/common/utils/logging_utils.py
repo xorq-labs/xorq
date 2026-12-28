@@ -212,8 +212,9 @@ def get_assigned_run_id() -> str | None:
 
 _assigned_run_id_lock = threading.Lock()
 _assigned_run_id_taken = threading.Event()
-# a plain directory name on any platform: no separator, no leading dot (so
-# neither "." nor ".."), and short enough for any filesystem
+# a plain directory name: no separator, no leading dot (so
+# neither "." nor ".."), and well under the 255-byte name limit of common
+# filesystems
 _assigned_run_id_pattern = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
 
 
