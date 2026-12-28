@@ -327,8 +327,8 @@ class RunLogger:
 
     def adopt_child(self, child_run_id: str):
         """Record what the run this one re-invoked found, read from the one
-        record it was told to write (`child_env`). Never raises: nothing is
-        recorded when that record is absent (the child's xorq predates
+        record it was told to write (`child_env`). Nothing is recorded, and
+        nothing raised, when that record is absent (the child's xorq predates
         ``XORQ_RUN_ID``, or it died first), unreadable, or names another
         parent. Not caught: a record nested deeper than the JSON reader's
         recursion limit raises ``RecursionError``. The adopted fields are taken
