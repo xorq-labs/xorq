@@ -160,6 +160,25 @@ def _with_func_name(node: ExprScalarUDF, func_name: str) -> ExprScalarUDF:
     return restore_udf(func_name, bases, new_type_kwargs, ctor_kwargs)
 
 
+def _trainings_by_name(expr: ir.Expr) -> dict:
+    # name -> training -> the expression UDFs of that name over that training
+    trainings = {}
+    for node in expr.op().find(ExprScalarUDF, ordered=True):
+        trainings.setdefault(node.__func_name__, {}).setdefault(
+            node.computed_kwargs_expr.op(), []
+        ).append(node)
+    return trainings
+
+
+def clashing_training_names(expr: ir.Expr) -> tuple[str, ...]:
+    """Names that expression UDFs in ``expr`` share across trainings."""
+    return tuple(
+        name
+        for name, by_training in _trainings_by_name(expr).items()
+        if len(by_training) > 1
+    )
+
+
 def distinct_training_names(expr: ir.Expr) -> ir.Expr:
     """Give expression UDFs that share a name but not a training distinct names.
 
@@ -176,11 +195,7 @@ def distinct_training_names(expr: ir.Expr) -> ir.Expr:
     the training separates them: two UDFs of one name and one training but
     different functions still share a name.
     """
-    trainings = {}
-    for node in expr.op().find(ExprScalarUDF, ordered=True):
-        trainings.setdefault(node.__func_name__, {}).setdefault(
-            node.computed_kwargs_expr.op(), []
-        ).append(node)
+    trainings = _trainings_by_name(expr)
     taken = {node.__func_name__ for node in expr.op().find((ScalarUDF, AggUDF))}
 
     def free_name(name):

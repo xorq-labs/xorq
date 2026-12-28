@@ -269,6 +269,60 @@ def test_a_renamed_udf_leaves_the_result_name(train, test):
     assert expr.execute().name == expr.get_name()
 
 
+def _plus_thousand(frame: pd.DataFrame) -> pd.Series:
+    return (frame["v"] + 1000).astype(float)
+
+
+def _total(frame: pd.DataFrame) -> float:
+    return float(frame["v"].sum())
+
+
+def test_a_renamed_udf_keeps_clear_of_a_plain_udf_named_like_it(train, test):
+    small = _predict(_training(train.filter(train.v < 15), []), test)
+    full = _predict(_training(train, []), test)
+    plain = xo.udf.make_pandas_udf(
+        _plus_thousand,
+        schema=test.select("v").schema(),
+        return_type=dt.float64,
+        name="predict_0",
+    )
+
+    expr = small.union(full).union(test.select(v=plain.on_expr(test)))
+
+    assert _values(expr) == [11.0, 12.0, 31.0, 32.0, 1001.0, 1002.0]
+
+
+def test_a_renamed_udf_keeps_clear_of_an_aggregate_named_like_it(train, test):
+    small = _predict(_training(train.filter(train.v < 15), []), test)
+    full = _predict(_training(train, []), test)
+    total = xo.udf.agg.pandas_df(
+        fn=_total, schema=test.schema(), return_type=dt.float64, name="predict_0"
+    )
+
+    expr = small.union(full).union(test.aggregate(v=total.on_expr(test)))
+
+    assert _values(expr) == [3.0, 11.0, 12.0, 31.0, 32.0]
+
+
+def test_insert_from_one_named_udf_over_two_trainings(con, train, test):
+    # "predict" is a SQL keyword on the insert path
+    small = _predict(_training(train.filter(train.v < 15), []), test, "scorer")
+    full = _predict(_training(train, []), test, "scorer")
+    con.create_table("scored", schema=small.schema())
+
+    con.insert("scored", small.union(full))
+
+    assert _values(con.table("scored")) == [11.0, 12.0, 31.0, 32.0]
+
+
+def test_registering_a_clashing_expression_unrenamed_is_refused(con, train, test):
+    small = _predict(_training(train.filter(train.v < 15), []), test)
+    full = _predict(_training(train, []), test)
+
+    with pytest.raises(ValueError, match="predict"):
+        con._register_udfs(small.union(full))  # xorq-style: disable=protected-access
+
+
 def test_udf_names_without_a_clash_are_left_alone(train, test):
     training = _training(train, [])
     expr = _predict(training, test).union(_predict(training, test))

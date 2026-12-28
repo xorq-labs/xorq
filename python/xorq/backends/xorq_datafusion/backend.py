@@ -343,6 +343,14 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
 
     @expr_udf.share_trainings()
     def _register_udfs(self, expr: ir.Expr) -> None:
+        # a path that skips the rename would score one training with
+        # another's function; refuse it rather than register the wrong one
+        if clashes := expr_udf.clashing_training_names(expr):
+            raise ValueError(
+                f"expression UDFs named {', '.join(clashes)} carry more than one"
+                " training; rename them with distinct_training_names before"
+                " registering"
+            )
         # compile all before registering any: compiling an expression UDF runs
         # its training, which registers its own query's UDFs on this session
         udfs = [
@@ -417,6 +425,9 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         if table_kind(lambda: self._schema(catalog, db), table_name) == "view":
             raise ValueError(f"cannot insert into {table_name!r}: it is a view")
         if not overwrite:
+            # the base insert registers obj's UDFs and compiles it
+            if isinstance(obj, ir.Expr):
+                obj = expr_udf.distinct_training_names(obj)
             super().insert(table_name, obj, database=(catalog, db))
             return
         # nothing is transactional here: run the insert into a scratch table of
