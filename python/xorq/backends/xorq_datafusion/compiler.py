@@ -105,8 +105,10 @@ class DataFusion(Postgres):
 with contextlib.suppress(AttributeError):
     DataFusion.Generator.TRANSFORMS[sge.Median] = rename_func("median")
 
-# sqlglot versions with a Uuid node inherit Postgres's gen_random_uuid, which
-# DataFusion lacks; older ones leave uuid() an anonymous function already
+# sqlglot versions with a Uuid node (25.24.0 on) inherit Postgres's
+# gen_random_uuid, which DataFusion lacks; the earlier ones checked (23.6.3,
+# 25.20.0) leave uuid() an anonymous function already. CI runs
+# test_random_uuid at the locked sqlglot only, not at the floor.
 with contextlib.suppress(AttributeError):
     DataFusion.Generator.TRANSFORMS[sge.Uuid] = rename_func("uuid")
 
