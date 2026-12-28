@@ -64,7 +64,8 @@ _set_default_depth = contextvars.ContextVar("xorq_set_default_depth", default=0)
 @contextlib.contextmanager
 def observe_cache_events(sink):
     """Call ``sink(CacheEvent)`` for every `Cache.set_default` in this context
-    that writes or reads its artifact.
+    that writes its artifact or finds it present. A present artifact is read
+    lazily, after the event, so a run can still fail reading it.
 
     An execution's outermost cache node is its last event at depth 0: a node
     beneath it reports either before it, at depth 0, or while it is being
@@ -211,9 +212,9 @@ class Cache:
             else:
                 span.add_event("cache.hit", {"key": key})
                 value = self.storage.get(key)
-            # reported once the artifact is written or read, so a run that
-            # fails filling it reports nothing; a sink that raises still fails
-            # the call, as a failing run-log write does elsewhere
+            # reported once the artifact is written, or found present, so a run
+            # that fails filling it reports nothing for it; a sink that raises
+            # still fails the call, as a failing run-log write does elsewhere
             self._report(key, hit)
             return value
 

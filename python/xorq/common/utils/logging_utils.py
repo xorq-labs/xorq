@@ -8,6 +8,7 @@ import json
 import logging.handlers
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import threading
@@ -211,24 +212,32 @@ def get_assigned_run_id() -> str | None:
 
 _assigned_run_id_lock = threading.Lock()
 _assigned_run_id_taken = threading.Event()
+# a plain directory name on any platform: no separator, no leading dot (so
+# neither "." nor ".."), and short enough for any filesystem
+_assigned_run_id_pattern = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
 
 
-def take_assigned_run_id() -> str | None:
-    """The assigned run ID (`get_assigned_run_id`) for this process's first
-    run, else ``None``: it names one run. Taking it removes ``XORQ_RUN_ID``
-    from ``os.environ``, so a process this one starts does not inherit it. A
-    value that is not one path component is never taken, since it would place
-    the record outside its expression's directory.
+def take_assigned_run_ids() -> tuple[str | None, str | None]:
+    """The run ID a re-invoking parent assigned this process
+    (`get_assigned_run_id`) and that parent's own (`get_parent_run_id`), for
+    this process's first run: they name one run. ``(None, None)`` for a later
+    run, and when no ID was assigned or the assigned one is not a plain name
+    (letters, digits, ``_``, ``-`` and ``.``, not leading; at most 128).
+
+    Taking them removes ``XORQ_RUN_ID`` and ``XORQ_PARENT_RUN_ID`` from
+    ``os.environ``, so a process started after that does not inherit them. A
+    process started before it, and a value that was never taken, still do.
     """
     assigned = get_assigned_run_id()
-    if assigned is None or Path(assigned).name != assigned:
-        return None
+    if assigned is None or not _assigned_run_id_pattern.fullmatch(assigned):
+        return None, None
     with _assigned_run_id_lock:
         if _assigned_run_id_taken.is_set():
-            return None
+            return None, None
         _assigned_run_id_taken.set()
-    os.environ.pop(RUN_ID_ENV, None)  # xorq-style: disable=os-environ
-    return assigned
+        for name in (RUN_ID_ENV, PARENT_RUN_ID_ENV):
+            os.environ.pop(name, None)  # xorq-style: disable=os-environ
+    return assigned, get_parent_run_id()
 
 
 @functools.cache
@@ -384,13 +393,12 @@ class RunLogger:
         return new_run_id()
 
     @classmethod
-    def _new_run_dir(cls, expr_dir: Path) -> Path:
-        """Create this run's directory: under the ID a re-invoking parent
-        assigned (`take_assigned_run_id`) when this is the process's first run
-        and that directory is free, else under a fresh one. A taken directory
-        keeps the earlier run's record."""
+    def _new_run_dir(cls, expr_dir: Path, assigned: str | None) -> Path:
+        """Create this run's directory: under *assigned* (`take_assigned_run_ids`)
+        when there is one and that directory is free, else under a fresh ID. A
+        taken directory keeps the earlier run's record."""
         expr_dir.mkdir(parents=True, exist_ok=True)
-        if assigned := take_assigned_run_id():
+        if assigned:
             try:
                 (run_dir := expr_dir / assigned).mkdir()
                 return run_dir
@@ -441,12 +449,13 @@ class RunLogger:
             runs_dir_path = (
                 Path(runs_dir) if runs_dir is not None else get_xorq_runs_dir()
             )
-            run_dir = cls._new_run_dir(runs_dir_path / expr_hash)
+            assigned, parent_run_id = take_assigned_run_ids()
+            run_dir = cls._new_run_dir(runs_dir_path / expr_hash, assigned)
             rl = cls(
                 run_dir=run_dir,
                 params_tuple=params_tuple or (("expr_hash", expr_hash),),
             )
-            if parent_run_id := get_parent_run_id():
+            if parent_run_id:
                 rl.record(parent_run_id=parent_run_id)
         except IOError:
             rl = _NullRunLogger()

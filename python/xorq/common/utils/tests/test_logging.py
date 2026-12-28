@@ -320,12 +320,18 @@ def _meta(rl):
     return json.loads((rl.run_dir / "meta.json").read_text())
 
 
-def test_from_expr_hash_records_the_parent_run_id(tmp_path, monkeypatch):
-    _as_child_of(monkeypatch, parent_run_id="parent-id")
-    with RunLogger.from_expr_hash("hash8", runs_dir=tmp_path) as rl:
+def test_from_expr_hash_records_the_parent_run_id_on_the_first_run_only(
+    tmp_path, monkeypatch
+):
+    _as_child_of(monkeypatch, parent_run_id="parent-id", run_id="assigned-id")
+    with RunLogger.from_expr_hash("hash8", runs_dir=tmp_path) as first:
+        pass
+    # the parent re-invoked this process for one run
+    with RunLogger.from_expr_hash("hash17", runs_dir=tmp_path) as second:
         pass
 
-    assert _meta(rl)["parent_run_id"] == "parent-id"
+    assert _meta(first)["parent_run_id"] == "parent-id"
+    assert "parent_run_id" not in _meta(second)
 
 
 @pytest.mark.parametrize("second_hash", ["hash11", "hash13"])
@@ -347,26 +353,34 @@ def test_from_expr_hash_records_under_the_assigned_run_id_once(
 
 
 def test_a_taken_run_id_is_not_inherited(tmp_path, monkeypatch):
-    _as_child_of(monkeypatch, run_id="assigned-id")
+    _as_child_of(monkeypatch, parent_run_id="parent-id", run_id="assigned-id")
     monkeypatch.setenv(RUN_ID_ENV, "assigned-id")
+    monkeypatch.setenv(PARENT_RUN_ID_ENV, "parent-id")
     with RunLogger.from_expr_hash("hash14", runs_dir=tmp_path) as rl:
         pass
 
     assert rl.run_id == "assigned-id"
-    assert RUN_ID_ENV not in os.environ  # xorq-style: disable=os-environ
+    environ = os.environ  # xorq-style: disable=os-environ
+    assert not {RUN_ID_ENV, PARENT_RUN_ID_ENV} & set(environ)
 
 
-@pytest.mark.parametrize("run_id", ["../escaped", "a/b", ".", "..", "/abs/run"])
-def test_an_assigned_run_id_that_is_not_one_path_component_is_ignored(
+@pytest.mark.parametrize(
+    "run_id",
+    ["../escaped", "a/b", "a\\b", ".", "..", ".hidden", "/abs/run", "x" * 129],
+)
+def test_an_assigned_run_id_that_is_not_a_plain_name_is_never_taken(
     tmp_path, monkeypatch, run_id
 ):
     _as_child_of(monkeypatch, run_id=run_id)
+    monkeypatch.setenv(RUN_ID_ENV, run_id)
     with RunLogger.from_expr_hash("hash15", runs_dir=tmp_path / "runs") as rl:
         pass
 
     assert rl.run_dir.parent == tmp_path / "runs" / "hash15"
     assert rl.run_id != run_id
     assert sorted(p.name for p in tmp_path.iterdir()) == ["runs"]
+    # not taken, so left in place: a valid ID is popped once taken
+    assert os.environ[RUN_ID_ENV] == run_id  # xorq-style: disable=os-environ
 
 
 def test_child_env_hands_down_both_ids(tmp_path):
