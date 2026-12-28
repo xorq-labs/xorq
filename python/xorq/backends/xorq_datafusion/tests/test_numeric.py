@@ -733,6 +733,16 @@ def test_mod_by_zero_guard_keeps_the_divisor_type(con):
     assert con.execute(expr).r.tolist()[0] == 200 % 7
 
 
+def test_mod_guard_spares_floats_and_nonzero_literals(con):
+    t = xo.memtable({"f": [5.0, 7.0], "z": [0.0, 2.0], "x": [5, 7]})
+    # a float modulus by zero stays NaN; a NULL would read None here
+    floats = con.to_pyarrow(t.select(r=t.f % t.z)).column("r").to_pylist()
+    assert math.isnan(floats[0]) and floats[1] == 1.0
+    # a non-zero literal divisor cannot be zero, so it gets no NULLIF
+    sql = str(con.compile(t.select(r=t.x % 3)))
+    assert "NULLIF" not in sql.upper()
+
+
 def test_decimal_mod_by_zero_is_null(con):
     d = pa.table(
         {
