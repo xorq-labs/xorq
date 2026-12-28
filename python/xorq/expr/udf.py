@@ -1,4 +1,8 @@
+import contextlib
+import contextvars
+import copy
 import functools
+from collections.abc import Iterator
 from keyword import iskeyword
 from typing import Any
 
@@ -25,6 +29,32 @@ from xorq.vendor.ibis.expr.operations.udf import (
 from xorq.vendor.ibis.expr.operations.udf import (
     agg as _agg,
 )
+
+
+# Results of the training expressions (``computed_kwargs_expr``) one execution
+# has run, by operation; ``None`` outside an execution.
+_training_memo: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "_xorq_training_memo", default=None
+)
+
+
+@contextlib.contextmanager
+def share_trainings() -> Iterator[None]:
+    """Run each distinct training expression once until the outermost scope exits.
+
+    One execution registers expression UDFs in several places: the outer query,
+    each remote or cached payload, and each training that itself uses a fitted
+    model. Nested scopes join the outermost one, so they all share its results.
+    Nothing outlives that scope: a later execution trains again.
+    """
+    if _training_memo.get() is not None:
+        yield
+        return
+    token = _training_memo.set({})
+    try:
+        yield
+    finally:
+        _training_memo.reset(token)
 
 
 def make_fields(schema):
@@ -119,6 +149,41 @@ class ExprScalarUDF(ScalarUDF):
         return new_op
 
     __reduce__ = reduce_udf
+
+
+# functions, not methods: an ExprScalarUDF's fields are named after its feature
+# columns, and a column of the same name would shadow a method. The attributes
+# compute_arg reads (computed_kwargs_expr, post_process_fn) are still shadowed
+# by a feature column of that name, as before this memo.
+def _execute_training(udf_node: ExprScalarUDF) -> Any:
+    import pandas as pd  # noqa: PLC0415
+
+    value = udf_node.computed_kwargs_expr.execute()
+    if isinstance(value, pd.DataFrame):
+        if value.shape != (1, 1):
+            raise ValueError(
+                f"Expected scalar (1,1) DataFrame, got shape {value.shape}"
+            )
+        ((value,),) = value.values
+    return value
+
+
+# a fallback opener: its only caller runs inside _register_udfs's scope, so
+# no test reaches it opening one
+@share_trainings()
+def compute_arg(udf_node: ExprScalarUDF) -> Any:
+    """The trained value ``udf_node``'s function receives.
+
+    The training is shared (see :func:`share_trainings`). ``post_process_fn``
+    runs for each UDF, on a copy, so a UDF that changes an array or struct in
+    place does not change it for the others. Copying ``bytes`` is free.
+    """
+    memo = _training_memo.get()
+    # keyed by operation: ``==`` on a scalar expression builds a predicate
+    key = udf_node.computed_kwargs_expr.op()
+    if key not in memo:
+        memo[key] = _execute_training(udf_node)
+    return udf_node.post_process_fn(copy.deepcopy(memo[key]))
 
 
 @toolz.curry
@@ -293,8 +358,9 @@ def make_pandas_expr_udf(
     2. Serialize the trained model
     3. Use the model for predictions on new data
 
-    The computed_kwargs_expr is evaluated once and its result is passed to every
-    invocation of the main function, enabling efficient model reuse.
+    The computed_kwargs_expr is evaluated once per execution and its result is
+    passed to every invocation of the main function, enabling efficient model
+    reuse. UDFs that share a computed_kwargs_expr share that one evaluation.
 
     See Also
     --------
