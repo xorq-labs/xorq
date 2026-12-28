@@ -807,3 +807,14 @@ def test_group_concat_window_without_order_by(con) -> None:
     result = con.execute(expr)
     assert sorted(result[result.g == 1].c.iloc[0].split(",")) == ["a", "c"]
     assert result[result.g == 2].c.iloc[0] == "b"
+
+
+def test_group_concats_with_different_orderings_fail_at_planning(con) -> None:
+    # a DataFusion limit for string_agg, not guarded at compile time: two
+    # ordered group_concats in one aggregate must share their ordering
+    t = xo.memtable({"k": ["a", "b"], "i": [1, 2], "j": [2, 1]})
+    expr = t.aggregate(
+        a=t.k.group_concat(",", order_by=t.i), b=t.k.group_concat("|", order_by=t.j)
+    )
+    with pytest.raises(Exception, match="Conflicting ordering requirements"):
+        con.execute(expr)

@@ -440,6 +440,8 @@ class DataFusionCompiler(SQLGlotCompiler):
                 "in DataFusion"
             )
         # DataFusion does not implement an aggregate ORDER BY inside OVER (...)
+        # for string_agg. Only group_concat is guarded here: an ordered
+        # collect still fails at planning, and first/last drop their ordering.
         if isinstance(op.func, ops.GroupConcat) and op.func.order_by:
             raise com.UnsupportedOperationError(
                 "DataFusion does not support order-sensitive group_concat as a "
