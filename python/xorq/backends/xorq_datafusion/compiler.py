@@ -1054,6 +1054,20 @@ class DataFusionCompiler(SQLGlotCompiler):
             map(partial(self.cast, to=op.dtype), arg),
         )
 
+    def visit_Modulus(self, op, *, left, right):
+        # DataFusion fails the whole query on an integer or decimal modulus by
+        # zero; the remainder there is NULL instead, as in DuckDB and SQLite. A
+        # float one is already NaN. The zero takes the divisor's own type: an
+        # untyped 0 is Int64, and NULLIF would widen the divisor to match it
+        left = self._add_parens(op.left, left)
+        divisor = op.right
+        nonzero_literal = isinstance(divisor, ops.Literal) and divisor.value != 0
+        if op.dtype.is_floating() or nonzero_literal:
+            right = self._add_parens(divisor, right)
+        else:
+            right = self.f.nullif(right, self.cast(sge.convert(0), divisor.dtype))
+        return sge.Mod(this=left, expression=right)
+
     def visit_MapGet(self, op, *, arg, key, default):
         if op.dtype.is_null():
             return NULL

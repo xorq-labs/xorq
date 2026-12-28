@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from itertools import product, starmap
+import contextlib
+from itertools import product
 from typing import Optional
 
 from public import public
@@ -88,6 +89,15 @@ def shape_like(name):
 # TODO(kszucs): pre-generate mapping?
 
 
+def _defined_values(op, pairs):
+    # a modulus bound pair with a zero divisor (a literal 0, or an unsigned
+    # type's lower bound) has no value; it constrains the result type no more
+    # than the operand types already do
+    for pair in pairs:
+        with contextlib.suppress(ZeroDivisionError):
+            yield op(*pair)
+
+
 def _promote_integral_binop(exprs, op):
     bounds, dtypes = [], []
     for arg in exprs:
@@ -101,8 +111,10 @@ def _promote_integral_binop(exprs, op):
     # In some cases, the bounding type might be int8, even though neither
     # of the types are that small. We want to ensure the containing type is
     # _at least_ as large as the smallest type in the expression.
-    values = starmap(op, product(*bounds))
-    dtypes += [dt.infer(v, prefer_unsigned=all_unsigned) for v in values]
+    dtypes += [
+        dt.infer(v, prefer_unsigned=all_unsigned)
+        for v in _defined_values(op, product(*bounds))
+    ]
 
     return dt.highest_precedence(dtypes)
 
