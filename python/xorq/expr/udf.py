@@ -195,7 +195,14 @@ def distinct_training_names(expr: ir.Expr) -> ir.Expr:
     the training separates them: two UDFs of one name and one training but
     different functions still share a name.
     """
-    trainings = _trainings_by_name(expr)
+    clashing = {
+        name: by_training
+        for name, by_training in _trainings_by_name(expr).items()
+        if len(by_training) > 1
+    }
+    # most expressions have no clash: return before walking for taken names
+    if not clashing:
+        return expr
     taken = {node.__func_name__ for node in expr.op().find((ScalarUDF, AggUDF))}
 
     def free_name(name):
@@ -209,14 +216,11 @@ def distinct_training_names(expr: ir.Expr) -> ir.Expr:
 
     new_names = {
         node: new_name
-        for name, by_training in trainings.items()
-        if len(by_training) > 1
+        for name, by_training in clashing.items()
         for nodes in by_training.values()
         for new_name in (free_name(name),)
         for node in nodes
     }
-    if not new_names:
-        return expr
 
     def rename(node, kwargs):
         # rename the rebuilt node: a renamed UDF below changes its arguments

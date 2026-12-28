@@ -316,11 +316,14 @@ def test_insert_from_one_named_udf_over_two_trainings(con, train, test):
 
 
 def test_registering_a_clashing_expression_unrenamed_is_refused(con, train, test):
-    small = _predict(_training(train.filter(train.v < 15), []), test)
-    full = _predict(_training(train, []), test)
+    calls = []
+    small = _predict(_training(train.filter(train.v < 15), calls), test)
+    full = _predict(_training(train, calls), test)
 
     with pytest.raises(ValueError, match="predict"):
         con._register_udfs(small.union(full))  # xorq-style: disable=protected-access
+    # refused before compiling: no training ran
+    assert calls == []
 
 
 def test_udf_names_without_a_clash_are_left_alone(train, test):
