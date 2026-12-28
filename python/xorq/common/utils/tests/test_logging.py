@@ -314,6 +314,9 @@ def _as_child_of(monkeypatch, parent_run_id="", run_id=""):
     monkeypatch.setattr(
         "xorq.common.utils.logging_utils._assigned_run_id_taken", threading.Event()
     )
+    # taking pops these from os.environ: register them so they come back
+    for name in (RUN_ID_ENV, PARENT_RUN_ID_ENV):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _meta(rl):
@@ -364,23 +367,50 @@ def test_a_taken_run_id_is_not_inherited(tmp_path, monkeypatch):
     assert not {RUN_ID_ENV, PARENT_RUN_ID_ENV} & set(environ)
 
 
+@pytest.mark.parametrize("run_id", ["a.b", "x" * 128])
+def test_a_plain_name_is_taken(tmp_path, monkeypatch, run_id):
+    _as_child_of(monkeypatch, run_id=run_id)
+    with RunLogger.from_expr_hash("hash18", runs_dir=tmp_path) as rl:
+        pass
+
+    assert rl.run_id == run_id
+
+
 @pytest.mark.parametrize(
     "run_id",
-    ["../escaped", "a/b", "a\\b", ".", "..", ".hidden", "/abs/run", "x" * 129],
+    [
+        "../escaped",
+        "a/b",
+        "a\\b",
+        ".",
+        "..",
+        ".hidden",
+        "/abs/run",
+        "x" * 129,
+        "a b",
+        "abc\n",
+        "\u00e9",
+        "",
+    ],
 )
 def test_an_assigned_run_id_that_is_not_a_plain_name_is_never_taken(
     tmp_path, monkeypatch, run_id
 ):
-    _as_child_of(monkeypatch, run_id=run_id)
+    # "" stands for no assigned ID at all
+    _as_child_of(monkeypatch, parent_run_id="parent-id", run_id=run_id)
     monkeypatch.setenv(RUN_ID_ENV, run_id)
+    monkeypatch.setenv(PARENT_RUN_ID_ENV, "parent-id")
     with RunLogger.from_expr_hash("hash15", runs_dir=tmp_path / "runs") as rl:
         pass
 
     assert rl.run_dir.parent == tmp_path / "runs" / "hash15"
     assert rl.run_id != run_id
     assert sorted(p.name for p in tmp_path.iterdir()) == ["runs"]
-    # not taken, so left in place: a valid ID is popped once taken
-    assert os.environ[RUN_ID_ENV] == run_id  # xorq-style: disable=os-environ
+    # the parent re-invoked no run of this process that it can find
+    assert "parent_run_id" not in _meta(rl)
+    # not taken, so left in place: valid IDs are popped once taken
+    environ = os.environ  # xorq-style: disable=os-environ
+    assert (environ[RUN_ID_ENV], environ[PARENT_RUN_ID_ENV]) == (run_id, "parent-id")
 
 
 def test_child_env_hands_down_both_ids(tmp_path):
