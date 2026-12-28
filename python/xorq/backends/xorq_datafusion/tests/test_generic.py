@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import decimal
 import hashlib
+import uuid
 from operator import invert, neg
 
 import numpy as np
@@ -701,3 +702,10 @@ def test_rowid_survives_a_later_filter(alltypes) -> None:
 def test_filter_on_rowid(alltypes) -> None:
     result = alltypes.filter(alltypes.rowid() < 3).execute()
     assert len(result) == 3
+
+
+def test_random_uuid(con):
+    t = xo.memtable({"a": [1, 2, 3]})
+    result = con.execute(t.select(u=xo.uuid()))
+    values = [str(v) for v in result.u]
+    assert len({uuid.UUID(v) for v in values}) == 3
