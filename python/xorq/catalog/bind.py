@@ -12,7 +12,14 @@ from xorq.common.utils.graph_utils import (
     replace_unbound,
     walk_nodes,
 )
-from xorq.expr.relations import CachedNode, HashingTag, Read, RemoteTable, gen_name
+from xorq.expr.relations import (
+    CachedNode,
+    CacheTag,
+    HashingTag,
+    Read,
+    RemoteTable,
+    gen_name,
+)
 from xorq.ibis_yaml.enums import ExprKind
 from xorq.vendor.ibis.expr.schema import Schema
 
@@ -398,6 +405,11 @@ def fuse_catalog_source(expr):
                     node = node.copy(
                         parent=fuse(node.parent).to_expr(), keyed_on=node.key_parent
                     )
+                    fused_caches.add(node)
+                    return node
+                case CacheTag():
+                    # a pinned cache reads its file; the expression it keeps is
+                    # what its key was computed on, so fusing leaves it alone
                     fused_caches.add(node)
                     return node
                 case HashingTag() if node.metadata.get("tag") in catalog_tags_set:

@@ -430,7 +430,10 @@ def pin_cache(expr: Expr, ensure_materialized: bool = False) -> Expr:
 def unpin_cache(expr: Expr) -> Expr:
     """Rebuild every ``CacheTag`` back into its original ``CachedNode``.
 
-    Inverse of :func:`pin_cache`.
+    Inverse of :func:`pin_cache` up to fusing: a pinned cache keeps the
+    expression its key was computed on, so a cache pinned from a fused
+    expression comes back as its unfused form, keyed as before. Fuse the
+    result (``.ls.fused``) to compute it fused again.
     """
     return _replace_op_type(expr, CacheTag, _cache_tag_to_cached_node)
 

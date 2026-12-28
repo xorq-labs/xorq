@@ -205,4 +205,7 @@ def test_a_fused_cache_computes_its_rows_from_the_fused_form(
     # unpinned again, it keys as before it was pinned
     unpinned = unpin_cache(pin_cache(fused))
     assert all(node.to_expr().ls.cache_exists() for node in unpinned.ls.cached_nodes)
+    # fusing a pinned expression leaves what each pinned cache is keyed on
+    unpinned = unpin_cache(pin_cache(expr).ls.fused)
+    assert all(node.to_expr().ls.cache_exists() for node in unpinned.ls.cached_nodes)
     assert cached.ls.get_cache_path().is_relative_to(tmp_path)
