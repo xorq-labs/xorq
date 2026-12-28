@@ -1,3 +1,4 @@
+import datetime
 import decimal
 
 import pandas as pd
@@ -485,6 +486,20 @@ def test_create_table_from_data_keeps_types(column):
 
     assert t.schema() == ibis.schema({"c": xo.schema(data.schema)["c"]})
     assert t.to_pyarrow().column("c").to_pylist() == column.to_pylist()
+
+
+def test_create_table_keeps_nanoseconds_of_an_unscaled_timestamp():
+    # coalesce types its result as a timestamp with no scale, but DataFusion
+    # evaluates it at the ns column's precision
+    con = xo.connect()
+    value = pd.Timestamp("2021-01-01 01:02:03.123456789")
+    t = xo.memtable(pa.table({"ts": pa.array([value], type=pa.timestamp("ns"))}))
+    expr = t.select(c=t.ts.coalesce(xo.literal(datetime.datetime(2020, 1, 1))))
+    assert expr.schema()["c"].scale is None
+
+    stored = con.create_table("ns", expr)
+
+    assert stored.to_pyarrow().column("c").to_pylist() == [value]
 
 
 def test_create_table_from_dataframe_nested_array_of_struct():

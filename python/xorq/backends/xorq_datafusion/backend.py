@@ -122,9 +122,15 @@ def _target_schema(schema: pa.Schema | None, default: pa.Schema) -> pa.Schema:
 
 
 def _cast_column(col: sge.Expression, dtype: dt.DataType) -> sge.Expression:
-    # SQL CAST cannot parse STRUCT<...> or spell maps, LargeUtf8 and the other
-    # types _sql_lacks names, so those go through arrow_cast, as in visit_Cast
+    # types SQL CAST cannot parse or spell, or spells with a default precision
+    # or unit (_sql_lacks, _sql_misspells), go through arrow_cast, as in
+    # visit_Cast apart from its interval handling
     if _sql_misspells(dtype) or _sql_lacks(dtype):
+        if dtype.is_timestamp() and dtype.scale is None:
+            # a timestamp with no declared scale may hold nanoseconds (to_timestamp,
+            # coalesce over a ns column); keep them, as SQL CAST did. A nested one
+            # still takes _arrow_type's microsecond default.
+            dtype = dtype.copy(scale=9)
         return compiler.f.arrow_cast(col, _arrow_type(dtype))
     return compiler.cast(col, dtype)
 
