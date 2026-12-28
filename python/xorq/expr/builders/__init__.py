@@ -187,7 +187,7 @@ def get_rebuild_dispatch(tag_node):
       2. Domain-object ``reemit(tag_node, rebuild_subexpr)`` method
          (multi-output builders like ``FittedPipeline``).
       3. Domain-object ``with_inputs_translated(remap, to_catalog)`` +
-         ``expr`` (single-output builders like ``ExprComposer``).
+         ``expr`` (single-output builders).
 
     All three paths are normalized to a single calling convention:
     ``dispatch(rebuild_subexpr, remap, to_catalog) -> Expr``. Closures
