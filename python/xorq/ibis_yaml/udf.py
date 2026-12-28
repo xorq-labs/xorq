@@ -10,12 +10,12 @@ from xorq.common.utils.dasher import tokenize
 from xorq.expr.relations import FlightExpr, FlightUDXF
 from xorq.ibis_yaml.common import (
     TranslationContext,
-    deserialize_callable,
     pickled_callable,
     register_from_yaml_handler,
     serialize_callable,
     translate_from_yaml,
     translate_to_yaml,
+    unpickled_callable,
 )
 from xorq.ibis_yaml.enums import RefEnum, RegistryEnum
 from xorq.ibis_yaml.utils import Pickled, freeze, to_yaml_name
@@ -54,7 +54,7 @@ def _scalar_udf_to_yaml(op: ops.ScalarUDF, compiler: Any) -> dict:
             "input_type": str(input_type),
             "args": [compiler.translate_to_yaml(arg) for arg in op.args],
             "type": translate_to_yaml(op.dtype, None),
-            "pickle": pickled_callable(op.__func__),
+            "pickle": pickled_callable(op.__func__, compiler),
             "module": op.__module__,
             "class_name": op.__func_name__,
             # no arg_names: the loader names fields after the args, so a
@@ -71,7 +71,7 @@ def _scalar_udf_from_yaml(yaml_dict: dict, compiler: any) -> any:
     encoded_fn = yaml_dict.get("pickle")
     if not encoded_fn:
         raise ValueError("Missing pickle data for ScalarUDF")
-    fn = deserialize_callable(encoded_fn)
+    fn = unpickled_callable(encoded_fn, compiler)
 
     args_yaml = yaml_dict.get("args", [])
     args = [translate_from_yaml(arg, compiler) for arg in args_yaml]
@@ -331,8 +331,8 @@ def _aggudf_from_yaml(yaml_dict: dict, compiler: any) -> any:
 def flight_expr_to_yaml(op: FlightExpr, context: any) -> dict:
     input_expr_yaml = context.translate_to_yaml(op.input_expr)
     unbound_expr_yaml = context.translate_to_yaml(op.unbound_expr)
-    make_server_pickle = pickled_callable(op.make_server)
-    make_connection_pickle = pickled_callable(op.make_connection)
+    make_server_pickle = pickled_callable(op.make_server, context)
+    make_connection_pickle = pickled_callable(op.make_connection, context)
     return freeze(
         {
             "op": "FlightExpr",
@@ -360,10 +360,12 @@ def flight_expr_from_yaml(yaml_dict: Dict, context: Any) -> Any:
     unbound_expr = context.translate_from_yaml(unbound_expr_yaml)
 
     make_server = (
-        deserialize_callable(make_server_pickle) if make_server_pickle else None
+        unpickled_callable(make_server_pickle, context) if make_server_pickle else None
     )
     make_connection = (
-        deserialize_callable(make_connection_pickle) if make_connection_pickle else None
+        unpickled_callable(make_connection_pickle, context)
+        if make_connection_pickle
+        else None
     )
 
     return FlightExpr.from_exprs(
@@ -382,12 +384,14 @@ def flight_udxf_to_yaml(op: FlightUDXF, context: any) -> dict:
     # identified as dasher's normalize_flight_udxf does: op.udxf is the
     # exchanger class (its type is the metaclass), and two exchangers that
     # inherit exchange_f differ by qualname alone
-    udxf_pickle = Pickled(
-        serialize_callable(op.udxf),
-        tokenize((op.udxf.__qualname__, getattr(op.udxf, "exchange_f", None))),
+    udxf_pickle = context.registry.register_pickle(
+        Pickled(
+            serialize_callable(op.udxf),
+            tokenize((op.udxf.__qualname__, getattr(op.udxf, "exchange_f", None))),
+        )
     )
-    make_server_pickle = pickled_callable(op.make_server)
-    make_connection_pickle = pickled_callable(op.make_connection)
+    make_server_pickle = pickled_callable(op.make_server, context)
+    make_connection_pickle = pickled_callable(op.make_connection, context)
 
     return freeze(
         {
@@ -413,12 +417,14 @@ def flight_udxf_from_yaml(yaml_dict: Dict, context: Any) -> Any:
     do_instrument_reader = yaml_dict.get("do_instrument_reader", False)
 
     input_expr = context.translate_from_yaml(input_expr_yaml)
-    udxf = deserialize_callable(udxf_pickle)
+    udxf = unpickled_callable(udxf_pickle, context)
     make_server = (
-        deserialize_callable(make_server_pickle) if make_server_pickle else None
+        unpickled_callable(make_server_pickle, context) if make_server_pickle else None
     )
     make_connection = (
-        deserialize_callable(make_connection_pickle) if make_connection_pickle else None
+        unpickled_callable(make_connection_pickle, context)
+        if make_connection_pickle
+        else None
     )
 
     return FlightUDXF.from_expr(
