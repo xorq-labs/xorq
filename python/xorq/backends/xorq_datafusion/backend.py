@@ -656,6 +656,7 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         # routing through IbisTableProvider. scan() would synchronously re-enter
         # this connection, and a reentrant (>=3-level) expr then starves the
         # tokio worker pool and deadlocks on core-limited runners (issue #1580).
+        source = expr_udf.distinct_training_names(source)
         backend._register_udfs(source)
         backend._register_in_memory_tables(source)
         raw_sql = backend.compile(source.as_table())
@@ -1009,9 +1010,11 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         chunk_size: int = 1_000_000,
         **kwargs: Any,
     ) -> pa.ipc.RecordBatchReader:
-        self._register_udfs(expr)
-        self._register_in_memory_tables(expr)
-        table_expr = expr.as_table()
+        # registration and SQL must see the same names
+        renamed = expr_udf.distinct_training_names(expr)
+        self._register_udfs(renamed)
+        self._register_in_memory_tables(renamed)
+        table_expr = renamed.as_table()
         raw_sql = self.compile(table_expr, **kwargs)
         frame = self.con.sql(raw_sql)
         schema = table_expr.schema()

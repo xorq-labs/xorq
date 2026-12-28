@@ -129,6 +129,64 @@ def test_different_trainings_run_separately(train, test):
     assert sorted(calls) == [10.0, 30.0]
 
 
+def _union(small, full):
+    return small.union(full)
+
+
+def _join(small, full):
+    return small.mutate(i=xo.row_number()).join(
+        full.mutate(i=xo.row_number()).rename(w="v"), "i"
+    )
+
+
+@pytest.mark.parametrize(
+    "combine", (pytest.param(_union, id="union"), pytest.param(_join, id="join"))
+)
+def test_one_named_udf_over_two_trainings_scores_each_with_its_own(
+    train, test, combine
+):
+    # one model step composed onto two sources: one UDF name, two trainings
+    small = _predict(_training(train.filter(train.v < 15), []), test)
+    full = _predict(_training(train, []), test)
+
+    expr = combine(small, full)
+
+    assert sorted(expr.execute().drop(columns="i", errors="ignore").stack()) == [
+        11.0,
+        12.0,
+        31.0,
+        32.0,
+    ]
+
+
+def test_two_stacked_named_udfs_over_two_trainings(train, test):
+    # two model steps composed onto two sources: each level clashes
+    def stacked(training):
+        return _predict(training, _predict(training, test, "first"), "second")
+
+    small = stacked(_training(train.filter(train.v < 15), []))
+    full = stacked(_training(train, []))
+
+    assert _values(small.union(full)) == [21.0, 22.0, 61.0, 62.0]
+
+
+def test_one_named_udf_over_two_trainings_registered_on_another_connection(train, test):
+    # registering a DataFusion expression compiles it on its own connection
+    small = _predict(_training(train.filter(train.v < 15), []), test)
+    full = _predict(_training(train, []), test)
+
+    registered = xo.connect().register(small.union(full), table_name="both")
+
+    assert _values(registered) == [11.0, 12.0, 31.0, 32.0]
+
+
+def test_udf_names_without_a_clash_are_left_alone(train, test):
+    training = _training(train, [])
+    expr = _predict(training, test).union(_predict(training, test))
+
+    assert expr_udf.distinct_training_names(expr) is expr
+
+
 def test_each_udf_post_processes_the_shared_value(train, test):
     calls = []
     training = _training(train, calls)

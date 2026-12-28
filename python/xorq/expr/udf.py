@@ -151,6 +151,50 @@ class ExprScalarUDF(ScalarUDF):
     __reduce__ = reduce_udf
 
 
+# a function, not a method, for the reason given above _execute_training
+def _with_func_name(node: ExprScalarUDF, func_name: str) -> ExprScalarUDF:
+    # the name is a class attribute, so a new name needs a new type
+    restore_udf, (_, bases, type_kwargs, ctor_kwargs) = node.__reduce__()
+    new_type_kwargs = type_kwargs | {"__func_name__": func_name}
+    return restore_udf(func_name, bases, new_type_kwargs, ctor_kwargs)
+
+
+def distinct_training_names(expr: ir.Expr) -> ir.Expr:
+    """Give expression UDFs that share a name but not a training distinct names.
+
+    A backend registers a UDF by its name, so two in one query under one name
+    run the same registered function. Expression UDFs built from one model step
+    share its name even when bound to different training data (one model entry
+    composed onto two sources, then joined or unioned): unrenamed, one source
+    would be scored by the other's model. Each such UDF gets the name followed
+    by its training's position in visit order; a name with one training is
+    left as it is, so an expression without such a clash is returned unchanged.
+    """
+    trainings = {}
+    for node in expr.op().find(ExprScalarUDF, ordered=True):
+        trainings.setdefault(node.__func_name__, {}).setdefault(
+            node.computed_kwargs_expr.op(), []
+        ).append(node)
+    new_names = {
+        node: f"{name}_{i}"
+        for name, by_training in trainings.items()
+        if len(by_training) > 1
+        for i, nodes in enumerate(by_training.values())
+        for node in nodes
+    }
+    if not new_names:
+        return expr
+
+    def rename(node, kwargs):
+        # rename the rebuilt node: a renamed UDF below changes its arguments
+        rebuilt = node.__recreate__(kwargs) if kwargs else node
+        if node in new_names:
+            return _with_func_name(rebuilt, new_names[node])
+        return rebuilt
+
+    return expr.op().replace(rename).to_expr()
+
+
 # functions, not methods: an ExprScalarUDF's fields are named after its feature
 # columns, and a column of the same name would shadow a method. The attributes
 # compute_arg reads (computed_kwargs_expr, post_process_fn) are still shadowed
