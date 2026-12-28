@@ -240,12 +240,14 @@ def _make_cache_replacer(expr: ir.Expr) -> Replacer:
         is_root = root_is_cached and node is op
         if kwargs:
             node = node.__recreate__(kwargs)
-        # a same-cache stack is materialized once, as its innermost node
+        # a same-cache stack is materialized once, as its innermost node; a
+        # fused node is a stack only where its unfused form is one, since that
+        # is what its key and the unfused run see
         while isinstance(node, CachedNode) and (
-            isinstance(inner := node.parent.op(), CachedNode)
+            isinstance(inner := node.key_parent.op(), CachedNode)
             and inner.cache == node.cache
         ):
-            node = inner
+            node = node.parent.op()
         if isinstance(node, CachedNode):
             uncached, cache = node.parent, node.cache
             parquet_metadata = None

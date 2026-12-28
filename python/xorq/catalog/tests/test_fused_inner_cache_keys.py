@@ -22,7 +22,7 @@ from xorq.catalog.catalog import Catalog
 from xorq.catalog.cli import cli
 from xorq.catalog.tests.conftest import git_storage_only
 from xorq.common.utils.defer_utils import deferred_read_parquet
-from xorq.expr.relations import RemoteTable, pin_cache
+from xorq.expr.relations import RemoteTable, pin_cache, unpin_cache
 from xorq.vendor.ibis.expr.types.core import Expr
 
 
@@ -202,4 +202,7 @@ def test_a_fused_cache_computes_its_rows_from_the_fused_form(
     executed = len(computed)
     assert not pin_cache(fused, ensure_materialized=True).ls.has_cached
     assert len(computed) == executed
+    # unpinned again, it keys as before it was pinned
+    unpinned = unpin_cache(pin_cache(fused))
+    assert all(node.to_expr().ls.cache_exists() for node in unpinned.ls.cached_nodes)
     assert cached.ls.get_cache_path().is_relative_to(tmp_path)

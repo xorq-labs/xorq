@@ -293,7 +293,9 @@ def _cached_node_to_cache_tag(node: CachedNode) -> CacheTag:
     return CacheTag(
         schema=node.schema,
         parent=cache.storage.get(key, schema=node.schema),
-        uncached=node.parent,
+        # the expression the key was computed on, so an unpinned cache keys
+        # as the pinned one did
+        uncached=node.key_parent,
         cache=cache,
     )
 

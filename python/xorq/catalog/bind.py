@@ -394,10 +394,10 @@ def fuse_catalog_source(expr):
             match node:
                 case CachedNode():
                     # fusing changes how the rows are computed, not which rows:
-                    # a cache whose parent it rewrites stays keyed as unfused
-                    parent = fuse(node.parent).to_expr()
-                    if parent.op() is not node.parent.op():
-                        node = node.copy(parent=parent, keyed_on=node.key_parent)
+                    # every cache in a fused expression stays keyed as unfused
+                    node = node.copy(
+                        parent=fuse(node.parent).to_expr(), keyed_on=node.key_parent
+                    )
                     fused_caches.add(node)
                     return node
                 case HashingTag() if node.metadata.get("tag") in catalog_tags_set:
