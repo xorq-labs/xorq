@@ -1295,3 +1295,33 @@ def test_cached_predictions_follow_the_training_filter(tmp_path: Path) -> None:
     first = _predictions(t.filter(t.id < 200)).cache(cache).execute()
     second = _predictions(t.filter((t.id >= 200) & (t.id < 380))).cache(cache).execute()
     assert (first.predict != second.predict).all()
+
+
+def test_two_predictions_fit_each_step_once(monkeypatch):
+    fits = []
+    for cls in (StandardScaler, LinearRegression):
+
+        def fit(self, *args, _fit=cls.fit, **kwargs):
+            fits.append(type(self).__name__)
+            return _fit(self, *args, **kwargs)
+
+        monkeypatch.setattr(cls, "fit", fit)
+    data = xo.connect().create_table(
+        "data", pd.DataFrame({"a": [1.0, 2.0, 3.0, 4.0], "y": [2.0, 4.0, 6.0, 8.0]})
+    )
+    fitted = Pipeline.from_instance(
+        sklearn.pipeline.make_pipeline(StandardScaler(), LinearRegression())
+    ).fit(data, features=("a",), target="y")
+    # each multi-step prediction has a connection of its own
+    other = xo.connect()
+    baseline, stressed = (
+        fitted.predict(table).into_backend(other)
+        for table in (data, data.mutate(a=data.a + 10))
+    )
+
+    result = baseline.union(stressed).execute()
+
+    assert sorted(result[ResponseMethod.PREDICT]) == pytest.approx(
+        [2, 4, 6, 8, 22, 24, 26, 28]
+    )
+    assert sorted(fits) == ["LinearRegression", "StandardScaler"]
