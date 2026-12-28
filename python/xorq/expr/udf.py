@@ -2,6 +2,7 @@ import contextlib
 import contextvars
 import copy
 import functools
+import itertools
 from collections.abc import Iterator
 from keyword import iskeyword
 from typing import Any
@@ -166,20 +167,37 @@ def distinct_training_names(expr: ir.Expr) -> ir.Expr:
     run the same registered function. Expression UDFs built from one model step
     share its name even when bound to different training data (one model entry
     composed onto two sources, then joined or unioned): unrenamed, one source
-    would be scored by the other's model. Each such UDF gets the name followed
-    by its training's position in visit order; a name with one training is
-    left as it is, so an expression without such a clash is returned unchanged.
+    would be scored by the other's model. Each such training's UDFs get the
+    name followed by the first free number, skipping names any UDF in the
+    expression already has; a name with one training is left as it is, so an
+    expression without such a clash is returned unchanged.
+
+    Trainings are told apart by expression equality, so no data is read. Only
+    the training separates them: two UDFs of one name and one training but
+    different functions still share a name.
     """
     trainings = {}
     for node in expr.op().find(ExprScalarUDF, ordered=True):
         trainings.setdefault(node.__func_name__, {}).setdefault(
             node.computed_kwargs_expr.op(), []
         ).append(node)
+    taken = {node.__func_name__ for node in expr.op().find((ScalarUDF, AggUDF))}
+
+    def free_name(name):
+        new_name = next(
+            candidate
+            for i in itertools.count()
+            if (candidate := f"{name}_{i}") not in taken
+        )
+        taken.add(new_name)
+        return new_name
+
     new_names = {
-        node: f"{name}_{i}"
+        node: new_name
         for name, by_training in trainings.items()
         if len(by_training) > 1
-        for i, nodes in enumerate(by_training.values())
+        for nodes in by_training.values()
+        for new_name in (free_name(name),)
         for node in nodes
     }
     if not new_names:

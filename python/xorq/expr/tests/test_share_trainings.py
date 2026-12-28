@@ -180,6 +180,95 @@ def test_one_named_udf_over_two_trainings_registered_on_another_connection(train
     assert _values(registered) == [11.0, 12.0, 31.0, 32.0]
 
 
+def test_one_named_udf_over_three_trainings(train, test):
+    def predict(table):
+        return _predict(_training(table, []), test)
+
+    expr = (
+        predict(train.filter(train.v < 15))
+        .union(predict(train.filter(train.v > 15)))
+        .union(predict(train))
+    )
+
+    assert _values(expr) == [11.0, 12.0, 21.0, 22.0, 31.0, 32.0]
+
+
+def test_each_of_two_trainings_used_twice(train, test):
+    stressed = test.mutate(v=test.v + 100)
+    small = _training(train.filter(train.v < 15), [])
+    full = _training(train, [])
+
+    expr = (
+        _predict(small, test)
+        .union(_predict(small, stressed))
+        .union(_predict(full, test))
+        .union(_predict(full, stressed))
+    )
+
+    assert _values(expr) == [11.0, 12.0, 31.0, 32.0, 111.0, 112.0, 131.0, 132.0]
+
+
+def test_a_renamed_udf_keeps_clear_of_a_udf_already_named_like_it(train, test):
+    small = _predict(_training(train.filter(train.v < 15), []), test)
+    full = _predict(_training(train, []), test)
+    named_like_a_rename = _predict(
+        _training(train.filter(train.v > 15), []), test, "predict_0"
+    )
+
+    expr = small.union(full).union(named_like_a_rename)
+
+    assert _values(expr) == [11.0, 12.0, 21.0, 22.0, 31.0, 32.0]
+
+
+def test_a_training_run_while_registering_keeps_the_outer_names(con, train, test):
+    # the model's training holds the same clash as the query, and runs while
+    # the query's UDFs are registered
+    zero = con.create_table("zero", pd.DataFrame({"v": [0.0]}))
+    small = _training(train.filter(train.v < 15), [])
+    full = _training(train, [])
+
+    def scale(training, table):
+        return _predict(training, table, "scale")
+
+    model = _training(scale(small, train).union(scale(full, train)), [])
+
+    expr = (
+        _predict(model, zero, "model")
+        .union(scale(small, test))
+        .union(scale(full, test))
+    )
+
+    # scaled train: 20 + 30 + 40 + 50 = 140
+    assert _values(expr) == [11.0, 12.0, 31.0, 32.0, 140.0]
+
+
+def test_create_table_from_one_named_udf_over_two_trainings(con, train, test):
+    small = _predict(_training(train.filter(train.v < 15), []), test)
+    full = _predict(_training(train, []), test)
+
+    table = con.create_table("scored", small.union(full))
+
+    assert _values(table) == [11.0, 12.0, 31.0, 32.0]
+
+
+def test_a_renamed_udf_leaves_the_result_name(train, test):
+    def predict(training):
+        return xo.udf.make_pandas_expr_udf(
+            computed_kwargs_expr=training,
+            fn=_add,
+            schema=test.select("v").schema(),
+            name="predict",
+            return_type=dt.float64,
+            post_process_fn=_identity,
+        ).on_expr(test)
+
+    expr = predict(_training(train.filter(train.v < 15), [])) + predict(
+        _training(train, [])
+    )
+
+    assert expr.execute().name == expr.get_name()
+
+
 def test_udf_names_without_a_clash_are_left_alone(train, test):
     training = _training(train, [])
     expr = _predict(training, test).union(_predict(training, test))
