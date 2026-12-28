@@ -6,9 +6,11 @@ import hashlib
 import importlib.metadata
 import json
 import logging.handlers
+import os
 import pathlib
 import subprocess
 import tempfile
+import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -207,6 +209,28 @@ def get_assigned_run_id() -> str | None:
     return env_config.XORQ_RUN_ID or None
 
 
+_assigned_run_id_lock = threading.Lock()
+_assigned_run_id_taken = threading.Event()
+
+
+def take_assigned_run_id() -> str | None:
+    """The assigned run ID (`get_assigned_run_id`) for this process's first
+    run, else ``None``: it names one run. Taking it removes ``XORQ_RUN_ID``
+    from ``os.environ``, so a process this one starts does not inherit it. A
+    value that is not one path component is never taken, since it would place
+    the record outside its expression's directory.
+    """
+    assigned = get_assigned_run_id()
+    if assigned is None or Path(assigned).name != assigned:
+        return None
+    with _assigned_run_id_lock:
+        if _assigned_run_id_taken.is_set():
+            return None
+        _assigned_run_id_taken.set()
+    os.environ.pop(RUN_ID_ENV, None)  # xorq-style: disable=os-environ
+    return assigned
+
+
 @functools.cache
 def _get_xorq_version() -> str:
     try:
@@ -306,7 +330,9 @@ class RunLogger:
         record it was told to write (`child_env`). Never raises: nothing is
         recorded when that record is absent (the child's xorq predates
         ``XORQ_RUN_ID``, or it died first), unreadable, or names another
-        parent.
+        parent. Not caught: a record nested deeper than the JSON reader's
+        recursion limit raises ``RecursionError``. The adopted fields are taken
+        as the child wrote them, unchecked.
         """
         try:
             meta = Run(run_dir=self.run_dir.parent / child_run_id).read_meta()
@@ -360,11 +386,11 @@ class RunLogger:
     @classmethod
     def _new_run_dir(cls, expr_dir: Path) -> Path:
         """Create this run's directory: under the ID a re-invoking parent
-        assigned when there is one and it is still free, else a fresh one. The
-        assigned ID is for one run, so a second run in the same process, which
-        finds it taken, gets its own."""
+        assigned (`take_assigned_run_id`) when this is the process's first run
+        and that directory is free, else under a fresh one. A taken directory
+        keeps the earlier run's record."""
         expr_dir.mkdir(parents=True, exist_ok=True)
-        if assigned := get_assigned_run_id():
+        if assigned := take_assigned_run_id():
             try:
                 (run_dir := expr_dir / assigned).mkdir()
                 return run_dir

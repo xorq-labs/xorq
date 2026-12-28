@@ -63,11 +63,16 @@ _set_default_depth = contextvars.ContextVar("xorq_set_default_depth", default=0)
 
 @contextlib.contextmanager
 def observe_cache_events(sink):
-    """Call ``sink(CacheEvent)`` for every `Cache.set_default` in this context.
+    """Call ``sink(CacheEvent)`` for every `Cache.set_default` in this context
+    that writes or reads its artifact.
 
     An execution's outermost cache node is its last event at depth 0: a node
     beneath it reports either before it, at depth 0, or while it is being
-    filled, at a greater depth.
+    filled, at a greater depth. Two cache nodes at depth 0 with none above
+    them have no outermost; the last one wins.
+
+    The sink and depth are context variables, so a `set_default` run on
+    another thread (a Flight server's, a thread pool's) is not observed.
     """
     token = _cache_event_sink.set(sink)
     try:
@@ -195,18 +200,22 @@ class Cache:
         with tracer.start_as_current_span("cache.set_default") as span:
             key = self.calc_key(expr)
             hit = self.key_exists(key)
-            self._report(key, hit)
             if not hit:
                 span.add_event("cache.miss", {"key": key})
                 with tracer.start_as_current_span("cache.put") as child_span:
                     child_span.add_event("cache.miss", {"key": key})
                     with _nested_set_default():
-                        return self.storage.put(
+                        value = self.storage.put(
                             key, default, parquet_metadata=parquet_metadata
                         )
             else:
                 span.add_event("cache.hit", {"key": key})
-                return self.storage.get(key)
+                value = self.storage.get(key)
+            # reported once the artifact is written or read, so a run that
+            # fails filling it reports nothing; a sink that raises still fails
+            # the call, as a failing run-log write does elsewhere
+            self._report(key, hit)
+            return value
 
     def _report(self, key, hit):
         get_path = getattr(self.storage, "get_path", None)

@@ -1,7 +1,10 @@
 import json
 import logging
 import logging.handlers
+import os
 import pathlib
+import threading
+from contextlib import contextmanager
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,8 +12,9 @@ import structlog
 from opentelemetry.trace import StatusCode
 from structlog.testing import LogCapture
 
+import xorq.api as xo
 import xorq.config
-from xorq.caching import CacheEvent, report_cache_event
+from xorq.caching import CacheEvent, ParquetSnapshotCache, report_cache_event
 from xorq.common.utils.logging_utils import (
     PARENT_RUN_ID_ENV,
     RUN_ID_ENV,
@@ -26,15 +30,31 @@ def fixture_log_output():
     return LogCapture()
 
 
-@pytest.fixture(autouse=True)
-def fixture_configure_structlog(log_output):
+@contextmanager
+def _structlog_configured(**config):
     # structlog's configuration is process-wide: put it back, or every later
     # test in this worker logs into this test's LogCapture instead of stdlib
     # logging, and a `caplog` assertion elsewhere sees nothing
     saved = structlog.get_config()
-    structlog.configure(processors=[log_output])
-    yield
-    structlog.configure(**saved)
+    structlog.configure(**config)
+    try:
+        yield
+    finally:
+        structlog.configure(**saved)
+
+
+@pytest.fixture(autouse=True)
+def fixture_configure_structlog(log_output):
+    with _structlog_configured(processors=[log_output]):
+        yield
+
+
+def test_structlog_configuration_is_put_back(log_output):
+    before = structlog.get_config()
+    with _structlog_configured(processors=[LogCapture()]):
+        assert structlog.get_config()["processors"] != before["processors"]
+
+    assert structlog.get_config()["processors"] == before["processors"]
 
 
 def _has_event(events, event_name):
@@ -256,6 +276,21 @@ def test_record_cache_events_logs_each_and_records_the_last_at_depth_zero(tmp_pa
     )
 
 
+def test_a_cache_node_that_fails_to_fill_records_no_cache_key(tmp_path):
+    # its parquet directory is a file, so writing the artifact fails
+    (base := tmp_path / "parquet").write_text("")
+    cache = ParquetSnapshotCache.from_kwargs(base_path=base)
+    expr = xo.memtable({"a": [1, 2]}).cache(cache)
+    with RunLogger.from_expr_hash("hash16", runs_dir=tmp_path) as rl:
+        with rl.record_cache_events(), pytest.raises(NotADirectoryError):
+            expr.execute()
+        rl.record(probe=True)
+
+    meta = _meta(rl)
+    assert meta["probe"] is True
+    assert not {"cache_key", "cache_hit", "cache_path"} & set(meta)
+
+
 def test_a_run_without_cache_events_records_no_cache_key(tmp_path):
     with RunLogger.from_expr_hash("hash7", runs_dir=tmp_path) as rl:
         with rl.record_cache_events():
@@ -275,6 +310,10 @@ def _as_child_of(monkeypatch, parent_run_id="", run_id=""):
             **{PARENT_RUN_ID_ENV: parent_run_id, RUN_ID_ENV: run_id}
         ),
     )
+    # a new process has not taken its assigned ID yet
+    monkeypatch.setattr(
+        "xorq.common.utils.logging_utils._assigned_run_id_taken", threading.Event()
+    )
 
 
 def _meta(rl):
@@ -289,18 +328,45 @@ def test_from_expr_hash_records_the_parent_run_id(tmp_path, monkeypatch):
     assert _meta(rl)["parent_run_id"] == "parent-id"
 
 
-def test_from_expr_hash_records_under_the_assigned_run_id_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("second_hash", ["hash11", "hash13"])
+def test_from_expr_hash_records_under_the_assigned_run_id_once(
+    tmp_path, monkeypatch, second_hash
+):
     _as_child_of(monkeypatch, run_id="assigned-id")
     with RunLogger.from_expr_hash("hash11", runs_dir=tmp_path) as first:
         pass
-    # the ID was for one run: a second run in the same process gets its own
-    with RunLogger.from_expr_hash("hash11", runs_dir=tmp_path) as second:
+    # the ID was for one run: a second run in the same process gets its own,
+    # under the same expression or another
+    with RunLogger.from_expr_hash(second_hash, runs_dir=tmp_path) as second:
         pass
 
     assert first.run_id == "assigned-id"
     assert second.run_id != "assigned-id"
     assert _meta(first)["run_id"] == "assigned-id"
     assert _meta(second)["run_id"] == second.run_id
+
+
+def test_a_taken_run_id_is_not_inherited(tmp_path, monkeypatch):
+    _as_child_of(monkeypatch, run_id="assigned-id")
+    monkeypatch.setenv(RUN_ID_ENV, "assigned-id")
+    with RunLogger.from_expr_hash("hash14", runs_dir=tmp_path) as rl:
+        pass
+
+    assert rl.run_id == "assigned-id"
+    assert RUN_ID_ENV not in os.environ  # xorq-style: disable=os-environ
+
+
+@pytest.mark.parametrize("run_id", ["../escaped", "a/b", ".", "..", "/abs/run"])
+def test_an_assigned_run_id_that_is_not_one_path_component_is_ignored(
+    tmp_path, monkeypatch, run_id
+):
+    _as_child_of(monkeypatch, run_id=run_id)
+    with RunLogger.from_expr_hash("hash15", runs_dir=tmp_path / "runs") as rl:
+        pass
+
+    assert rl.run_dir.parent == tmp_path / "runs" / "hash15"
+    assert rl.run_id != run_id
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["runs"]
 
 
 def test_child_env_hands_down_both_ids(tmp_path):

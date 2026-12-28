@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -1057,6 +1058,11 @@ def test_a_reinvoked_run_cached_adopts_its_childs_cache_key(
                 xorq.config.env_config.clone(
                     **{name: env[name] for name in (PARENT_RUN_ID_ENV, RUN_ID_ENV)}
                 ),
+            )
+            # a new process has not taken its assigned ID yet
+            mp.setattr(
+                "xorq.common.utils.logging_utils._assigned_run_id_taken",
+                threading.Event(),
             )
             with RunLogger.from_expr_hash("src") as rl:
                 rl.record(cache_key="child-key", cache_hit=False, cache_path="/c/k")
