@@ -47,7 +47,7 @@ def _pool_env(
     env_overrides: tuple[tuple[str, str], ...],
 ) -> tuple[tuple[str, str], ...]:
     """The session-pool choice among a re-invoke's environment overrides, which
-    also carry the run's ID for the child's run record."""
+    also carry the parent run's ID for the child's run record."""
     return tuple(pair for pair in env_overrides if pair[0] == "XORQ_SESSION_POOL")
 
 

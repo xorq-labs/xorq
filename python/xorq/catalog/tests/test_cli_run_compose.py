@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import subprocess
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -13,7 +12,6 @@ import pytest
 from click.testing import CliRunner
 
 import xorq.api as xo
-import xorq.config
 from xorq.catalog import cli as cli_mod
 from xorq.catalog import zip_utils
 from xorq.catalog.catalog import Catalog
@@ -29,9 +27,6 @@ from xorq.catalog.tests.conftest import git_storage_only
 from xorq.cli import cli as top_cli
 from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.common.utils.logging_utils import (
-    PARENT_RUN_ID_ENV,
-    RUN_ID_ENV,
-    RunLogger,
     Runs,
 )
 from xorq.ibis_yaml.enums import DumpFiles
@@ -993,7 +988,7 @@ def test_run_cached_records_the_parquet_it_wrote_and_the_catalog(
     assert warm_meta["cache_key"] == cold_meta["cache_key"]
     for meta in (cold_meta, warm_meta):
         assert Path(meta["catalog_path"]) == Path(catalog_path)
-        assert meta["entry_hashes"] == source_name
+        assert meta["entry_hashes"] == [source_name]
         assert meta["entries"] == "src"
 
 
@@ -1014,7 +1009,7 @@ def test_run_records_the_catalog_and_no_cache_key(
 
     meta = _newest_run(runs_dir, entries).read_meta()
     assert Path(meta["catalog_path"]) == Path(catalog_path)
-    assert meta["entry_hashes"] == f"{source_name},{transform_name}"
+    assert meta["entry_hashes"] == [source_name, transform_name]
     assert "cache_key" not in meta
 
 
@@ -1036,63 +1031,66 @@ def test_a_run_of_an_unknown_entry_records_the_catalog_without_hashes(
     assert "entry_hashes" not in meta
 
 
-def test_a_reinvoked_run_cached_adopts_its_childs_cache_key(
-    catalog_with_source_and_transform, monkeypatch, tmp_path
+@pytest.mark.parametrize("command", ["run", "run-cached"])
+def test_a_reinvoking_run_hands_its_run_id_to_the_child(
+    catalog_with_source_and_transform, monkeypatch, tmp_path, command
 ):
-    """The re-invoked process executes, so the cache key is in its record: it
-    is handed the parent's run ID and the ID to record under, and the parent's
-    meta.json takes the key from that record."""
+    """The re-invoked process gets this run's ID as its parent's; the fast
+    counterpart of the real re-invoke test."""
     runs_dir = tmp_path / "runs"
     monkeypatch.setattr(
         "xorq.common.utils.logging_utils.get_xorq_runs_dir", lambda: runs_dir
     )
     captured = {}
-
-    def child(*args, **kwargs):
-        """Stand in for the re-invoked xorq: record a cached run as its child."""
-        env = dict(kwargs["env_overrides"])
-        with pytest.MonkeyPatch.context() as mp:
-            # env_config is built from the environment at import
-            mp.setattr(
-                "xorq.config.env_config",
-                xorq.config.env_config.clone(
-                    **{name: env[name] for name in (PARENT_RUN_ID_ENV, RUN_ID_ENV)}
-                ),
-            )
-            # a new process has not taken its assigned ID yet
-            mp.setattr(
-                "xorq.common.utils.logging_utils._assigned_run_id_taken",
-                threading.Event(),
-            )
-            with RunLogger.from_expr_hash("src") as rl:
-                rl.record(cache_key="child-key", cache_hit=False, cache_path="/c/k")
-        captured["child_run_id"] = rl.run_id
-
     monkeypatch.setattr(
-        "xorq.ibis_yaml.packager.uv_tool_run", _fake_uv_tool_run(side_effect=child)
+        "xorq.ibis_yaml.packager.uv_tool_run", _fake_uv_tool_run(captured)
     )
-    monkeypatch.setattr(
-        cli_mod, "_resolve_single_entry", _must_not_call("_resolve_single_entry")
-    )
-
-    catalog_path, source_name, _ = catalog_with_source_and_transform
+    catalog_path, _, _ = catalog_with_source_and_transform
+    # -c forces catalog run off the archive path, onto the re-invoke
     result = CliRunner().invoke(
-        cli, ["--path", catalog_path, "run-cached", "src", "--cache-dir", str(tmp_path)]
+        cli,
+        ["--path", catalog_path, command, "src", "-c", "source", "-o", "-"],
     )
     assert result.exit_code == 0, result.output
 
-    (parent_meta,) = (
-        meta
-        for run in Runs(expr_dir=runs_dir / "src").runs
-        if "parent_run_id" not in (meta := run.read_meta())
+    (run,) = Runs(expr_dir=runs_dir / "src").runs
+    env = dict(captured["kwargs"]["env_overrides"])
+    assert env["XORQ_PARENT_RUN_ID"] == run.read_meta()["run_id"]
+
+
+@git_storage_only
+def test_a_failed_run_cached_records_no_cache_key(
+    runner, catalog_with_source_and_transform, tmp_path
+):
+    """A cache node materialized before the run's own, here by --code while
+    the entry loads, is not the run's: when the run then fails, its record
+    names no cache node, though the event is in its log."""
+    catalog_path, _, _ = catalog_with_source_and_transform
+    runs_dir, side = tmp_path / "runs", tmp_path / "side"
+    # the run's cache directory is a file, so writing the run's node fails
+    (cache_dir := tmp_path / "cache").write_text("")
+    code = (
+        "source.limit(source.cache(xo.ParquetSnapshotCache.from_kwargs("
+        f"base_path={str(side)!r})).count().execute())"
     )
-    assert parent_meta["child_run_id"] == captured["child_run_id"]
-    assert (
-        parent_meta["cache_key"],
-        parent_meta["cache_hit"],
-        parent_meta["cache_path"],
-    ) == ("child-key", False, "/c/k")
-    assert parent_meta["entry_hashes"] == source_name
+    args = ("--path", catalog_path, "run-cached", "src", "--use-this-venv")
+    with patch(
+        "xorq.common.utils.logging_utils.get_xorq_runs_dir", return_value=runs_dir
+    ):
+        result = runner.invoke(
+            cli, [*args, "-c", code, "--cache-dir", str(cache_dir), "-o", "-"]
+        )
+    assert result.exit_code != 0
+
+    (run,) = Runs(expr_dir=runs_dir / "src").runs
+    meta = run.read_meta()
+    assert meta["status"] == "error"
+    assert not {"cache_key", "cache_hit", "cache_path"} & set(meta)
+    # the side node was written and logged at depth 0
+    (written,) = side.rglob("*.parquet")
+    log = (run.run_dir / "run.jsonl").read_text()
+    assert f'"key": "{written.stem}"' in log
+    assert '"depth": 0' in log
 
 
 def test_bookkeeping_never_fails_a_run(
@@ -1155,6 +1153,49 @@ def test_catalog_run_uv_path_end_to_end(catalog_with_source_and_transform, tmp_p
     assert result.returncode == 0, result.stderr
     assert out.exists() and out.stat().st_size > 0
     assert "user_id" in out.read_text()
+
+
+@pytest.mark.slow(level=1)
+@pytest.mark.installs_entry_wheel
+@git_storage_only
+def test_run_cached_reinvoke_links_the_child_record_to_its_parent(
+    catalog_with_source_and_transform, monkeypatch, tmp_path
+):
+    """`run-cached` without --use-this-venv re-invokes itself through
+    `uv tool run`. Each process writes a record; the child's names the
+    parent's run ID and holds the cache node it wrote."""
+    catalog_path, _, _ = catalog_with_source_and_transform
+    runs_dir = tmp_path / "runs"
+    # the session fixture shares one runs directory across tests
+    monkeypatch.setenv("XORQ_RUNS_LOGS_DIR", str(runs_dir))
+    result = subprocess.run(
+        [
+            "xorq",
+            "catalog",
+            "--path",
+            catalog_path,
+            "run-cached",
+            "src",
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "-o",
+            str(tmp_path / "out.parquet"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+    metas = tuple(run.read_meta() for run in Runs(expr_dir=runs_dir / "src").runs)
+    assert len(metas) == 2
+    (child,) = (meta for meta in metas if "parent_run_id" in meta)
+    (parent,) = (meta for meta in metas if meta is not child)
+    assert child["parent_run_id"] == parent["run_id"]
+    # what the child found stays in its record
+    assert not {"cache_key", "cache_hit", "cache_path", "child_run_id"} & set(parent)
+    assert Path(child["cache_path"]).is_file()
+    assert Path(child["cache_path"]).stem == child["cache_key"]
+    assert (parent["status"], child["status"]) == ("ok", "ok")
 
 
 # --- compose uv-reinvoke path coverage ---
