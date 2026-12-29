@@ -131,8 +131,11 @@ class DeferredFitOther:
         if self.features is None or len(self.features) == 0:
             object.__setattr__(self, "features", tuple(self.expr.schema()))
 
+    @functools.cache  # noqa: B019
     def make_name(self, prefix):
-        to_tokenize = (self.fit, self.other)
+        # backends register UDFs by name, so two models used in one query need
+        # two names: include everything the fitted model depends on
+        to_tokenize = (self.fit, self.other, self.expr, self.target, self.features)
         return make_name(prefix, to_tokenize)
 
     @property

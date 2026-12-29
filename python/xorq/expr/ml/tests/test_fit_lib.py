@@ -624,3 +624,35 @@ def test_deferred_model_udaf_other_deferred_other_is_cached():
     )
     _, _, deferred_other = instance.deferred_model_udaf_other
     assert deferred_other is instance.deferred_other
+
+
+def test_models_fit_on_different_data_in_one_query() -> None:
+    ids = np.arange(40)
+    # the target flips sign halfway through, so the two models disagree
+    df = pd.DataFrame(
+        {
+            "id": ids,
+            "x": ids % 5 + 1.0,
+            "y": (ids % 5 + 1.0) * np.where(ids < 20, 1, -1),
+        }
+    )
+    t = xo.connect().register(df, "t")
+    up, down = (
+        deferred_linear_regression(train, "y", ["x"]).deferred_other
+        for train in (t.filter(t.id < 20), t.filter(t.id >= 20))
+    )
+
+    actual = t.mutate(up=up.on_expr(t), down=down.on_expr(t)).execute()
+
+    np.testing.assert_allclose(actual.up, actual.x)
+    np.testing.assert_allclose(actual.down, -actual.x)
+
+
+def test_same_fit_keeps_its_name() -> None:
+    (df, features, target) = make_data()
+    t = xo.connect().register(df, "t")
+    names = {
+        deferred_linear_regression(t, target, features).make_name("predict")
+        for _ in range(2)
+    }
+    assert len(names) == 1
