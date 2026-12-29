@@ -1031,6 +1031,33 @@ def test_a_run_of_an_unknown_entry_records_the_catalog_without_hashes(
     assert "entry_hashes" not in meta
 
 
+@pytest.mark.parametrize("command", ["run", "run-cached"])
+def test_a_reinvoking_run_hands_its_run_id_to_the_child(
+    catalog_with_source_and_transform, monkeypatch, tmp_path, command
+):
+    """The re-invoked process gets this run's ID as its parent's; the fast
+    counterpart of the real re-invoke test."""
+    runs_dir = tmp_path / "runs"
+    monkeypatch.setattr(
+        "xorq.common.utils.logging_utils.get_xorq_runs_dir", lambda: runs_dir
+    )
+    captured = {}
+    monkeypatch.setattr(
+        "xorq.ibis_yaml.packager.uv_tool_run", _fake_uv_tool_run(captured)
+    )
+    catalog_path, _, _ = catalog_with_source_and_transform
+    # -c forces catalog run off the archive path, onto the re-invoke
+    result = CliRunner().invoke(
+        cli,
+        ["--path", catalog_path, command, "src", "-c", "source", "-o", "-"],
+    )
+    assert result.exit_code == 0, result.output
+
+    (run,) = Runs(expr_dir=runs_dir / "src").runs
+    env = dict(captured["kwargs"]["env_overrides"])
+    assert env["XORQ_PARENT_RUN_ID"] == run.read_meta()["run_id"]
+
+
 @git_storage_only
 def test_a_failed_run_cached_records_no_cache_key(
     runner, catalog_with_source_and_transform, tmp_path
@@ -1164,6 +1191,8 @@ def test_run_cached_reinvoke_links_the_child_record_to_its_parent(
     (child,) = (meta for meta in metas if "parent_run_id" in meta)
     (parent,) = (meta for meta in metas if meta is not child)
     assert child["parent_run_id"] == parent["run_id"]
+    # what the child found stays in its record
+    assert not {"cache_key", "cache_hit", "cache_path", "child_run_id"} & set(parent)
     assert Path(child["cache_path"]).is_file()
     assert Path(child["cache_path"]).stem == child["cache_key"]
     assert (parent["status"], child["status"]) == ("ok", "ok")

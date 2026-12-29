@@ -165,13 +165,17 @@ if _log_level_str != "OFF":
 # The run ID is a UUID4, unique across all runs.
 #
 # ``meta.json`` holds the run's parameters and what the run found out while it
-# ran (`RunLogger.record`). A cached run records the cache node its result
-# came from: ``cache_key``, ``cache_hit`` and ``cache_path``. A run that
+# ran (`RunLogger.record`). A cached run that succeeds records the cache node
+# its result came from: ``cache_key``, ``cache_hit`` and ``cache_path``; one
+# that fails records none (`RunLogger.record_cache_events`). A run that
 # re-invokes itself in another environment hands its run ID down
 # (`RunLogger.child_env`), and the child records it as ``parent_run_id``. The
 # parent records nothing about the child: what the child found, the cache
 # fields included, is in the child's record only, in the same
-# ``<expr_hash>/`` directory.
+# ``<expr_hash>/`` directory. A run that starts another xorq command without
+# re-invoking itself (``xorq catalog run``'s archive path runs ``xorq run``
+# on the build directory) hands nothing down, and that child records under
+# the build directory's name, unlinked.
 
 PARENT_RUN_ID_ENV = "XORQ_PARENT_RUN_ID"
 
@@ -397,8 +401,10 @@ class RunLogger:
         error_msg = None
         try:
             yield rl
-        except Exception as exc:
-            error_msg = str(exc)
+        except BaseException as exc:
+            # any raise fails the run, as it does for `record_cache_events`:
+            # Ctrl-C and an exception with no message included
+            error_msg = str(exc) or type(exc).__name__
             if span is not None:
                 from xorq.common.utils.otel_utils import set_span_error  # noqa: PLC0415
 

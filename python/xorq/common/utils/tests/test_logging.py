@@ -344,3 +344,24 @@ def test_null_run_logger_accepts_the_recording_calls():
     with rl.record_cache_events():
         pass
     assert rl.child_env() == ()
+
+
+@pytest.mark.parametrize(
+    "exc",
+    (
+        pytest.param(KeyboardInterrupt(), id="interrupt"),
+        pytest.param(RuntimeError(""), id="no-message"),
+    ),
+)
+def test_any_raise_records_an_error_and_no_cache_node(tmp_path, exc):
+    """The status and the cache fields agree on what failed."""
+    with pytest.raises(type(exc)):
+        with RunLogger.from_expr_hash("hash19", runs_dir=tmp_path) as rl:
+            with rl.record_cache_events():
+                report_cache_event(CacheEvent(key="k", hit=False, path="/c/k"))
+                raise exc
+
+    meta = _meta(rl)
+    assert meta["status"] == "error"
+    assert meta["error"]
+    assert not {"cache_key", "cache_hit", "cache_path"} & set(meta)
