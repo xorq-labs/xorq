@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798549763190,
+  "lastUpdate": 1798556521282,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -119562,6 +119562,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.23863853611911567",
             "extra": "mean: 1.7008696812000152 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b31f5aa7c30b806c5015d625166afaad92f795e6",
+          "message": "fix(logging): child-only cache fields, entry_hashes as a list, no cache node on a failed run (#2869)\n\nFollow-up to #2843, before the fields it added reach a release.\n\n## What changes in `meta.json`\n\n| field | before (#2843) | now |\n|---|---|---|\n| `entry_hashes` | one comma-joined string | a JSON list of build\nhashes, in argument order; one entry gives a one-element list |\n| `child_run_id` | on a re-invoking parent's record | removed |\n| `cache_key`, `cache_hit`, `cache_path` on a re-invoking parent |\ncopied from the child's record | not recorded; they are in the child's\nrecord only, in the same `runs/<entries>/` directory, whose\n`parent_run_id` is the parent's `run_id` |\n| `parent_run_id` | on the first run of a re-invoked process only | on\nevery run of a process whose environment has `XORQ_PARENT_RUN_ID`, and\non runs of processes it starts, which inherit the variable |\n| cache fields on a failed run | the last depth-0 cache event, whichever\nnode it was | not recorded when the execution they observe raises; the\nevents are still in `run.jsonl` |\n| `status` | `error` only for an `Exception` with a non-empty message;\nCtrl-C or an empty message recorded `ok` | `error` on any raise; `error`\nholds the exception's type when it has no message |\n\n`XORQ_RUN_ID` is gone: from the env template, so from `env_config`, and\nfrom what a re-invoking run hands its child. `entries` and `params` stay\ncomma-joined strings, since released records already use that format.\n\n**Finding a run's children.** A parent's record no longer points at its\nchild; the link runs one way, child to parent. To find a run's children,\nscan the `meta.json` files in its `runs/<entries>/` directory for a\n`parent_run_id` equal to its `run_id`. `Runs` has no lookup for this.\n`catalog run`'s archive path (one unmodified bound entry) runs `xorq\nrun` on the build directory without handing its run ID down, so that\nchild records under the build directory's name with no `parent_run_id`,\nand no scan finds it.\n\n## Commits\n\n- **test**: `catalog run-cached` without `--use-this-venv`, as a real\nsubprocess, so `uv tool run` re-invokes the entry's pinned xorq (built\nfrom this tree). The test checks that the two records link up: the\nchild's `parent_run_id` is the parent's `run_id`, and the child's\n`cache_path` is the parquet it wrote. Marked `slow(level=1)`\n(ci-test-slow), because uv needs the network. It passes before and after\nthe handoff removal, and fails with the parent's ID left out of the\nchild's environment.\n- **`entry_hashes` as a list**: `_record_catalog` records\n`list(hashes)`.\n- **Parent-assigned run ID removed**: the parent now hands down only its\nown run ID. Deleted: `XORQ_RUN_ID`, `take_assigned_run_ids` with its\nlock, Event, name allowlist and `os.environ` pop, `_new_run_dir`'s\nfallback, `adopt_child`, `ADOPTED_FIELDS`, and their tests. Also\ndeleted: the in-process stub-child test in `test_cli_run_compose.py`, so\nthe real re-invoke test above is now the only test of the link.\n`get_parent_run_id`'s docstring says what the value means for a process\nthat runs more than once or starts another.\n- **A failed cached run records no cache node, and any raise fails a\nrun**: in `catalog run-cached`, the observer also covers loading the\nentry. So a node materialized there, here by `--code` that executes a\ncached expression, reported at depth 0 before the run's own node. If the\nrun then failed, its record named that other parquet as its\n`cache_path`. `record_cache_events` now records the last depth-0 event\nonly when its context exits without raising. A regression test\nreproduces the case and was seen failing before the fix. A run's status\nhad its own rule (an `Exception` with a message), so Ctrl-C or an\nempty-message exception recorded `ok` with no cache fields.\n`from_expr_hash` now records `error` on any raise.\n- **Pins**: a non-slow test checks that `catalog run` and `run-cached`\nhand their run ID to the re-invoked child (`env_overrides`), so the link\nno longer rests on the slow test alone. The real re-invoke test also\nasserts that the parent records no cache fields and no `child_run_id`.\nThe run-log header comment now says that `catalog run`'s archive path\n(`xorq run` on the build directory) does not hand its run ID down; that\nchild records under the build directory's name, unlinked to the parent.\n\n## Overlap with #2863\n\n`git merge-tree --write-tree` of this branch with #2863's head shows two\nconflicts, in `python/xorq/catalog/cli.py` (the `run_cached` call to\n`_resolve_and_execute`) and `python/xorq/caching/__init__.py`. They\nmatch byte for byte the conflicts #2863 already has with main, from\n#2843. This branch adds no conflict of its own.\n\n- **If this lands first:** #2863 resolves the same `run_cached` hunk it\nmust resolve anyway. The failed-run rule lives in\n`RunLogger.record_cache_events`, so it holds for #2863's keyed-snapshot\npath as long as that path still reports into `record_cache_events`. If\n#2863 moves the observer out of it, the move needs to keep the rule\n(record only on a clean exit).\n`test_a_failed_run_cached_records_no_cache_key` checks it for the\ndefault cache type.\n- **If #2863 lands first:** this branch merges main and rechecks that\n`test_a_failed_run_cached_records_no_cache_key` and the re-invoke test\npass against #2863's `run_cached`.\n\n## Testing\n\nRun locally on this branch before its last commit, which changes only a\ncomment: `test_logging.py`, `test_cli_run_compose.py` (including the\nlevel-1 re-invoke test), `test_session_pool.py`, `python/xorq/caching`,\nand `tests/test_cli.py`, with `-n 8 -m 'not slow or slow(level=1)'`,\ngave `23 failed, 601 passed`. All 23 failures are `tests/test_cli.py`\ncases that need a postgres server, which was not running locally\n(`Connection refused` on 5432). The failing IDs were the same before\nthis PR's last fix and after it. CI is the check for those. Each guard\nbelow was seen failing with that guard alone broken: `parent_run_id`\nrecorded when set and only when set; `child_env` handing the ID down,\nboth the method and its call site; success-only cache recording; and the\nstatus rule, both its `BaseException` catch and its message fallback. An\nindependent reviewer read the PR before its last two commits and re-ran\nthe hand-picked mutants for the first five. It did not re-run the\npostgres-failure comparison. The fixes it prompted (the status rule, the\ncall-site test, the parent-absence assertion, the header comment) were\nprobed here and were not re-read by a second reviewer.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-29T09:56:03-05:00",
+          "tree_id": "00cf84d3448c2237c4297a40df1faf9645b08234",
+          "url": "https://github.com/xorq-labs/xorq/commit/b31f5aa7c30b806c5015d625166afaad92f795e6"
+        },
+        "date": 1798556514542,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 9.870429468571498,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003928244671098433",
+            "extra": "mean: 101.31271422222375 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.6507645407454112,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09190327311039348",
+            "extra": "mean: 377.24965180000254 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.9938533898761768,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1403225221235178",
+            "extra": "mean: 1.0061846246000017 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.4415545155938645,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014505076492151424",
+            "extra": "mean: 290.56636920000756 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.4990161620312112,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03881137013560522",
+            "extra": "mean: 285.7946216000016 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.9467090242494653,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03779782291363302",
+            "extra": "mean: 339.36163760000113 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 248.69621826810564,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014114286286403615",
+            "extra": "mean: 4.0209698682348085 msec\nrounds: 425"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.701076193692439,
+            "unit": "iter/sec",
+            "range": "stddev: 0.110911382566573",
+            "extra": "mean: 175.405478899998 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 40.15824614575672,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005938281182078086",
+            "extra": "mean: 24.901485895834224 msec\nrounds: 48"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 18.47257838319206,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0031822941096326693",
+            "extra": "mean: 54.13429458823604 msec\nrounds: 17"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 34.31381746813515,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005684921246425864",
+            "extra": "mean: 29.14277902563975 msec\nrounds: 39"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 11.936698217161489,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015360137928152343",
+            "extra": "mean: 83.77526027777866 msec\nrounds: 18"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.461848080277495,
+            "unit": "iter/sec",
+            "range": "stddev: 0.016814738383532164",
+            "extra": "mean: 95.58540635714101 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 7.263185232754231,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02393649336889753",
+            "extra": "mean: 137.6806412000036 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 5.500633247436834,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0415555580122552",
+            "extra": "mean: 181.7972504285714 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 5.806884397588796,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00908259413702889",
+            "extra": "mean: 172.2093865714344 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.977506729120472,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05914154622507061",
+            "extra": "mean: 335.85146600000826 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.49176709025475,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06638930765737446",
+            "extra": "mean: 286.38794460000554 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.0788870720302537,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07028775484572454",
+            "extra": "mean: 481.02660960000776 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.13684198547851,
+            "unit": "iter/sec",
+            "range": "stddev: 0.055441881916650816",
+            "extra": "mean: 467.98032180000746 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.7995020990752955,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11291497580805902",
+            "extra": "mean: 555.7092711999985 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.8872604969942748,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0672589542858327",
+            "extra": "mean: 529.8685590000105 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.581440944383458,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09509190848830953",
+            "extra": "mean: 632.3347094000155 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.4036537574442272,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0734949967740124",
+            "extra": "mean: 712.4264047999986 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.2120804859230296,
+            "unit": "iter/sec",
+            "range": "stddev: 0.18182758821784986",
+            "extra": "mean: 825.027720200012 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.7449656811631118,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1108140654095274",
+            "extra": "mean: 1.3423437150000042 sec\nrounds: 5"
           }
         ]
       }
