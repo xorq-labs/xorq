@@ -1157,6 +1157,47 @@ def test_catalog_run_uv_path_end_to_end(catalog_with_source_and_transform, tmp_p
     assert "user_id" in out.read_text()
 
 
+@pytest.mark.slow(level=1)
+@pytest.mark.installs_entry_wheel
+@git_storage_only
+def test_run_cached_reinvoke_links_the_child_record_to_its_parent(
+    catalog_with_source_and_transform, monkeypatch, tmp_path
+):
+    """`run-cached` without --use-this-venv re-invokes itself through
+    `uv tool run`. Each process writes a record; the child's names the
+    parent's run ID and holds the cache node it wrote."""
+    catalog_path, _, _ = catalog_with_source_and_transform
+    runs_dir = tmp_path / "runs"
+    # the session fixture shares one runs directory across tests
+    monkeypatch.setenv("XORQ_RUNS_LOGS_DIR", str(runs_dir))
+    result = subprocess.run(
+        [
+            "xorq",
+            "catalog",
+            "--path",
+            catalog_path,
+            "run-cached",
+            "src",
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "-o",
+            str(tmp_path / "out.parquet"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+    metas = tuple(run.read_meta() for run in Runs(expr_dir=runs_dir / "src").runs)
+    assert len(metas) == 2
+    (child,) = (meta for meta in metas if "parent_run_id" in meta)
+    (parent,) = (meta for meta in metas if meta is not child)
+    assert child["parent_run_id"] == parent["run_id"]
+    assert Path(child["cache_path"]).is_file()
+    assert Path(child["cache_path"]).stem == child["cache_key"]
+    assert (parent["status"], child["status"]) == ("ok", "ok")
+
+
 # --- compose uv-reinvoke path coverage ---
 #
 # Other tests in this file go through the auto-injecting `runner` fixture
