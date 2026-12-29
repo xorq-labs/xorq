@@ -24,6 +24,23 @@ from xorq.expr.udf import make_pandas_expr_udf
 from xorq.vendor import ibis
 
 
+def _introspectable_curry(func):
+    """Curry ``func`` and keep it a plain function to ``inspect`` and ``help``.
+
+    A ``toolz.curry`` object shows ``'__no__default__'`` for every argument not
+    yet given, and ``inspect.getsource`` refuses it. This wrapper is a real
+    function whose ``__wrapped__`` is ``func``, so the signature, source and
+    docstring are ``func``'s own. Calling it with some arguments still returns
+    a ``toolz.curry`` that takes the rest.
+    """
+
+    @functools.wraps(func)
+    def curried(*args, **kwargs):
+        return toolz.curry(func)(*args, **kwargs)
+
+    return curried
+
+
 @toolz.curry
 def fit_sklearn(df, target=None, *, cls, params):
     obj = cls(**dict(params))
@@ -318,7 +335,7 @@ class DeferredFitOther:
             raise ValueError(f"Unknown mode: {mode}. Must be 'transform' or 'predict'")
 
 
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_other_sklearn(
     expr,
     target,
@@ -330,6 +347,44 @@ def deferred_fit_other_sklearn(
     params=(),
     cache=None,
 ):
+    """Fit a scikit-learn estimator on ``expr`` and apply ``other`` to it, deferred.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. The fit runs once, on every row, when an
+        expression that uses the result is executed.
+    target : str
+        The column to fit against.
+    features : tuple of str
+        The input columns, in the order the estimator sees them. Pass them
+        explicitly: when empty, every column of ``expr`` is used, ``target``
+        included.
+    cls : type
+        The scikit-learn estimator class, built as ``cls(**dict(params))``.
+    other : callable
+        Called as ``other(model, df)`` with the fitted model and the
+        ``features`` columns of the rows to compute; returns one value per
+        row.
+    return_type : DataType
+        The type of the values ``other`` returns.
+    name_infix : str
+        Part of the generated UDF names, such as ``"predict"``.
+    params : tuple of (str, value) pairs
+        Settings for ``cls``, such as ``(("alpha", 1.0),)``. Each value is
+        passed to ``cls`` as given.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the computed column for the rows of
+        any table ``t`` that has the ``features`` columns. ``.deferred_model``
+        is the fitted model, pickled.
+
+    See ``deferred_fit_predict_sklearn`` for an example.
+    """
     return DeferredFitOther(
         expr=expr,
         target=target,
@@ -343,7 +398,7 @@ def deferred_fit_other_sklearn(
 
 
 # Begin specific deferred
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_transform(
     expr,
     features,
@@ -354,6 +409,44 @@ def deferred_fit_transform(
     name_infix="transform",
     cache=None,
 ):
+    """Fit with ``fit`` on ``expr`` and apply ``other`` to the model, deferred.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. The fit runs once, on every row, when an
+        expression that uses the result is executed.
+    features : tuple of str
+        The input columns, in the order the estimator sees them. Pass them
+        explicitly: when empty, every column of ``expr`` is used, ``target``
+        included.
+    fit : callable
+        Called as ``fit(df[features])``, or ``fit(df[features],
+        df[target])`` when ``target`` is given; returns the fitted model.
+    other : callable
+        Called as ``other(model, df)`` with the fitted model and the
+        ``features`` columns of the rows to compute; returns one value per
+        row.
+    return_type : DataType
+        The type of the values ``other`` returns.
+    target : str or None
+        A column passed to ``fit`` after the features, if the estimator
+        takes one.
+    name_infix : str
+        Part of the generated UDF names. Change it only to tell two models
+        apart that share ``cls`` and ``params``.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the computed column for the rows of
+        any table ``t`` that has the ``features`` columns. ``.deferred_model``
+        is the fitted model, pickled.
+
+    See ``deferred_fit_predict_sklearn`` for an example.
+    """
     return DeferredFitOther(
         expr=expr,
         target=target,
@@ -366,7 +459,7 @@ def deferred_fit_transform(
     )
 
 
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_predict(
     expr,
     target,
@@ -377,6 +470,43 @@ def deferred_fit_predict(
     name_infix=ResponseMethod.PREDICT,
     cache=None,
 ):
+    """Fit a scikit-learn estimator on ``expr`` and predict with it, deferred.
+
+    The same as ``deferred_fit_predict_sklearn``.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. The fit runs once, on every row, when an
+        expression that uses the result is executed.
+    target : str
+        The column to fit against.
+    features : tuple of str
+        The input columns, in the order the estimator sees them. Pass them
+        explicitly: when empty, every column of ``expr`` is used, ``target``
+        included.
+    cls : type
+        The scikit-learn estimator class, built as ``cls(**dict(params))``.
+    return_type : DataType
+        The type of the predicted column, such as ``dt.float64``.
+    params : tuple of (str, value) pairs
+        Settings for ``cls``, such as ``(("alpha", 1.0),)``. Each value is
+        passed to ``cls`` as given.
+    name_infix : str
+        Part of the generated UDF names. Change it only to tell two models
+        apart that share ``cls`` and ``params``.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the computed column for the rows of
+        any table ``t`` that has the ``features`` columns. ``.deferred_model``
+        is the fitted model, pickled.
+
+    See ``deferred_fit_predict_sklearn`` for an example.
+    """
     return DeferredFitOther(
         expr=expr,
         target=target,
@@ -389,7 +519,7 @@ def deferred_fit_predict(
     )
 
 
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_transform_sklearn(
     expr,
     target,
@@ -400,6 +530,42 @@ def deferred_fit_transform_sklearn(
     name_infix="transformed",
     cache=None,
 ):
+    """Fit a scikit-learn transformer on ``expr`` and transform with it, deferred.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. The fit runs once, on every row, when an
+        expression that uses the result is executed.
+    target : str
+        The column to fit against.
+    features : tuple of str
+        The input columns, in the order the estimator sees them. Pass them
+        explicitly: when empty, every column of ``expr`` is used, ``target``
+        included.
+    cls : type
+        The scikit-learn estimator class, built as ``cls(**dict(params))``.
+    return_type : DataType
+        The type of one row of what ``transform`` returns, such as
+        ``dt.Array(dt.float64)``.
+    params : tuple of (str, value) pairs
+        Settings for ``cls``, such as ``(("alpha", 1.0),)``. Each value is
+        passed to ``cls`` as given.
+    name_infix : str
+        Part of the generated UDF names. Change it only to tell two models
+        apart that share ``cls`` and ``params``.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the computed column for the rows of
+        any table ``t`` that has the ``features`` columns. ``.deferred_model``
+        is the fitted model, pickled.
+
+    See ``deferred_fit_predict_sklearn`` for an example.
+    """
     return DeferredFitOther(
         expr=expr,
         target=target,
@@ -412,7 +578,7 @@ def deferred_fit_transform_sklearn(
     )
 
 
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_predict_sklearn(
     expr,
     target,
@@ -423,6 +589,67 @@ def deferred_fit_predict_sklearn(
     name_infix=ResponseMethod.PREDICT,
     cache=None,
 ):
+    """Fit a scikit-learn estimator on ``expr`` and predict with it, deferred.
+
+    Nothing runs when this is called. The fit happens once, on every row of
+    ``expr``, when an expression that uses the model is executed.
+
+    Any argument may be given first and the rest later: a call with some
+    arguments returns a function that takes the others.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. Filter it to the rows to fit on before passing it.
+    target : str
+        The column to predict.
+    features : tuple of str
+        The input columns, in the order the estimator sees them. Pass them
+        explicitly: when empty, every column of ``expr`` is used, ``target``
+        included.
+    cls : type
+        The estimator class, such as ``sklearn.linear_model.Ridge``. It is
+        built as ``cls(**dict(params))``, then ``fit(expr[features],
+        expr[target])``, then ``predict``.
+    return_type : DataType
+        The type of the predicted column, such as ``dt.float64``.
+    params : tuple of (str, value) pairs
+        Settings for ``cls``, such as ``(("alpha", 1.0),)``. Each value is
+        passed to ``cls`` as given.
+    name_infix : str
+        Part of the generated UDF names. Change it only to tell two models
+        apart that share ``cls`` and ``params``.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the predicted column for the rows of
+        any table ``t`` that has the ``features`` columns, such as rows held
+        out from ``expr``. ``.deferred_model`` is the fitted model, pickled.
+
+    Examples
+    --------
+    >>> import xorq.api as xo
+    >>> import xorq.expr.datatypes as dt
+    >>> from sklearn.linear_model import Ridge
+    >>> t = xo.memtable(
+    ...     {"x": [1.0, 2.0, 3.0, 4.0], "y": [2.0, 4.0, 6.0, None]}
+    ... )
+    >>> known, unknown = t.filter(t.y.notnull()), t.filter(t.y.isnull())
+    >>> fitted = xo.deferred_fit_predict_sklearn(
+    ...     expr=known,
+    ...     target="y",
+    ...     features=("x",),
+    ...     cls=Ridge,
+    ...     return_type=dt.float64,
+    ...     params=(("alpha", 0.0),),
+    ... )
+    >>> scored = unknown.mutate(guess=fitted.deferred_other.on_expr(unknown))
+    >>> round(scored.execute().guess.item(), 6)
+    8.0
+    """
     return DeferredFitOther(
         expr=expr,
         target=target,
@@ -435,7 +662,7 @@ def deferred_fit_predict_sklearn(
     )
 
 
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_predict_proba_sklearn(
     expr,
     target,
@@ -446,6 +673,42 @@ def deferred_fit_predict_proba_sklearn(
     name_infix=ResponseMethod.PREDICT_PROBA,
     cache=None,
 ):
+    """Fit a scikit-learn classifier on ``expr`` and predict probabilities, deferred.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. The fit runs once, on every row, when an
+        expression that uses the result is executed.
+    target : str
+        The column to fit against.
+    features : tuple of str
+        The input columns, in the order the estimator sees them. Pass them
+        explicitly: when empty, every column of ``expr`` is used, ``target``
+        included.
+    cls : type
+        The scikit-learn estimator class, built as ``cls(**dict(params))``.
+    return_type : DataType
+        The type of one row's probabilities, one per class, such as
+        ``dt.Array(dt.float64)``.
+    params : tuple of (str, value) pairs
+        Settings for ``cls``, such as ``(("alpha", 1.0),)``. Each value is
+        passed to ``cls`` as given.
+    name_infix : str
+        Part of the generated UDF names. Change it only to tell two models
+        apart that share ``cls`` and ``params``.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the computed column for the rows of
+        any table ``t`` that has the ``features`` columns. ``.deferred_model``
+        is the fitted model, pickled.
+
+    See ``deferred_fit_predict_sklearn`` for an example.
+    """
     return DeferredFitOther(
         expr=expr,
         target=target,
@@ -458,7 +721,7 @@ def deferred_fit_predict_proba_sklearn(
     )
 
 
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_decision_function_sklearn(
     expr,
     target,
@@ -469,6 +732,44 @@ def deferred_fit_decision_function_sklearn(
     name_infix=ResponseMethod.DECISION_FUNCTION,
     cache=None,
 ):
+    """Fit a scikit-learn estimator on ``expr`` and score with it, deferred.
+
+    The scores are the fitted model's ``decision_function``.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. The fit runs once, on every row, when an
+        expression that uses the result is executed.
+    target : str
+        The column to fit against.
+    features : tuple of str
+        The input columns, in the order the estimator sees them. Pass them
+        explicitly: when empty, every column of ``expr`` is used, ``target``
+        included.
+    cls : type
+        The scikit-learn estimator class, built as ``cls(**dict(params))``.
+    return_type : DataType
+        The type of one row's scores, always a list (one score for a
+        binary classifier), such as ``dt.Array(dt.float64)``.
+    params : tuple of (str, value) pairs
+        Settings for ``cls``, such as ``(("alpha", 1.0),)``. Each value is
+        passed to ``cls`` as given.
+    name_infix : str
+        Part of the generated UDF names. Change it only to tell two models
+        apart that share ``cls`` and ``params``.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the computed column for the rows of
+        any table ``t`` that has the ``features`` columns. ``.deferred_model``
+        is the fitted model, pickled.
+
+    See ``deferred_fit_predict_sklearn`` for an example.
+    """
     return DeferredFitOther(
         expr=expr,
         target=target,
@@ -481,7 +782,7 @@ def deferred_fit_decision_function_sklearn(
     )
 
 
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_feature_importances_sklearn(
     expr,
     target,
@@ -492,6 +793,44 @@ def deferred_fit_feature_importances_sklearn(
     name_infix="feature_importances_",
     cache=None,
 ):
+    """Fit a scikit-learn estimator on ``expr`` and give its importances, deferred.
+
+    The computed values are the fitted model's ``feature_importances_`` as
+    a single list, in one row, whatever rows it is given.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. The fit runs once, on every row, when an
+        expression that uses the result is executed.
+    target : str
+        The column to fit against.
+    features : tuple of str
+        The input columns, in the order the estimator sees them. Pass them
+        explicitly: when empty, every column of ``expr`` is used, ``target``
+        included.
+    cls : type
+        The scikit-learn estimator class, built as ``cls(**dict(params))``.
+    return_type : DataType
+        The type of the list, such as ``dt.Array(dt.float64)``.
+    params : tuple of (str, value) pairs
+        Settings for ``cls``, such as ``(("alpha", 1.0),)``. Each value is
+        passed to ``cls`` as given.
+    name_infix : str
+        Part of the generated UDF names. Change it only to tell two models
+        apart that share ``cls`` and ``params``.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the computed column for the rows of
+        any table ``t`` that has the ``features`` columns. ``.deferred_model``
+        is the fitted model, pickled.
+
+    See ``deferred_fit_predict_sklearn`` for an example.
+    """
     return DeferredFitOther(
         expr=expr,
         target=target,
@@ -504,10 +843,43 @@ def deferred_fit_feature_importances_sklearn(
     )
 
 
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_transform_series_sklearn(
     expr, col, cls, return_type, params=(), name="transformed", cache=None
 ):
+    """Fit a scikit-learn transformer on one column and transform it, deferred.
+
+    For transformers that take a single column, such as ``TfidfVectorizer``.
+    Each row's result is a list: ``transform(...).toarray()`` row by row.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. The fit runs once, on every row, when an
+        expression that uses the result is executed.
+    col : str
+        The column to fit on and transform.
+    cls : type
+        The scikit-learn estimator class, built as ``cls(**dict(params))``.
+    return_type : DataType
+        The type of one row's list, such as ``dt.Array(dt.float64)``.
+    params : tuple of (str, value) pairs
+        Settings for ``cls``, such as ``(("alpha", 1.0),)``. Each value is
+        passed to ``cls`` as given.
+    name : str
+        Part of the generated UDF names.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the computed column for the rows of
+        any table ``t`` that has ``col``. ``.deferred_model``
+        is the fitted model, pickled.
+
+    See ``deferred_fit_predict_sklearn`` for an example.
+    """
     return DeferredFitOther(
         expr=expr,
         target=None,
@@ -520,10 +892,42 @@ def deferred_fit_transform_series_sklearn(
     )
 
 
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_transform_series_sklearn_encoded(
     expr, col, cls, params=(), name="transformed_encoded", cache=None
 ):
+    """Fit a scikit-learn transformer on one column and transform it, deferred.
+
+    Like ``deferred_fit_transform_series_sklearn``, but each row is a list of
+    ``{key, value}`` structs named by the transformer's output features, so
+    the type is fixed before the fit.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. The fit runs once, on every row, when an
+        expression that uses the result is executed.
+    col : str
+        The column to fit on and transform.
+    cls : type
+        The scikit-learn estimator class, built as ``cls(**dict(params))``.
+    params : tuple of (str, value) pairs
+        Settings for ``cls``, such as ``(("alpha", 1.0),)``. Each value is
+        passed to ``cls`` as given.
+    name : str
+        Part of the generated UDF names.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the computed column for the rows of
+        any table ``t`` that has ``col``. ``.deferred_model``
+        is the fitted model, pickled.
+
+    See ``deferred_fit_predict_sklearn`` for an example.
+    """
     return DeferredFitOther(
         expr=expr,
         target=None,
@@ -536,10 +940,47 @@ def deferred_fit_transform_series_sklearn_encoded(
     )
 
 
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_transform_sklearn_struct(
     expr, features, cls, params=(), target=None, name_infix="transformed", cache=None
 ):
+    """Fit a scikit-learn transformer on ``expr`` and transform with it, deferred.
+
+    Each row's result is a struct with one field per output column. The
+    fields are worked out now, from an unfitted ``cls(**dict(params))``.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. The fit runs once, on every row, when an
+        expression that uses the result is executed.
+    features : tuple of str
+        The input columns, in the order the estimator sees them. Pass them
+        explicitly: when empty, every column of ``expr`` is used, ``target``
+        included.
+    cls : type
+        The scikit-learn estimator class, built as ``cls(**dict(params))``.
+    params : tuple of (str, value) pairs
+        Settings for ``cls``, such as ``(("alpha", 1.0),)``. Each value is
+        passed to ``cls`` as given.
+    target : str or None
+        A column passed to ``fit`` after the features, if the estimator
+        takes one.
+    name_infix : str
+        Part of the generated UDF names. Change it only to tell two models
+        apart that share ``cls`` and ``params``.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the computed column for the rows of
+        any table ``t`` that has the ``features`` columns. ``.deferred_model``
+        is the fitted model, pickled.
+
+    See ``deferred_fit_predict_sklearn`` for an example.
+    """
     structer = Structer.from_instance_expr(cls(**dict(params)), expr, features=features)
     return DeferredFitOther(
         expr=expr,
@@ -553,7 +994,7 @@ def deferred_fit_transform_sklearn_struct(
     )
 
 
-@toolz.curry
+@_introspectable_curry
 def deferred_fit_transform_sklearn_encoded(
     expr,
     features,
@@ -563,6 +1004,43 @@ def deferred_fit_transform_sklearn_encoded(
     name_infix="transformed_encoded",
     cache=None,
 ):
+    """Fit a scikit-learn transformer on ``expr`` and transform with it, deferred.
+
+    Each row is a list of ``{key, value}`` structs named by the transformer's
+    ``get_feature_names_out()``, so the type is fixed before the fit.
+
+    Parameters
+    ----------
+    expr : ir.Table
+        The training rows. The fit runs once, on every row, when an
+        expression that uses the result is executed.
+    features : tuple of str
+        The input columns, in the order the estimator sees them. Pass them
+        explicitly: when empty, every column of ``expr`` is used, ``target``
+        included.
+    cls : type
+        The scikit-learn estimator class, built as ``cls(**dict(params))``.
+    params : tuple of (str, value) pairs
+        Settings for ``cls``, such as ``(("alpha", 1.0),)``. Each value is
+        passed to ``cls`` as given.
+    target : str or None
+        A column passed to ``fit`` after the features, if the estimator
+        takes one.
+    name_infix : str
+        Part of the generated UDF names. Change it only to tell two models
+        apart that share ``cls`` and ``params``.
+    cache : Cache or None
+        Where to keep the fitted model, so that executing again does not refit.
+
+    Returns
+    -------
+    DeferredFitOther
+        ``.deferred_other.on_expr(t)`` is the computed column for the rows of
+        any table ``t`` that has the ``features`` columns. ``.deferred_model``
+        is the fitted model, pickled.
+
+    See ``deferred_fit_predict_sklearn`` for an example.
+    """
     return DeferredFitOther(
         expr=expr,
         features=list(features),

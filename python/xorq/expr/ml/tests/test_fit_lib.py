@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import pickle
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from xorq.common.utils.defer_utils import (
     deferred_read_parquet,
 )
 from xorq.common.utils.graph_utils import walk_nodes
+from xorq.expr.ml import fit_lib
 from xorq.expr.ml.fit_lib import (
     DeferredFitOther,
     kv_encode_output,
@@ -94,6 +96,72 @@ def test_deferred_fit_predict_linear_regression_multi_into_backend():
     predict_expr_udf = instance.deferred_other
     predicted = t.mutate(predict_expr_udf.on_expr(t)).execute()
     assert not predicted.empty
+
+
+DEFERRED_FIT_NAMES = (
+    "deferred_fit_other_sklearn",
+    "deferred_fit_transform",
+    "deferred_fit_predict",
+    "deferred_fit_transform_sklearn",
+    "deferred_fit_predict_sklearn",
+    "deferred_fit_predict_proba_sklearn",
+    "deferred_fit_decision_function_sklearn",
+    "deferred_fit_feature_importances_sklearn",
+    "deferred_fit_transform_series_sklearn",
+    "deferred_fit_transform_series_sklearn_encoded",
+    "deferred_fit_transform_sklearn_struct",
+    "deferred_fit_transform_sklearn_encoded",
+)
+
+
+def test_deferred_fit_names_cover_every_public_deferred_fit():
+    public = tuple(name for name in vars(fit_lib) if name.startswith("deferred_fit_"))
+
+    assert sorted(public) == sorted(DEFERRED_FIT_NAMES)
+
+
+@pytest.mark.parametrize("name", DEFERRED_FIT_NAMES)
+def test_deferred_fit_introspects_as_its_function(name):
+    function = getattr(fit_lib, name)
+    signature = inspect.signature(function)
+    source = inspect.getsource(function)
+    documented = frozenset(
+        line.split(" : ")[0] for line in inspect.getdoc(function).splitlines()
+    )
+    undocumented = tuple(
+        parameter for parameter in signature.parameters if parameter not in documented
+    )
+
+    assert "__no__default__" not in str(signature)
+    assert f"def {name}(" in source
+    assert undocumented == ()
+
+
+def test_deferred_fit_predict_sklearn_keeps_its_required_arguments():
+    signature = inspect.signature(deferred_fit_predict_sklearn)
+    required = tuple(
+        name
+        for name, parameter in signature.parameters.items()
+        if parameter.default is inspect.Parameter.empty
+    )
+
+    assert required == ("expr", "target", "features", "cls", "return_type")
+
+
+def test_deferred_fit_predict_sklearn_partial_call_takes_the_rest():
+    t = xo.memtable({"x": [1.0, 2.0, 3.0, 4.0], "y": [2.0, 4.0, 6.0, None]})
+    (known, unknown) = (t.filter(t.y.notnull()), t.filter(t.y.isnull()))
+    partial = deferred_fit_predict_sklearn(
+        cls=sk_linear_model.Ridge,
+        return_type=dt.float64,
+        params=(("alpha", 0.0),),
+    )
+
+    fitted = partial(known, "y", ("x",))
+    scored = unknown.mutate(guess=fitted.deferred_other.on_expr(unknown)).execute()
+
+    assert isinstance(fitted, DeferredFitOther)
+    assert scored.guess.tolist() == pytest.approx([8.0])
 
 
 def test_tee_inside_udf_training_expr_writes_on_execution(tmp_path: Path) -> None:
