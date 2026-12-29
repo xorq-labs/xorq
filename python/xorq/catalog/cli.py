@@ -3381,7 +3381,7 @@ def _record_catalog(rl, catalog, entries):
         )
     except Exception:
         return
-    rl.record(entry_hashes=",".join(hashes))
+    rl.record(entry_hashes=list(hashes))
 
 
 def _reinvoke_and_log(ctx, catalog, entries, span, rl):

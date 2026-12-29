@@ -993,7 +993,7 @@ def test_run_cached_records_the_parquet_it_wrote_and_the_catalog(
     assert warm_meta["cache_key"] == cold_meta["cache_key"]
     for meta in (cold_meta, warm_meta):
         assert Path(meta["catalog_path"]) == Path(catalog_path)
-        assert meta["entry_hashes"] == source_name
+        assert meta["entry_hashes"] == [source_name]
         assert meta["entries"] == "src"
 
 
@@ -1014,7 +1014,7 @@ def test_run_records_the_catalog_and_no_cache_key(
 
     meta = _newest_run(runs_dir, entries).read_meta()
     assert Path(meta["catalog_path"]) == Path(catalog_path)
-    assert meta["entry_hashes"] == f"{source_name},{transform_name}"
+    assert meta["entry_hashes"] == [source_name, transform_name]
     assert "cache_key" not in meta
 
 
@@ -1092,7 +1092,7 @@ def test_a_reinvoked_run_cached_adopts_its_childs_cache_key(
         parent_meta["cache_hit"],
         parent_meta["cache_path"],
     ) == ("child-key", False, "/c/k")
-    assert parent_meta["entry_hashes"] == source_name
+    assert parent_meta["entry_hashes"] == [source_name]
 
 
 def test_bookkeeping_never_fails_a_run(
