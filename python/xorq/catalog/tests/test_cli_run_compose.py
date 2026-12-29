@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import subprocess
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -13,7 +12,6 @@ import pytest
 from click.testing import CliRunner
 
 import xorq.api as xo
-import xorq.config
 from xorq.catalog import cli as cli_mod
 from xorq.catalog import zip_utils
 from xorq.catalog.catalog import Catalog
@@ -29,9 +27,6 @@ from xorq.catalog.tests.conftest import git_storage_only
 from xorq.cli import cli as top_cli
 from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.common.utils.logging_utils import (
-    PARENT_RUN_ID_ENV,
-    RUN_ID_ENV,
-    RunLogger,
     Runs,
 )
 from xorq.ibis_yaml.enums import DumpFiles
@@ -1034,65 +1029,6 @@ def test_a_run_of_an_unknown_entry_records_the_catalog_without_hashes(
     assert meta["status"] == "error"
     assert Path(meta["catalog_path"]) == Path(catalog_path)
     assert "entry_hashes" not in meta
-
-
-def test_a_reinvoked_run_cached_adopts_its_childs_cache_key(
-    catalog_with_source_and_transform, monkeypatch, tmp_path
-):
-    """The re-invoked process executes, so the cache key is in its record: it
-    is handed the parent's run ID and the ID to record under, and the parent's
-    meta.json takes the key from that record."""
-    runs_dir = tmp_path / "runs"
-    monkeypatch.setattr(
-        "xorq.common.utils.logging_utils.get_xorq_runs_dir", lambda: runs_dir
-    )
-    captured = {}
-
-    def child(*args, **kwargs):
-        """Stand in for the re-invoked xorq: record a cached run as its child."""
-        env = dict(kwargs["env_overrides"])
-        with pytest.MonkeyPatch.context() as mp:
-            # env_config is built from the environment at import
-            mp.setattr(
-                "xorq.config.env_config",
-                xorq.config.env_config.clone(
-                    **{name: env[name] for name in (PARENT_RUN_ID_ENV, RUN_ID_ENV)}
-                ),
-            )
-            # a new process has not taken its assigned ID yet
-            mp.setattr(
-                "xorq.common.utils.logging_utils._assigned_run_id_taken",
-                threading.Event(),
-            )
-            with RunLogger.from_expr_hash("src") as rl:
-                rl.record(cache_key="child-key", cache_hit=False, cache_path="/c/k")
-        captured["child_run_id"] = rl.run_id
-
-    monkeypatch.setattr(
-        "xorq.ibis_yaml.packager.uv_tool_run", _fake_uv_tool_run(side_effect=child)
-    )
-    monkeypatch.setattr(
-        cli_mod, "_resolve_single_entry", _must_not_call("_resolve_single_entry")
-    )
-
-    catalog_path, source_name, _ = catalog_with_source_and_transform
-    result = CliRunner().invoke(
-        cli, ["--path", catalog_path, "run-cached", "src", "--cache-dir", str(tmp_path)]
-    )
-    assert result.exit_code == 0, result.output
-
-    (parent_meta,) = (
-        meta
-        for run in Runs(expr_dir=runs_dir / "src").runs
-        if "parent_run_id" not in (meta := run.read_meta())
-    )
-    assert parent_meta["child_run_id"] == captured["child_run_id"]
-    assert (
-        parent_meta["cache_key"],
-        parent_meta["cache_hit"],
-        parent_meta["cache_path"],
-    ) == ("child-key", False, "/c/k")
-    assert parent_meta["entry_hashes"] == [source_name]
 
 
 def test_bookkeeping_never_fails_a_run(

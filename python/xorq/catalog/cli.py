@@ -3386,7 +3386,6 @@ def _record_catalog(rl, catalog, entries):
 
 def _reinvoke_and_log(ctx, catalog, entries, span, rl):
     """Reinvoke the current Click command in the entries' pinned env and log metrics."""
-    from xorq.common.utils.logging_utils import new_run_id  # noqa: PLC0415
     from xorq.common.utils.profile_utils import timed  # noqa: PLC0415
 
     # The outer span sets no ``kind`` on this path; the re-invoked process's
@@ -3403,23 +3402,18 @@ def _reinvoke_and_log(ctx, catalog, entries, span, rl):
         *forwarded,
         "--use-this-venv",
     )
-    # chosen here, so the parent reads the child's record without searching
-    # for it; handed down in the environment for `_share_sessions_env`'s reason
-    child_run_id = new_run_id()
-    try:
-        with (
-            timed() as get_elapsed,
-            _uv_reinvoke_xorq_cli(
-                catalog,
-                entries,
-                *inner_cmd,
-                env_overrides=(*_share_sessions_env(ctx), *rl.child_env(child_run_id)),
-            ),
-        ):
-            pass
-    finally:
-        # the child executed, so what the run found is in its record
-        rl.adopt_child(child_run_id)
+    # the child records this run as its parent; what it finds (the cache
+    # fields included) stays in its own record
+    with (
+        timed() as get_elapsed,
+        _uv_reinvoke_xorq_cli(
+            catalog,
+            entries,
+            *inner_cmd,
+            env_overrides=(*_share_sessions_env(ctx), *rl.child_env()),
+        ),
+    ):
+        pass
 
     span_prefix = f"catalog_{ctx.info_name.replace('-', '_')}"
     _log_run_metrics(
