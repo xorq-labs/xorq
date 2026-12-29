@@ -1031,6 +1031,41 @@ def test_a_run_of_an_unknown_entry_records_the_catalog_without_hashes(
     assert "entry_hashes" not in meta
 
 
+@git_storage_only
+def test_a_failed_run_cached_records_no_cache_key(
+    runner, catalog_with_source_and_transform, tmp_path
+):
+    """A cache node materialized before the run's own, here by --code while
+    the entry loads, is not the run's: when the run then fails, its record
+    names no cache node, though the event is in its log."""
+    catalog_path, _, _ = catalog_with_source_and_transform
+    runs_dir, side = tmp_path / "runs", tmp_path / "side"
+    # the run's cache directory is a file, so writing the run's node fails
+    (cache_dir := tmp_path / "cache").write_text("")
+    code = (
+        "source.limit(source.cache(xo.ParquetSnapshotCache.from_kwargs("
+        f"base_path={str(side)!r})).count().execute())"
+    )
+    args = ("--path", catalog_path, "run-cached", "src", "--use-this-venv")
+    with patch(
+        "xorq.common.utils.logging_utils.get_xorq_runs_dir", return_value=runs_dir
+    ):
+        result = runner.invoke(
+            cli, [*args, "-c", code, "--cache-dir", str(cache_dir), "-o", "-"]
+        )
+    assert result.exit_code != 0
+
+    (run,) = Runs(expr_dir=runs_dir / "src").runs
+    meta = run.read_meta()
+    assert meta["status"] == "error"
+    assert not {"cache_key", "cache_hit", "cache_path"} & set(meta)
+    # the side node was written and logged at depth 0
+    (written,) = side.rglob("*.parquet")
+    log = (run.run_dir / "run.jsonl").read_text()
+    assert f'"key": "{written.stem}"' in log
+    assert '"depth": 0' in log
+
+
 def test_bookkeeping_never_fails_a_run(
     runner, catalog_with_source_and_transform, monkeypatch, tmp_path
 ):

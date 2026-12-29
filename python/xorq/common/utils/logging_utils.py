@@ -271,8 +271,15 @@ class RunLogger:
         """Log every cache node materialized in this context, and record the
         outermost one as the run's, the node holding the run's result: the
         last event at depth 0 (`xorq.caching.observe_cache_events`).
+
+        Recorded only when the context exits without raising: a depth-0
+        event can come before the run's own node (one materialized while the
+        expression loads, say), and a run that fails before its own node
+        reports would leave that one standing. Every event is logged either way.
         """
         from xorq.caching import observe_cache_events  # noqa: PLC0415
+
+        depth_0 = []
 
         def sink(event):
             self.log_event(
@@ -280,14 +287,17 @@ class RunLogger:
                 {"key": event.key, "path": event.path, "depth": event.depth},
             )
             if event.depth == 0:
-                self.record(
-                    cache_key=event.key,
-                    cache_hit=event.hit,
-                    cache_path=event.path,
-                )
+                depth_0.append(event)
 
         with observe_cache_events(sink):
             yield
+        if depth_0:
+            event = depth_0[-1]
+            self.record(
+                cache_key=event.key,
+                cache_hit=event.hit,
+                cache_path=event.path,
+            )
 
     def child_env(self) -> tuple[tuple[str, str], ...]:
         """Environment overrides for a process this run re-invokes: this run's
