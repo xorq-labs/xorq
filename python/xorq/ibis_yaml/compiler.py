@@ -1290,7 +1290,7 @@ class ExprDumper:
                 # wrapper: one source, as in a run, keys them alike. The
                 # is_connected filter is defensive and no test reaches it: an
                 # opened connection holds a bundled table, whose rehydration
-                # connects it, so none is seen unconnected after a load
+                # connects it, and no load was found leaving one unconnected
                 connected = {
                     id(con): con.connected_backend
                     for con in opened.values()
