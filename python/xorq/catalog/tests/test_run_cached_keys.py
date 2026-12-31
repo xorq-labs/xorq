@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -31,6 +32,7 @@ from xorq.catalog.tests.conftest import git_storage_only
 from xorq.common.enums import ProvenanceField
 from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.common.utils.graph_utils import walk_nodes
+from xorq.common.utils.logging_utils import Runs
 from xorq.common.utils.provenance_utils import read_parquet_provenance
 from xorq.expr.relations import CachedNode, RemoteTable
 
@@ -502,3 +504,85 @@ def test_a_keyed_run_writes_below_the_entrys_own_cache(
 
     (value,) = written
     assert not walk_nodes(CachedNode, value)
+
+
+def _invoke_logged(
+    runner: CliRunner, runs_dir: Path, catalog_path: str, cache_dir: Path, *flags: str
+) -> tuple[Result, dict]:
+    with patch(
+        "xorq.common.utils.logging_utils.get_xorq_runs_dir", return_value=runs_dir
+    ):
+        result = runner.invoke(
+            cli,
+            ["--path", catalog_path, "run-cached", "subject", "--cache-type"]
+            + ["snapshot", "--cache-dir", str(cache_dir), *flags, "-o", "-"],
+        )
+    return result, Runs(expr_dir=runs_dir / "subject").runs[0].read_meta()
+
+
+@pytest.mark.parametrize("own_cache", (False, True), ids=("bare", "own-cache"))
+def test_a_keyed_run_records_the_key_it_printed(
+    runner: CliRunner, catalog_path: str, tmp_path: Path, own_cache: bool
+) -> None:
+    """meta.json names the key and parquet the stderr lines do, which are the
+    entry's recorded key: the keyed path reports through the run log as
+    `Cache.set_default` does."""
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    expr = _fuses(catalog, tmp_path)
+    if own_cache:
+        expr = expr.cache(
+            ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "built-with")
+        )
+    entry = catalog.add(expr, aliases=("subject",))
+    cache_dir = tmp_path / "cache"
+
+    result, meta = _invoke_logged(
+        runner, tmp_path / "runs", catalog_path, cache_dir, "-f", "csv"
+    )
+
+    assert result.exit_code == 0, result.output
+    (path,) = cache_dir.rglob("*.parquet")
+    assert meta["cache_key"] == entry.projected_cache_key.key
+    assert meta["cache_path"] == str(path)
+    assert f"Cache key: {meta['cache_key']}\n" in result.stderr
+    assert f"Cache path: {path}\n" in result.stderr
+
+
+@pytest.mark.parametrize("side_cache", (False, True), ids=("bare", "side-cache"))
+def test_a_failed_keyed_run_records_no_cache_key(
+    runner: CliRunner,
+    catalog_path: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side_cache: bool,
+) -> None:
+    """A keyed write that fails records no cache node, even after a cache node
+    --code materialized at depth 0 while the entry loaded."""
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    catalog.add(_fuses(catalog, tmp_path), aliases=("subject",))
+    cache_dir, side = tmp_path / "cache", tmp_path / "side"
+    put = ParquetStorage.put
+
+    def put_fails_in_cache_dir(
+        self: ParquetStorage, *args: object, **kwargs: object
+    ) -> object:
+        if Path(self.base_path).is_relative_to(cache_dir):
+            raise OSError("disk full")
+        return put(self, *args, **kwargs)
+
+    monkeypatch.setattr(ParquetStorage, "put", put_fails_in_cache_dir)
+    code = (
+        "source.limit(source.cache(xo.ParquetSnapshotCache.from_kwargs("
+        f"base_path={str(side)!r})).count().execute())"
+    )
+    flags = ("-c", code) if side_cache else ()
+
+    result, meta = _invoke_logged(
+        runner, tmp_path / "runs", catalog_path, cache_dir, *flags
+    )
+
+    assert result.exit_code != 0
+    assert "disk full" in result.output
+    assert meta["status"] == "error"
+    assert not {"cache_key", "cache_hit", "cache_path"} & set(meta)
+    assert bool(list(side.rglob("*.parquet"))) is side_cache

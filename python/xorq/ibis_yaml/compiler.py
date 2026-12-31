@@ -1287,7 +1287,10 @@ class ExprDumper:
                 )
                 # a table the load rehydrated through a lazy connection
                 # belongs to the backend inside it, its sibling reads to the
-                # wrapper: one source, as in a run, keys them alike
+                # wrapper: one source, as in a run, keys them alike. The
+                # is_connected filter is defensive and no test reaches it: an
+                # opened connection holds a bundled table, whose rehydration
+                # connects it, so none is seen unconnected after a load
                 connected = {
                     id(con): con.connected_backend
                     for con in opened.values()

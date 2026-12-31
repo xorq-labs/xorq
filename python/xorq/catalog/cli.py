@@ -3784,7 +3784,11 @@ def _run_keyed_snapshot(
     ``cache_keys`` the entry recorded, whatever the run's fuse choice or
     connection sharing. The rows written are the fused (or, with
     ``--no-fuse``, the unfused) expression's, which are the same rows.
-    Prints the key and the parquet path to stderr.
+    Prints the key and the parquet path to stderr. The write happens here,
+    before the run writes its output, so a run that then fails (an output
+    path it cannot open) leaves the parquet and those lines, while the run's
+    meta.json, which records a cache node only for a run that succeeds, names
+    none; the event is in its run.jsonl.
     """
     from xorq.common.utils.provenance_utils import (  # noqa: PLC0415
         build_provenance_metadata,
