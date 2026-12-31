@@ -2,6 +2,7 @@ import json
 import logging
 import logging.handlers
 import pathlib
+from contextlib import contextmanager
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,7 +10,11 @@ import structlog
 from opentelemetry.trace import StatusCode
 from structlog.testing import LogCapture
 
+import xorq.api as xo
+import xorq.config
+from xorq.caching import CacheEvent, ParquetSnapshotCache, report_cache_event
 from xorq.common.utils.logging_utils import (
+    PARENT_RUN_ID_ENV,
     RunLogger,
     _NullRunLogger,
     get_log_path,
@@ -22,9 +27,31 @@ def fixture_log_output():
     return LogCapture()
 
 
+@contextmanager
+def _structlog_configured(**config):
+    # structlog's configuration is process-wide: put it back, or every later
+    # test in this worker logs into this test's LogCapture instead of stdlib
+    # logging, and a `caplog` assertion elsewhere sees nothing
+    saved = structlog.get_config()
+    structlog.configure(**config)
+    try:
+        yield
+    finally:
+        structlog.configure(**saved)
+
+
 @pytest.fixture(autouse=True)
 def fixture_configure_structlog(log_output):
-    structlog.configure(processors=[log_output])
+    with _structlog_configured(processors=[log_output]):
+        yield
+
+
+def test_structlog_configuration_is_put_back(log_output):
+    before = structlog.get_config()
+    with _structlog_configured(processors=[LogCapture()]):
+        assert structlog.get_config()["processors"] != before["processors"]
+
+    assert structlog.get_config()["processors"] == before["processors"]
 
 
 def _has_event(events, event_name):
@@ -205,3 +232,136 @@ def test_null_run_logger_is_noop():
     nrl.log_event("x", {"a": 1})
     nrl.log_span_event(MagicMock(), "x", {"a": 1})
     nrl.finalize(status="ok", span_context=None, error=None)
+
+
+def test_record_lands_in_meta_and_a_later_value_replaces(tmp_path):
+    with RunLogger.from_expr_hash("hash5", runs_dir=tmp_path) as rl:
+        rl.record(catalog_path="/a", cache_hit=False)
+        rl.record(cache_hit=True)
+
+    meta = json.loads((rl.run_dir / "meta.json").read_text())
+    assert meta["catalog_path"] == "/a"
+    assert meta["cache_hit"] is True
+
+
+def test_record_cache_events_logs_each_and_records_the_last_at_depth_zero(tmp_path):
+    # a node materialized before the outermost one, then the outermost, then
+    # a node reached while the outermost was being filled
+    before = CacheEvent(key="inner-key", hit=True, path="/c/inner-key.parquet")
+    outer = CacheEvent(key="outer-key", hit=False, path="/c/outer-key.parquet")
+    during = CacheEvent(key="nested-key", hit=False, path="/c/n.parquet", depth=1)
+    with RunLogger.from_expr_hash("hash6", runs_dir=tmp_path) as rl:
+        with rl.record_cache_events():
+            for event in (before, outer, during):
+                report_cache_event(event)
+        # outside the context nothing is listening
+        report_cache_event(CacheEvent(key="unobserved-key", hit=True))
+
+    events = [
+        json.loads(line) for line in (rl.run_dir / "run.jsonl").read_text().splitlines()
+    ]
+    assert [(e["event"], e["key"], e["depth"]) for e in events] == [
+        ("cache.hit", "inner-key", 0),
+        ("cache.miss", "outer-key", 0),
+        ("cache.miss", "nested-key", 1),
+    ]
+    meta = json.loads((rl.run_dir / "meta.json").read_text())
+    assert (meta["cache_key"], meta["cache_hit"], meta["cache_path"]) == (
+        "outer-key",
+        False,
+        "/c/outer-key.parquet",
+    )
+
+
+def test_a_cache_node_that_fails_to_fill_records_no_cache_key(tmp_path):
+    # its parquet directory is a file, so writing the artifact fails
+    (base := tmp_path / "parquet").write_text("")
+    cache = ParquetSnapshotCache.from_kwargs(base_path=base)
+    expr = xo.memtable({"a": [1, 2]}).cache(cache)
+    with RunLogger.from_expr_hash("hash16", runs_dir=tmp_path) as rl:
+        with rl.record_cache_events(), pytest.raises(NotADirectoryError):
+            expr.execute()
+        rl.record(probe=True)
+
+    meta = _meta(rl)
+    assert meta["probe"] is True
+    assert not {"cache_key", "cache_hit", "cache_path"} & set(meta)
+
+
+def test_a_run_without_cache_events_records_no_cache_key(tmp_path):
+    with RunLogger.from_expr_hash("hash7", runs_dir=tmp_path) as rl:
+        with rl.record_cache_events():
+            pass
+
+    meta = json.loads((rl.run_dir / "meta.json").read_text())
+    assert not {"cache_key", "cache_hit", "cache_path"} & set(meta)
+
+
+def _as_child_of(monkeypatch, parent_run_id):
+    """Run as a process re-invoked by *parent_run_id*: ``env_config`` is built
+    from the environment at import."""
+    monkeypatch.setattr(
+        "xorq.config.env_config",
+        xorq.config.env_config.clone(**{PARENT_RUN_ID_ENV: parent_run_id}),
+    )
+
+
+def _meta(rl):
+    return json.loads((rl.run_dir / "meta.json").read_text())
+
+
+def test_from_expr_hash_records_the_parent_run_id_on_every_run(tmp_path, monkeypatch):
+    _as_child_of(monkeypatch, "parent-id")
+    with RunLogger.from_expr_hash("hash8", runs_dir=tmp_path) as first:
+        pass
+    # a property of the process, not of one run
+    with RunLogger.from_expr_hash("hash17", runs_dir=tmp_path) as second:
+        pass
+
+    assert _meta(first)["parent_run_id"] == "parent-id"
+    assert _meta(second)["parent_run_id"] == "parent-id"
+    assert first.run_id != second.run_id
+
+
+def test_a_run_with_no_parent_records_no_parent_run_id(tmp_path, monkeypatch):
+    _as_child_of(monkeypatch, "")
+    with RunLogger.from_expr_hash("hash11", runs_dir=tmp_path) as rl:
+        pass
+
+    assert "parent_run_id" not in _meta(rl)
+
+
+def test_child_env_hands_down_this_runs_id_only(tmp_path):
+    with RunLogger.from_expr_hash("hash12", runs_dir=tmp_path) as rl:
+        env = dict(rl.child_env())
+
+    assert env == {PARENT_RUN_ID_ENV: rl.run_id}
+
+
+def test_null_run_logger_accepts_the_recording_calls():
+    rl = _NullRunLogger()
+    rl.record(cache_key="k")
+    with rl.record_cache_events():
+        pass
+    assert rl.child_env() == ()
+
+
+@pytest.mark.parametrize(
+    "exc",
+    (
+        pytest.param(KeyboardInterrupt(), id="interrupt"),
+        pytest.param(RuntimeError(""), id="no-message"),
+    ),
+)
+def test_any_raise_records_an_error_and_no_cache_node(tmp_path, exc):
+    """The status and the cache fields agree on what failed."""
+    with pytest.raises(type(exc)):
+        with RunLogger.from_expr_hash("hash19", runs_dir=tmp_path) as rl:
+            with rl.record_cache_events():
+                report_cache_event(CacheEvent(key="k", hit=False, path="/c/k"))
+                raise exc
+
+    meta = _meta(rl)
+    assert meta["status"] == "error"
+    assert meta["error"]
+    assert not {"cache_key", "cache_hit", "cache_path"} & set(meta)
