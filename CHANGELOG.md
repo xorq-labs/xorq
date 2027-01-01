@@ -8,6 +8,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Details
 
+## [0.6.0] - 2026-12-29
+### Details
+#### Upgrade notes
+- **Breaking:** the `node_hash` of every window node, and of every node above one, changes. A hash copied from an older build's `expr.yaml` or lineage (`--to-unbind-hash`, `serve-unbound`) reports "found no node"; rebuild to get current hashes. Build hashes and cache keys do not change ([#2838](https://github.com/xorq-labs/xorq/pull/2838)).
+- Older builds still load, but one that holds a RANGE or one-sided window frame can reload it with the wrong frame, as before. Rebuild those builds ([#2838](https://github.com/xorq-labs/xorq/pull/2838)).
+- Builds now record format version 3. xorq 0.5.3 and 0.5.4 refuse them with `BuildFormatVersionError`, so upgrade every reader of a shared catalog before writing to it with 0.6.0 ([#2832](https://github.com/xorq-labs/xorq/pull/2832), [#2838](https://github.com/xorq-labs/xorq/pull/2838)).
+- A snapshot cache raises `SessionTableCollisionError` when two live sessions produce one key, even if both hold the same rows. This includes an expression and its own loaded build, or one build loaded twice, in the same process ([#2830](https://github.com/xorq-labs/xorq/pull/2830), [#2842](https://github.com/xorq-labs/xorq/pull/2842)).
+- A postgres cache key refuses an unqualified table name that another schema also holds; pass `database=<schema>`. The qualified name has its own key, so that cache starts cold ([#2815](https://github.com/xorq-labs/xorq/pull/2815)).
+- `xorq catalog replay --rebuild` keeps the ops that `--code` produced instead of evaluating the code again ([#2839](https://github.com/xorq-labs/xorq/pull/2839)).
+- A run's `meta.json` records `status` `error` on any raise, including Ctrl-C or an exception with no message, where 0.5.4 recorded `ok` ([#2869](https://github.com/xorq-labs/xorq/pull/2869)).
+
+#### Changed
+- Authenticate GCP jobs with workload identity federation by @dlovell in [#2829](https://github.com/xorq-labs/xorq/pull/2829)
+- Rewrite What is Xorq? around the five-payment story by @hussainsultan in [#2834](https://github.com/xorq-labs/xorq/pull/2834)
+- Expr.yaml stores each pickle once by @hussainsultan in [#2832](https://github.com/xorq-labs/xorq/pull/2832)
+- Record the cache key and catalog in a run's meta.json by @hussainsultan in [#2843](https://github.com/xorq-labs/xorq/pull/2843)
+
+#### Fixed
+- Fix CSS issues found in a full-site sweep by @hussainsultan in [#2825](https://github.com/xorq-labs/xorq/pull/2825)
+- Fix broken reference links and fragments by @hussainsultan in [#2814](https://github.com/xorq-labs/xorq/pull/2814)
+- Redact credentials from source locations in error messages by @hussainsultan in [#2805](https://github.com/xorq-labs/xorq/pull/2805)
+- Load a join of one relation to itself by @hussainsultan in [#2827](https://github.com/xorq-labs/xorq/pull/2827)
+- Qualify the cache-key table lookup with its schema by @hussainsultan in [#2815](https://github.com/xorq-labs/xorq/pull/2815)
+- Two RemoteTables of one remote expression load apart by @hussainsultan in [#2831](https://github.com/xorq-labs/xorq/pull/2831)
+- Run pin, unpin and rebase in the entry's environment by @hussainsultan in [#2816](https://github.com/xorq-labs/xorq/pull/2816)
+- Bundle in-memory sqlite tables into builds by @dlovell in [#2836](https://github.com/xorq-labs/xorq/pull/2836)
+- A snapshot key refuses two sessions' same-named tables in one expression by @hussainsultan in [#2830](https://github.com/xorq-labs/xorq/pull/2830)
+- Refuse a snapshot key two live sessions produce in one process by @dlovell in [#2842](https://github.com/xorq-labs/xorq/pull/2842)
+- Key an in-memory sqlite table by name, under both snapshot refusals by @dlovell in [#2837](https://github.com/xorq-labs/xorq/pull/2837)
+- Run expr UDFs trained on equal scalar expressions by @hussainsultan in [#2840](https://github.com/xorq-labs/xorq/pull/2840)
+- Run a shared training expression once per execution by @hussainsultan in [#2841](https://github.com/xorq-labs/xorq/pull/2841)
+- Replay --rebuild keeps the ops an entry stored by @hussainsultan in [#2839](https://github.com/xorq-labs/xorq/pull/2839)
+- **Breaking:** Keep window frame kind and typed bounds in expr.yaml by @hussainsultan in [#2838](https://github.com/xorq-labs/xorq/pull/2838)
+- Child-only cache fields, entry_hashes as a list, no cache node on a failed run by @dlovell in [#2869](https://github.com/xorq-labs/xorq/pull/2869)
+
 ## [0.5.4] - 2026-12-19
 ### Details
 #### Added
