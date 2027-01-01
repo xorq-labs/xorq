@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798825976932,
+  "lastUpdate": 1798847452591,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -120386,6 +120386,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.11928314040411987",
             "extra": "mean: 1.351215255399984 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "12cb23d02123972e732a6cc3be171c692eaf06b8",
+          "message": "fix(catalog): key snapshot run-cached as the entry recorded (#2863)\n\n## Problem\n\nA snapshot `xorq catalog run-cached <entry>` should write the parquet\nnamed by the cache key the entry recorded (`xorq catalog show`), and\nthat should be the parquet every other way of running the entry writes.\nOn main it isn't. For an entry filtering on `xo.param(\"cut\",\ndefault=15.0)`, main (c20d9c39) computes three different keys:\n\n| | key keyed on |\n|---|---|\n| recorded `cache_keys` | the build as handed, defaults unbound |\n| `catalog run-cached --cache-type snapshot` | the load wrapped for\ncomposition, defaults bound |\n| top-level `xorq run-cached <build>`,\n`load_expr(build).cache(...).execute()` | the load, defaults bound |\n\nTwo independent probes found the split. They agreed on the recorded and\nload keys but not on the wrapped form's, for a reason not established,\nso no key values are quoted here. The same entry with the default\nwritten in as a literal records the load's key, and `catalog run-cached`\nstill writes the wrapped form's. The recorded key also misses for\nentries whose load differs from the build: two reads of one file merged\nby bundling, bundled session tables, and entries ending in their own\nsnapshot cache, which `catalog run-cached` stacks a second cache over.\n\n## Fix\n\nEvery path keys the entry as it loads, with default params bound, before\nfusing. `0ddf3c2d` above is that key.\n\n- **Build.** `ExprDumper` loads the build it just wrote and records the\nkey of that load (`ExprMetadata.from_expr(expr, key_expr=...)`), with\neach param that has a default bound to it, as a run's `bind_params` pass\nbinds it. A param with no default stays unbound, so its entry records a\nkey no run writes, as before. The load reuses the build's own\nconnections by profile name (`hydrate_cons(cons=...)`), except a\nconnection holding a table the build bundles, which gets a lazy\nconnection of its own that is closed once the key is recorded\n(`LazyBackend.connected_backend` maps it back to one source). If the\nload fails, the build warns and records the key of the expression as\nbuilt.\n- **Run.** A snapshot or `--ttl` `catalog run-cached` of a single bound\nentry without `-c` caches the bare load (not the composition\n`RemoteTable` wrapper) and fuses after. Keying goes through the normal\ncache pass, where #2865's `keyed_on` keys the fused root as the unfused\none. An entry ending in one own `ParquetSnapshotCache` or\n`ParquetTTLSnapshotCache` keeps it (found by type), so the run writes\none parquet. `--ttl` over it gives that cache a time-to-live under the\nsame key: once expired, the run rewrites the entry's parquet in place,\nand other runs on that `--cache-dir` then read the refreshed rows (on\nmain, `--ttl` wrote a separate parquet beside it).\n`docs/how_to/cache_by_backend.qmd` now names this exception to \"served\nuntil you delete it\".\n- **Printed key.** A snapshot run that succeeds prints `Cache key:` and\n`Cache path:` to stderr, taken from the outermost cache event of the\nrun: the same node `meta.json` records. To let the run log and the\nprinter observe one run, `observe_cache_events` now nests: an enclosing\nobserver still sees every event.\n\nModification-time `run-cached` is unchanged: it still loads the wrapped\nentry and prints nothing.\n\n## Which keys change\n\n- **Recorded `cache_keys`:** entries with a defaulted param, and entries\nwhose load differs from the build (reads of one file merged by bundling,\nbundled session tables, own TTL caches). The three\n`test_build_file_stability_*` snapshots, which have none of these, are\nbyte-identical to main's.\n- **`catalog run-cached --cache-type snapshot` writes:** single-entry\nruns without `-c` move from the wrapped form's key to the bare load's,\nand own-cache entries no longer write a stacked second parquet. Parquets\nmain wrote under the old keys are not found again.\n- Entries built before this change, and runs re-invoked into an older\npinned xorq (the default without `--use-this-venv`), keep their old\nkeys.\n\n## Known limits\n\n- Top-level `xorq run-cached <build>` and `load_expr(...).cache(...)`\nstill stack a second parquet over an entry's own cache, as on main. Not\nchanged here.\n- Only one level of own cache is kept: an entry stacking its own\nsnapshot cache twice, run with `--ttl`, writes a second parquet and\nprints that key (main also writes two).\n- Fused and `--no-fuse` runs share one root parquet. For an\nengine-dependent operation the two can compute different rows; the first\nrun decides what is stored.\n- A build now loads itself once. On a 5M-row memtable the build went\nfrom about 0.53 s to 0.63 s in an earlier reviewer's probe; not\nre-measured after this rework.\n- A build's self-load loads by-value cloudpickled classes (e.g. a Flight\nUDXF) into the process, so the first build of such an expression in a\nprocess writes different `expr.yaml` bytes from later builds, under the\nsame build id and cache key.\n`test_a_callable_in_many_nodes_is_stored_once` builds once first for\nthat reason.\n- A build's self-load leaves bundled-memtable reads registered on the\nprocess default backend, as any load does. The bare loader doesn't warn,\nas the wrapped path does under `--share-sessions`, that an in-memory\nduckdb entry's session is not shared.\n\n## Tests\n\n`python/xorq/catalog/tests/test_run_cached_keys.py`:\n- eleven entry shapes under default, `--no-fuse` and `--share-sessions`\nwrite exactly the recorded parquet, with the rows of a plain `run`;\n- for a defaulted param and its literal control, with and without the\nentry's own cache, `catalog run-cached` (fused, `--no-fuse`, `-p\ncut=15.0`) writes the recorded key, and so does a cache the API places\nover `entry.load_expr()`;\n- `catalog run` and `catalog run-cached` fill one own-cache parquet\nbetween them;\n- own-cache and `--ttl` handling, provenance footer, `--rename-params`,\nthe printed key and path, `meta.json` naming the printed key, a failed\nwrite recording no cache node, run-log timing;\n- a modification-time run never loads the entry bare and prints no key;\na snapshot run of an unbound entry falls back to the wrapped load and\nreads its piped input.\n\n`python/xorq/ibis_yaml/tests/test_build_self_load.py`: the build leaves\nthe caller's duckdb tables as they were, is handed its own connections,\nand when it cannot load itself warns and records the key of the\nexpression it was handed (for two reads of one file, not the loaded\nform's).\n\nRuns on this branch's head, `direnv exec . python -m pytest ... -n 8`:\n- `test_run_cached_keys.py`, `test_build_self_load.py`,\n`test_cli_run_compose.py`, `test_registered_name_collision.py`,\n`ibis_yaml/tests/test_compiler.py`,\n`ibis_yaml/tests/test_pickle_registry.py`,\n`common/utils/tests/test_logging.py`, `caching/`: 688 passed, 1 skipped.\n- `catalog/`, `caching/`, `common/utils/tests/`, `ibis_yaml/`, `expr/`,\n`tests/test_fused_cache_stack.py`, one commit earlier (before the last\nround's test and wording changes): 22 failed, 1 error, 6131 passed.\nEvery failing id also fails on main's source (c20d9c39) run the same way\non this machine: postgres is not running here, plus packager/uv builds.\nThat main run was itself noisy (161 failed, 220 errors, from an\nextracted tree), so it confirms \"not new\" only for those ids.\n\nRevert probes, each change removed alone and `test_run_cached_keys.py`\nrun:\n- record the key without binding defaults (`_bind_default_params` call\nremoved in `from_expr`) → 10 failed, every defaulted-param case\n- load the wrapped entry instead of the bare one (`load_bare` forced\noff) → 53 failed, including the literal cases\n- stack a new snapshot cache over an entry's own one instead of keeping\nit → 14 failed, every own-cache case\n- `observe_cache_events` not chaining to the enclosing observer → 2\nfailed, `test_a_keyed_run_records_the_key_it_printed[bare]` and\n`[own-cache]`\n\nThese four ran before the bare load and the printed lines were narrowed\nto snapshot runs; that narrowing changes only modification-time runs,\nwhich none of these tests use. A later independent reviewer re-ran them\nand got 10, 53 and 2, and 16 for a mutation that also disabled the\n`--ttl` arm.\n\nRevert probes for the last round's tests, each run against its test:\n- `load_bare=snapshot` widened to `True` →\n`test_a_modification_time_run_loads_the_entry_wrapped` failed: \"a\nmodification-time run loaded the entry bare\"\n- `_load_bare_entry`'s unbound early return deleted →\n`test_a_snapshot_run_of_an_unbound_entry_reads_its_input` failed: \"table\n'datafusion.public.u' not found\"\n- the self-load fallback yields the handed expression as `key_expr`\ninstead of `None` →\n`test_a_build_that_cannot_load_itself_records_the_key_as_built` failed\n- the metadata keyed on the expression after `_replace_tables` instead\nof the handed one → survived: the two key alike for a shape with nothing\nbundled; unpinned for such shapes.\n\nNot pinned, accepted: the self-load's lazy opening of bundling\nconnections, its close on exit, and `hydrate_cons`'s `cons=` reuse (a\ncomment at the self-load names this).\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2027-01-01T18:45:26-05:00",
+          "tree_id": "435bb80f5b9cf7ba588399e225a2d8880e83042f",
+          "url": "https://github.com/xorq-labs/xorq/commit/12cb23d02123972e732a6cc3be171c692eaf06b8"
+        },
+        "date": 1798847447864,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 8.519375207168842,
+            "unit": "iter/sec",
+            "range": "stddev: 0.021119028132756165",
+            "extra": "mean: 117.37949974999633 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.11857756822118,
+            "unit": "iter/sec",
+            "range": "stddev: 0.082411219772775",
+            "extra": "mean: 320.6590113999937 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.041807396614324,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10818868464610956",
+            "extra": "mean: 959.8703207999961 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 4.315288954583602,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00909622676425519",
+            "extra": "mean: 231.73419219999687 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.829811865111006,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03818666711507201",
+            "extra": "mean: 261.1094317999914 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.1022862005298713,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03577110960084734",
+            "extra": "mean: 322.34292240000286 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 305.81801355245295,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015283437721835899",
+            "extra": "mean: 3.2699185649130613 msec\nrounds: 570"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 7.848614887281484,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10305739504425755",
+            "extra": "mean: 127.41101638462082 msec\nrounds: 13"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 46.11300765081836,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00600523616987549",
+            "extra": "mean: 21.68585505357409 msec\nrounds: 56"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 19.518640653159313,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011368468039635137",
+            "extra": "mean: 51.23307599999997 msec\nrounds: 27"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 30.733641894889324,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06896204884490247",
+            "extra": "mean: 32.53763427777459 msec\nrounds: 54"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 18.423654473395757,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008433905927557618",
+            "extra": "mean: 54.27804789999868 msec\nrounds: 20"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 14.259227566805064,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005561124512256184",
+            "extra": "mean: 70.1300260000031 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 8.685910912236984,
+            "unit": "iter/sec",
+            "range": "stddev: 0.021444080572880032",
+            "extra": "mean: 115.12897266666282 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.989165758388234,
+            "unit": "iter/sec",
+            "range": "stddev: 0.038706145136618075",
+            "extra": "mean: 200.43431074999063 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 5.53745930992783,
+            "unit": "iter/sec",
+            "range": "stddev: 0.027836835551774526",
+            "extra": "mean: 180.58823442858542 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.19058004367431,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05059464126010539",
+            "extra": "mean: 313.42263359999833 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.639757136797312,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0574778447227717",
+            "extra": "mean: 274.7436058000062 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.9469016861716897,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0765764130961946",
+            "extra": "mean: 513.6366191999969 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.9666800874488832,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10894908231485852",
+            "extra": "mean: 508.4711064000089 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.8635497025779086,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10274507575141537",
+            "extra": "mean: 536.6103188000125 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.6450827348200658,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11895165408851498",
+            "extra": "mean: 607.8721627999926 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.5429997775978619,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09839375682006703",
+            "extra": "mean: 648.0882334000057 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.3220336298650144,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15530322359906606",
+            "extra": "mean: 756.4104100000122 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.2117863848206059,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12248404931391872",
+            "extra": "mean: 825.2279548000047 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.693892757201546,
+            "unit": "iter/sec",
+            "range": "stddev: 0.16084109285781722",
+            "extra": "mean: 1.441144888199983 sec\nrounds: 5"
           }
         ]
       }
