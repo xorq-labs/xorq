@@ -257,7 +257,8 @@ def _make_cache_replacer(expr: ir.Expr) -> Replacer:
             # ``expr`` is the root this pass was handed: bound, and with any
             # tag above the CachedNode already stripped at this boundary. The
             # footer therefore carries the build hash of the cached expression
-            # as written, not of an outer tag the caller wrapped around it.
+            # as keyed (its key form, when fused), not of an outer tag the
+            # caller wrapped around it.
             if is_root and hasattr(cache.storage, "get_path"):
                 from xorq.common.utils.provenance_utils import (  # noqa: PLC0415
                     build_provenance_metadata,

@@ -237,7 +237,7 @@ def test_run_entry_joining_tables_of_one_database(
 # cache's parent, which the check on the expression above it does not see
 @pytest.mark.parametrize(
     "cached",
-    (pytest.param(False, id="bare-entry"), pytest.param(True, id="cached-entry")),
+    (pytest.param(False, id="entry-bare"), pytest.param(True, id="entry-cached")),
 )
 @pytest.mark.parametrize("command", ("run", "run-cached"))
 @pytest.mark.parametrize(
@@ -270,6 +270,9 @@ def test_run_entry_joining_tables_of_two_databases(
         catalog.load("b", con=local).rename(w="v"), "id"
     )
     if cached:
+        # on the join's own backend: a cache on another backend puts a
+        # RemoteTable above the join, which fusing leaves alone, so the
+        # case would not reach the check on the cache's parent
         joined = joined.cache(ParquetSnapshotCache.from_kwargs(source=local))
     catalog.add(joined, aliases=("joined",))
     cache_args = (

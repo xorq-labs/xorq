@@ -8,6 +8,7 @@ composition boundary. Keyed on that, a fused `run` would write names
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from xorq.catalog.tests.conftest import git_storage_only
 from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.expr.relations import RemoteTable, pin_cache, unpin_cache
 from xorq.ibis_yaml.compiler import build_expr, load_expr
+from xorq.ibis_yaml.enums import DumpFiles
 from xorq.vendor.ibis.expr.types.core import Expr
 
 
@@ -191,6 +193,31 @@ def test_a_build_of_a_fused_expression_loads_with_its_keys(
     loaded = load_expr(build_expr(fused, builds_dir=tmp_path / "builds"))
 
     assert [node.to_expr().ls.get_key() for node in loaded.ls.cached_nodes] == keys
+
+
+def test_a_fused_build_numbers_its_profiles_from_zero(
+    catalog_path: str, tmp_path: Path
+) -> None:
+    # connections made first push the session's profile numbers past the
+    # build's; the backend only keyed_on reads must be renumbered too
+    for _ in range(3):
+        xo.connect()
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    fused = _nested_caches_over_a_duckdb_source(catalog, tmp_path).ls.fused
+
+    path = build_expr(fused, builds_dir=tmp_path / "builds")
+
+    numbers = sorted(
+        map(
+            int,
+            re.findall(
+                r"^\s*idx: (\d+)$",
+                (path / DumpFiles.profiles).read_text(),
+                re.MULTILINE,
+            ),
+        )
+    )
+    assert numbers == list(range(len(numbers))) and len(numbers) == 3
 
 
 def test_a_fused_cache_computes_its_rows_from_the_fused_form(

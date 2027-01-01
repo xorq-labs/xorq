@@ -13,11 +13,17 @@ def get_expr_hash(expr: Expr) -> str:
     from xorq.caching.strategy import SnapshotStrategy  # noqa: PLC0415
     from xorq.common.utils.dasher import rules_fingerprint  # noqa: PLC0415
     from xorq.common.utils.dasher._opaque import include_tee_nodes  # noqa: PLC0415
+    from xorq.expr.relations import key_form  # noqa: PLC0415
     from xorq.ibis_yaml import normalize_registry  # noqa: PLC0415
     from xorq.ibis_yaml.compiler import canonicalize_expr  # noqa: PLC0415
     from xorq.ibis_yaml.config import config  # noqa: PLC0415
 
     expr = canonicalize_expr(expr)
+    # the tokenizer does not walk a fused cache's keyed_on, so two fused
+    # expressions computing alike but keyed apart would share one hash; fold
+    # the key form in where it differs (an unfused expression hashes as before)
+    keyed = key_form(expr)
+    identity = (expr,) if keyed is expr else (expr, keyed)
     strategy = SnapshotStrategy()
     with include_tee_nodes(), strategy.normalization_context(expr) as hasher:
         # Fold the identity-bearing rule set into the *build* hash (ADR-0020):
@@ -32,7 +38,7 @@ def get_expr_hash(expr: Expr) -> str:
             rules_fingerprint(strategy.declared_hasher()),
             normalize_registry.rules_fingerprint(),
         )
-        return hasher.tokenize((rules, expr))[: config.hash_length]
+        return hasher.tokenize((rules, *identity))[: config.hash_length]
 
 
 def build_provenance_metadata(expr: Expr, strategy: Any, storage: Any) -> dict:
@@ -42,8 +48,10 @@ def build_provenance_metadata(expr: Expr, strategy: Any, storage: Any) -> dict:
     from xorq.ibis_yaml import normalize_registry  # noqa: PLC0415
 
     F = ProvenanceField
-    # hashed as keyed: a fused run and an unfused run write one parquet name,
-    # so they write one footer too
+    # hashed as keyed: a fused and an unfused run of a root cache write one
+    # parquet name, so they write one footer too. Only the root cache of an
+    # execution gets a footer, so a cache that is an execution's root unfused
+    # and an inner cache fused still gets a footer from one run only.
     expr_hash = get_expr_hash(key_form(expr))
     # Record the full rule-set fingerprints, not just their salt in expr_hash:
     # the declared-regime dasher fingerprint matches what get_expr_hash folds

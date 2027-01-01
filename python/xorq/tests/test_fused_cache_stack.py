@@ -25,7 +25,7 @@ from xorq.catalog.enums import CatalogTag
 from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.common.utils.provenance_utils import read_parquet_provenance
 from xorq.expr.relations import RemoteTable, pin_cache
-from xorq.ibis_yaml.compiler import YamlExpressionTranslator
+from xorq.ibis_yaml.compiler import YamlExpressionTranslator, build_expr, load_expr
 from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.expr.types.core import Expr
 
@@ -177,3 +177,24 @@ def test_a_fused_and_an_unfused_run_write_one_footer(tmp_path: Path) -> None:
         return path.name, read_parquet_provenance(path)
 
     assert footer(tmp_path / "fused", True) == footer(tmp_path / "unfused", False)
+
+
+def test_fused_expressions_keyed_apart_build_apart(tmp_path: Path) -> None:
+    # fused, both compute the filter above the read; unfused, one filters
+    # inside the boundary and one above it, so their caches key apart
+    con = xo.connect()
+    t = _orders(tmp_path, con)
+    cache = ParquetSnapshotCache.from_kwargs(source=con, base_path=tmp_path / "c")
+    inside = _boundary(t.filter(t.amount > 2), con)
+    above = _boundary(t, con)
+    above = above.filter(above.amount > 2)
+    exprs = [u.mutate(y=u.amount * 2).cache(cache).ls.fused for u in (inside, above)]
+    keys = [e.ls.get_key() for e in exprs]
+    assert keys[0] != keys[1]
+
+    paths = [build_expr(e, builds_dir=tmp_path / "builds") for e in exprs]
+
+    # neither build overwrote the other (a build over a raw deferred read
+    # keys apart from its source expression, fused or not)
+    loaded = [load_expr(path).ls.get_key() for path in paths]
+    assert paths[0] != paths[1] and loaded[0] != loaded[1]
