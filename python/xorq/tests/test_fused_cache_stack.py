@@ -23,6 +23,7 @@ import xorq.api as xo
 from xorq.caching import ParquetSnapshotCache
 from xorq.catalog.enums import CatalogTag
 from xorq.common.utils.defer_utils import deferred_read_parquet
+from xorq.common.utils.provenance_utils import read_parquet_provenance
 from xorq.expr.relations import RemoteTable, pin_cache
 from xorq.ibis_yaml.compiler import YamlExpressionTranslator
 from xorq.vendor.ibis.backends import BaseBackend
@@ -161,3 +162,18 @@ def test_a_fused_expression_keeps_its_keys_through_yaml(tmp_path: Path) -> None:
         return [node.to_expr().ls.get_key() for node in e.ls.cached_nodes]
 
     assert keys(loaded) == keys(fused)
+
+
+def test_a_fused_and_an_unfused_run_write_one_footer(tmp_path: Path) -> None:
+    # run-cached's shape: a cache on the whole expression, then fused
+    def footer(base: Path, fuse: bool) -> tuple[str, dict]:
+        con = xo.connect()
+        u = _boundary(_orders(tmp_path, con).filter(lambda t: t.amount > 2), con)
+        expr = u.mutate(y=u.amount * 2).cache(
+            ParquetSnapshotCache.from_kwargs(source=con, base_path=base)
+        )
+        (expr.ls.fused if fuse else expr).execute()
+        (path,) = base.rglob("*.parquet")
+        return path.name, read_parquet_provenance(path)
+
+    assert footer(tmp_path / "fused", True) == footer(tmp_path / "unfused", False)

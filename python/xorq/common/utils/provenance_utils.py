@@ -38,10 +38,13 @@ def get_expr_hash(expr: Expr) -> str:
 def build_provenance_metadata(expr: Expr, strategy: Any, storage: Any) -> dict:
     from xorq.caching.strategy import SnapshotStrategy  # noqa: PLC0415
     from xorq.common.utils.dasher import rules_fingerprint  # noqa: PLC0415
+    from xorq.expr.relations import key_form  # noqa: PLC0415
     from xorq.ibis_yaml import normalize_registry  # noqa: PLC0415
 
     F = ProvenanceField
-    expr_hash = get_expr_hash(expr)
+    # hashed as keyed: a fused run and an unfused run write one parquet name,
+    # so they write one footer too
+    expr_hash = get_expr_hash(key_form(expr))
     # Record the full rule-set fingerprints, not just their salt in expr_hash:
     # the declared-regime dasher fingerprint matches what get_expr_hash folds
     # (computed from a fresh SnapshotStrategy -- ``strategy`` may be any

@@ -23,6 +23,7 @@ from xorq.catalog.cli import cli
 from xorq.catalog.tests.conftest import git_storage_only
 from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.expr.relations import RemoteTable, pin_cache, unpin_cache
+from xorq.ibis_yaml.compiler import build_expr, load_expr
 from xorq.vendor.ibis.expr.types.core import Expr
 
 
@@ -176,6 +177,20 @@ def test_a_fused_run_writes_the_caches_an_unfused_run_writes(
         return _parquets(cache_dir)
 
     assert written() == written("--no-fuse")
+
+
+@pytest.mark.parametrize("shape", SHAPES.values(), ids=SHAPES)
+def test_a_build_of_a_fused_expression_loads_with_its_keys(
+    catalog_path: str, tmp_path: Path, shape: Callable[[Catalog, Path], Expr]
+) -> None:
+    # the duckdb shape's keyed_on reads a backend its fused parent does not
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    fused = shape(catalog, tmp_path).ls.fused
+    keys = [node.to_expr().ls.get_key() for node in fused.ls.cached_nodes]
+
+    loaded = load_expr(build_expr(fused, builds_dir=tmp_path / "builds"))
+
+    assert [node.to_expr().ls.get_key() for node in loaded.ls.cached_nodes] == keys
 
 
 def test_a_fused_cache_computes_its_rows_from_the_fused_form(
