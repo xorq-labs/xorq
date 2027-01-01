@@ -123,7 +123,6 @@ CATALOG_GROUPS = (
             "pull",
             "sync",
             "set-remote",
-            "embed-readonly",
             "check",
             "check-sources",
             "rebase",
