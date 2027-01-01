@@ -267,6 +267,31 @@ def test_a_renamed_udf_leaves_the_result_name(train, test):
     )
 
     assert expr.execute().name == expr.get_name()
+    assert expr_udf.distinct_training_names(expr).get_name() == expr.get_name()
+
+
+def _rows_by_source(reader):
+    frame = reader.read_all().to_pandas()
+    return {
+        source: sorted(group["v"].tolist()) for source, group in frame.groupby("src")
+    }
+
+
+def test_readers_planned_apart_keep_their_own_trainings(train, test):
+    # names are numbered per query, so the second query below registers
+    # predict_0 for the training the first query planned under predict_1
+    def labelled(training, source):
+        return _predict(training, test).mutate(src=xo.literal(source))
+
+    small = labelled(_training(train.filter(train.v < 15), []), "small")
+    full = labelled(_training(train, []), "full")
+
+    first = small.union(full).to_pyarrow_batches()
+    second = full.union(small).to_pyarrow_batches()
+
+    expected = {"full": [31.0, 32.0], "small": [11.0, 12.0]}
+    assert _rows_by_source(first) == expected
+    assert _rows_by_source(second) == expected
 
 
 def _plus_thousand(frame: pd.DataFrame) -> pd.Series:

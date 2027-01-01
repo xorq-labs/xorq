@@ -343,21 +343,25 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
 
     @expr_udf.share_trainings()
     def _register_udfs(self, expr: ir.Expr) -> None:
+        scalar_udfs = expr.op().find(ops.ScalarUDF)
         # a path that skips the rename would score one training with
         # another's function; refuse it rather than register the wrong one
-        if clashes := expr_udf.clashing_training_names(expr):
+        if clashes := expr_udf.clashing_training_names(scalar_udfs):
             raise ValueError(
                 f"expression UDFs named {', '.join(clashes)} carry more than one"
                 " training; rename them with distinct_training_names before"
                 " registering"
             )
         # compile all before registering any: compiling an expression UDF runs
-        # its training, which registers its own query's UDFs on this session
+        # its training, which registers its own query's UDFs on this session.
+        # Numbered names mean different trainings in different queries on one
+        # session; that is sound only because DataFusion binds a UDF when it
+        # plans a query, so a later registration does not reach a planned one.
         udfs = [
             self._compile_pyarrow_expr_udf(udf_node)
             if isinstance(udf_node, expr_udf.ExprScalarUDF)
             else self._compile_pyarrow_udf(udf_node)
-            for udf_node in expr.op().find(ops.ScalarUDF)
+            for udf_node in scalar_udfs
             if udf_node.__input_type__ == InputType.PYARROW
         ]
         for udf in udfs:
@@ -1035,10 +1039,10 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         chunk_size: int = 1_000_000,
         **kwargs: Any,
     ) -> pa.ipc.RecordBatchReader:
-        raw_sql = self.compile(self._prepare_to_run(expr).as_table(), **kwargs)
+        renamed = self._prepare_to_run(expr)
+        raw_sql = self.compile(renamed.as_table(), **kwargs)
         frame = self.con.sql(raw_sql)
-        # the expression's own schema: a renamed UDF renames an unnamed column
-        schema = expr.as_table().schema()
+        schema = renamed.as_table().schema()
         pyarrow_schema = schema.to_pyarrow()
         struct_schema = schema.as_struct().to_pyarrow()
 

@@ -3,7 +3,7 @@ import contextvars
 import copy
 import functools
 import itertools
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from keyword import iskeyword
 from typing import Any
 
@@ -160,23 +160,28 @@ def _with_func_name(node: ExprScalarUDF, func_name: str) -> ExprScalarUDF:
     return restore_udf(func_name, bases, new_type_kwargs, ctor_kwargs)
 
 
-def _trainings_by_name(expr: ir.Expr) -> dict:
-    # name -> training -> the expression UDFs of that name over that training
-    trainings = {}
-    for node in expr.op().find(ExprScalarUDF, ordered=True):
-        trainings.setdefault(node.__func_name__, {}).setdefault(
-            node.computed_kwargs_expr.op(), []
-        ).append(node)
-    return trainings
+def _registered_identity(node: ExprScalarUDF) -> Any:
+    # what two expression UDFs of one name must share to be registered as one:
+    # the training, for now. The rename and the refusal both group by this, so
+    # telling functions apart too is a change here alone.
+    return node.computed_kwargs_expr.op()
 
 
-def clashing_training_names(expr: ir.Expr) -> tuple[str, ...]:
-    """Names that expression UDFs in ``expr`` share across trainings."""
-    return tuple(
-        name
-        for name, by_training in _trainings_by_name(expr).items()
-        if len(by_training) > 1
-    )
+def _clashes(nodes: Iterable[ScalarUDF]) -> dict:
+    # name -> identity -> nodes, for each name carrying more than one identity;
+    # identities and nodes keep the order of ``nodes``
+    by_name = {}
+    for node in nodes:
+        if isinstance(node, ExprScalarUDF):
+            by_name.setdefault(node.__func_name__, {}).setdefault(
+                _registered_identity(node), []
+            ).append(node)
+    return {name: by_id for name, by_id in by_name.items() if len(by_id) > 1}
+
+
+def clashing_training_names(nodes: Iterable[ScalarUDF]) -> tuple[str, ...]:
+    """Names that the expression UDFs among ``nodes`` share across trainings."""
+    return tuple(sorted(_clashes(nodes)))
 
 
 def distinct_training_names(expr: ir.Expr) -> ir.Expr:
@@ -189,20 +194,19 @@ def distinct_training_names(expr: ir.Expr) -> ir.Expr:
     would be scored by the other's model. Each such training's UDFs get the
     name followed by the first free number, skipping names any UDF in the
     expression already has; a name with one training is left as it is, so an
-    expression without such a clash is returned unchanged.
+    expression without such a clash is returned unchanged. An unnamed value
+    keeps the name it had before the rename.
 
     Trainings are told apart by expression equality, so no data is read. Only
-    the training separates them: two UDFs of one name and one training but
-    different functions still share a name.
+    the training separates them: two expression UDFs of one name and one
+    training but different functions still share a name, and so do two plain
+    UDFs of one name; neither is renamed here or refused at registration.
     """
-    clashing = {
-        name: by_training
-        for name, by_training in _trainings_by_name(expr).items()
-        if len(by_training) > 1
-    }
-    # most expressions have no clash: return before walking for taken names
-    if not clashing:
+    # most expressions have no clash: find that out with one unordered walk
+    if not _clashes(expr.op().find(ExprScalarUDF)):
         return expr
+    # number in visit order, so one expression gets the same names every run
+    clashing = _clashes(expr.op().find(ExprScalarUDF, ordered=True))
     taken = {node.__func_name__ for node in expr.op().find((ScalarUDF, AggUDF))}
 
     def free_name(name):
@@ -229,7 +233,11 @@ def distinct_training_names(expr: ir.Expr) -> ir.Expr:
             return _with_func_name(rebuilt, new_names[node])
         return rebuilt
 
-    return expr.op().replace(rename).to_expr()
+    renamed = expr.op().replace(rename).to_expr()
+    # an unnamed value is named after its operation, which now has new names
+    if isinstance(expr, ir.Value) and renamed.get_name() != expr.get_name():
+        return renamed.name(expr.get_name())
+    return renamed
 
 
 # functions, not methods: an ExprScalarUDF's fields are named after its feature
