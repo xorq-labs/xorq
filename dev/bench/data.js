@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798560934236,
+  "lastUpdate": 1798825173001,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -119974,6 +119974,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.2545874701986254",
             "extra": "mean: 1.6912100250000095 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ed761940a01d89fd37907e945efd5c3b3ebcbee4",
+          "message": "fix(udf): name expression UDFs apart when one name has two trainings (#2866)\n\n## Problem\n\nA model step names its predict UDF after its functions\n(`make_name(prefix, (fit, other))` in `fit_lib.py`), not after the data\nit trains on. Composing one model entry onto two sources therefore gives\ntwo expression UDFs with one name and two trainings. When a join or\nunion of the two runs as one DataFusion query, which a default (fused)\n`catalog run` does, `_register_udfs` registers both under that name. The\nsecond replaces the first, and one source is scored by the other's\nmodel, with exit 0.\n\nReported on main 5bae2131 with two sources `east` and `west`, a\n`LinearRegression` model entry composed onto each, then `catalog union`\nand `catalog join` of the two:\n\n| Run | east | west |\n|---|---|---|\n| union, default | 0 of 10 rows match its entry run alone | 10 of 10 |\n| union, `--no-fuse` | 10 | 10 |\n| join, default | wrong, off by up to 10.0 | right |\n\nThe catalog is not needed to reproduce it. A union of one named\n`make_pandas_expr_udf` bound to two trainings in one connection gives\nthe same result\n(`test_one_named_udf_over_two_trainings_scores_each_with_its_own`, which\nfails on main).\n\n## Fix\n\n- **`distinct_training_names(expr)`** in `xorq/expr/udf.py` groups an\nexpression's `ExprScalarUDF` nodes by name and then by training\n(`computed_kwargs_expr`). Where one name has more than one training,\neach training's nodes are renamed to the name followed by the first free\nnumber, skipping names any scalar or aggregate UDF in the expression\nalready has (a UDF a user named `predict_0` keeps its rows). A name with\none training keeps its name. One unordered walk both finds a clash and\nnumbers it: `find` visits one expression's nodes in a fixed order with\nor without `ordered=True`, so one expression gets the same names every\nrun. An expression with no such clash is returned as it is after that\nwalk, so its SQL does not change; the walk for taken names runs only\nwhen there is a clash. An unnamed value keeps the name it had before the\nrename.\n- Each node is renamed as it is rebuilt, so a renamed UDF above another\nrenamed UDF gets its new arguments. This covers two stacked model steps\nthat both clash.\n- **`Backend._prepare_to_run(expr)`** in the DataFusion backend renames,\nregisters the UDFs and in-memory tables, and returns the expression to\ncompile, so the registration and the SQL see the same names. UDF names\nlive in the session, not the query. `_to_pyarrow_batches` (an\nexecution), `_resolve_expr_for_register` (a DataFusion expression\nregistered on another connection) and `create_table` (a table from an\nexpression) go through it. `insert` without `overwrite` hands the\nexpression to the base class, which registers and compiles it, so it\nrenames first.\n- **`_register_udfs` refuses** an expression whose UDFs of one name\nstill carry more than one training, naming them. It reads the\n`ScalarUDF` list registration walks anyway, so it adds no walk. A path\nthat reaches registration without the rename then raises, where it used\nto write one source's rows with the other's model. The search that found\n`insert` (`_register_udfs`, `_run_pre_execute_hooks` and `register_udf`\nacross the backend and the base classes) found no other such path, so\nthe refusal is a backstop.\n- **`_register_udfs`** compiles every UDF before registering any.\nCompiling an expression UDF runs its training, and that training's own\nquery registers its renamed UDFs on the same session; registered in\nturn, they overwrote names the outer query had already registered.\n- The clash is grouped by one function, `_registered_identity` (the\ntraining, for now), so the rename and the refusal cannot disagree about\nwhat counts as a clash.\n\n## What to know\n\n- **Nothing is tokenized.** Trainings are told apart by equality of\ntheir expression nodes, whose hash ibis computes once from their\nstructure; no row is read and no token is built. A name from a\ntraining's token was considered and dropped: a token of a remote\nsource's training can stat files or query metadata. The suffix is a\nposition instead, so it is stable for one expression and means nothing\nacross expressions.\n- **Only running renames.** The rename happens on the expression a\nbackend is about to run. `to_sql`, `expr.yaml` and cache keys see the\nnames the expression was built with.\n- **`get_plans` is not covered.** EXPLAIN registers nothing, and\nregistering would run trainings, so `get_plans` of an expression with\nsuch a clash raises `Invalid function`, whether or not it was executed\nfirst. On main, an execute left the clashing name registered and a later\n`get_plans` returned a plan from it; an expression never executed fails\non both trees.\n- **Numbered names mean different trainings in different queries on one\nsession.** That is sound because DataFusion binds a UDF when it plans a\nquery, so a later registration does not reach a query already planned\n(`test_readers_planned_apart_keep_their_own_trainings`).\n- **Only the training separates.** Two expression UDFs of one name and\none training but different functions still share a name and run one\nfunction, and so do two plain pandas UDFs of one name with different\nfunctions. Whichever registers last wins. Both give the same wrong rows\non main, so neither is caused by this PR; both are tracked separately,\nand the fix is a change to `_registered_identity`.\n- **Other backends:** an `ExprScalarUDF` gets its trained value only in\nthe xorq DataFusion backend: `compute_arg` has one caller, its\n`_compile_pyarrow_expr_udf`.\n- **Not changed:** the build-time name of a model step's UDF. Making it\ndepend on the training data would need the training expression at build\ntime, but a model entry is built over an unbound table and gets its\ntraining data only when composed.\n\n## Tests\n\n`python/xorq/expr/tests/test_share_trainings.py` (core job):\n\n-\n`test_one_named_udf_over_two_trainings_scores_each_with_its_own[union|join]`:\none named predict UDF over two trainings, unioned and joined, gives each\nsource its own model's values.\n- `test_two_stacked_named_udfs_over_two_trainings`: two stacked UDFs\nthat each clash.\n- `test_one_named_udf_over_three_trainings` and\n`test_each_of_two_trainings_used_twice`.\n- `test_a_renamed_udf_keeps_clear_of_a_udf_already_named_like_it`,\n`..._of_a_plain_udf_named_like_it` and\n`..._of_an_aggregate_named_like_it`: an expression UDF, a plain pandas\nUDF and an aggregate UDF named `predict_0` beside a clashing `predict`.\n- `test_a_training_run_while_registering_keeps_the_outer_names`: a model\nwhose training holds the query's own clash.\n-\n`test_one_named_udf_over_two_trainings_registered_on_another_connection`,\n`test_create_table_from_one_named_udf_over_two_trainings` and\n`test_insert_from_one_named_udf_over_two_trainings`: the other\nregistering paths. The insert test names its UDF `scorer`, since\n`predict` is a SQL keyword on that path.\n- `test_registering_a_clashing_expression_unrenamed_is_refused`: the\nrefusal, before any training runs.\n- `test_udf_names_without_a_clash_are_left_alone`: one training under\none name returns the same expression object.\n- `test_a_renamed_udf_leaves_the_result_name`: an unnamed result's name,\nexecuted and after the rename, is the expression's.\n- `test_readers_planned_apart_keep_their_own_trainings`: two readers on\none session whose queries number the same two trainings in opposite\norders each return their own rows.\n\n`python/xorq/catalog/tests/test_fused_model_entries.py` (catalog job,\ngit storage only): adds `east`, `west` and a `LinearRegression` model\nentry, composes the model onto each source, then runs their `union` and\ntheir `join` fused through the CLI. Each source's guesses must match its\ncomposed entry run alone.\n\nBoth files pass on the branch: 35 tests. Against main 5bae2131 (a\ndetached worktree with both files copied in, run before the last test\nwas added) 16 of the then 17 new tests failed: both catalog cases and 14\ncore tests. `test_udf_names_without_a_clash_are_left_alone` and the\nrefusal test fail there only because the function and the refusal do not\nexist on main. `test_a_renamed_udf_leaves_the_result_name` passes on\nmain; it guards against a leak the rename introduced, and the probe\nbelow shows it failing.\n\nThe suites `expr/tests`, `expr/ml/tests`, `backends/xorq_datafusion`,\n`ibis_yaml` and the fused-entries test (`pytest <suites> -n 8`) give\n3051 passed and 16 failed with main merged in. 13 fail on a refused\npostgres connection. The other 3, the `test_build_file_stability_*`\ntests in `ibis_yaml/tests/test_compiler.py`, failed on a snapshot md5 in\nthat combined run only: run alone they pass, and `test_compiler.py`\nunder `-n 8` passed twice. Before main was merged in, the same run gave\n3054 passed and 13 failed, all 13 on a refused postgres connection, and\nthe same 13 ids failed with the previous head's `udf.py` and\n`backend.py`.\n\nOn one execute of an expression with no clash (its query plus its\ntraining's), the rename walks the expression once per query, unordered,\nand the refusal adds no walk; before this review the two walked it twice\nper query, in topological order. At a mutate chain 100 deep those two\nordered walks cost about 42 ms of a 1.3 s execute (median of 10\ninterleaved pairs).\n\n### Probes\n\nEach probe replaced one clause (matched exactly once) and ran\n`test_share_trainings.py`. The first list ran on a scratch copy of the\nbranch before this review's commits:\n\n- rename every name, clash or not → caught, 1 test case(s) failing\n- group by node, not by training → caught, 1 test case(s) failing\n- rename the original node, not the rebuilt one → caught, 1 test case(s)\nfailing\n- generated names ignore names already in the expression → caught, 3\ntest case(s) failing\n- a generated name is not marked taken → caught, 13 test case(s) failing\n- rename only the first node of each training → caught, 1 test case(s)\nfailing\n- register each UDF as it is compiled → caught, 1 test case(s) failing\n- no rename before an execution → caught, 10 test case(s) failing\n- no rename before registering on another connection → caught, 1 test\ncase(s) failing\n- create_table registers without the rename → caught, 1 test case(s)\nfailing\n- taken names from scalar UDFs only → caught, 1 test case(s) failing\n- taken names from expression UDFs only → caught, 2 test case(s) failing\n- insert without the rename → caught, 1 test case(s) failing\n- no refusal of an unrenamed clash → caught, 1 test case(s) failing\n- refusal after registering → caught, 1 test case(s) failing\n- no early return before walking for taken names → caught, 1 test\ncase(s) failing\n\nRun at the head:\n\n- no name restored for an unnamed value → caught, 1 test case failing\n(`test_a_renamed_udf_leaves_the_result_name`)\n- plan a reader's query when it is read, not when it is made → caught, 1\ntest case failing\n(`test_readers_planned_apart_keep_their_own_trainings`)\n\nThe \"result schema from the renamed expression\" probe is no longer a\nmutant: the reader now takes the renamed expression's schema, which is\nright once the name is restored. That list also had \"find unordered →\nsurvived\": the mutant was equivalent, and the code now walks unordered.\n\nNo mutation generator exists for Python in this repo; these were picked\nby hand.\n\nThe design was reviewed against four alternatives (a training-dependent\nname at build time, refusing to fuse clashing entries, renaming at\ncompile time, hash suffixes) and its behaviour probes were re-run by a\nsecond reviewer. A second, independent reviewer re-ran the walk counts,\nthe two probes and the registered-column name on the commit before the\nlast one; the last commit (one walk instead of two when names clash) was\nchecked only by its author, and the 42 ms and the wider suite counts\nwere not re-run.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2027-01-01T12:34:10-05:00",
+          "tree_id": "ca2c4bd3198ea5f4b7af2274ea73ecc0e598c414",
+          "url": "https://github.com/xorq-labs/xorq/commit/ed761940a01d89fd37907e945efd5c3b3ebcbee4"
+        },
+        "date": 1798825167528,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 8.270840696903438,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03068024294236966",
+            "extra": "mean: 120.90669336363776 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.635524633954609,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009603935921381066",
+            "extra": "mean: 275.0634642000023 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.0447897428062791,
+            "unit": "iter/sec",
+            "range": "stddev: 0.16034553348017108",
+            "extra": "mean: 957.1303766000085 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.4506544219595354,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03754422193771471",
+            "extra": "mean: 289.8001010000087 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.8030606463143055,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008066144317092185",
+            "extra": "mean: 262.94610920000423 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.86508466226612,
+            "unit": "iter/sec",
+            "range": "stddev: 0.021490694809206026",
+            "extra": "mean: 349.02982560000737 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 312.58118141366225,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003809204974078886",
+            "extra": "mean: 3.1991689182229583 msec\nrounds: 428"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.854747507055469,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11787425826824582",
+            "extra": "mean: 170.8015586999977 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 39.79225465284252,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006348461035100681",
+            "extra": "mean: 25.130518708332755 msec\nrounds: 48"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 17.149205053402582,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005908615098905792",
+            "extra": "mean: 58.311740799996414 msec\nrounds: 20"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 23.584821838414143,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07318884061648172",
+            "extra": "mean: 42.40015069230816 msec\nrounds: 39"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 13.38914836634002,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011948072312303314",
+            "extra": "mean: 74.68734923529375 msec\nrounds: 17"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 11.050160321092878,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01939030745277787",
+            "extra": "mean: 90.49642457143088 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 8.845144296083422,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005424679546934884",
+            "extra": "mean: 113.05638060000831 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 6.105836543507124,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01389346018113126",
+            "extra": "mean: 163.77772200000808 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 5.85306829441598,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012201077466940716",
+            "extra": "mean: 170.85056071428946 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.0903945441507568,
+            "unit": "iter/sec",
+            "range": "stddev: 0.047911760892825714",
+            "extra": "mean: 323.5832789999961 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.7415797879572454,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04752956894227035",
+            "extra": "mean: 267.2667848000003 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.120928826692061,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08276880499910631",
+            "extra": "mean: 471.49154060000456 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.2044432337210393,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09744558754340614",
+            "extra": "mean: 453.62928140001486 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.8982786900492596,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08512893391819269",
+            "extra": "mean: 526.793039000006 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.9256269597596625,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06640810156094042",
+            "extra": "mean: 519.3113831999995 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.6051746114111043,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08906804840976137",
+            "extra": "mean: 622.9851835999966 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.4761210439130419,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08707452144595121",
+            "extra": "mean: 677.4512186000038 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.189958936858941,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13393612016613163",
+            "extra": "mean: 840.365132799991 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.7167934480096758,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1769116196705861",
+            "extra": "mean: 1.395102037800018 sec\nrounds: 5"
           }
         ]
       }
