@@ -122,6 +122,10 @@ class Cache:
             )
 
     def _keyed(self, expr: Expr) -> tuple[Expr, str]:
+        from xorq.expr.relations import key_form  # noqa: PLC0415
+
+        # a cache keys on the unfused form of every fused cache below it
+        expr = key_form(expr)
         # the order here matters: must check is_cached before calling maybe_prevent_cross_source_caching
         # every level of a same-cache stack keys as its innermost node: they
         # hold the same rows, so they share one artifact

@@ -12,6 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 import xorq.api as xo
+from xorq.caching import ParquetSnapshotCache
 from xorq.catalog import cli as cli_mod
 from xorq.catalog import zip_utils
 from xorq.catalog.catalog import Catalog
@@ -232,6 +233,12 @@ def test_run_entry_joining_tables_of_one_database(
     assert sorted(result.output.strip().splitlines()[1:]) == ['1,"a","x"', '2,"b","y"']
 
 
+# an entry ending in its own cache: fusing reaches the join through the
+# cache's parent, which the check on the expression above it does not see
+@pytest.mark.parametrize(
+    "cached",
+    (pytest.param(False, id="entry-bare"), pytest.param(True, id="entry-cached")),
+)
 @pytest.mark.parametrize("command", ("run", "run-cached"))
 @pytest.mark.parametrize(
     "table_names",
@@ -244,6 +251,7 @@ def test_run_entry_joining_tables_of_two_databases(
     tmp_path: Path,
     command: str,
     table_names: tuple[str, str],
+    cached: bool,
 ) -> None:
     """Tables in two database files are not fused into one query.
 
@@ -261,6 +269,11 @@ def test_run_entry_joining_tables_of_two_databases(
     joined = catalog.load("a", con=local).join(
         catalog.load("b", con=local).rename(w="v"), "id"
     )
+    if cached:
+        # on the join's own backend: a cache on another backend puts a
+        # RemoteTable above the join, which fusing leaves alone, so the
+        # case would not reach the check on the cache's parent
+        joined = joined.cache(ParquetSnapshotCache.from_kwargs(source=local))
     catalog.add(joined, aliases=("joined",))
     cache_args = (
         ("--cache-dir", str(tmp_path / "cache")) if command == "run-cached" else ()

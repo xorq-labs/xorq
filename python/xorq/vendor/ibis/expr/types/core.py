@@ -1362,7 +1362,7 @@ class LETSQLAccessor:
         if self.is_cached:
             from xorq.expr.relations import cache_keyed_expr
 
-            return cache_keyed_expr(self.expr.op().parent)
+            return cache_keyed_expr(self.expr.op().key_parent)
         else:
             return self.expr
 
@@ -1404,7 +1404,7 @@ class LETSQLAccessor:
     def get_cache_path(self):
         if self.is_cached and hasattr(self.cache.storage, "get_path"):
             cn = self.op
-            return cn.cache.storage.get_path(cn.cache.calc_key(cn.parent))
+            return cn.cache.storage.get_path(cn.cache.calc_key(cn.key_parent))
         else:
             return None
 
@@ -1467,7 +1467,7 @@ class LETSQLAccessor:
         """
         if self.is_cached:
             cn = self.op
-            return cn.cache.exists(cn.parent)
+            return cn.cache.exists(cn.key_parent)
         else:
             return None
 

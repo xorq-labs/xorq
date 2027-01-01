@@ -162,6 +162,16 @@ def snapshot_pin(op: ops.Node) -> int | None:
 class CachedNode(DatabaseTableView):
     parent: Any = None
     cache: Any = None
+    # The expression the cache is keyed on when ``parent`` computes the same
+    # rows another way: fusing catalog sources rewrites ``parent`` and keeps
+    # the unfused one here, so a fused run writes under the key an unfused
+    # run, ``pin`` and ``exists`` look for. None keys ``parent``.
+    keyed_on: Any = None
+
+    @property
+    def key_parent(self) -> Any:
+        """The expression this node's cache key is computed on."""
+        return self.parent if self.keyed_on is None else self.keyed_on
 
 
 class CacheTag(Tag):
@@ -259,6 +269,34 @@ def cache_keyed_expr(parent: Expr) -> Expr:
     return parent_op.remote_expr if isinstance(parent_op, RemoteTable) else parent
 
 
+def key_form(expr: Expr) -> Expr:
+    """*expr* with each fused cache put back to the expression it is keyed on.
+
+    A key computed over an expression holding a fused cache folds in that
+    cache's fused parent, so a cache placed on a fused expression would key
+    apart from the same cache placed on the unfused one. Catalog boundaries
+    fused away outside any cache leave no unfused form to restore.
+    """
+    from xorq.common.utils.graph_utils import (  # noqa: PLC0415
+        replace_nodes,
+        walk_nodes,
+    )
+
+    if not any(node.keyed_on is not None for node in walk_nodes(CachedNode, expr)):
+        return expr
+
+    def replacer(node, kwargs):
+        if kwargs:
+            node = node.__recreate__(kwargs)
+        match node:
+            case CachedNode(keyed_on=keyed_on) if keyed_on is not None:
+                return node.copy(parent=keyed_on, keyed_on=None)
+            case _:
+                return node
+
+    return replace_nodes(replacer, expr).to_expr()
+
+
 def _cached_node_materialized(node: CachedNode) -> bool:
     """Whether ``node``'s cache is already populated.
 
@@ -267,14 +305,14 @@ def _cached_node_materialized(node: CachedNode) -> bool:
     materialization check and the pin itself agree on cache identity.
     """
     cache = node.cache
-    return cache.key_exists(cache.calc_key(cache_keyed_expr(node.parent)))
+    return cache.key_exists(cache.calc_key(cache_keyed_expr(node.key_parent)))
 
 
 def _cached_node_to_cache_tag(node: CachedNode) -> CacheTag:
     cache = node.cache
     # compute the cache key once: cache.exists + cache.get would each recompute
     # it (calc_key) and stat the artifact separately.
-    key = cache.calc_key(cache_keyed_expr(node.parent))
+    key = cache.calc_key(cache_keyed_expr(node.key_parent))
     if not cache.key_exists(key):
         raise IntegrityError(
             "cannot pin an unmaterialized cache; execute the expression "
@@ -283,7 +321,9 @@ def _cached_node_to_cache_tag(node: CachedNode) -> CacheTag:
     return CacheTag(
         schema=node.schema,
         parent=cache.storage.get(key, schema=node.schema),
-        uncached=node.parent,
+        # the expression the key was computed on, so an unpinned cache keys
+        # as the pinned one did
+        uncached=node.key_parent,
         cache=cache,
     )
 
@@ -418,7 +458,10 @@ def pin_cache(expr: Expr, ensure_materialized: bool = False) -> Expr:
 def unpin_cache(expr: Expr) -> Expr:
     """Rebuild every ``CacheTag`` back into its original ``CachedNode``.
 
-    Inverse of :func:`pin_cache`.
+    Inverse of :func:`pin_cache` up to fusing: a pinned cache keeps the
+    expression its key was computed on, so a cache pinned from a fused
+    expression comes back as its unfused form, keyed as before. Fuse the
+    result (``.ls.fused``) to compute it fused again.
     """
     return _replace_op_type(expr, CacheTag, _cache_tag_to_cached_node)
 

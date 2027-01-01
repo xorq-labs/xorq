@@ -81,6 +81,7 @@ from xorq.expr.relations import (
     CacheTag,
     Read,
     RemoteTable,
+    key_form,
     relocate_cache,
     relocate_cache_tag,
 )
@@ -542,7 +543,7 @@ def normalize_profiles(expr):
     shared with the originals — the original expression and its backends
     are not mutated.
     """
-    backends = find_all_sources(expr)
+    backends = _serialized_sources(expr)
     if not backends:
         return expr
 
@@ -569,6 +570,20 @@ def normalize_profiles(expr):
         return expr
 
     return replace_sources(source_mapping, expr)
+
+
+def _serialized_sources(expr: ir.Expr) -> tuple:
+    """Every backend expr.yaml names, in discovery order.
+
+    expr.yaml writes a fused cache's ``keyed_on``, which source discovery does
+    not walk (it is never executed), so its backends are found on the
+    expression's key form as well.
+    """
+    return tuple(
+        toolz.unique(
+            (*find_all_sources(expr), *find_all_sources(key_form(expr))), key=id
+        )
+    )
 
 
 def dehydrate_cons(cons):
@@ -1375,7 +1390,7 @@ class ExprDumper:
         # write in-memory data to build dir (single walk + single replacement pass)
         expr, data_plans, bundled_from = self._replace_tables(expr)
 
-        profiles = dehydrate_cons(find_all_sources(expr))
+        profiles = dehydrate_cons(_serialized_sources(expr))
         # expr.yaml and the lineage in expr_metadata.json share one translation
         # of the serialized graph: lineage then translates nothing again
         context = TranslationContext(
