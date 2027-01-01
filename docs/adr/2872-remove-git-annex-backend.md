@@ -1,4 +1,4 @@
-# ADR-XXXX: Remove the git-annex catalog backend, with no transition
+# ADR-2872: Remove the git-annex catalog backend, with no transition
 
 - **Status:** Accepted, supersedes [ADR-0009](0009-bucket-fileprefix-name-uuid-namespace.md)
 - **Date:** 2027-01-01

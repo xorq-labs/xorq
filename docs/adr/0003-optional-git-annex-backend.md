@@ -214,6 +214,6 @@ Add a `@pytest.mark.aws` integration test that hits a real S3 bucket with `signa
 
 ## Amendment (2027-01-01): the git-annex implementation is removed
 
-The `CatalogBackend` abstraction decided above still holds; one of its implementations does not. ADR-remove-git-annex-backend removes `GitAnnexBackend` and the annex module with no transition, so the text above describing it, the `annex=` parameter, the `AnnexConfig` hierarchy, auto-detection, remote configuration, embedded credentials and the MinIO testing notes, records a backend that no longer exists.
+The `CatalogBackend` abstraction decided above still holds; one of its implementations does not. [ADR-2872](2872-remove-git-annex-backend.md) removes `GitAnnexBackend` and the annex module with no transition, so the text above describing it, the `annex=` parameter, the `AnnexConfig` hierarchy, auto-detection, remote configuration, embedded credentials and the MinIO testing notes, records a backend that no longer exists.
 
 What remains is the abstraction in `python/xorq/catalog/backend.py` with two implementations: `GitBackend`, archives as plain git blobs, and `GitPointerBackend`, pointer files in git with archives in an external content store. Lazy content fetch, the reason this ADR introduced annex, is provided by the pointer backend. The file layout and the sidecar guidelines above apply unchanged to both remaining backends.
