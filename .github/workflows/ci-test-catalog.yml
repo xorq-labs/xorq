@@ -32,6 +32,8 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.12"]
+        # One shard runs every storage backend (git and pointer); its name
+        # is kept so the job name and the codecov flag stay unchanged.
         backend:
           - name: git
             m_filter: "not slow"
