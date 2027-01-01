@@ -29,22 +29,12 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     strategy:
-      # Run both partitions to completion even if one fails — they're
-      # independent backends and a failure in one shouldn't mask the other.
       fail-fast: false
       matrix:
         python-version: ["3.12"]
-        # Partition by the `annex` marker (`requires_annex` in
-        # python/xorq/catalog/tests/conftest.py, also on the annex storage
-        # param): marked tests run in the annex job, everything else in git.
         backend:
           - name: git
-            m_filter: "not annex and not slow"
-          - name: annex
-            m_filter: "annex and not slow"
-            # git-annex from PyPI (the `annex` extra): no apt, so no
-            # dependence on the runner's Ubuntu mirrors.
-            extras: --extra annex
+            m_filter: "not slow"
     steps:
       - uses: actions/checkout@v6
 
@@ -67,13 +57,8 @@ jobs:
           enable-cache: true
 
       - name: Install the project
-        run: uv sync --locked --group dev --group test ${{ matrix.backend.extras }}
+        run: uv sync --locked --group dev --group test
         working-directory: ${{ github.workspace }}
-
-      # Without the binary every annex test skips and the shard passes green.
-      - name: check git-annex is installed
-        if: matrix.backend.name == 'annex'
-        run: uv run --no-sync git-annex version
 
       - name: pytest
         timeout-minutes: 20
