@@ -13,7 +13,7 @@ ADR-0003 made git-annex optional by putting catalog storage behind a `CatalogBac
 
 The git-annex backend costs more than the other two combined, and buys nothing the pointer backend does not:
 
-- **Every catalog change is tested three times.** The catalog test suite parametrizes over all three backends (`STORAGE_BACKENDS` in `python/xorq/catalog/tests/conftest.py`). Annex is the only one that needs an external binary, so it has its own optional dependency (the `annex` extra in `pyproject.toml`) and its own CI shard (`.github/workflows/ci-test-catalog.yml`, partitioned on the `annex` pytest marker, with a step that checks the binary is installed because without it every annex test skips and the shard passes green).
+- **Most catalog tests run three times.** The catalog suite's default `backend_type` fixture parametrizes over all three backends (`STORAGE_BACKENDS` in `python/xorq/catalog/tests/conftest.py`); a minority of modules and tests pin it to git. Annex is the only one that needs an external binary, so it has its own optional dependency (the `annex` extra in `pyproject.toml`) and its own CI shard (`.github/workflows/ci-test-catalog.yml`, partitioned on the `annex` pytest marker, with a step that checks the binary is installed because without it every annex test skips and the shard passes green).
 - **Its push is broken.** `Catalog.push` pushes `main`, then the `git-annex` branch. On a catalog with a directory special remote and a git remote, pushing after an add is rejected on the `git-annex` branch with "fetch first", after the add's commit is made. The cause was not diagnosed.
 - **Some tests run only on annex.** The `repo_cloned_bare` fixture in `python/xorq/catalog/tests/conftest.py` skips on every backend but annex, so the clone, push and pull tests built on it have never exercised the git or pointer backends.
 - **Its public surface is large.** The `annex=` keyword on every `Catalog` constructor, the `AnnexConfig` hierarchy (`LOCAL_ANNEX`, `DirectoryRemoteConfig`, `RsyncRemoteConfig`, `S3RemoteConfig`), `Catalog.remote_config`, `set_remote_config` and `embed_readonly`, the `embed-readonly` CLI command, the `--env-file` and `--env-prefix` options that only resolve annex remotes, and three `.env.catalog.*` templates read only by the annex module.
@@ -29,7 +29,9 @@ The lazy content fetch that ADR-0003 introduced annex for is what the pointer ba
 
 ## Decision
 
-Remove the git-annex backend in one pull request: the annex module, `GitAnnexBackend`, every annex code path, option, command, template, test, build entry and doc. There is no shim: the names listed under Context are removed from the public API, not deprecated.
+Remove the git-annex backend in one pull request: the annex module, `GitAnnexBackend`, every annex code path, option, command, template, test and build entry, and the user documentation that describes it. There is no shim: the names listed under Context are removed from the public API, not deprecated.
+
+ADRs are records, not documentation of the current tree. Only ADR-0003 and ADR-0009, whose decisions are about annex, change status. Other ADRs that mention annex, such as ADR-0011 (one git remote per catalog) and ADR-2598 (drift detection), keep their text: their decisions do not depend on the annex backend, and what they say about it was true when they were accepted.
 
 ### No transition
 
@@ -84,7 +86,7 @@ Rejected because:
 
 ### Negative
 
-- Anyone with an unknown annex catalog loses the ability to open it as one, and gets no message explaining why. The deciders accepted this on the basis that no such catalog exists.
+- An annex catalog made before this change, if one exists, still opens, as a plain git catalog, and nothing names the removal. Archives already present in its working tree still read. In a fresh clone the archives are dangling git-annex symlinks, so reading an entry fails with a bare `FileNotFoundError`. The deciders accepted this on the basis that no such catalog exists.
 - Code calling the removed names breaks on upgrade with no deprecation warning first.
 
 ## References
