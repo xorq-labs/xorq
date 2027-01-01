@@ -669,6 +669,12 @@ def _cached_node_to_yaml(op: CachedNode, context: any) -> dict:
             "source": to_profile_name(op.source),
             "cache": translate_cache(op.cache, context),
         }
+        # a fused cache keeps the expression it is keyed on
+        | (
+            {}
+            if op.keyed_on is None
+            else {"keyed_on": context.translate_to_yaml(op.keyed_on)}
+        )
         | context.registry.register_schema(op.schema)
     )
 
@@ -687,6 +693,11 @@ def _cached_node_from_yaml(yaml_dict: dict, context: any) -> ibis.Expr:
             f"Profile {profile_name!r} not found in context.profiles"
         ) from err
     cache = load_cache_from_yaml(yaml_dict["cache"], context)
+    keyed_on = (
+        None
+        if (keyed_on_yaml := yaml_dict.get("keyed_on")) is None
+        else context.translate_from_yaml(keyed_on_yaml)
+    )
 
     op = CachedNode(
         schema=schema,
@@ -694,6 +705,7 @@ def _cached_node_from_yaml(yaml_dict: dict, context: any) -> ibis.Expr:
         parent=parent_expr,
         source=source,
         cache=cache,
+        keyed_on=keyed_on,
     )
     return op.to_expr()
 

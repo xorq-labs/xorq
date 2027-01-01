@@ -24,6 +24,7 @@ from xorq.caching import ParquetSnapshotCache
 from xorq.catalog.enums import CatalogTag
 from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.expr.relations import RemoteTable, pin_cache
+from xorq.ibis_yaml.compiler import YamlExpressionTranslator
 from xorq.vendor.ibis.backends import BaseBackend
 from xorq.vendor.ibis.expr.types.core import Expr
 
@@ -128,3 +129,35 @@ def test_a_fused_expression_fused_again_keeps_its_keys(tmp_path: Path) -> None:
     again = composed.mutate(q=composed.z + 1).ls.fused
 
     assert [node.to_expr().ls.get_key() for node in again.ls.cached_nodes] == keys
+
+
+def test_a_cache_placed_on_a_fused_expression_keys_as_on_the_unfused_one(
+    tmp_path: Path,
+) -> None:
+    # the boundary lies under a cache, so the fused expression keeps the
+    # unfused form a new cache above it keys on
+    expr = _build(tmp_path, tmp_path / "c", _cache_on_both_sides_mutate_between)
+    cache = ParquetSnapshotCache.from_kwargs(base_path=tmp_path / "c")
+
+    def keyed(e: Expr) -> str:
+        return e.mutate(w=e.z + 1).cache(cache).ls.get_key()
+
+    assert keyed(expr.ls.fused) == keyed(expr)
+
+
+def test_a_fused_expression_keeps_its_keys_through_yaml(tmp_path: Path) -> None:
+    fused = _build(
+        tmp_path, tmp_path / "c", _cache_on_both_sides_mutate_between
+    ).ls.fused
+    profiles = {
+        con._profile.hash_name: con
+        for con in {node.source for node in fused.ls.cached_nodes}
+    }
+    loaded = YamlExpressionTranslator.from_yaml(
+        YamlExpressionTranslator.to_yaml(fused, profiles), profiles
+    )
+
+    def keys(e: Expr) -> list[str]:
+        return [node.to_expr().ls.get_key() for node in e.ls.cached_nodes]
+
+    assert keys(loaded) == keys(fused)

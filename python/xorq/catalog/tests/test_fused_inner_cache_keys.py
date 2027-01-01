@@ -154,12 +154,15 @@ UNFUSED_SHAPES = {
 }
 
 
+# run-cached also compares the cache it places on the whole entry
+@pytest.mark.parametrize("command", WARM_UPS.values(), ids=WARM_UPS)
 @pytest.mark.parametrize("shape", UNFUSED_SHAPES.values(), ids=UNFUSED_SHAPES)
 def test_a_fused_run_writes_the_caches_an_unfused_run_writes(
     runner: CliRunner,
     catalog_path: str,
     tmp_path: Path,
     shape: Callable[[Catalog, Path], Expr],
+    command: tuple[str, ...],
 ) -> None:
     catalog = Catalog.from_kwargs(path=catalog_path, init=False)
     catalog.add(shape(catalog, tmp_path), aliases=("subject",))
@@ -167,7 +170,7 @@ def test_a_fused_run_writes_the_caches_an_unfused_run_writes(
     def written(*flags: str) -> list[str]:
         cache_dir = tmp_path / ("cache" + "".join(flags))
         _invoke(
-            runner, catalog_path, "run", "subject", *flags,
+            runner, catalog_path, *command[:1], "subject", *command[1:], *flags,
             "--cache-dir", str(cache_dir), "-o", "-", "-f", "csv",
         )  # fmt: skip
         return _parquets(cache_dir)

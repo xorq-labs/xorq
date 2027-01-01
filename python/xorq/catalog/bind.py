@@ -436,7 +436,14 @@ def fuse_catalog_source(expr):
 
         result = fuse(expr).to_expr()
         retained = walk_nodes(RemoteTable, result) or ()
-        payloads = (result, *(rt.remote_expr for rt in retained))
+        # a cache's parent runs as its own query, which backend discovery on
+        # the expression above the cache does not see
+        cached = walk_nodes(CachedNode, result) or ()
+        payloads = (
+            result,
+            *(cn.parent for cn in cached),
+            *(rt.remote_expr for rt in retained),
+        )
         if any(map(_reads_span_backends, payloads)):
             # A deferred read registers on its own connection, so reads spread
             # over several connections need the stripped RemoteTables to move

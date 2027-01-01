@@ -3461,10 +3461,12 @@ def _resolve_and_execute(
 
         expr = _apply_cli_params(expr, raw_params)
 
-        if fuse:
-            expr = expr.ls.fused
+        # transform before fusing: a cache the transform places keys on the
+        # unfused expression, as it does under --no-fuse
         if expr_transform is not None:
             expr = expr_transform(expr)
+        if fuse:
+            expr = expr.ls.fused
         if limit is not None:
             expr = expr.limit(limit)
 

@@ -269,6 +269,34 @@ def cache_keyed_expr(parent: Expr) -> Expr:
     return parent_op.remote_expr if isinstance(parent_op, RemoteTable) else parent
 
 
+def key_form(expr: Expr) -> Expr:
+    """*expr* with each fused cache put back to the expression it is keyed on.
+
+    A key computed over an expression holding a fused cache folds in that
+    cache's fused parent, so a cache placed on a fused expression would key
+    apart from the same cache placed on the unfused one. Catalog boundaries
+    fused away outside any cache leave no unfused form to restore.
+    """
+    from xorq.common.utils.graph_utils import (  # noqa: PLC0415
+        replace_nodes,
+        walk_nodes,
+    )
+
+    if not any(node.keyed_on is not None for node in walk_nodes(CachedNode, expr)):
+        return expr
+
+    def replacer(node, kwargs):
+        if kwargs:
+            node = node.__recreate__(kwargs)
+        match node:
+            case CachedNode(keyed_on=keyed_on) if keyed_on is not None:
+                return node.copy(parent=keyed_on, keyed_on=None)
+            case _:
+                return node
+
+    return replace_nodes(replacer, expr).to_expr()
+
+
 def _cached_node_materialized(node: CachedNode) -> bool:
     """Whether ``node``'s cache is already populated.
 
