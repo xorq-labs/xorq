@@ -330,15 +330,42 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
             )
             self.con.register_udf(udf)
 
+    def _prepare_to_run(self, expr: ir.Expr) -> ir.Expr:
+        """Register what ``expr`` needs on this session; return what to compile.
+
+        UDF names are the session's, not the query's: registration and SQL
+        must both use the names :func:`expr_udf.distinct_training_names` gives.
+        """
+        renamed = expr_udf.distinct_training_names(expr)
+        self._register_udfs(renamed)
+        self._register_in_memory_tables(renamed)
+        return renamed
+
     @expr_udf.share_trainings()
     def _register_udfs(self, expr: ir.Expr) -> None:
-        for udf_node in expr.op().find(ops.ScalarUDF):
-            if udf_node.__input_type__ == InputType.PYARROW:
-                if isinstance(udf_node, expr_udf.ExprScalarUDF):
-                    udf = self._compile_pyarrow_expr_udf(udf_node)
-                else:
-                    udf = self._compile_pyarrow_udf(udf_node)
-                self.con.register_udf(udf)
+        scalar_udfs = expr.op().find(ops.ScalarUDF)
+        # a path that skips the rename would score one training with
+        # another's function; refuse it rather than register the wrong one
+        if clashes := expr_udf.clashing_training_names(scalar_udfs):
+            raise ValueError(
+                f"expression UDFs named {', '.join(clashes)} carry more than one"
+                " training; rename them with distinct_training_names before"
+                " registering"
+            )
+        # compile all before registering any: compiling an expression UDF runs
+        # its training, which registers its own query's UDFs on this session.
+        # Numbered names mean different trainings in different queries on one
+        # session; that is sound only because DataFusion binds a UDF when it
+        # plans a query, so a later registration does not reach a planned one.
+        udfs = [
+            self._compile_pyarrow_expr_udf(udf_node)
+            if isinstance(udf_node, expr_udf.ExprScalarUDF)
+            else self._compile_pyarrow_udf(udf_node)
+            for udf_node in scalar_udfs
+            if udf_node.__input_type__ == InputType.PYARROW
+        ]
+        for udf in udfs:
+            self.con.register_udf(udf)
 
         for udf_node in expr.op().find(ops.ElementWiseVectorizedUDF):
             udf = self._compile_elementwise_udf(udf_node)
@@ -402,6 +429,9 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         if table_kind(lambda: self._schema(catalog, db), table_name) == "view":
             raise ValueError(f"cannot insert into {table_name!r}: it is a view")
         if not overwrite:
+            # the base insert registers obj's UDFs and compiles it
+            if isinstance(obj, ir.Expr):
+                obj = expr_udf.distinct_training_names(obj)
             super().insert(table_name, obj, database=(catalog, db))
             return
         # nothing is transactional here: run the insert into a scratch table of
@@ -656,9 +686,9 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         # routing through IbisTableProvider. scan() would synchronously re-enter
         # this connection, and a reentrant (>=3-level) expr then starves the
         # tokio worker pool and deadlocks on core-limited runners (issue #1580).
-        backend._register_udfs(source)
-        backend._register_in_memory_tables(source)
-        raw_sql = backend.compile(source.as_table())
+        # another instance of this class: its session gets the registration
+        prepare = backend._prepare_to_run  # xorq-style: disable=protected-access
+        raw_sql = backend.compile(prepare(source).as_table())
         return backend.con.sql(raw_sql)
 
     def _register_path(self, path: str, table_name: str, **kwargs: Any) -> ir.Table:
@@ -1009,12 +1039,10 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
         chunk_size: int = 1_000_000,
         **kwargs: Any,
     ) -> pa.ipc.RecordBatchReader:
-        self._register_udfs(expr)
-        self._register_in_memory_tables(expr)
-        table_expr = expr.as_table()
-        raw_sql = self.compile(table_expr, **kwargs)
+        renamed = self._prepare_to_run(expr)
+        raw_sql = self.compile(renamed.as_table(), **kwargs)
         frame = self.con.sql(raw_sql)
-        schema = table_expr.schema()
+        schema = renamed.as_table().schema()
         pyarrow_schema = schema.to_pyarrow()
         struct_schema = schema.as_struct().to_pyarrow()
 
@@ -1086,7 +1114,7 @@ class Backend(SQLBackend, CanCreateCatalog, CanCreateDatabase, CanCreateSchema, 
 
         table = obj if isinstance(obj, ir.Expr) else ibis.memtable(obj, schema=schema)
 
-        self._run_pre_execute_hooks(table)
+        table = self._prepare_to_run(table)
         compiler = self.compiler
 
         relname = "_"
