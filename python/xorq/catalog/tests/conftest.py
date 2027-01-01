@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import functools
 import shutil
 import uuid
 import zipfile
@@ -289,7 +290,7 @@ every_storage_backend = pytest.mark.parametrize(
 )
 
 # For tests whose outcome cannot depend on the storage backend. Session scope,
-# like every_storage_backend, so session templates can request backend_type.
+# like every_storage_backend, so pytest groups tests by backend.
 git_storage_only = pytest.mark.parametrize(
     "backend_type", (pytest.param("git", id="git"),), scope="session"
 )
@@ -390,19 +391,27 @@ def data_dict(tmpdir, _data_dict_template):
     }
 
 
+# Session templates are memoized factories keyed by backend_type, never
+# session fixtures that request it: a session fixture's cache ignores the
+# value of a fixture it depends on, so a template built under one module's
+# backend_type would be handed to a later test of another backend.
 @pytest.fixture(scope="session")
-def _catalog_populated_template(
-    tmp_path_factory, backend_type, _data_dict_template, _metadata_only_wheel
-):
-    root = tmp_path_factory.mktemp(f"catalog-populated-template-{backend_type}")
-    repo_path = root / "repo"
-    store_dir = root / "content-store"
-    repo = _init_catalog_repo(repo_path, backend_type, store_dir=store_dir)
-    catalog = _make_catalog_from_repo(repo, backend_type, store_dir=store_dir)
-    with entry_wheel_artifacts(_metadata_only_wheel):
-        for path in _data_dict_template.values():
-            catalog.add(path)
-    return repo_path, store_dir
+def _catalog_populated_templates(
+    tmp_path_factory, _data_dict_template, _metadata_only_wheel
+) -> Callable[[str], tuple[Path, Path]]:
+    @functools.cache
+    def build(backend_type: str) -> tuple[Path, Path]:
+        root = tmp_path_factory.mktemp(f"catalog-populated-template-{backend_type}")
+        repo_path = root / "repo"
+        store_dir = root / "content-store"
+        repo = _init_catalog_repo(repo_path, backend_type, store_dir=store_dir)
+        catalog = _make_catalog_from_repo(repo, backend_type, store_dir=store_dir)
+        with entry_wheel_artifacts(_metadata_only_wheel):
+            for path in _data_dict_template.values():
+                catalog.add(path)
+        return repo_path, store_dir
+
+    return build
 
 
 @pytest.fixture
@@ -450,11 +459,11 @@ def world(
 
 
 @pytest.fixture
-def catalog_populated(tmpdir, backend_type, _catalog_populated_template):
-    template_repo_path, template_store_dir = _catalog_populated_template
-    dst = Path(tmpdir).joinpath("repo")
+def catalog_populated(tmp_path, backend_type, _catalog_populated_templates):
+    template_repo_path, template_store_dir = _catalog_populated_templates(backend_type)
+    dst = tmp_path / "repo"
     shutil.copytree(template_repo_path, dst, symlinks=True)
-    store_dir = Path(tmpdir).joinpath("content-store")
+    store_dir = tmp_path / "content-store"
     if template_store_dir.exists():
         shutil.copytree(template_store_dir, store_dir)
     repo = Repo(dst)
@@ -538,26 +547,30 @@ def _add_source_and_transform(catalog_path: str) -> tuple[str, str]:
 
 
 @pytest.fixture(scope="session")
-def _source_and_transform_template(
+def _source_and_transform_templates(
     tmp_path_factory: pytest.TempPathFactory,
-    backend_type: str,
     _metadata_only_wheel: EntryWheel,
-) -> tuple[Path, str, str]:
-    # a pointer repo records its store's absolute path: every copy would share it
-    if backend_type == "pointer":
-        raise ValueError("a pointer catalog cannot be copied from a template")
-    root = tmp_path_factory.mktemp(f"source-and-transform-template-{backend_type}")
-    repo_path = root / "repo"
-    _init_catalog_repo(repo_path, backend_type)
-    # built inside whichever test asks first: pin env and cwd to the template's
-    # own root so that test's tmp_path state never ends up in the template
-    with (
-        entry_wheel_artifacts(_metadata_only_wheel),
-        pytest.MonkeyPatch.context() as mp,
-    ):
-        mp.setenv("XORQ_CONTENT_CACHE_DIR", str(root / "content-cache"))
-        mp.chdir(root)
-        return repo_path, *_add_source_and_transform(str(repo_path))
+) -> Callable[[str], tuple[Path, str, str]]:
+    @functools.cache
+    def build(backend_type: str) -> tuple[Path, str, str]:
+        # a pointer repo records its store's absolute path: every copy would
+        # share it
+        if backend_type == "pointer":
+            raise ValueError("a pointer catalog cannot be copied from a template")
+        root = tmp_path_factory.mktemp(f"source-and-transform-template-{backend_type}")
+        repo_path = root / "repo"
+        _init_catalog_repo(repo_path, backend_type)
+        # built inside whichever test asks first: pin env and cwd to the
+        # template's own root so that test's tmp_path state never ends up in it
+        with (
+            entry_wheel_artifacts(_metadata_only_wheel),
+            pytest.MonkeyPatch.context() as mp,
+        ):
+            mp.setenv("XORQ_CONTENT_CACHE_DIR", str(root / "content-cache"))
+            mp.chdir(root)
+            return repo_path, *_add_source_and_transform(str(repo_path))
+
+    return build
 
 
 @pytest.fixture
@@ -566,25 +579,22 @@ def catalog_with_source_and_transform(
 ) -> tuple[str, str, str]:
     """Populate a catalog with a source entry and an unbound transform entry.
 
-    Copied from a per-session template: adding the two entries costs most of
-    an annex test's time. Built in place instead for a pointer catalog, whose
+    Copied from a per-session template, one per backend: adding the two
+    entries costs most of a test's time. Built in place instead for a pointer catalog, whose
     repo records its store's absolute path (a copy would share the template's
     store), and for an ``installs_entry_wheel`` test, whose entries must carry
     the installable wheel rather than the template's metadata-only one.
 
-    The template is session-scoped, so a module that overrides ``backend_type``
-    with a function-scoped fixture gets ScopeMismatch here: mark its tests
-    ``git_storage_only`` instead. Annex copies share the template's annex
-    UUID; a test moving content between two of them must ``git annex reinit``
-    one first.
+    Annex copies share the template's annex UUID; a test moving content
+    between two of them must ``git annex reinit`` one first.
     """
     installs = request.node.get_closest_marker("installs_entry_wheel") is not None
     if installs or backend_type == "pointer":
         catalog_path = request.getfixturevalue("catalog_path")
         return catalog_path, *_add_source_and_transform(catalog_path)
     template_path, source_name, transform_name = request.getfixturevalue(
-        "_source_and_transform_template"
-    )
+        "_source_and_transform_templates"
+    )(backend_type)
     dst = tmp_path / "source-and-transform"
     shutil.copytree(template_path, dst, symlinks=True)
     return str(dst), source_name, transform_name
