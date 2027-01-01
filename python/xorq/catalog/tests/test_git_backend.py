@@ -1,4 +1,6 @@
-"""Tests for the plain-git () Catalog backend."""
+"""Tests for the plain-git Catalog backend."""
+
+from __future__ import annotations
 
 from pathlib import Path
 

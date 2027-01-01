@@ -879,9 +879,10 @@ class Catalog:
 
         On a pointer catalog, content is **not** fetched eagerly; it is
         retrieved on demand when ``entry.expr`` is accessed (via
-        ``fetch_content``). Content-store credentials come from
-        *content_store_config* or the ``XORQ_CONTENT_STORE_S3_*``
-        environment variables.
+        ``fetch_content``). Content-store credentials come from the
+        ``XORQ_CONTENT_STORE_S3_*`` environment variables: the backend is
+        built from the committed ``content_store.yaml``, and
+        *content_store_config* is only checked against it, secrets excluded.
         """
         if repo_path is None:
             name = Path(urlparse(url).path).stem
