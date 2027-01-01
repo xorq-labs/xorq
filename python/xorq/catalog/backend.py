@@ -24,6 +24,7 @@ from xorq.catalog.constants import (
     ANNEX_BRANCH,
     CONTENT_STORE_YAML,
     POINTER_SUFFIX,
+    PREFERRED_SUFFIX,
 )
 from xorq.catalog.content_store import (
     _HOSTED_COMPONENT_MAX_LENGTH,
@@ -35,6 +36,7 @@ from xorq.catalog.content_store import (
     ContentStore,
     ContentStoreCapabilityError,
     ContentStoreConfig,
+    ContentStoreError,
     PresignedContentStoreConfig,
     atomic_write,
     compute_content_key,
@@ -92,11 +94,35 @@ class CatalogBackend(abc.ABC):
 
     @abc.abstractmethod
     def stage_content(
-        self, source_path: str | Path, catalog_path: str | Path
-    ) -> None: ...
+        self, source_path: str | Path, catalog_path: str | Path, *, upload: bool = True
+    ) -> None:
+        """Stage an archive; with ``upload=False``, make no remote call."""
 
     @abc.abstractmethod
     def stage_unlink(self, path: str | Path) -> None: ...
+
+    def upload_unpushed_content(self, base: str | None) -> None:  # noqa: B027
+        """Upload the content of every entry changed since commit *base*.
+
+        *base* is the commit the remote branch is at, or ``None`` when the
+        remote has no branch yet (every entry at HEAD is then unpushed).
+        ``Catalog.push`` calls this before the git push, so a pointer never
+        reaches the remote ahead of its content.
+        """
+
+    def _entry_paths_changed_since(self, base: str | None, suffix: str) -> list[Path]:
+        entry_dir = str(CatalogInfix.ENTRY)
+        if base is None:
+            output = self.repo.git.ls_tree("-r", "--name-only", "HEAD", "--", entry_dir)
+        else:
+            output = self.repo.git.diff(
+                "--name-only", "--diff-filter=AMR", base, "HEAD", "--", entry_dir
+            )
+        return [
+            self.repo_path / relpath
+            for relpath in output.splitlines()
+            if relpath.endswith(suffix)
+        ]
 
     @contextmanager
     def commit_context(self, message: str) -> Iterator[IndexFile]:
@@ -142,7 +168,10 @@ class GitBackend(CatalogBackend):
     def stage(self, path: str | Path) -> None:
         self.repo.index.add([str(path)])
 
-    def stage_content(self, source_path: str | Path, catalog_path: str | Path) -> None:
+    def stage_content(
+        self, source_path: str | Path, catalog_path: str | Path, *, upload: bool = True
+    ) -> None:
+        # The archive itself is the git blob: it travels with the push.
         with atomic_write(Path(catalog_path)) as tmp:
             shutil.copy2(source_path, tmp)
         self.stage(catalog_path)
@@ -188,12 +217,21 @@ class GitAnnexBackend(CatalogBackend):
     def stage(self, path: str | Path) -> None:
         self.repo.index.add([str(path)])
 
-    def stage_content(self, source_path: str | Path, catalog_path: str | Path) -> None:
+    def stage_content(
+        self, source_path: str | Path, catalog_path: str | Path, *, upload: bool = True
+    ) -> None:
         with atomic_write(Path(catalog_path)) as tmp:
             shutil.copy2(source_path, tmp)
         relpath = self.get_relpath(catalog_path)
-        self.annex.add(relpath)
+        self.annex.add(relpath, copy_to_remote=upload)
         self.repo.index.add([str(catalog_path)])
+
+    def upload_unpushed_content(self, base: str | None) -> None:
+        if (remote_name := self.annex.remote_name) is None:
+            return
+        for path in self._entry_paths_changed_since(base, PREFERRED_SUFFIX):
+            # git-annex skips content its location log already places there.
+            self.annex.copy(to=remote_name, path=str(self.get_relpath(path)))
 
     def stage_unlink(self, path: str | Path) -> None:
         self.repo.index.remove([str(path)])
@@ -349,12 +387,6 @@ class GitPointerBackend(CatalogBackend):
     def preflight_content_write(self) -> None:
         self.content_store.preflight_write()
 
-    @property
-    def _client_managed_lifecycle(self) -> bool:
-        if isinstance(self._config, PresignedContentStoreConfig):
-            return False
-        return self.content_store.client_managed_lifecycle
-
     def _parse_pointer(self, path: str | Path) -> tuple[str, int]:
         return parse_pointer(
             path,
@@ -371,69 +403,53 @@ class GitPointerBackend(CatalogBackend):
             if "did not match any files" not in str(exc):
                 raise
 
-    def stage_content(self, source_path: str | Path, catalog_path: str | Path) -> None:
-        # local copy is kept intentionally: it's read from at use time
+    def stage_content(
+        self, source_path: str | Path, catalog_path: str | Path, *, upload: bool = True
+    ) -> None:
+        # local copy is kept intentionally: it's read from at use time, and
+        # it is what upload_unpushed_content uploads when upload=False.
         archive_path = Path(catalog_path)
-        uploaded = False
+        # Resolving the store checks the catalog's configuration (a hosted
+        # catalog's one Git remote) locally, and calls nothing.
         store = self.content_store
-        # Before the copy: a write that cannot succeed must not read the
-        # archive first (it can be gigabytes).
-        store.preflight_write()
+        if upload:
+            # Before the copy: a write that cannot succeed must not read the
+            # archive first (it can be gigabytes).
+            store.preflight_write()
         with atomic_write(archive_path) as tmp:
             # One pass: the store re-verifies the digest against the bytes as
             # it uploads them, so this copy must not also re-read them.
             sha256 = copy_and_digest(source_path, tmp)
             size = tmp.stat().st_size
-            key = compute_content_key(self.catalog_id, sha256)
 
-        try:
-            uploaded = store.ensure_present(
-                key,
-                archive_path,
-                sha256=sha256,
-            )
-        except BaseException:
-            archive_path.unlink(missing_ok=True)
-            raise
+        if upload:
+            try:
+                store.ensure_present(
+                    compute_content_key(self.catalog_id, sha256),
+                    archive_path,
+                    sha256=sha256,
+                )
+            except BaseException:
+                archive_path.unlink(missing_ok=True)
+                raise
 
         pointer_path = self._pointer_path(catalog_path)
         try:
             write_pointer(pointer_path, sha256, size)
             self.repo.index.add([str(pointer_path)])
         except BaseException:
+            # An uploaded blob stays: deleting blobs is gc's job alone.
             pointer_path.unlink(missing_ok=True)
             archive_path.unlink(missing_ok=True)
-            if (
-                uploaded
-                and store.client_managed_lifecycle
-                and not self._has_references(sha256)
-            ):
-                store.delete(key)
             raise
 
     def stage_unlink(self, path: str | Path) -> None:
+        # The blob stays in the content store: the removal is not durable
+        # until it is committed and pushed, and deleting blobs is gc's job.
         pointer_path = self._pointer_path(path)
         if pointer_path.exists():
-            store = self.content_store if self._client_managed_lifecycle else None
-            try:
-                sha256, _ = self._parse_pointer(pointer_path)
-            except (ValueError, OSError):
-                import structlog  # noqa: PLC0415
-
-                structlog.get_logger(__name__).warning(
-                    "corrupt pointer file %s; removing without content store cleanup",
-                    pointer_path,
-                )
-                sha256 = None
-
             self._remove_from_index(pointer_path)
             pointer_path.unlink()
-
-            if sha256 is not None and store is not None:
-                key = compute_content_key(self.catalog_id, sha256)
-                if not self._has_references(sha256):
-                    store.delete(key)
-
             archive_path = Path(path)
             if archive_path.exists():
                 archive_path.unlink()
@@ -441,26 +457,42 @@ class GitPointerBackend(CatalogBackend):
             self._remove_from_index(path)
             Path(path).unlink(missing_ok=True)
 
-    def _iter_pointer_sha256s(self) -> Iterator[str]:
-        # flat scan — entries_dir is intentionally flat (no subdirectories)
-        entries_dir = self.repo_path / CatalogInfix.ENTRY
-        if not entries_dir.is_dir():
-            return
-        for p in entries_dir.glob(f"*{POINTER_SUFFIX}"):
+    def upload_unpushed_content(self, base: str | None) -> None:
+        objects: list[tuple[ContentSpec, Path]] = []
+        absent: list[ContentSpec] = []
+        for pointer_path in self._entry_paths_changed_since(base, POINTER_SUFFIX):
             try:
-                sha256, _ = self._parse_pointer(p)
-            except (ValueError, OSError):
-                import structlog  # noqa: PLC0415
-
-                structlog.get_logger(__name__).warning(
-                    "corrupt pointer file %s; skipping for reference counting",
-                    p,
+                sha256, size = self._parse_pointer(pointer_path)
+            except (ValueError, OSError) as exc:
+                raise ContentIntegrityError(
+                    f"corrupt pointer file {pointer_path}"
+                ) from exc
+            spec = ContentSpec(
+                key=compute_content_key(self.catalog_id, sha256),
+                sha256=sha256,
+                size=size,
+            )
+            archive_path = pointer_path.with_suffix(PREFERRED_SUFFIX)
+            if archive_path.exists():
+                objects.append((spec, archive_path))
+            else:
+                absent.append(spec)
+        if not objects and not absent:
+            return
+        store = self.content_store
+        if objects:
+            store.preflight_write()
+            store.ensure_present_many(objects)
+        if absent and store.client_managed_lifecycle:
+            # No local copy to upload from: the push is safe only if the store
+            # already has the content. A hosted service refuses such a push
+            # itself, and cannot be asked.
+            missing = [spec.key for spec in absent if not store.exists(spec.key)]
+            if missing:
+                raise ContentStoreError(
+                    "cannot push: no local copy of content the content store "
+                    f"lacks: {', '.join(missing)}"
                 )
-                continue
-            yield sha256
-
-    def _has_references(self, sha256: str) -> bool:
-        return any(s == sha256 for s in self._iter_pointer_sha256s())
 
     def is_content_local(self, path: str | Path) -> bool:
         return Path(path).exists()
@@ -593,6 +625,27 @@ class GitPointerBackend(CatalogBackend):
         finally:
             for downloaded in downloads.values():
                 downloaded.unlink(missing_ok=True)
+
+    def _iter_pointer_sha256s(self) -> Iterator[str]:
+        # flat scan — entries_dir is intentionally flat (no subdirectories)
+        entries_dir = self.repo_path / CatalogInfix.ENTRY
+        if not entries_dir.is_dir():
+            return
+        for p in entries_dir.glob(f"*{POINTER_SUFFIX}"):
+            try:
+                sha256, _ = self._parse_pointer(p)
+            except (ValueError, OSError):
+                import structlog  # noqa: PLC0415
+
+                structlog.get_logger(__name__).warning(
+                    "corrupt pointer file %s; skipping for reference counting",
+                    p,
+                )
+                continue
+            yield sha256
+
+    def _has_references(self, sha256: str) -> bool:
+        return any(s == sha256 for s in self._iter_pointer_sha256s())
 
     def gc_content_store(self, dry_run: bool = True) -> list[str]:
         """Find and optionally delete content store keys not referenced by any pointer file."""

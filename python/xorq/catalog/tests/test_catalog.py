@@ -1226,8 +1226,8 @@ def test_assert_consistency_strict_for_plain_git(tmp_path: Path) -> None:
         catalog.assert_consistency()
 
 
-def test_pointer_shared_content_ref_counting(tmp_path: Path) -> None:
-    """Removing one entry does not delete content still referenced by another."""
+def test_pointer_unlink_leaves_content_for_gc(tmp_path: Path) -> None:
+    """Removing entries never deletes their content; gc collects it once unreferenced."""
 
     repo_path = tmp_path / "repo"
     store_dir = tmp_path / "store"
@@ -1262,9 +1262,11 @@ def test_pointer_shared_content_ref_counting(tmp_path: Path) -> None:
 
     backend.stage_unlink(path_b)
     git_repo.index.commit("remove entry_b")
-    assert not backend.content_store.exists(key), (
-        "content should be deleted: no remaining references"
+    assert backend.content_store.exists(key), (
+        "content should survive the last unlink: deleting it is gc's job"
     )
+    assert backend.gc_content_store(dry_run=False) == [key]
+    assert not backend.content_store.exists(key)
 
 
 def test_clone_from_conflicting_content_store_raises(tmp_path: Path) -> None:
@@ -1369,10 +1371,10 @@ def test_directory_content_store_config_from_env_missing_required(
         DirectoryContentStoreConfig.from_env()
 
 
-def test_stage_content_cleans_store_on_pointer_write_failure(
+def test_stage_content_leaves_blob_on_pointer_write_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """If the pointer write fails after upload, the content store blob is cleaned up."""
+    """If the pointer write fails after upload, the blob stays for gc to collect."""
     repo_path = tmp_path / "repo"
     store_dir = tmp_path / "store"
     store_dir.mkdir()
@@ -1398,9 +1400,11 @@ def test_stage_content_cleans_store_on_pointer_write_failure(
     with pytest.raises(OSError, match="disk full"):
         backend.stage_content(archive, target)
 
-    assert not backend.content_store.exists(key), (
-        "content store blob should be cleaned up after pointer write failure"
+    assert not target.exists()
+    assert backend.content_store.exists(key), (
+        "an uploaded blob stays: deleting blobs is gc's job alone"
     )
+    assert backend.gc_content_store(dry_run=True) == [key]
 
 
 def test_directory_content_store_list_keys(tmp_path: Path) -> None:

@@ -20,6 +20,7 @@ from xorq.catalog.cli import cli
 from xorq.catalog.composer import ExprComposer
 from xorq.catalog.content_store import (
     ContentCache,
+    ContentStoreError,
     PresignedContentStore,
     PresignedContentStoreConfig,
     compute_content_key,
@@ -113,11 +114,12 @@ def test_plain_replay_uploads_entry_to_presigned_target(tmp_path, monkeypatch):
 
     uploaded = {}
 
-    def upload(_store, key, local_path, *, sha256=None):
-        uploaded[key] = (Path(local_path).read_bytes(), sha256)
-        return True
+    def upload(_store, objects):
+        for spec, local_path in objects:
+            uploaded[spec.key] = (Path(local_path).read_bytes(), spec.sha256)
+        return set(uploaded)
 
-    monkeypatch.setattr(PresignedContentStore, "ensure_present", upload)
+    monkeypatch.setattr(PresignedContentStore, "ensure_present_many", upload)
     # A hosted add checks its token before reading the archive.
     monkeypatch.setenv("XORQ_CATALOG_TOKEN", "write-token")
     monkeypatch.setenv("XORQ_CATALOG_TOKEN_SERVICE_URL", service_url)
@@ -135,6 +137,36 @@ def test_plain_replay_uploads_entry_to_presigned_target(tmp_path, monkeypatch):
     assert parse_pointer(pointer_path, canonical=True) == (sha256, len(source_bytes))
     assert target_entry.catalog_path.read_bytes() == source_bytes
     assert uploaded == {key: (source_bytes, sha256)}
+
+
+def test_replay_to_presigned_target_needs_a_token_before_reading_archives(
+    tmp_path, monkeypatch
+):
+    source = Catalog(backend=GitBackend(repo=Catalog.init_repo_path(tmp_path / "src")))
+    source.add(xo.memtable({"value": [1, 2, 3]}))
+    service_url = "http://127.0.0.1:8765/"
+    config = PresignedContentStoreConfig(
+        catalog_id=str(uuid.uuid4()), service_url=service_url
+    )
+    target_repo = Catalog.init_repo_path(
+        tmp_path / "target", content_store_config=config
+    )
+    target_repo.create_remote("origin", f"{service_url}alice/replay.git")
+    target = Catalog(
+        backend=GitPointerBackend.from_repo(
+            target_repo,
+            cache=ContentCache(cache_dir=tmp_path / "cache", max_bytes=10**9),
+        )
+    )
+    monkeypatch.delenv("XORQ_CATALOG_TOKEN", raising=False)
+
+    def refuse(*args):
+        raise AssertionError("read an archive before checking the token")
+
+    monkeypatch.setattr("xorq.catalog.backend.copy_and_digest", refuse)
+
+    with pytest.raises(ContentStoreError, match="XORQ_CATALOG_TOKEN is required"):
+        Replayer(from_catalog=source).replay(target)
 
 
 def test_rebuild_preserves_composed_from_linkage(source_catalog, target_path):

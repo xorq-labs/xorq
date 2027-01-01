@@ -329,7 +329,10 @@ sync_option = click.option(
     "--sync/--no-sync",
     default=True,
     show_default=True,
-    help="Push the catalog to its remotes after the operation.",
+    help=(
+        "Pull before and push after the operation. --no-sync makes no remote"
+        " call: added content is uploaded by the next `xorq catalog push`."
+    ),
 )
 
 

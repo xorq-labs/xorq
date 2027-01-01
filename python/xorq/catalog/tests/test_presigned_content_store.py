@@ -21,7 +21,7 @@ from git.cmd import Git
 
 import xorq.api as xo
 from xorq.catalog.backend import _FETCH_BATCH_SIZE, GitPointerBackend
-from xorq.catalog.catalog import Catalog, CatalogAlias, CatalogEntry
+from xorq.catalog.catalog import Catalog, CatalogAddition, CatalogAlias, CatalogEntry
 from xorq.catalog.constants import CONTENT_STORE_YAML
 from xorq.catalog.content_store import (
     _CONTROL_RETRY_ATTEMPTS,
@@ -2013,8 +2013,10 @@ def test_hosted_add_without_a_token_fails_before_reading_the_archive(
     backend.repo.index.commit("initial hosted config")
     catalog = Catalog(backend=backend)
 
+    # An uploading add (what a synced add makes); an unsynced one needs no token.
+    addition = CatalogAddition.from_expr(xo.memtable({"value": [1, 2, 3]}), catalog)
     with pytest.raises(ContentStoreError, match=f"{TOKEN_ENV} is required"):
-        catalog.add(xo.memtable({"value": [1, 2, 3]}), sync=False)
+        addition.add()
     assert not backend.repo.is_dirty(untracked_files=True)
 
     source = tmp_path / "source.zip"

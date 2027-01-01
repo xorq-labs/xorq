@@ -64,6 +64,17 @@ xorq catalog --path ./analytics list
 
 Xorq detects `content_store.yaml` and uses the hosted blob client automatically. Export `XORQ_CATALOG_TOKEN` before an operation that needs authenticated blob access.
 
+## Add without syncing
+
+`--no-sync` (`sync=False` in the Python API) makes no remote call, so it needs no token. `xorq catalog add --no-sync` commits the entry's pointer and keeps its archive locally; the next `xorq catalog push` uploads every archive the remote branch lacks before it pushes Git, and pushes nothing if an upload fails.
+
+```bash
+xorq catalog --path ./analytics add builds/f02d28198715 --no-sync
+xorq catalog --path ./analytics push
+```
+
+Push with `xorq catalog push`, not a plain `git push`: a plain push sends pointers to blobs that were never uploaded, and the service refuses it.
+
 ## Replay into a hosted catalog
 
 Provide the target remote along with the hosted content-store configuration:
@@ -78,7 +89,7 @@ Non-dry-run replay requires `--remote-url` and configures it before uploading. A
 
 ## Blob lifecycle
 
-Removing an entry deletes its Git-tracked pointer and the local copy of its archive; the blob on the service is left alone. Hosted blob collection is server-owned, so `xorq catalog gc` is unavailable for hosted catalogs.
+Removing an entry deletes its Git-tracked pointer and the local copy of its archive; the blob on the service is left alone. No content store deletes a blob when an entry is removed: on an S3 or directory content store, `xorq catalog gc` deletes the blobs no entry references. Hosted blob collection is server-owned, so `xorq catalog gc` is unavailable for hosted catalogs.
 
 ## Local cache
 
