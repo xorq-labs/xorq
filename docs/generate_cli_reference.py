@@ -270,7 +270,7 @@ SEE_ALSO = {
         "[`catalog push`](push.qmd)—push to remotes",
     ),
     "catalog/set-remote": (
-        "[`catalog push`](push.qmd)—push commits and annex content to the remote",
+        "[`catalog push`](push.qmd)—push commits to the remote",
         "[`catalog pull`](pull.qmd)—pull from the remote",
         "[`catalog clone`](clone.qmd)—clone a catalog from a remote URL",
     ),
