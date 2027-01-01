@@ -23,7 +23,7 @@ from git import (
 import xorq.api as xo
 import xorq.catalog.catalog as catalog_mod
 from xorq.backends.sqlite import Backend as SqliteBackend
-from xorq.catalog.annex import LOCAL_ANNEX, Annex, _do_inside
+from xorq.catalog.annex import LOCAL_ANNEX, Annex
 from xorq.catalog.backend import GitAnnexBackend, GitBackend, GitPointerBackend
 from xorq.catalog.catalog import (
     CATALOG_YAML_NAME,
@@ -609,20 +609,13 @@ def catalog_with_two_sources(catalog_path: str) -> tuple[str, str, str]:
 
 
 @pytest.fixture
-def repo_cloned_bare(catalog_populated, backend_type, tmpdir):
-    if backend_type != "annex":
-        pytest.skip("repo_cloned_bare requires annex backend")
-    bare_path = Path(tmpdir).joinpath("catalog-populated-bare")
-    repo_cloned_bare = Repo.clone_from(
+def repo_cloned_bare(catalog_populated, tmp_path):
+    bare_path = tmp_path / "catalog-populated-bare"
+    yield Repo.clone_from(
         catalog_populated.repo_path,
         bare_path,
         bare=True,
     )
-    # init annex in bare repo so it can serve content to clones
-    _do_inside(bare_path, "init")
-    # sync content from origin (the populated catalog)
-    _do_inside(bare_path, "sync", "--content")
-    yield repo_cloned_bare
 
 
 # ---------------------------------------------------------------------------

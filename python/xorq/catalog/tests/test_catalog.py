@@ -1992,7 +1992,7 @@ def test_catalog_alias_from_name_matches_catalog_aliases(catalog_populated):
 
 def test_catalog_entry_relocatable(repo_cloned_bare, tmpdir):
     cloned = Catalog.clone_from(
-        repo_cloned_bare.working_dir, Path(tmpdir).joinpath("cloned"), annex=LOCAL_ANNEX
+        repo_cloned_bare.working_dir, Path(tmpdir).joinpath("cloned")
     )
     catalog_entries = cloned.catalog_entries
     exprs = tuple(catalog_entry.expr for catalog_entry in catalog_entries)

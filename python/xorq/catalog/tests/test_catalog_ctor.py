@@ -7,7 +7,7 @@ from git import (
     Repo,
 )
 
-from xorq.catalog.annex import LOCAL_ANNEX, Annex
+from xorq.catalog.annex import Annex
 from xorq.catalog.backend import GitAnnexBackend, GitBackend
 from xorq.catalog.catalog import (
     Catalog,
@@ -69,7 +69,7 @@ def test_catalog_ctor_from_repo_path(tmpdir):
 
 def test_catalog_clone_from(repo_cloned_bare, tmpdir):
     cloned = Catalog.clone_from(
-        repo_cloned_bare.working_dir, Path(tmpdir).joinpath("cloned"), annex=LOCAL_ANNEX
+        repo_cloned_bare.working_dir, Path(tmpdir).joinpath("cloned")
     )
     compare_repo_and_catalog(repo_cloned_bare, cloned)
 
