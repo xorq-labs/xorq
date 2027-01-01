@@ -1850,6 +1850,29 @@ def test_get_entry_unknown_raises(catalog):
         catalog.get_catalog_entry("no-such")
 
 
+def test_fetch_entries_fetches_pointer_content(tmp_path: Path) -> None:
+    """catalog.fetch_entries() fetches missing pointer content, by entry or by name."""
+    catalog = Catalog.from_repo_path(
+        tmp_path / "repo",
+        init=True,
+        content_store_config=directory_store_config(tmp_path / "store"),
+    )
+    entry_a = catalog.add(xo.memtable({"a": [1]}))
+    entry_b = catalog.add(xo.memtable({"b": [2]}))
+
+    for entry in (entry_a, entry_b):
+        Path(entry.catalog_path).unlink()
+    assert (entry_a.is_content_local, entry_b.is_content_local) == (False, False)
+
+    catalog.fetch_entries(entry_a, entry_b)
+    assert (entry_a.is_content_local, entry_b.is_content_local) == (True, True)
+
+    for entry in (entry_a, entry_b):
+        Path(entry.catalog_path).unlink()
+    catalog.fetch_entries(entry_a.name, entry_b.name)
+    assert (entry_a.is_content_local, entry_b.is_content_local) == (True, True)
+
+
 def test_plain_git_is_content_local(catalog):
     """Plain-git entries always have content local."""
     expr = xo.memtable({"x": [1]})
