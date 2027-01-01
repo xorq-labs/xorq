@@ -72,10 +72,20 @@ def observe_cache_events(sink):
     filled, at a greater depth. Two cache nodes at depth 0 with none above
     them have no outermost; the last one wins.
 
+    Observers nest: an enclosing observer still sees every event, after the
+    innermost one.
+
     The sink and depth are context variables, so a `set_default` run on
     another thread (a Flight server's, a thread pool's) is not observed.
     """
-    token = _cache_event_sink.set(sink)
+    enclosing = _cache_event_sink.get()
+
+    def chained(event):
+        sink(event)
+        if enclosing is not None:
+            enclosing(event)
+
+    token = _cache_event_sink.set(chained)
     try:
         yield
     finally:

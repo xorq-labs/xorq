@@ -12,7 +12,7 @@ import shutil
 import sys
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Iterator
 
 import toolz
 import yaml12
@@ -850,8 +850,15 @@ def hydrate_cons(
     hash_to_profile_kwargs: dict,
     lazy: bool = False,
     con_cache: dict | SessionPool | None = None,
+    cons: dict | None = None,
 ) -> dict:
     """Reconstruct connections from their dumped profile kwargs.
+
+    cons : dict[str, BaseBackend] | None
+        Connections to use as they are, by the profile name they were dumped
+        under, in place of connecting those profiles. Every other profile is
+        hydrated as without it: a build loading itself passes its own
+        connections, so a profile maps to one connection as in a run.
 
     con_cache : dict[str, BaseBackend] | None
         When given, connections are shared across calls by profile *content*
@@ -908,10 +915,11 @@ def hydrate_cons(
                 pass
         return con_cache[key]
 
-    profiles = toolz.valmap(
-        kwargs_to_con,
-        hash_to_profile_kwargs,
-    )
+    cons = cons or {}
+    profiles = {
+        name: cons[name] if name in cons else kwargs_to_con(kwargs)
+        for name, kwargs in hash_to_profile_kwargs.items()
+    }
     return profiles
 
 
@@ -1232,7 +1240,8 @@ class ExprDumper:
             extract_lineage_dag,
         )
 
-        metadata = ExprMetadata.from_expr(expr)
+        with self._loaded_for_cache_key() as key_expr:
+            metadata = ExprMetadata.from_expr(expr, key_expr=key_expr)
         try:
             sql_queries = _extract_sql_queries(expr, metadata.kind)
         except (ValueError, RuntimeError, KeyError, XorqError) as e:
@@ -1248,6 +1257,78 @@ class ExprDumper:
         )
         metadata = evolve(metadata, sql_queries=sql_queries, lineage=lineage)
         return metadata.to_dict()
+
+    @contextlib.contextmanager
+    def _loaded_for_cache_key(self) -> Iterator[ir.Expr | None]:
+        """This build as a load returns it, for its recorded cache key.
+
+        A run keys what it loads, and a load is not the expression the build
+        was handed: bundling can merge two reads of one file into one, and a
+        bundled session table comes back as a table of that name.
+
+        The load reuses the build's own connections, so nothing reconnects to
+        a warehouse, except those holding a table the build bundles: the load
+        rehydrates a bundled table on the connection it loads with (as a view
+        of the bundle), which must not be the caller's. Each of those gets a
+        connection of its own, opened lazily and closed on exit so no file
+        stays held. The load leaves a bundled memtable's read
+        registered on the process default backend, as any load does. Yields
+        None, with a warning, if the build cannot be loaded here; the key is
+        then the handed expression's.
+        """
+        bundling = {
+            id(node.source)
+            for node in walk_nodes(DatabaseTable, self.expr)
+            if not isinstance(node, table_like_ops) and _bundles_database_table(node)
+        }
+        profiles = tuple(
+            (con, con._profile)  # xorq-style: disable=protected-access
+            for con in find_all_sources(self.expr)
+        )
+        # Accepted limit: no test pins that these open lazily, that they are
+        # closed on exit, or that hydrate_cons uses ``cons``; each regression
+        # (a reconnect, a held file handle) changes no key and no result.
+        opened = {
+            profile.hash_name: profile.get_con(lazy=True)
+            for con, profile in profiles
+            if id(con) in bundling
+        }
+        cons = {
+            profile.hash_name: con
+            for con, profile in profiles
+            if id(con) not in bundling
+        } | opened
+        try:
+            try:
+                loaded = ExprLoader(self.expr_path, cons=cons).load_expr(
+                    raise_on_unbound=False
+                )
+                # a table the load rehydrated through a lazy connection
+                # belongs to the backend inside it, its sibling reads to the
+                # wrapper: one source, as in a run, keys them alike. The
+                # is_connected filter is defensive and no test reaches it: an
+                # opened connection holds a bundled table, whose rehydration
+                # connects it, and no load was found leaving one unconnected
+                connected = {
+                    id(con): con.connected_backend
+                    for con in opened.values()
+                    if con.is_connected
+                }
+                if connected:
+                    loaded = replace_sources(connected, loaded)
+            except Exception as e:  # noqa: BLE001
+                warnings.warn(
+                    f"Recording the cache key of the expression as built, not as "
+                    f"loaded ({type(e).__name__}: {e}); a run may key it "
+                    "differently.",
+                    stacklevel=3,
+                )
+                loaded = None
+            yield loaded
+        finally:
+            for con in opened.values():
+                if con.is_connected:
+                    con.disconnect()
 
     def _prepare_expr_metadata_file(
         self,
@@ -1422,6 +1503,8 @@ class ExprLoader:
     con_cache = field(
         validator=optional(instance_of((dict, SessionPool))), default=None
     )
+    # Connections to use as they are, by profile name -- see `hydrate_cons`.
+    cons = field(factory=dict, validator=instance_of(dict))
 
     @property
     def expr_hash(self):
@@ -1447,10 +1530,16 @@ class ExprLoader:
             self.artifact_store.load_yaml(DumpFiles.profiles),
             lazy=lazy,
             con_cache=self.con_cache,
+            cons=self.cons,
         )
         yaml_dict = self.artifact_store.load_yaml(DumpFiles.expr)
-        entry = self.artifact_store.read_json(DumpFiles.expr_metadata)
-        if raise_on_unbound and entry.get("kind") == ExprKind.UnboundExpr:
+        # only the unbound check reads the metadata: a build projecting its
+        # cache key loads itself before writing it
+        if (
+            raise_on_unbound
+            and self.artifact_store.read_json(DumpFiles.expr_metadata).get("kind")
+            == ExprKind.UnboundExpr
+        ):
             raise UnboundExpressionError(
                 "expression is unbound; pass raise_on_unbound=False to load anyway"
             )

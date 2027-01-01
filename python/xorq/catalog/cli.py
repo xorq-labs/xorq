@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     )
     from xorq.catalog.enums import Verdict
     from xorq.common.utils.lineage_utils import LineageDAG
+    from xorq.common.utils.logging_utils import RunLogger, _NullRunLogger
+    from xorq.ibis_yaml.compiler import SessionPool
     from xorq.ibis_yaml.packager import JointBundle
 
 from xorq.cli import (
@@ -3320,6 +3322,34 @@ def _resolve_single_entry(
     return expr
 
 
+def _load_bare_entry(
+    catalog: Catalog,
+    entry: str,
+    rename_map: dict | None,
+    span: Span,
+    cache_dir: Path | None = None,
+    con_cache: dict | SessionPool | None = None,
+) -> Expr | None:
+    """The entry as ``CatalogEntry.load_expr`` returns it, or None for an
+    unbound entry.
+
+    Unlike :func:`_resolve_single_entry` this adds no ``RemoteTable`` and
+    source tag around the load, so it keys as the entry's recorded
+    ``cache_keys`` does. Nor does it warn, as that path does under
+    --share-sessions, that an in-memory duckdb entry's session is not shared.
+    """
+    catalog_entry = _get_catalog_entry(catalog, entry)
+    if catalog_entry.kind is ExprKind.UnboundExpr:
+        return None
+    span.set_attribute("kind", str(catalog_entry.kind))
+    expr = catalog_entry.load_expr(cache_dir=cache_dir, con_cache=con_cache)
+    if rename_map and entry in rename_map:
+        from xorq.common.utils.graph_utils import rename_params  # noqa: PLC0415
+
+        expr = rename_params(expr, rename_map[entry])
+    return expr
+
+
 _EXPR_MODIFYING_PARAMS = frozenset({"code", "limit", "raw_params", "raw_rename_params"})
 
 
@@ -3427,8 +3457,23 @@ def _reinvoke_and_log(ctx, catalog, entries, span, rl):
 
 
 def _resolve_and_execute(
-    ctx, catalog, span, rl, span_prefix, *, expr_transform=None, cache_dir=None
-):
+    ctx: click.Context,
+    catalog: Catalog,
+    span: Span,
+    rl: RunLogger | _NullRunLogger,
+    span_prefix: str,
+    *,
+    expr_transform: Callable[[Expr], Expr] | None = None,
+    cache_dir: Path | None = None,
+    load_bare: bool = False,
+) -> None:
+    """Load the entries, apply the run's options, and write the result.
+
+    With *load_bare*, a single bound entry without ``-c`` is loaded as
+    ``CatalogEntry.load_expr`` returns it (:func:`_load_bare_entry`), not
+    wrapped for composition, so a cache *expr_transform* places over it keys
+    as the entry's recorded ``cache_keys`` does.
+    """
     from xorq.cli import _apply_cli_params, arbitrate_output_format  # noqa: PLC0415
     from xorq.common.utils.profile_utils import timed  # noqa: PLC0415
     from xorq.ibis_yaml.compiler import SessionPool  # noqa: PLC0415
@@ -3464,16 +3509,29 @@ def _resolve_and_execute(
                 )
             else:
                 (entry,) = entries
-                expr = _resolve_single_entry(
-                    catalog,
-                    entry,
-                    code,
-                    instream,
-                    rename_map,
-                    span,
-                    cache_dir=cache_dir,
-                    con_cache=pool,
+                expr = (
+                    _load_bare_entry(
+                        catalog,
+                        entry,
+                        rename_map,
+                        span,
+                        cache_dir=cache_dir,
+                        con_cache=pool,
+                    )
+                    if load_bare and code is None
+                    else None
                 )
+                if expr is None:
+                    expr = _resolve_single_entry(
+                        catalog,
+                        entry,
+                        code,
+                        instream,
+                        rename_map,
+                        span,
+                        cache_dir=cache_dir,
+                        con_cache=pool,
+                    )
             rl.log_span_event(
                 span,
                 f"{span_prefix}.expr_loaded",
@@ -3668,6 +3726,53 @@ def run(
                 )
 
 
+def _snapshot_cached(
+    expr: Expr, cache_dir: Path, ttl: datetime.timedelta | None
+) -> Expr:
+    """*expr* under the snapshot cache a snapshot ``run-cached`` writes.
+
+    An entry that ends in its own parquet snapshot cache keeps it: the load
+    relocated it to *cache_dir*, and running under it writes the one parquet
+    its recorded key names instead of stacking a second cache on top. Found
+    by type, since the loaded cache does not equal a new one (its storage
+    holds the entry's own backend). A ``--ttl`` gives that cache the run's
+    time-to-live under the same key, so an expired parquet is rewritten in
+    place and other runs on *cache_dir* then read the refreshed rows. Only
+    one level is kept: an entry stacking its own cache twice keeps the inner
+    one under ``--ttl`` and writes a second parquet. Any other expression
+    gets a new snapshot cache, or a TTL one, at *cache_dir*.
+    """
+    from xorq.caching import (  # noqa: PLC0415
+        ParquetSnapshotCache,
+        ParquetTTLSnapshotCache,
+    )
+    from xorq.caching.storage import ParquetTTLStorage  # noqa: PLC0415
+
+    match (expr.ls.cache, ttl):
+        case (ParquetSnapshotCache() | ParquetTTLSnapshotCache(), None):
+            return expr
+        case (ParquetSnapshotCache() | ParquetTTLSnapshotCache() as own, ttl):
+            storage = own.storage
+            cache = ParquetTTLSnapshotCache(
+                strategy=own.strategy,
+                storage=ParquetTTLStorage(
+                    source=storage.source,
+                    relative_path=storage.relative_path,
+                    base_path=storage.base_path,
+                    ttl=ttl,
+                ),
+            )
+            return expr.ls.uncached_one.cache(cache=cache)
+        case (_, None):
+            return expr.cache(
+                cache=ParquetSnapshotCache.from_kwargs(base_path=cache_dir)
+            )
+        case (_, ttl):
+            return expr.cache(
+                cache=ParquetTTLSnapshotCache.from_kwargs(base_path=cache_dir, ttl=ttl)
+            )
+
+
 @cli.command("run-cached")
 @click.argument("entries", nargs=-1, shell_complete=_complete_entry_or_alias_names)
 @code_option
@@ -3725,6 +3830,17 @@ def run_cached(
     variants via `--cache-type` and `--ttl`—see `xorq run-cached` for the
     strategies).
 
+    A snapshot run keys the entry as it loads, before fusing it and with
+    default params bound, so a single entry run without -c or
+    --rename-params, and with -p only at default values, writes the parquet
+    named by the cache key the entry recorded (`xorq catalog show`), fused
+    or not. An entry that ends in one own snapshot cache is keyed under that
+    cache, so the run writes one parquet. --ttl gives that cache a
+    time-to-live: once it expires, the run rewrites the entry's parquet in
+    place, and other runs on that --cache-dir then read the refreshed rows.
+    A snapshot run that succeeds prints `Cache key: <key>` and
+    `Cache path: <parquet>` of the cache holding its result to stderr.
+
     \b
     Arguments:
       ENTRIES  One or more entry names or aliases.
@@ -3736,11 +3852,7 @@ def run_cached(
       # Snapshot cache with a 1-hour TTL
       xorq catalog run-cached pipeline --cache-type snapshot --ttl 3600 -o results.parquet
     """
-    from xorq.caching import (  # noqa: PLC0415
-        ParquetCache,
-        ParquetSnapshotCache,
-        ParquetTTLSnapshotCache,
-    )
+    from xorq.caching import ParquetCache, observe_cache_events  # noqa: PLC0415
     from xorq.cli import _get_cache_dir  # noqa: PLC0415
     from xorq.common.utils.logging_utils import RunLogger  # noqa: PLC0415
     from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
@@ -3782,26 +3894,34 @@ def run_cached(
                 def _wrap_cache(expr):
                     match (cache_type, ttl):
                         case ("modification-time", None):
-                            cache = ParquetCache.from_kwargs(
-                                base_path=resolved_cache_dir
-                            )
-                        case (_, int(seconds)):
-                            ttl_delta = datetime.timedelta(seconds=seconds)
-                            cache = ParquetTTLSnapshotCache.from_kwargs(
-                                base_path=resolved_cache_dir, ttl=ttl_delta
+                            return expr.cache(
+                                cache=ParquetCache.from_kwargs(
+                                    base_path=resolved_cache_dir
+                                )
                             )
                         case ("snapshot", None):
-                            cache = ParquetSnapshotCache.from_kwargs(
-                                base_path=resolved_cache_dir
+                            return _snapshot_cached(expr, resolved_cache_dir, None)
+                        case (_, int(seconds)):
+                            return _snapshot_cached(
+                                expr,
+                                resolved_cache_dir,
+                                datetime.timedelta(seconds=seconds),
                             )
                         case _:
                             raise click.BadParameter(
                                 f"Unknown cache type: {cache_type!r}. "
                                 "Must be 'modification-time' or 'snapshot'."
                             )
-                    return expr.cache(cache=cache)
 
-                with rl.record_cache_events():
+                # a snapshot key is recorded for the entry as it loads
+                snapshot = cache_type == "snapshot" or ttl is not None
+                outermost = []
+
+                def _note_outermost(event):
+                    if event.depth == 0:
+                        outermost.append(event)
+
+                with rl.record_cache_events(), observe_cache_events(_note_outermost):
                     _resolve_and_execute(
                         ctx,
                         catalog,
@@ -3810,7 +3930,12 @@ def run_cached(
                         "catalog_run_cached",
                         expr_transform=_wrap_cache,
                         cache_dir=resolved_cache_dir,
+                        load_bare=snapshot,
                     )
+                if snapshot and outermost:
+                    (*_, event) = outermost
+                    click.echo(f"Cache key: {event.key}", err=True)
+                    click.echo(f"Cache path: {event.path}", err=True)
 
 
 @cli.command("serve-unbound")
