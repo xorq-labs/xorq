@@ -513,8 +513,8 @@ def test_a_keyed_run_records_the_key_it_printed(
     runner: CliRunner, catalog_path: str, tmp_path: Path, own_cache: bool
 ) -> None:
     """meta.json names the key and parquet the stderr lines do, which are the
-    entry's recorded key: the keyed path reports through the run log as
-    `Cache.set_default` does."""
+    entry's recorded key: the run log and the printed lines observe the same
+    cache events."""
     catalog = Catalog.from_kwargs(path=catalog_path, init=False)
     expr = _fuses(catalog, tmp_path)
     if own_cache:
@@ -668,3 +668,56 @@ def test_catalog_run_and_run_cached_fill_one_own_cache(
     hit = _run_cached(runner, catalog_path, "subject", cache_dir)
     assert _written(cache_dir) == [entry.projected_cache_key.key]
     assert f"Cache key: {entry.projected_cache_key.key}\n" in hit.stderr
+
+
+def test_a_modification_time_run_loads_the_entry_wrapped(
+    runner: CliRunner,
+    catalog_path: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a snapshot run, whose key an entry records, loads the entry bare
+    and prints the key it used."""
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    catalog.add(_fuses(catalog, tmp_path), aliases=("subject",))
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a modification-time run loaded the entry bare")
+
+    monkeypatch.setattr(catalog_cli, "_load_bare_entry", refuse)
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, "run-cached", "subject", "--cache-dir"]
+        + [str(tmp_path / "cache"), "-o", "-", "-f", "csv"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Cache key:" not in result.stderr
+
+
+def test_a_snapshot_run_of_an_unbound_entry_reads_its_input(
+    runner: CliRunner, catalog_path: str, tmp_path: Path
+) -> None:
+    """An unbound entry has no bare load: the run falls back to the wrapped
+    one, which reads the piped input."""
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    t = _read(_orders(tmp_path))
+    catalog.add(t, aliases=("src",))
+    u = xo.table(schema=t.schema(), name="u")
+    catalog.add(u.mutate(z=u.amount + 1), aliases=("trn",))
+    source = runner.invoke(
+        cli, ["--path", catalog_path, "run", "src", "-o", "-", "-f", "arrow"]
+    )
+    assert source.exit_code == 0, source.output
+
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, "run-cached", "trn", "--cache-type", "snapshot"]
+        + ["--cache-dir", str(tmp_path / "cache"), "-o", "-", "-f", "csv"],
+        input=source.stdout_bytes,
+    )
+
+    assert result.exit_code == 0, result.output
+    header, rows = _csv_rows(result.stdout)
+    assert header == '"shop","amount","z"'
+    assert len(rows) == 3

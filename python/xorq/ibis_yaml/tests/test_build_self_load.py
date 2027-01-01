@@ -18,6 +18,7 @@ import xorq.api as xo
 import xorq.ibis_yaml.compiler as compiler
 from xorq.common.utils.defer_utils import deferred_read_parquet
 from xorq.ibis_yaml.compiler import build_expr
+from xorq.vendor.ibis.expr.types.core import ExprMetadata
 
 
 def _orders(tmp_path: Path) -> Path:
@@ -51,24 +52,42 @@ def test_a_build_leaves_the_callers_duckdb_table_as_it_was(
     assert t.count().execute() == 3
 
 
-def test_a_build_that_cannot_load_itself_warns_and_records_no_basis(
+def test_a_build_that_cannot_load_itself_records_the_key_as_built(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The key is then the handed expression's, under no stated basis."""
-    t = deferred_read_parquet(_orders(tmp_path), xo.connect(), table_name="orders")
+    """It warns, and the key is then the handed expression's: for two reads of
+    one file, which bundling merges on load, not the loaded form's."""
+    orders = _orders(tmp_path)
+    left, right = (
+        deferred_read_parquet(orders, xo.connect(), table_name="orders")
+        for _ in range(2)
+    )
+    expr = left.join(right, "shop", rname="{name}_r")
+    loaded = build_expr(expr, builds_dir=tmp_path / "loaded")
+    loaded_key = json.loads((loaded / "expr_metadata.json").read_text())["cache_keys"]
+    keyed = []
+    from_expr = ExprMetadata.from_expr
+
+    def spy(expr: object, key_expr: object = None) -> ExprMetadata:
+        keyed.append((expr, key_expr))
+        return from_expr(expr, key_expr=key_expr)
 
     def refuse(self: compiler.ExprLoader, **kwargs: object) -> None:
         raise RuntimeError("no loading here")
 
     monkeypatch.setattr(compiler.ExprLoader, "load_expr", refuse)
+    monkeypatch.setattr(ExprMetadata, "from_expr", staticmethod(spy))
     with pytest.warns(
         UserWarning, match="Recording the cache key of the expression as built"
     ):
-        path = build_expr(t.filter(t.amount > 2), builds_dir=tmp_path / "builds")
+        path = build_expr(expr, builds_dir=tmp_path / "builds")
     monkeypatch.undo()
 
-    metadata = json.loads((path / "expr_metadata.json").read_text())
-    assert metadata["cache_keys"]["key"].startswith("xorq_cache-snapshot-")
+    recorded = json.loads((path / "expr_metadata.json").read_text())["cache_keys"]
+    ((as_built, key_expr),) = keyed
+    assert key_expr is None
+    assert recorded["key"] == from_expr(as_built).projected_cache_key.key
+    assert recorded["key"] != loaded_key["key"]
 
 
 def test_a_build_loads_itself_on_its_own_connections(

@@ -1285,6 +1285,9 @@ class ExprDumper:
             (con, con._profile)  # xorq-style: disable=protected-access
             for con in find_all_sources(self.expr)
         )
+        # Accepted limit: no test pins that these open lazily, that they are
+        # closed on exit, or that hydrate_cons uses ``cons``; each regression
+        # (a reconnect, a held file handle) changes no key and no result.
         opened = {
             profile.hash_name: profile.get_con(lazy=True)
             for con, profile in profiles

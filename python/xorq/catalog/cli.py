@@ -3736,8 +3736,11 @@ def _snapshot_cached(
     its recorded key names instead of stacking a second cache on top. Found
     by type, since the loaded cache does not equal a new one (its storage
     holds the entry's own backend). A ``--ttl`` gives that cache the run's
-    time-to-live; the key does not change. Any other expression gets a new
-    snapshot cache, or a TTL one, at *cache_dir*.
+    time-to-live under the same key, so an expired parquet is rewritten in
+    place and other runs on *cache_dir* then read the refreshed rows. Only
+    one level is kept: an entry stacking its own cache twice keeps the inner
+    one under ``--ttl`` and writes a second parquet. Any other expression
+    gets a new snapshot cache, or a TTL one, at *cache_dir*.
     """
     from xorq.caching import (  # noqa: PLC0415
         ParquetSnapshotCache,
@@ -3831,9 +3834,11 @@ def run_cached(
     default params bound, so a single entry run without -c or
     --rename-params, and with -p only at default values, writes the parquet
     named by the cache key the entry recorded (`xorq catalog show`), fused
-    or not. An entry that ends in its own snapshot cache is keyed under that
-    cache, so the run writes one parquet; --ttl sets that cache's
-    time-to-live. A snapshot run that succeeds prints `Cache key: <key>` and
+    or not. An entry that ends in one own snapshot cache is keyed under that
+    cache, so the run writes one parquet. --ttl gives that cache a
+    time-to-live: once it expires, the run rewrites the entry's parquet in
+    place, and other runs on that --cache-dir then read the refreshed rows.
+    A snapshot run that succeeds prints `Cache key: <key>` and
     `Cache path: <parquet>` of the cache holding its result to stderr.
 
     \b
