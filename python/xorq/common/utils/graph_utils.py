@@ -74,8 +74,9 @@ OPAQUE_SPECS = MappingProxyType(
         rel.CachedNode: OpaqueSpec(
             # ``keyed_on`` (the unfused expression a fused cache is keyed on) is
             # rewritten with the graph, so params bind and backends rebind in
-            # it as in ``parent``, but never read: it is not executed, and its
-            # sources are not the expression's.
+            # it as in ``parent``, but not a read edge: it is not executed, so
+            # execution and backend discovery do not see its sources. A build,
+            # which writes it, collects them from the expression's key form.
             read_edges=("parent",),
             write_edges=("parent", "keyed_on"),
         ),
