@@ -192,21 +192,21 @@ def distinct_training_names(expr: ir.Expr) -> ir.Expr:
     share its name even when bound to different training data (one model entry
     composed onto two sources, then joined or unioned): unrenamed, one source
     would be scored by the other's model. Each such training's UDFs get the
-    name followed by the first free number, skipping names any UDF in the
-    expression already has; a name with one training is left as it is, so an
-    expression without such a clash is returned unchanged. An unnamed value
-    keeps the name it had before the rename.
+    name followed by the first free number, skipping names any scalar or
+    aggregate UDF in the expression already has; a name with one training is
+    left as it is, so an expression without such a clash is returned
+    unchanged. An unnamed value keeps the name it had before the rename.
 
     Trainings are told apart by expression equality, so no data is read. Only
     the training separates them: two expression UDFs of one name and one
     training but different functions still share a name, and so do two plain
     UDFs of one name; neither is renamed here or refused at registration.
     """
-    # most expressions have no clash: find that out with one unordered walk
-    if not _clashes(expr.op().find(ExprScalarUDF)):
+    # find visits one expression's nodes in a fixed order, ordered or not, so
+    # one expression gets the same names every run
+    clashing = _clashes(expr.op().find(ExprScalarUDF))
+    if not clashing:
         return expr
-    # number in visit order, so one expression gets the same names every run
-    clashing = _clashes(expr.op().find(ExprScalarUDF, ordered=True))
     taken = {node.__func_name__ for node in expr.op().find((ScalarUDF, AggUDF))}
 
     def free_name(name):
