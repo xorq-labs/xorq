@@ -14,12 +14,12 @@ S3_SECRET_FIELDS = frozenset(
 _DEFAULT_PORTS = {"http": "80", "https": "443"}
 
 
-def serialize_fields(obj: Any, *, include_secrets: bool = False) -> dict[str, Any]:
+def serialize_fields(obj: Any) -> dict[str, Any]:
     """Return non-None attrs fields as a dict, stringifying paths and stripping secrets."""
     return {
         k: str(v) if isinstance(v, PurePath) else v
         for k, v in attr.asdict(obj, recurse=False).items()
-        if v is not None and (include_secrets or k not in S3_SECRET_FIELDS)
+        if v is not None and k not in S3_SECRET_FIELDS
     }
 
 
@@ -107,30 +107,8 @@ def probe_write(client: Any, bucket: str, *, prefix: str = "") -> bool:
         raise
 
 
-def assert_readonly(
-    client: Any,
-    bucket: str,
-    *,
-    endpoint_url: str | None = None,
-    probe_prefix: str = "",
-) -> None:
-    """Raise ``ValueError`` if the credentials can write to *bucket*."""
-    result = check_bucket(
-        client,
-        bucket,
-        endpoint_url=endpoint_url,
-        check_write=True,
-        probe_prefix=probe_prefix,
-    )
-    if result["writable"]:
-        raise ValueError(
-            f"Credentials for bucket {bucket!r} have write access; "
-            f"expected read-only credentials."
-        )
-
-
 class S3ClientMixin:
-    """Mixin for attrs classes that need ``check_bucket`` / ``assert_readonly``.
+    """Mixin for attrs classes that need ``check_bucket``.
 
     Subclasses must define ``bucket``, ``_make_boto3_client()``,
     ``_boto3_endpoint_url``, and ``_probe_prefix``.
@@ -150,13 +128,5 @@ class S3ClientMixin:
             self.bucket,
             endpoint_url=self._boto3_endpoint_url,
             check_write=check_write,
-            probe_prefix=self._probe_prefix,
-        )
-
-    def assert_readonly(self) -> None:
-        assert_readonly(
-            self._make_boto3_client(),
-            self.bucket,
-            endpoint_url=self._boto3_endpoint_url,
             probe_prefix=self._probe_prefix,
         )

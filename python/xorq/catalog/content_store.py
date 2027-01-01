@@ -1753,7 +1753,7 @@ class S3ContentStoreConfig(S3ClientMixin, ContentStoreConfig):
     def make_store(self, *, repo: Any = None) -> S3ContentStore:
         kwargs = (
             toolz.dissoc(
-                serialize_fields(self, include_secrets=False),
+                serialize_fields(self),
                 "catalog_id",
             )
             | self._resolve_secrets()
