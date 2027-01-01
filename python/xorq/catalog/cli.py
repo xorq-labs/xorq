@@ -3541,16 +3541,18 @@ def _resolve_and_execute(
 
         expr = _apply_cli_params(expr, raw_params)
 
+        if keyed_cache is None:
+            # transform before fusing: a cache the transform places keys on
+            # the unfused expression, as it does under --no-fuse
+            if expr_transform is not None:
+                expr = expr_transform(expr)
+            if fuse:
+                expr = expr.ls.fused
         # timed from here: a keyed snapshot computes and writes on a miss
         # before the output is written
         with timed() as get_elapsed:
             if keyed_cache is not None:
                 expr = keyed_cache(expr, fuse)
-            else:
-                if fuse:
-                    expr = expr.ls.fused
-                if expr_transform is not None:
-                    expr = expr_transform(expr)
             if limit is not None:
                 expr = expr.limit(limit)
             arbitrate_output_format(expr, output_path, output_format)
