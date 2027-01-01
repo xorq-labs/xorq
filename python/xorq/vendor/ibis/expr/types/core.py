@@ -698,6 +698,23 @@ class Expr(Immutable, Coercible):
         return LETSQLAccessor(self.op())
 
 
+def _bind_default_params(expr):
+    """*expr* with each param that has a default bound to it, as a run's
+    ``bind_params`` pass binds an omitted one; params with none stay."""
+    from xorq.common.utils.graph_utils import replace_nodes, walk_nodes  # noqa: PLC0415
+    from xorq.expr.api import _make_bind_params_replacer  # noqa: PLC0415
+    from xorq.expr.operations import _MISSING, NamedScalarParameter  # noqa: PLC0415
+
+    defaults = {
+        node: node.default
+        for node in walk_nodes(NamedScalarParameter, expr)
+        if node.default is not _MISSING
+    }
+    if not defaults:
+        return expr
+    return replace_nodes(_make_bind_params_replacer(defaults), expr).to_expr()
+
+
 def _extract_unbound_node(expr):
     from xorq.common.utils.graph_utils import walk_nodes  # noqa: PLC0415
 
@@ -988,10 +1005,19 @@ class ExprMetadata:
         )
 
     @classmethod
-    def from_expr(cls, expr):
+    def from_expr(cls, expr, key_expr=None):
+        """Metadata for *expr*; its cache key is *key_expr*'s when given.
+
+        A build passes itself as loaded for *key_expr*, so the recorded key
+        is the one a run of the entry computes; it is the same expression
+        less what bundling changed. Params with a default are bound to it
+        first, as a run binds them before its cache pass keys; a param with
+        none stays unbound, so its entry records a key no run writes.
+        """
         from xorq.caching import (  # noqa: PLC0415
             ParquetDummySnapshotCache,
             ParquetSnapshotCache,
+            ParquetTTLSnapshotCache,
         )
         from xorq.common.utils.caching_utils import CacheKey  # noqa: PLC0415
         from xorq.common.utils.graph_utils import (  # noqa: PLC0415
@@ -1008,13 +1034,21 @@ class ExprMetadata:
         tags = expr.ls.tags
         root_tag = tags[0].tag if tags else None
 
+        keyed = _bind_default_params(expr if key_expr is None else key_expr)
+        # the root caches `xorq catalog run-cached` keys an entry under
         cache = (
-            expr.op().cache
-            if (expr.ls.is_cached and isinstance(expr.op().cache, ParquetSnapshotCache))
+            keyed.op().cache
+            if (
+                keyed.ls.is_cached
+                and isinstance(
+                    keyed.op().cache,
+                    (ParquetSnapshotCache, ParquetTTLSnapshotCache),
+                )
+            )
             else ParquetDummySnapshotCache.from_kwargs()
         )
         projected_cache_key = CacheKey(
-            key=cache.project_key(expr.as_table()),
+            key=cache.project_key(keyed.as_table()),
             relative_path=str(cache.storage.relative_path),
         )
 

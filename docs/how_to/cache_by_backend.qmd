@@ -74,7 +74,7 @@ Note that `penguins` lives in DuckDB while `source` here is the embedded backend
 
 ### 4. Freeze results with the Snapshot variants
 
-[`SourceSnapshotCache`](../reference/SourceSnapshotCache.qmd) and [`ParquetSnapshotCache`](../reference/ParquetSnapshotCache.qmd) compute the cache key from the expression structure only: table name, path, schema. The key stays stable when the underlying data changes, so the first cached result is served until you delete it.
+[`SourceSnapshotCache`](../reference/SourceSnapshotCache.qmd) and [`ParquetSnapshotCache`](../reference/ParquetSnapshotCache.qmd) compute the cache key from the expression structure only: table name, path, schema. The key stays stable when the underlying data changes, so the first cached result is served until you delete it. One exception: `xorq catalog run-cached --ttl` over a catalog entry that ends in its own snapshot cache gives that cache a time-to-live, so the run rewrites the entry's Parquet file in place once it expires.
 
 ```{python}
 from xorq.caching import SourceSnapshotCache
