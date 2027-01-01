@@ -1,8 +1,10 @@
 # ADR-0009: Namespace S3 bucket layout by remote name and UUID
 
-- **Status:** Accepted
-- **Date:** 2026-04-28
+- **Status:** Superseded by ADR-remove-git-annex-backend
+- **Date:** 2026-04-28 (superseded 2027-01-01)
 - **Context area:** `python/xorq/catalog/annex.py`
+
+> **Superseded.** The git-annex catalog backend this ADR configures was removed; see ADR-remove-git-annex-backend. With no annex special remote there is no bucket layout to decide. The content below is preserved as a historical record.
 
 ## Context
 
