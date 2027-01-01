@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798825173001,
+  "lastUpdate": 1798825976932,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -120180,6 +120180,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.1769116196705861",
             "extra": "mean: 1.395102037800018 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hussainz@gmail.com",
+            "name": "Hussain Sultan",
+            "username": "hussainsultan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c20d9c3975ff7f5b3212c489362e0fcb4c1654f0",
+          "message": "fix(fuse): key each fused cache as the unfused entry keys it (#2865)\n\n## Problem\n\n`xorq catalog run` and `run-cached` fuse a composed entry by default:\nthey strip the catalog's composition wrappers (`RemoteTable` plus the\ncatalog `HashingTag`) so that the source engine runs the whole query.\nThat rewrites the expression under any cache placed above a composition\nboundary. The cache pass keyed the rewritten parent, so a fused run\nwrote that cache under a name nothing else looks for:\n\n- `catalog pin` (no `-e`) keys the unfused entry. After a fused `run` or\n`run-cached` it refused: \"cannot pin an unmaterialized cache\".\n- `pin -e` computed the cache again. It was reported doing that on a\nmodel ledger, where it refit the model, and on a Snowflake entry, where\nthe unfused join needed CREATE TABLE.\n- A fused run and a `--no-fuse` run of the same entry wrote two copies\nof the cache.\n\nMeasured on main 5bae2131, on a composed entry `src` → `trn =\nu.mutate(y=...).cache(C).mutate(z=...)`:\n\n| warm-up | parquet written | then `pin` |\n|---|---|---|\n| `run` | `…a3119e41` | refuses |\n| `run --no-fuse` | `…a641b7ac` | succeeds |\n| `run-cached --cache-type snapshot` | `…a3119e41` and the root |\nrefuses |\n\nOnly a cache whose parent fusing rewrites changes key: one above a\ncomposition boundary, the entry's own root cache included when it sits\nthere. A cache within a single entry is not affected.\n\n## Fix\n\nFusing keys each cache as unfused and computes it fused.\n\n- **`CachedNode.keyed_on`:** a new optional field. `fuse_catalog_source`\nsets it on every cache node of an expression it fuses, to that node's\nunfused parent; a node never fused has `keyed_on=None`.\n`CachedNode.key_parent` returns `keyed_on`, or `parent` when it is\nunset.\n- **Keying:** the cache pass in `_make_cache_replacer` calls\n`cache.set_default(node.key_parent, uncached.op())`. So it keys on the\nunfused expression and writes the rows the fused parent computes.\n`ls.uncached_one` (and through it `ls.get_key`), `ls.get_cache_path`,\n`ls.cache_exists` and both pin checks key on `key_parent` too, so they\nagree with the cache pass. The cache pass collapses a same-cache stack\nonly where the unfused form is one, so two equal caches on either side\nof a composition boundary are both written, fused as unfused.\n`pin_cache` keeps `key_parent` as the pinned cache's uncached payload,\nso unpinning keys the cache as before. A pinned tag has one payload\nslot, so a cache pinned from a fused expression unpins to its unfused\nform; fusing the result (`.ls.fused`) computes it fused again.\n`unpin_cache`'s docstring says so.\n- **Fuse:** `fuse_catalog_source` now fuses each cache's parent itself\nand stops there, so `keyed_on` is never fused. It also stops at a pinned\ncache (`CacheTag`): fusing a pinned expression used to rewrite the\nexpression a pinned cache keeps, so unpinning it keyed that cache on its\nfused form (on main too, API only).\n- **Caches placed over a fused expression:** every key now puts each\nfused cache below it back to its unfused form first (`key_form`, called\nfrom `Cache._keyed`). Without it, a key computed over an expression\nholding a fused cache folded in that cache's fused parent, so\n`fused.mutate(...).cache(C)` keyed apart from the same cache on the\nunfused expression.\n- **`run-cached`:** places its cache before fusing. The catalog's own\nwrappers around a loaded entry sit outside every cache, so fusing leaves\nno unfused form a later cache could key on; the entry's outer cache was\nkeyed fused and a fused and a `--no-fuse` `run-cached` wrote two copies\nof it.\n- **Fuse's multiple-database check:** fusing refused an expression whose\nfused form reads tables from several databases, but found backends only\nabove any cache. A cache whose fused parent joins two databases fused,\nthen failed to run (\"reads tables from 2 different databases\"). Each\ncache's parent is now checked too, so such an expression runs unfused.\nPlacing `run-cached`'s cache before fusing exposed this: the entry's\nwhole query now sits under a cache.\n- **Serialization:** `expr.yaml` writes and reads a cache node's\n`keyed_on`. A build writes a profile for every backend that `keyed_on`\nreads as well: source discovery does not walk `keyed_on` (it is never\nexecuted), so those backends are collected from the expression's key\nform. Tested for the catalog shapes below, including one whose\n`keyed_on` reads a backend its fused parent does not.\n- **Provenance footer:** a cache's parquet footer hashes the expression\nas keyed, so a fused and an unfused run of a root cache write one\nparquet name with one `xorq:expr_hash`. Only an execution's root cache\ngets a footer (as on main), so a cache that is an execution's root\nunfused and an inner cache fused, such as a source entry's own cache\nunder `run-cached`, gets a footer from the unfused run only; whichever\nrun fills it first decides.\n- **Build hash:** a fused expression's build hash also folds in its key\nform, so two fused expressions that compute alike but key apart build to\nseparate directories. The tokenizer does not walk `keyed_on`; before\nthis, the second such build overwrote the first. An unfused expression\nhashes as before.\n- **Traversal:** `keyed_on` is a write edge of `CachedNode` but not a\nread edge.\n- `replace_nodes` rewrites it like the parent, so the `bind_params` pass\nbinds the params in it, as an unfused run binds them before keying.\n- `gen_children_of` and the walks built on it don't see it, so its\nunfused sources and `RemoteTable`s never reach backend discovery or\nexecution.\n  - `replace_nodes` skips an edge that is `None`.\n\n## What to know\n\n- **Rows must not depend on the engine.** Fused and unfused runs now\nshare each inner cache's parquet, so whichever runs first fills it. An\noperation below such a cache that gives different rows in different\nengines (`.hash()` does today) makes a fused fill and an unfused fill\ndisagree. Before this change they wrote two parquets; now the second run\nreads the first one's rows. Caching locally before the engine-dependent\nstep avoids it, because fusing stops at a cache. This PR doesn't make\n`.hash()` agree across engines.\n- **Keying form:** a cache is keyed on its pre-fuse form, the form the\ndecided engine-name-in-key change is also to key on.\n- **Old parquets:** fused runs on main wrote inner caches under the\nfused names. Those files are no longer found; the first fused run after\nthis change writes the unfused name, which `pin` and `--no-fuse` already\nused.\n- **What fusing cannot restore:** a catalog boundary fused away outside\nevery cache leaves no unfused form. A cache placed on such a fused\nexpression in Python keys on the fused form; `run-cached` avoids this by\nplacing its cache first.\n- **`run-cached` root keying:** #2863 reworks how a snapshot\n`run-cached` keys its root cache and touches the same lines of\n`_resolve_and_execute` as the reorder here. This PR is to merge first.\n- **Not changed:**\n- `catalog pin` still misses a cache above a defaulted param, even after\nan unfused run (measured on main; tracked separately).\n- A multi-entry `catalog run a b` never fuses, because composing with a\ncache dir drops the catalog tags (measured on main; tracked separately).\n- A cache placed directly on the catalog `RemoteTable` (`trn =\nu.cache(C)...`) is keyed one way by `pin` and `ls.get_key` and another\nby the cache pass, so `pin` misses it after any run, fused or not\n(measured on main and this branch; tracked separately). The pin tests\ntherefore place an operation between the boundary and each cache they\npin.\n- The new param-below-a-cache shape is therefore compared fused against\nunfused, not pinned.\n\n## Tests\n\n`python/xorq/catalog/tests/test_fused_inner_cache_keys.py`:\n\n- **`test_a_fused_run_warms_every_cache_pin_reads`:** after a fused\n`run` or `run-cached`, `pin` succeeds and writes no parquet. Shapes:\n  - a cache above the boundary;\n  - nested caches on both sides of it;\n- nested caches over a duckdb source, whose engine differs from the\nlocal one.\n- **`test_a_fused_run_writes_the_caches_an_unfused_run_writes`:** a\nfused and a `--no-fuse` run write the same parquets, for `run` and for\n`run-cached --cache-type snapshot` (which also compares the cache it\nplaces on the whole entry). Shapes:\n  - a cache above the boundary;\n  - nested caches on both sides;\n  - a param below a cache.\n\nAn unfused run of the duckdb shape fails on main too: a deferred duckdb\nread is still streaming when another statement runs on that connection.\n- **`python/xorq/tests/test_fused_cache_stack.py`:** builds the boundary\nas a catalog composes it (`into_backend`, the catalog-source\n`HashingTag`, `into_backend` again), without a catalog:\n- fused writes the parquets unfused writes, and no rows handed to a\ncache come from a `RemoteTable`, for: a source ending in a cache\ncomposed into a transform starting with the same cache; the same with a\nmutate between them; and a same-cache stack above the boundary, the one\nshape where the cache pass steps through a fused stack;\n- the unfused expression pins after a fused run (the mutate-between\nshape, for the reason under *Not changed*);\n- a fused expression put under a new boundary and fused again keeps its\nkeys;\n  - a cache placed on the fused expression keys as on the unfused one;\n  - a fused expression keeps its keys through `expr.yaml`;\n- a fused and an unfused run of a cache on the whole expression write\none parquet with one footer;\n- two fused expressions that compute alike but key apart build to\nseparate directories and reload with different keys.\n\nIt uses one cache object on both sides of the boundary. Catalog entries\neach carry their own cache object, which compare unequal, so no catalog\npath was seen producing that shape; the module docstring says so.\n- **`test_a_build_of_a_fused_expression_loads_with_its_keys`:** a build\nof each fused shape loads with the cache keys it was written with.\n- **`test_a_fused_build_numbers_its_profiles_from_zero`:** with other\nconnections made first, a fused build's profile numbers still run from\nzero, the backend only `keyed_on` reads included.\n- **`test_run_entry_joining_tables_of_two_databases`**\n(`python/xorq/catalog/tests/test_cli_run_compose.py`) gains\n`entry-cached` cases: an entry ending in its own cache over a join of\ntwo database files runs under `run` and `run-cached`, which needs fuse's\ncheck on each cache's parent.\n- **`test_a_fused_cache_computes_its_rows_from_the_fused_form`:**\n- no rows handed to the cache come from an expression holding a\n`RemoteTable`;\n- the fused node's key, cache path and existence match the unfused\nnode's;\n  - `pin_cache(..., ensure_materialized=True)` executes nothing more;\n- unpinning the pinned fused expression gives caches that exist, and so\ndoes unpinning a pinned expression after fusing it.\n\nRun on both trees (`pytest <both files> -n 4`): 26 pass at this branch's\nhead. Against main 5bae2131 (a detached worktree with the files copied\nin), the first 15 of them gave 14 failures, and\n`test_a_fused_expression_fused_again_keeps_its_keys` passed; that test\nguards where fuse takes `keyed_on` from, and the probe below shows it\nfailing when that line is changed.\n`test_run_entry_joining_tables_of_two_databases -n 4`: 24 pass at this\nhead; with both files, 50.\n\nThe suites `caching`, `ibis_yaml`, `expr`, `common/utils`, `catalog` and\nthe cache tests under `tests` (`pytest <suites> -n 8 -m 'not snowflake\nand not gcs and not redshift'`) give 6082 passed and 27 failing at this\nbranch's head, with main merged in after #2866 (21 failed, 6 errors).\nAll 27 fail on `psycopg.OperationalError` (connection refused on port\n5432: postgres was not running locally). On earlier runs of the same\ncommand, git clone/push/pull tests of `test_cli_inspect_git.py` failed\nunder `-n 8` in a different storage variant each time and passed when\nrun alone (79 passed).\n\n### Probes\n\nEach probe replaced one clause in a scratch copy of the tree before the\nlast commit (matched exactly once) and ran both new test files:\n\n- fused cache keeps no unfused key → caught, 14 test case(s) failing\n- cache pass keys the computed parent → caught, 14 test case(s) failing\n- fuse leaves a cache's parent unfused → caught, 6 test case(s) failing\n- params not bound in keyed_on → caught, 1 test case(s) failing\n- uncached_one ignores keyed_on → caught, 1 test case(s) failing\n- get_cache_path ignores keyed_on → caught, 1 test case(s) failing\n- cache_exists ignores keyed_on → caught, 1 test case(s) failing\n- pin materialized check ignores keyed_on → caught, 1 test case(s)\nfailing\n- pin tag ignores keyed_on → caught, 1 test case(s) failing\n- peel tests `node.parent.op()` instead of `node.key_parent.op()` →\ncaught, 1 (`[cache-on-both-sides-direct]`)\n- pin keeps `uncached=node.parent` → caught, 1\n(`test_a_fused_cache_computes_its_rows_from_the_fused_form`)\n- peel steps to `inner` instead of `node.parent.op()` → caught, 1\n(`[stack-above-the-boundary]`)\n- fuse descends a pinned cache (`case CacheTag()` disabled) → caught, 1\n(`test_a_fused_cache_computes_its_rows_from_the_fused_form`)\n- fuse sets `keyed_on=node.parent` → caught, 1\n(`test_a_fused_expression_fused_again_keeps_its_keys`)\n\nEach of these reverted one fix of the last commit in the working tree\nand ran both new test files:\n\n- `run-cached` fuses before placing its cache → caught, 3 (the three\n`run-cached` cases of\n`test_a_fused_run_writes_the_caches_an_unfused_run_writes`)\n- `Cache._keyed` skips `key_form` → caught, 1\n(`test_a_cache_placed_on_a_fused_expression_keys_as_on_the_unfused_one`)\n- `expr.yaml` load drops `keyed_on` → caught, 1\n(`test_a_fused_expression_keeps_its_keys_through_yaml`)\n- fuse's multiple-database check skips cache parents → caught by\nexisting tests: 12 `run-cached` cases of `test_cli_run_compose.py` and 1\nof `test_registered_name_collision.py` fail once `run-cached` places its\ncache first\n\nEach of these reverted one fix of the round-3 commit in the working tree\nand ran both new files plus\n`test_run_entry_joining_tables_of_two_databases`:\n\n- a build collects profiles from `find_all_sources(expr)` only → caught,\n1\n(`test_a_build_of_a_fused_expression_loads_with_its_keys[nested-caches-over-a-duckdb-source-git]`)\n- the footer hashes the expression as executed (`get_expr_hash(expr)`) →\ncaught, 1 (`test_a_fused_and_an_unfused_run_write_one_footer`)\n- `*(cn.parent for cn in cached),` deleted from fuse's check → caught,\n18, among them the 6 new `run-entry-cached` cases (the `run` command on\na cached entry)\n\nEach of these reverted one fix of the round-4 commit and ran the same 50\ncases:\n\n- profile renumbering (`normalize_profiles`) collects from\n`find_all_sources(expr)` only → caught, 1\n(`test_a_fused_build_numbers_its_profiles_from_zero[git]`)\n- the build hash folds in no key form (`identity = (expr,)`) → caught, 1\n(`test_fused_expressions_keyed_apart_build_apart`)\n\nTwo mutants the round-3 reviewer picked survive and are not pinned:\ndeleting `key_form`'s early return (an identity rewrite, kept as a cost\nsaving), and `node.copy(parent=keyed_on)` leaving `keyed_on` set (both\nedges are then rewritten to the same key form). The reviewer reads both\nas equivalent in behaviour; not verified beyond the test runs.\n\nTwo mutants the round-2 reviewer picked survive both files and are not\npinned: restoring the old identity test for \"already fused\" in\n`fuse_catalog_source`, and setting `keyed_on` only when the fused parent\ndiffers structurally from the unfused one. The reviewer reads both as\nequivalent: a node left without `keyed_on` there has a parent that keys\nthe same either way.\n\nNo mutation generator exists for Python in this repo; these were picked\nby hand.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dlovell <dlovell@gmail.com>",
+          "timestamp": "2027-01-01T12:47:19-05:00",
+          "tree_id": "67264c8e51b94a33e5356d7e3aad1dcfe6d72feb",
+          "url": "https://github.com/xorq-labs/xorq/commit/c20d9c3975ff7f5b3212c489362e0fcb4c1654f0"
+        },
+        "date": 1798825971240,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 9.517189167616763,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005413115783241061",
+            "extra": "mean: 105.07304019999992 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.04631508086242,
+            "unit": "iter/sec",
+            "range": "stddev: 0.05716703719597951",
+            "extra": "mean: 328.26545299998884 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.0503099036209194,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1747055317568614",
+            "extra": "mean: 952.0999436000011 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.326402706765782,
+            "unit": "iter/sec",
+            "range": "stddev: 0.020251210328103682",
+            "extra": "mean: 300.62505599999554 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.0657958961796905,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04873080897627947",
+            "extra": "mean: 326.1795742000004 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.1765168999831914,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0498736781171554",
+            "extra": "mean: 314.81022499999654 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 230.30206366573597,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005550050375465639",
+            "extra": "mean: 4.34212348809612 msec\nrounds: 420"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 6.649046659772739,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11178446814424413",
+            "extra": "mean: 150.39750075000669 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 34.149189505820004,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012102114296544923",
+            "extra": "mean: 29.283271857142353 msec\nrounds: 42"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 14.788090609980275,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01457703990542465",
+            "extra": "mean: 67.62198219999505 msec\nrounds: 20"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 35.48393585184049,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0061737011387490905",
+            "extra": "mean: 28.18176664999612 msec\nrounds: 40"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 15.790262791594946,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0044175892432772",
+            "extra": "mean: 63.330168294114365 msec\nrounds: 17"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 12.402856761692385,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006177747078595988",
+            "extra": "mean: 80.62658621428349 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 8.760523104763568,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00694227715332125",
+            "extra": "mean: 114.14843475000325 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 5.791391314897515,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01383953017314394",
+            "extra": "mean: 172.67007971428987 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 5.385635576586521,
+            "unit": "iter/sec",
+            "range": "stddev: 0.021534462219952342",
+            "extra": "mean: 185.6791061666693 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 2.9943445096603796,
+            "unit": "iter/sec",
+            "range": "stddev: 0.040971597017561194",
+            "extra": "mean: 333.9629079999952 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.885188919012897,
+            "unit": "iter/sec",
+            "range": "stddev: 0.006771199346220264",
+            "extra": "mean: 257.38774120000016 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.0347118504764277,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06434722454524361",
+            "extra": "mean: 491.47008199998936 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.144138589735784,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09117697582001102",
+            "extra": "mean: 466.3877627999909 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.8221179726658867,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07162857691080103",
+            "extra": "mean: 548.8118854000049 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.9400296377707502,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06421190952767324",
+            "extra": "mean: 515.4560427999854 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.6424680172887327,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07424067268583841",
+            "extra": "mean: 608.8398613999971 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.456722253997234,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12414270996792819",
+            "extra": "mean: 686.4726596000082 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.1439331658749992,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14931252643466147",
+            "extra": "mean: 874.1769448000014 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.7400745336493274,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11928314040411987",
+            "extra": "mean: 1.351215255399984 sec\nrounds: 5"
           }
         ]
       }
