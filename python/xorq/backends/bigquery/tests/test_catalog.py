@@ -40,7 +40,7 @@ def _assert_equal(actual: pd.DataFrame, expected: pd.DataFrame) -> None:
 @pytest.fixture
 def catalog(tmp_path: Path) -> Catalog:
     # a plain-git catalog rooted in the test's tmp dir; storage backend is
-    # pinned to git deliberately — the annex/pointer matrix is orthogonal to
+    # pinned to git deliberately — the git/pointer matrix is orthogonal to
     # what a bigquery-backed *source* exercises and is covered elsewhere
     repo = Catalog.init_repo_path(tmp_path / "bq-catalog")
     return Catalog(backend=GitBackend(repo=repo))

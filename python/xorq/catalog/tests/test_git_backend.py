@@ -1,4 +1,4 @@
-"""Tests for the plain-git (annex=None) Catalog backend."""
+"""Tests for the plain-git () Catalog backend."""
 
 from pathlib import Path
 
@@ -14,7 +14,7 @@ from xorq.catalog.tests.conftest import compare_repo_and_catalog, make_build_zip
 @pytest.fixture
 def git_repo(tmpdir):
     repo_path = Path(tmpdir) / "repo"
-    Catalog.init_repo_path(repo_path, annex=None)
+    Catalog.init_repo_path(repo_path)
     return Repo(repo_path)
 
 
@@ -39,42 +39,41 @@ def catalog_populated(catalog, data_dict):
     return catalog
 
 
-def test_init_repo_path_no_annex(tmpdir):
-    repo_path = Path(tmpdir) / "new-catalog"
-    repo = Catalog.init_repo_path(repo_path, annex=None)
+def test_init_repo_path_plain_git(tmp_path):
+    repo_path = tmp_path / "new-catalog"
+    repo = Catalog.init_repo_path(repo_path)
     assert isinstance(repo, Repo)
-    assert not (repo_path / ".git" / "annex").exists()
 
 
-def test_from_repo_path_init_no_annex(tmpdir):
-    repo_path = Path(tmpdir) / "catalog"
-    cat = Catalog.from_repo_path(repo_path, init=True, annex=None)
+def test_from_repo_path_init_plain_git(tmp_path):
+    repo_path = tmp_path / "catalog"
+    cat = Catalog.from_repo_path(repo_path, init=True)
     assert isinstance(cat.backend, GitBackend)
 
 
-def test_from_repo_path_reopen_no_annex(tmpdir):
-    repo_path = Path(tmpdir) / "catalog"
-    Catalog.from_repo_path(repo_path, init=True, annex=None)
-    cat = Catalog.from_repo_path(repo_path, init=False, annex=None)
+def test_from_repo_path_reopen_plain_git(tmp_path):
+    repo_path = tmp_path / "catalog"
+    Catalog.from_repo_path(repo_path, init=True)
+    cat = Catalog.from_repo_path(repo_path, init=False)
     assert isinstance(cat.backend, GitBackend)
 
 
-def test_from_name_no_annex(tmpdir, monkeypatch):
-    monkeypatch.setattr(Catalog, "by_name_base_path", Path(tmpdir))
-    cat = Catalog.from_name("test-plain", annex=None)
+def test_from_name_plain_git(tmp_path, monkeypatch):
+    monkeypatch.setattr(Catalog, "by_name_base_path", tmp_path)
+    cat = Catalog.from_name("test-plain")
     assert isinstance(cat.backend, GitBackend)
-    assert cat.repo_path == Path(tmpdir) / "test-plain"
+    assert cat.repo_path == tmp_path / "test-plain"
 
 
-def test_from_default_no_annex(tmpdir, monkeypatch):
-    monkeypatch.setattr(Catalog, "by_name_base_path", Path(tmpdir))
-    cat = Catalog.from_default(annex=None)
+def test_from_default_plain_git(tmp_path, monkeypatch):
+    monkeypatch.setattr(Catalog, "by_name_base_path", tmp_path)
+    cat = Catalog.from_default()
     assert isinstance(cat.backend, GitBackend)
 
 
-def test_from_kwargs_no_annex(tmpdir):
-    repo_path = str(Path(tmpdir) / "kw-catalog")
-    cat = Catalog.from_kwargs(path=repo_path, init=True, annex=None)
+def test_from_kwargs_plain_git(tmp_path):
+    repo_path = str(tmp_path / "kw-catalog")
+    cat = Catalog.from_kwargs(path=repo_path, init=True)
     assert isinstance(cat.backend, GitBackend)
 
 
@@ -119,9 +118,9 @@ def test_remove_entry_removes_aliases(catalog_populated):
     catalog_populated.assert_consistency()
 
 
-def test_clone_from_no_annex(catalog_populated, tmpdir):
-    bare_path = Path(tmpdir) / "bare"
+def test_clone_from_plain_git(catalog_populated, tmp_path):
+    bare_path = tmp_path / "bare"
     bare = Repo.clone_from(catalog_populated.repo_path, bare_path, bare=True)
-    cloned = Catalog.clone_from(bare.working_dir, Path(tmpdir) / "cloned", annex=None)
+    cloned = Catalog.clone_from(bare.working_dir, tmp_path / "cloned")
     assert isinstance(cloned.backend, GitBackend)
     compare_repo_and_catalog(bare, cloned)

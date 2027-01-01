@@ -286,9 +286,6 @@ def test_an_unreadable_entry_carries_its_error_and_no_leaves(
     entry is its `unreadable` state and the exit code the root takes from it --
     never a green root, so that zero cannot be read as "everything was probed".
     """
-    # Unlinked first: this module pins `git`, but under the annex backend the
-    # path is a symlink to a read-only object and writing through it is denied,
-    # so it is the one pattern that works on every backend.
     archive = world.catalog.get_catalog_entry(world.name).catalog_path
     archive.unlink()
     archive.write_bytes(b"not a zip")
