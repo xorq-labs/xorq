@@ -63,7 +63,11 @@ from xorq.catalog.constants import (
 )
 from xorq.catalog.content_store import ContentStoreConfig, atomic_write
 from xorq.catalog.enums import CatalogInfix
-from xorq.catalog.exceptions import CatalogConfigurationError, CatalogPushError
+from xorq.catalog.exceptions import (
+    CatalogConfigurationError,
+    CatalogConsistencyError,
+    CatalogPushError,
+)
 from xorq.catalog.expr_utils import (
     build_expr_context,
     build_expr_context_zip,
@@ -898,12 +902,17 @@ class Catalog:
             for blob in self.repo.head.commit.tree.list_traverse()
             if isinstance(blob, Blob)
         )
-        assert catalog_yaml_relpath_string in path_strings
+        if catalog_yaml_relpath_string not in path_strings:
+            self._raise_inconsistent(f"{catalog_yaml_relpath_string} is not committed")
 
         # yaml aliases match filesystem aliases
-        assert sorted(self.catalog_yaml.contents[CatalogInfix.ALIAS]) == sorted(
-            ca.alias for ca in self.catalog_aliases
-        )
+        yaml_aliases = sorted(self.catalog_yaml.contents[CatalogInfix.ALIAS])
+        file_aliases = sorted(ca.alias for ca in self.catalog_aliases)
+        if yaml_aliases != file_aliases:
+            self._raise_inconsistent(
+                f"{catalog_yaml_relpath_string} lists aliases {yaml_aliases}, "
+                f"the alias files are {file_aliases}"
+            )
 
         # everything else in repo is either catalog_path or metadata_path from an entry the catalog_yaml knows about, or an alias symlink
         actual = sorted(el for el in path_strings if el != catalog_yaml_relpath_string)
@@ -926,7 +935,38 @@ class Catalog:
                 ),
             )
         )
-        assert actual == expected
+        if actual != expected:
+            missing = sorted(set(expected) - set(actual))
+            extra = sorted(set(actual) - set(expected))
+            parts = [
+                f"{label}: {', '.join(paths)}"
+                for label, paths in (
+                    (f"{catalog_yaml_relpath_string} names paths HEAD lacks", missing),
+                    (
+                        f"HEAD has paths {catalog_yaml_relpath_string} does not name",
+                        extra,
+                    ),
+                )
+                if paths
+            ]
+            self._raise_inconsistent(
+                "; ".join(parts) or f"duplicate paths among {', '.join(expected)}"
+            )
+
+    def _raise_inconsistent(self, detail: str) -> None:
+        uncommitted = self.repo.git.status(
+            "--porcelain", "--untracked-files=no"
+        ).splitlines()
+        hint = (
+            f"; uncommitted changes, which a failed write can leave: "
+            f"{', '.join(line[3:] for line in uncommitted)} "
+            f"(see `git -C {self.repo_path} status`)"
+            if uncommitted
+            else ""
+        )
+        raise CatalogConsistencyError(
+            f"catalog at {self.repo_path} is inconsistent: {detail}{hint}"
+        )
 
     def add_as_submodule(self, root_repo):
         message = f"add submodule: {self.repo_path.name}"
