@@ -1,10 +1,12 @@
 """`xorq catalog run-cached --cache-type snapshot` writes the parquet an
 entry's recorded cache key names.
 
-The run keys the entry as it loads, before fusing or any wrapper, and writes
-its fused form; the build records the key of itself as loaded. So for a single
-entry the one parquet a snapshot run writes is ``cache_keys.key``, whatever the
-run's fuse choice or connection sharing.
+The run caches the entry as it loads, before fusing or any wrapper, and writes
+its fused form; both the run and the build key it with default params bound,
+and the build keys itself as loaded. So for a single entry the one parquet a
+snapshot run writes is ``cache_keys.key``, whatever the run's fuse choice or
+connection sharing, and it is the one a cache the API places over the load
+writes.
 """
 
 from __future__ import annotations
@@ -321,20 +323,6 @@ def test_a_snapshot_run_returns_the_rows_a_plain_run_does(
         assert _csv_rows(cached.stdout) == _csv_rows(plain.stdout)
 
 
-def test_a_build_records_the_basis_of_its_cache_key(
-    catalog_path: str, tmp_path: Path
-) -> None:
-    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
-    entry = catalog.add(_fuses(catalog, tmp_path), aliases=("subject",))
-
-    basis = entry.metadata.cache_key_basis
-    assert set(basis) == {
-        "dasher_rules_fingerprint",
-        "normalize_registry_fingerprint",
-    }
-    assert all(isinstance(value, str) and value for value in basis.values())
-
-
 def test_the_composed_shape_keys_differently_when_fused(
     catalog_path: str, tmp_path: Path
 ) -> None:
@@ -454,13 +442,13 @@ def _written_values(monkeypatch: pytest.MonkeyPatch) -> list:
     """The values runs hand the cache to write, as they are handed."""
     written = []
     # every snapshot cache inherits it from the base class patched below
-    set_default_for_key = ParquetSnapshotCache.set_default_for_key
+    set_default = ParquetSnapshotCache.set_default
 
-    def spy(self: object, key: str, default: object, **kwargs: object) -> object:
+    def spy(self: object, expr: object, default: object, **kwargs: object) -> object:
         written.append(default)
-        return set_default_for_key(self, key, default, **kwargs)
+        return set_default(self, expr, default, **kwargs)
 
-    monkeypatch.setattr("xorq.caching.Cache.set_default_for_key", spy)
+    monkeypatch.setattr("xorq.caching.Cache.set_default", spy)
     return written
 
 
@@ -586,3 +574,97 @@ def test_a_failed_keyed_run_records_no_cache_key(
     assert meta["status"] == "error"
     assert not {"cache_key", "cache_hit", "cache_path"} & set(meta)
     assert bool(list(side.rglob("*.parquet"))) is side_cache
+
+
+def _literal_cut(catalog: Catalog, tmp_path: Path) -> Expr:
+    """The defaulted-param shape with the default written in: every path
+    agreed on it before defaults were bound, so it controls for the param."""
+    t = _read(_orders(tmp_path))
+    return t.filter(t.amount > 15.0)
+
+
+def _with_own_cache(
+    shape: Callable[[Catalog, Path], Expr],
+) -> Callable[[Catalog, Path], Expr]:
+    def own(catalog: Catalog, tmp_path: Path) -> Expr:
+        return shape(catalog, tmp_path).cache(ParquetSnapshotCache.from_kwargs())
+
+    return own
+
+
+PATH_SHAPES = {
+    "defaulted-param": _defaulted_param,
+    "literal": _literal_cut,
+    "defaulted-param-own-cache": _with_own_cache(_defaulted_param),
+    "literal-own-cache": _with_own_cache(_literal_cut),
+}
+
+CROSS_PATH_CASES = tuple(
+    pytest.param(shape, flags, id=f"{shape_id}-{flags_id}")
+    for shape_id, shape in PATH_SHAPES.items()
+    for flags_id, flags in (
+        ("fused", ()),
+        ("no-fuse", ("--no-fuse",)),
+        ("p-at-default", ("-p", "cut=15.0")),
+    )
+    # a literal shape has no param to pass
+    if "param" in shape_id or flags_id != "p-at-default"
+)
+
+
+@pytest.mark.parametrize(("shape", "flags"), CROSS_PATH_CASES)
+def test_catalog_run_cached_writes_the_key_the_api_writes(
+    runner: CliRunner,
+    catalog_path: str,
+    tmp_path: Path,
+    shape: Callable[[Catalog, Path], Expr],
+    flags: tuple[str, ...],
+) -> None:
+    """A default is bound before keying on every path: `catalog run-cached`,
+    with -p at the default or without, writes the recorded key, which is the
+    one a cache the API places over the load writes."""
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    entry = catalog.add(shape(catalog, tmp_path), aliases=("subject",))
+    recorded = entry.projected_cache_key.key
+    run_dir, api_dir = tmp_path / "run", tmp_path / "api"
+
+    _run_cached(runner, catalog_path, "subject", run_dir, *flags)
+    loaded = entry.load_expr(cache_dir=api_dir)
+    if not loaded.ls.is_cached:
+        loaded = loaded.cache(ParquetSnapshotCache.from_kwargs(base_path=api_dir))
+    loaded.execute()
+
+    assert _written(run_dir) == [recorded]
+    assert _written(api_dir) == [recorded]
+
+
+@pytest.mark.parametrize(
+    "shape",
+    (
+        pytest.param(PATH_SHAPES["defaulted-param-own-cache"], id="defaulted-param"),
+        pytest.param(PATH_SHAPES["literal-own-cache"], id="literal"),
+    ),
+)
+def test_catalog_run_and_run_cached_fill_one_own_cache(
+    runner: CliRunner,
+    catalog_path: str,
+    tmp_path: Path,
+    shape: Callable[[Catalog, Path], Expr],
+) -> None:
+    """An entry's own cache is filled by `catalog run` and read back by
+    `catalog run-cached`: one parquet, the recorded one."""
+    catalog = Catalog.from_kwargs(path=catalog_path, init=False)
+    entry = catalog.add(shape(catalog, tmp_path), aliases=("subject",))
+    cache_dir = tmp_path / "cache"
+
+    result = runner.invoke(
+        cli,
+        ["--path", catalog_path, "run", "subject", "--cache-dir", str(cache_dir)]
+        + ["-o", "-", "-f", "csv"],
+    )
+    assert result.exit_code == 0, result.output
+    assert _written(cache_dir) == [entry.projected_cache_key.key]
+
+    hit = _run_cached(runner, catalog_path, "subject", cache_dir)
+    assert _written(cache_dir) == [entry.projected_cache_key.key]
+    assert f"Cache key: {entry.projected_cache_key.key}\n" in hit.stderr

@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Span
 
     from xorq.api import Expr
-    from xorq.caching import Cache
     from xorq.catalog.aliases import AliasOutcome
     from xorq.catalog.catalog import Catalog, CatalogEntry
     from xorq.catalog.content_store import (
@@ -3466,14 +3465,14 @@ def _resolve_and_execute(
     *,
     expr_transform: Callable[[Expr], Expr] | None = None,
     cache_dir: Path | None = None,
-    keyed_cache: Callable[[Expr, bool], Expr] | None = None,
+    load_bare: bool = False,
 ) -> None:
     """Load the entries, apply the run's options, and write the result.
 
-    *keyed_cache*, when given, takes the expression with params applied and
-    the run's fuse choice, and returns what to write; it replaces the fuse
-    and *expr_transform* steps. A single bound entry without ``-c`` then
-    reaches it as the entry loads, not wrapped for composition.
+    With *load_bare*, a single bound entry without ``-c`` is loaded as
+    ``CatalogEntry.load_expr`` returns it (:func:`_load_bare_entry`), not
+    wrapped for composition, so a cache *expr_transform* places over it keys
+    as the entry's recorded ``cache_keys`` does.
     """
     from xorq.cli import _apply_cli_params, arbitrate_output_format  # noqa: PLC0415
     from xorq.common.utils.profile_utils import timed  # noqa: PLC0415
@@ -3519,7 +3518,7 @@ def _resolve_and_execute(
                         cache_dir=cache_dir,
                         con_cache=pool,
                     )
-                    if keyed_cache is not None and code is None
+                    if load_bare and code is None
                     else None
                 )
                 if expr is None:
@@ -3541,20 +3540,16 @@ def _resolve_and_execute(
 
         expr = _apply_cli_params(expr, raw_params)
 
-        if keyed_cache is None:
-            # transform before fusing: a cache the transform places keys on
-            # the unfused expression, as it does under --no-fuse
-            if expr_transform is not None:
-                expr = expr_transform(expr)
-            if fuse:
-                expr = expr.ls.fused
-        # timed from here: a keyed snapshot computes and writes on a miss
-        # before the output is written
+        # transform before fusing: a cache the transform places keys on the
+        # unfused expression, as it does under --no-fuse
+        if expr_transform is not None:
+            expr = expr_transform(expr)
+        if fuse:
+            expr = expr.ls.fused
+        if limit is not None:
+            expr = expr.limit(limit)
+
         with timed() as get_elapsed:
-            if keyed_cache is not None:
-                expr = keyed_cache(expr, fuse)
-            if limit is not None:
-                expr = expr.limit(limit)
             arbitrate_output_format(expr, output_path, output_format)
 
     _log_run_metrics(rl, span, span_prefix, get_elapsed(), output_format, output_path)
@@ -3731,13 +3726,13 @@ def run(
                 )
 
 
-def _snapshot_key_and_cache(
+def _snapshot_cached(
     expr: Expr, cache_dir: Path, ttl: datetime.timedelta | None
-) -> tuple[Expr, Cache]:
-    """The expression a snapshot ``run-cached`` keys, and the cache it keys with.
+) -> Expr:
+    """*expr* under the snapshot cache a snapshot ``run-cached`` writes.
 
     An entry that ends in its own parquet snapshot cache keeps it: the load
-    relocated it to *cache_dir*, and keying under it writes the one parquet
+    relocated it to *cache_dir*, and running under it writes the one parquet
     its recorded key names instead of stacking a second cache on top. Found
     by type, since the loaded cache does not equal a new one (its storage
     holds the entry's own backend). A ``--ttl`` gives that cache the run's
@@ -3751,8 +3746,8 @@ def _snapshot_key_and_cache(
     from xorq.caching.storage import ParquetTTLStorage  # noqa: PLC0415
 
     match (expr.ls.cache, ttl):
-        case (ParquetSnapshotCache() | ParquetTTLSnapshotCache() as own, None):
-            return expr.ls.uncached_one, own
+        case (ParquetSnapshotCache() | ParquetTTLSnapshotCache(), None):
+            return expr
         case (ParquetSnapshotCache() | ParquetTTLSnapshotCache() as own, ttl):
             storage = own.storage
             cache = ParquetTTLSnapshotCache(
@@ -3764,51 +3759,15 @@ def _snapshot_key_and_cache(
                     ttl=ttl,
                 ),
             )
-            return expr.ls.uncached_one, cache
+            return expr.ls.uncached_one.cache(cache=cache)
         case (_, None):
-            return expr, ParquetSnapshotCache.from_kwargs(base_path=cache_dir)
-        case (_, ttl):
-            return expr, ParquetTTLSnapshotCache.from_kwargs(
-                base_path=cache_dir, ttl=ttl
+            return expr.cache(
+                cache=ParquetSnapshotCache.from_kwargs(base_path=cache_dir)
             )
-
-
-def _run_keyed_snapshot(
-    expr: Expr,
-    fuse: bool,
-    *,
-    cache_dir: Path,
-    ttl: datetime.timedelta | None,
-) -> Expr:
-    """Key *expr* as given, write its fused form, and return a read of it.
-
-    The key is the unfused expression's, so for a single entry it is the
-    ``cache_keys`` the entry recorded, whatever the run's fuse choice or
-    connection sharing. The rows written are the fused (or, with
-    ``--no-fuse``, the unfused) expression's, which are the same rows.
-    Prints the key and the parquet path to stderr. The write happens here,
-    before the run writes its output, so a run that then fails (an output
-    path it cannot open) leaves the parquet and those lines, while the run's
-    meta.json, which records a cache node only for a run that succeeds, names
-    none; the event is in its run.jsonl.
-    """
-    from xorq.common.utils.provenance_utils import (  # noqa: PLC0415
-        build_provenance_metadata,
-    )
-
-    keyed, cache = _snapshot_key_and_cache(expr, cache_dir, ttl)
-    key = cache.calc_key(keyed)
-    value = keyed.ls.fused if fuse else keyed
-    node = cache.set_default_for_key(
-        key,
-        value.op(),
-        parquet_metadata=build_provenance_metadata(
-            keyed, cache.strategy, cache.storage
-        ),
-    )
-    click.echo(f"Cache key: {key}", err=True)
-    click.echo(f"Cache path: {cache.storage.get_path(key)}", err=True)
-    return node.to_expr()
+        case (_, ttl):
+            return expr.cache(
+                cache=ParquetTTLSnapshotCache.from_kwargs(base_path=cache_dir, ttl=ttl)
+            )
 
 
 @cli.command("run-cached")
@@ -3868,13 +3827,14 @@ def run_cached(
     variants via `--cache-type` and `--ttl`—see `xorq run-cached` for the
     strategies).
 
-    A snapshot run keys the expression before fusing it, so a single entry
-    run without -p, -c or --rename-params writes the parquet named by the
-    cache key the entry recorded (`xorq catalog show`), fused or not. An
-    entry that ends in its own snapshot cache is keyed under that cache, so
-    the run writes one parquet; --ttl sets that cache's time-to-live. A
-    snapshot run prints `Cache key: <key>` and `Cache path: <parquet>` to
-    stderr.
+    A snapshot run keys the entry as it loads, before fusing it and with
+    default params bound, so a single entry run without -c or
+    --rename-params, and with -p only at default values, writes the parquet
+    named by the cache key the entry recorded (`xorq catalog show`), fused
+    or not. An entry that ends in its own snapshot cache is keyed under that
+    cache, so the run writes one parquet; --ttl sets that cache's
+    time-to-live. A snapshot run that succeeds prints `Cache key: <key>` and
+    `Cache path: <parquet>` of the cache holding its result to stderr.
 
     \b
     Arguments:
@@ -3887,11 +3847,7 @@ def run_cached(
       # Snapshot cache with a 1-hour TTL
       xorq catalog run-cached pipeline --cache-type snapshot --ttl 3600 -o results.parquet
     """
-    from xorq.caching import (  # noqa: PLC0415
-        ParquetCache,
-        ParquetSnapshotCache,
-        ParquetTTLSnapshotCache,
-    )
+    from xorq.caching import ParquetCache, observe_cache_events  # noqa: PLC0415
     from xorq.cli import _get_cache_dir  # noqa: PLC0415
     from xorq.common.utils.logging_utils import RunLogger  # noqa: PLC0415
     from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
@@ -3933,37 +3889,34 @@ def run_cached(
                 def _wrap_cache(expr):
                     match (cache_type, ttl):
                         case ("modification-time", None):
-                            cache = ParquetCache.from_kwargs(
-                                base_path=resolved_cache_dir
-                            )
-                        case (_, int(seconds)):
-                            ttl_delta = datetime.timedelta(seconds=seconds)
-                            cache = ParquetTTLSnapshotCache.from_kwargs(
-                                base_path=resolved_cache_dir, ttl=ttl_delta
+                            return expr.cache(
+                                cache=ParquetCache.from_kwargs(
+                                    base_path=resolved_cache_dir
+                                )
                             )
                         case ("snapshot", None):
-                            cache = ParquetSnapshotCache.from_kwargs(
-                                base_path=resolved_cache_dir
+                            return _snapshot_cached(expr, resolved_cache_dir, None)
+                        case (_, int(seconds)):
+                            return _snapshot_cached(
+                                expr,
+                                resolved_cache_dir,
+                                datetime.timedelta(seconds=seconds),
                             )
                         case _:
                             raise click.BadParameter(
                                 f"Unknown cache type: {cache_type!r}. "
                                 "Must be 'modification-time' or 'snapshot'."
                             )
-                    return expr.cache(cache=cache)
 
-                match (cache_type, ttl):
-                    case ("snapshot", _) | (_, int()):
-                        keyed_cache = partial(
-                            _run_keyed_snapshot,
-                            cache_dir=resolved_cache_dir,
-                            ttl=None
-                            if ttl is None
-                            else datetime.timedelta(seconds=ttl),
-                        )
-                    case _:
-                        keyed_cache = None
-                with rl.record_cache_events():
+                # a snapshot key is recorded for the entry as it loads
+                snapshot = cache_type == "snapshot" or ttl is not None
+                outermost = []
+
+                def _note_outermost(event):
+                    if event.depth == 0:
+                        outermost.append(event)
+
+                with rl.record_cache_events(), observe_cache_events(_note_outermost):
                     _resolve_and_execute(
                         ctx,
                         catalog,
@@ -3972,8 +3925,12 @@ def run_cached(
                         "catalog_run_cached",
                         expr_transform=_wrap_cache,
                         cache_dir=resolved_cache_dir,
-                        keyed_cache=keyed_cache,
+                        load_bare=snapshot,
                     )
+                if snapshot and outermost:
+                    (*_, event) = outermost
+                    click.echo(f"Cache key: {event.key}", err=True)
+                    click.echo(f"Cache path: {event.path}", err=True)
 
 
 @cli.command("serve-unbound")

@@ -69,7 +69,6 @@ def test_a_build_that_cannot_load_itself_warns_and_records_no_basis(
 
     metadata = json.loads((path / "expr_metadata.json").read_text())
     assert metadata["cache_keys"]["key"].startswith("xorq_cache-snapshot-")
-    assert "cache_key_basis" not in metadata
 
 
 def test_a_build_loads_itself_on_its_own_connections(

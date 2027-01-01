@@ -698,6 +698,23 @@ class Expr(Immutable, Coercible):
         return LETSQLAccessor(self.op())
 
 
+def _bind_default_params(expr):
+    """*expr* with each param that has a default bound to it, as a run's
+    ``bind_params`` pass binds an omitted one; params with none stay."""
+    from xorq.common.utils.graph_utils import replace_nodes, walk_nodes  # noqa: PLC0415
+    from xorq.expr.api import _make_bind_params_replacer  # noqa: PLC0415
+    from xorq.expr.operations import _MISSING, NamedScalarParameter  # noqa: PLC0415
+
+    defaults = {
+        node: node.default
+        for node in walk_nodes(NamedScalarParameter, expr)
+        if node.default is not _MISSING
+    }
+    if not defaults:
+        return expr
+    return replace_nodes(_make_bind_params_replacer(defaults), expr).to_expr()
+
+
 def _extract_unbound_node(expr):
     from xorq.common.utils.graph_utils import walk_nodes  # noqa: PLC0415
 
@@ -941,12 +958,6 @@ class ExprMetadata:
     builders: tuple[dict, ...] = field(
         factory=tuple, validator=deep_iterable(instance_of(dict))
     )
-    # what the recorded cache key was computed under: the fingerprints of the
-    # rule sets that key it. None on a build that predates it, whose key is
-    # the expression's as built rather than as loaded.
-    cache_key_basis: Optional[dict] = field(
-        default=None, validator=optional(instance_of(dict))
-    )
 
     @staticmethod
     def _parse_cache_key(raw):
@@ -991,21 +1002,7 @@ class ExprMetadata:
             sql_queries=cls._parse_sql_queries(data),
             lineage=_parse_lineage(data.get("lineage")),
             builders=tuple(data.get("builders", ())),
-            cache_key_basis=data.get("cache_key_basis"),
         )
-
-    @staticmethod
-    def _cache_key_basis():
-        from xorq.caching.strategy import SnapshotStrategy  # noqa: PLC0415
-        from xorq.common.utils.dasher import rules_fingerprint  # noqa: PLC0415
-        from xorq.ibis_yaml import normalize_registry  # noqa: PLC0415
-
-        return {
-            "dasher_rules_fingerprint": rules_fingerprint(
-                SnapshotStrategy().declared_hasher()
-            ),
-            "normalize_registry_fingerprint": normalize_registry.rules_fingerprint(),
-        }
 
     @classmethod
     def from_expr(cls, expr, key_expr=None):
@@ -1013,7 +1010,9 @@ class ExprMetadata:
 
         A build passes itself as loaded for *key_expr*, so the recorded key
         is the one a run of the entry computes; it is the same expression
-        less what bundling changed.
+        less what bundling changed. Params with a default are bound to it
+        first, as a run binds them before its cache pass keys; a param with
+        none stays unbound, so its entry records a key no run writes.
         """
         from xorq.caching import (  # noqa: PLC0415
             ParquetDummySnapshotCache,
@@ -1035,7 +1034,7 @@ class ExprMetadata:
         tags = expr.ls.tags
         root_tag = tags[0].tag if tags else None
 
-        keyed = expr if key_expr is None else key_expr
+        keyed = _bind_default_params(expr if key_expr is None else key_expr)
         # the root caches `xorq catalog run-cached` keys an entry under
         cache = (
             keyed.op().cache
@@ -1071,7 +1070,6 @@ class ExprMetadata:
             composed_from=_extract_sources(_extract_direct_catalog_tag_nodes(expr)),
             params=named_params,
             builders=builders,
-            cache_key_basis=None if key_expr is None else cls._cache_key_basis(),
         )
 
     def to_dict(self):
@@ -1115,7 +1113,6 @@ class ExprMetadata:
                     self.lineage.to_dict() if self.lineage else None,
                 ),
                 ("builders", list(self.builders) if self.builders else None),
-                ("cache_key_basis", self.cache_key_basis),
             )
             if value is not None
         }

@@ -24,7 +24,6 @@ from xorq.common.exceptions import XorqError
 
 if TYPE_CHECKING:
     from xorq.vendor.ibis import Expr
-    from xorq.vendor.ibis.expr.operations import Node
 
 
 __all__ = [
@@ -43,8 +42,7 @@ __all__ = [
 
 @frozen
 class CacheEvent:
-    """One `Cache.set_default_for_key` (which `Cache.set_default` calls): the
-    key it resolved and whether it held rows.
+    """One `Cache.set_default`: the key it resolved and whether it held rows.
 
     ``path`` is the artifact's location when the storage has one (a parquet
     file), else ``None``. ``depth`` counts the `set_default` calls this one
@@ -65,9 +63,8 @@ _set_default_depth = contextvars.ContextVar("xorq_set_default_depth", default=0)
 
 @contextlib.contextmanager
 def observe_cache_events(sink):
-    """Call ``sink(CacheEvent)`` for every `Cache.set_default_for_key` in this
-    context, `Cache.set_default` included, that writes its artifact or finds it
-    present. A present artifact is read
+    """Call ``sink(CacheEvent)`` for every `Cache.set_default` in this context
+    that writes its artifact or finds it present. A present artifact is read
     lazily, after the event, so a run can still fail reading it.
 
     An execution's outermost cache node is its last event at depth 0: a node
@@ -75,10 +72,20 @@ def observe_cache_events(sink):
     filled, at a greater depth. Two cache nodes at depth 0 with none above
     them have no outermost; the last one wins.
 
+    Observers nest: an enclosing observer still sees every event, after the
+    innermost one.
+
     The sink and depth are context variables, so a `set_default` run on
     another thread (a Flight server's, a thread pool's) is not observed.
     """
-    token = _cache_event_sink.set(sink)
+    enclosing = _cache_event_sink.get()
+
+    def chained(event):
+        sink(event)
+        if enclosing is not None:
+            enclosing(event)
+
+    token = _cache_event_sink.set(chained)
     try:
         yield
     finally:
@@ -203,23 +210,10 @@ class Cache:
             return self.storage.put(key, value, parquet_metadata=parquet_metadata)
 
     def set_default(self, expr, default, parquet_metadata=None):
-        return self.set_default_for_key(
-            self.calc_key(expr), default, parquet_metadata=parquet_metadata
-        )
-
-    def set_default_for_key(
-        self, key: str, default: Node, parquet_metadata: dict | None = None
-    ) -> Node:
-        """:meth:`set_default` for a *key* the caller computed.
-
-        For a caller that keys one expression and materializes another with
-        the same rows: ``xorq catalog run-cached`` keys a catalog entry as it
-        loads and writes its fused form. The cache event (`observe_cache_events`)
-        is reported here, so a direct call is observed as `set_default` is.
-        """
         from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
 
         with tracer.start_as_current_span("cache.set_default") as span:
+            key = self.calc_key(expr)
             hit = self.key_exists(key)
             if not hit:
                 span.add_event("cache.miss", {"key": key})
