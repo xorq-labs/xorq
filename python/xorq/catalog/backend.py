@@ -19,9 +19,7 @@ from attr.validators import instance_of
 from git import IndexFile, Remote, Repo
 from git.exc import GitCommandError
 
-from xorq.catalog.annex import Annex, AnnexError
 from xorq.catalog.constants import (
-    ANNEX_BRANCH,
     CONTENT_STORE_YAML,
     POINTER_SUFFIX,
 )
@@ -54,26 +52,6 @@ from xorq.catalog.git_utils import commit_context
 # group larger than one mint would cost extra round trips, and a smaller one
 # would leave part of each mint unused.
 _FETCH_BATCH_SIZE = _PRESIGNED_BATCH_SIZE
-
-
-def _repo_has_annex_artifacts(repo: Repo) -> bool:
-    repo_path = Path(repo.working_dir)
-    if (repo_path / ".git" / "annex").is_dir():
-        return True
-    return any(
-        ref.name == ANNEX_BRANCH or ref.name.endswith("/" + ANNEX_BRANCH)
-        for ref in repo.refs
-    )
-
-
-def _repo_has_pointer_artifacts(repo: Repo) -> bool:
-    repo_path = Path(repo.working_dir)
-    if (repo_path / CONTENT_STORE_YAML).exists():
-        return True
-    entries_dir = repo_path / CatalogInfix.ENTRY
-    if entries_dir.is_dir():
-        return any(entries_dir.glob(f"*{POINTER_SUFFIX}"))
-    return False
 
 
 class CatalogBackend(abc.ABC):
@@ -162,69 +140,6 @@ class GitBackend(CatalogBackend):
         return cls(repo=repo)
 
 
-@frozen
-class GitAnnexBackend(CatalogBackend):
-    """Git-annex backend — archives are managed by git-annex with optional special remotes."""
-
-    repo: Repo = field(validator=instance_of(Repo))
-    annex: Annex = field(validator=instance_of(Annex))
-
-    def __attrs_post_init__(self) -> None:
-        if Path(self.repo.working_dir).absolute() != self.annex.repo_path:
-            raise ValueError(
-                f"repo working_dir {self.repo.working_dir} does not match "
-                f"annex repo_path {self.annex.repo_path}"
-            )
-        if _repo_has_pointer_artifacts(self.repo):
-            raise ValueError(
-                f"repo at {self.repo.working_dir} has pointer-backend artifacts "
-                f"({CONTENT_STORE_YAML} or {POINTER_SUFFIX} files); "
-                f"cannot use the git-annex backend"
-            )
-
-    def get_relpath(self, path: str | Path) -> Path:
-        return Path(path).relative_to(self.repo_path)
-
-    def stage(self, path: str | Path) -> None:
-        self.repo.index.add([str(path)])
-
-    def stage_content(self, source_path: str | Path, catalog_path: str | Path) -> None:
-        with atomic_write(Path(catalog_path)) as tmp:
-            shutil.copy2(source_path, tmp)
-        relpath = self.get_relpath(catalog_path)
-        self.annex.add(relpath)
-        self.repo.index.add([str(catalog_path)])
-
-    def stage_unlink(self, path: str | Path) -> None:
-        self.repo.index.remove([str(path)])
-        Path(path).unlink()
-
-    def is_content_local(self, path: str | Path) -> bool:
-        p = Path(path)
-        return p.exists() and not (p.is_symlink() and not p.resolve().exists())
-
-    def _has_any_remote(self) -> bool:
-        if self.annex.remote_name is not None:
-            return True
-        return bool(self.repo.remotes)
-
-    def fetch_content(self, *paths: str | Path) -> None:
-        if not self._has_any_remote():
-            missing = [p for p in paths if not self.is_content_local(p)]
-            if missing:
-                raise AnnexError(
-                    f"Content not local and no remote configured: {missing}"
-                )
-            return
-        relpaths = [self.get_relpath(p) for p in paths]
-        self.annex.get(*relpaths)
-
-    @classmethod
-    def from_repo(cls, repo: Repo, env: Any = None) -> GitAnnexBackend:
-        annex = Annex.from_repo_path(repo.working_dir, env=env)
-        return cls(repo=repo, annex=annex)
-
-
 def _validate_content_cache(instance: Any, attribute: Attribute, value: Any) -> None:
     if not isinstance(value, ContentCache):
         raise TypeError(
@@ -244,13 +159,6 @@ class GitPointerBackend(CatalogBackend):
 
     repo: Repo = field(validator=instance_of(Repo))
     cache: ContentCache = field(validator=_validate_content_cache)
-
-    def __attrs_post_init__(self) -> None:
-        if _repo_has_annex_artifacts(self.repo):
-            raise ValueError(
-                f"repo at {self.repo.working_dir} has git-annex artifacts; "
-                f"cannot use the pointer backend"
-            )
 
     @cached_property
     def _config(self) -> ContentStoreConfig:
