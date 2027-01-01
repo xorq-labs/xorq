@@ -5,7 +5,6 @@ import gc
 import hashlib
 import os
 import shutil
-import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -21,16 +20,7 @@ from git import Repo as GitRepo
 import xorq.api as xo
 import xorq.catalog.catalog as catalog_mod
 from xorq.caching import ParquetSnapshotCache
-from xorq.catalog.annex import (
-    LOCAL_ANNEX,
-    Annex,
-    AnnexError,
-    DirectoryRemoteConfig,
-    S3RemoteConfig,
-    _do_inside,
-)
 from xorq.catalog.backend import (
-    GitAnnexBackend,
     GitBackend,
     GitPointerBackend,
 )
@@ -81,7 +71,6 @@ from xorq.catalog.tests.conftest import (
     crash_mid_write,
     directory_store_config,
     every_storage_backend,
-    requires_annex,
 )
 from xorq.catalog.tui import get_cache_key_path
 from xorq.catalog.zip_utils import (
@@ -331,47 +320,6 @@ def test_push_surfaces_remote_rejection(repo_cloned_bare, tmpdir):
         user_b.push()
 
 
-def test_push_annex_branch_rejection(repo_cloned_bare, tmpdir, monkeypatch):
-    """push() surfaces git-annex branch rejections, not just main rejections.
-
-    Main pushes cleanly but the git-annex branch is rejected. push() must
-    raise CatalogPushError with a message that names the git-annex ref,
-    proving the annex failure path through _format_push_failures is wired up.
-    """
-    cloned = Catalog.clone_from(
-        repo_cloned_bare.working_dir, Path(tmpdir).joinpath("c")
-    )
-    with build_expr_context_zip(xo.memtable({"annex-rej": ["v"]})) as zp:
-        cloned.add(zp, sync=False)
-    assert "git-annex" in cloned.repo.heads
-
-    class FakeInfo:
-        def __init__(self, flags, local_ref, summary):
-            self.flags = flags
-            self.local_ref = local_ref
-            self.summary = summary
-
-    call_count = 0
-    original_push = type(cloned.repo.remotes.origin).push
-
-    def patched_push(self, *args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            return original_push(self, *args, **kwargs)
-        return [
-            FakeInfo(
-                PushInfo.REJECTED, "refs/heads/git-annex", "[rejected] (fetch first)"
-            )
-        ]
-
-    monkeypatch.setattr(type(cloned.repo.remotes.origin), "push", patched_push)
-
-    with pytest.raises(CatalogPushError, match="git-annex") as exc_info:
-        cloned.push()
-    assert "rejected" in str(exc_info.value).lower()
-
-
 class TestFormatPushFailures:
     """Unit tests for _format_push_failures — the string the user sees on error."""
 
@@ -521,23 +469,22 @@ def test_set_remote_force_recovers_from_multi_remote_state(tmpdir):
     assert catalog._git_remotes[0].url == str(bare_3)
 
 
-def test_set_remote_preserves_annex_special_remote(tmpdir):
-    """set_remote replaces only git remotes; annex special remotes survive.
+def test_set_remote_preserves_remote_without_fetch_refspec(tmp_path):
+    """set_remote replaces only git remotes; a remote with no fetch line survives.
 
     `_git_remotes` filters by fetch refspec, so a remote configured with no
-    fetch line (the shape of a git-annex special remote — credentials live
-    in remote.log on the git-annex branch, not in .git/config) is not a
-    git remote for ADR-0011 purposes. set_remote must not delete it.
+    fetch line is not a git remote for ADR-0011 purposes. set_remote must
+    not delete it.
     """
-    bare = Path(tmpdir).joinpath("bare")
+    bare = tmp_path / "bare"
     GitRepo.init(bare, bare=True, initial_branch=MAIN_BRANCH)
 
-    catalog = Catalog.from_repo_path(Path(tmpdir).joinpath("local"), init=True)
+    catalog = Catalog.from_repo_path(tmp_path / "local", init=True)
 
     config_section = 'remote "s3-bucket"'
     with catalog.repo.config_writer() as writer:
         writer.add_section(config_section)
-        writer.set(config_section, "annex-uuid", "fake-uuid")
+        writer.set(config_section, "url", "https://example.invalid/bucket")
 
     assert "s3-bucket" in {r.name for r in catalog.repo.remotes}
     assert "s3-bucket" not in {r.name for r in catalog._git_remotes}
@@ -551,28 +498,19 @@ def test_set_remote_preserves_annex_special_remote(tmpdir):
 
 
 # ---------------------------------------------------------------------------
-# clone_from auto-detection
+# clone_from backend detection
 # ---------------------------------------------------------------------------
 
 
-def test_clone_from_auto_detects_annex(repo_cloned_bare, tmpdir):
-    """clone_from with annex=None auto-detects git-annex branch."""
-    cloned = Catalog.clone_from(
-        repo_cloned_bare.working_dir, Path(tmpdir).joinpath("auto-detect")
-    )
-    assert isinstance(cloned.backend, GitAnnexBackend)
-    assert cloned.list()
+def test_clone_from_plain_git(tmp_path):
+    """clone_from on a repo with no content_store.yaml returns GitBackend."""
 
-
-def test_clone_from_no_annex_branch(tmpdir):
-    """clone_from with annex=None on a plain-git repo returns GitBackend."""
-
-    origin_path = Path(tmpdir).joinpath("origin")
+    origin_path = tmp_path / "origin"
     catalog = Catalog.from_repo_path(origin_path, init=True)
     with build_expr_context_zip(xo.memtable({"plain": ["plain"]})) as zip_path:
         catalog.add(zip_path)
 
-    cloned = Catalog.clone_from(str(origin_path), Path(tmpdir).joinpath("clone-plain"))
+    cloned = Catalog.clone_from(str(origin_path), tmp_path / "clone-plain")
     assert isinstance(cloned.backend, GitBackend)
     assert cloned.list()
 
@@ -596,13 +534,13 @@ def test_push_no_remote_skips_consistency_check(tmpdir, monkeypatch):
     assert catalog.push() == ()
 
 
-def test_push_skips_missing_annex_branch(tmpdir):
-    """Catalog.push() succeeds when the local repo has no git-annex branch."""
+def test_push_returns_main_result(tmp_path):
+    """Catalog.push() returns a one-element tuple holding the main push result."""
 
-    bare_path = Path(tmpdir).joinpath("bare")
+    bare_path = tmp_path / "bare"
     GitRepo.init(bare_path, bare=True, initial_branch=MAIN_BRANCH)
 
-    origin_path = Path(tmpdir).joinpath("origin")
+    origin_path = tmp_path / "origin"
     catalog = Catalog.from_repo_path(origin_path, init=True)
     remote = catalog.repo.create_remote("origin", str(bare_path))
     remote.push(MAIN_BRANCH, set_upstream=True)
@@ -610,120 +548,21 @@ def test_push_skips_missing_annex_branch(tmpdir):
     with build_expr_context_zip(xo.memtable({"plain": ["plain"]})) as zip_path:
         catalog.add(zip_path, sync=False)
 
-    assert "git-annex" not in catalog.repo.heads
     result = catalog.push()
     assert len(result) == 1
 
 
-def test_push_returns_two_element_tuple_with_annex(repo_cloned_bare, tmpdir):
-    """push() returns (main_result, annex_result) when a local git-annex branch exists."""
-    cloned = Catalog.clone_from(
-        repo_cloned_bare.working_dir, Path(tmpdir).joinpath("cloned")
-    )
-    with build_expr_context_zip(xo.memtable({"shape-check": ["v"]})) as zp:
-        cloned.add(zp, sync=False)
-
-    assert "git-annex" in cloned.repo.heads
-    result = cloned.push()
-    assert len(result) == 2
-
-
-def test_clone_from_false_forces_plain_git(repo_cloned_bare, tmpdir):
-    """annex=False forces GitBackend even when git-annex branch exists."""
-
-    cloned = Catalog.clone_from(
-        repo_cloned_bare.working_dir,
-        Path(tmpdir).joinpath("force-plain"),
-        annex=False,
-    )
-    assert isinstance(cloned.backend, GitBackend)
-
-
 # ---------------------------------------------------------------------------
-# from_repo_path auto-detection
+# from_repo_path backend detection
 # ---------------------------------------------------------------------------
 
 
-@requires_annex
-def test_from_repo_path_auto_detects_annex(tmp_path: Path) -> None:
-    """from_repo_path with annex=None auto-detects .git/annex."""
-    repo_path = tmp_path / "annex-repo"
-    Catalog.from_repo_path(repo_path, init=True, annex=LOCAL_ANNEX)
-
-    reopened = Catalog.from_repo_path(repo_path)
-    assert isinstance(reopened.backend, GitAnnexBackend)
-
-
-@requires_annex
-def test_remote_log_available_after_init(tmp_path: Path) -> None:
-    """remote.log is readable immediately after initremote (journal flushed)."""
-    remote_dir = tmp_path / "remote-store"
-    remote_dir.mkdir()
-    remote_config = DirectoryRemoteConfig(name="mydir", directory=str(remote_dir))
-    repo_path = tmp_path / "repo"
-    Catalog.from_repo_path(repo_path, init=True, annex=remote_config)
-
-    annex = Annex(repo_path=repo_path)
-    remote_log = annex.remote_log
-    assert remote_log
-    config = next(iter(remote_log.values()))
-    assert config["name"] == "mydir"
-    assert config["type"] == "directory"
-
-
-@requires_annex
-def test_enableremote_falls_back_to_initremote_on_empty_remote_log(
-    tmp_path: Path,
-) -> None:
-    """enableremote on a fresh annex repo (no remote.log) creates the remote."""
-    repo_path = tmp_path / "repo"
-    Catalog.from_repo_path(repo_path, init=True, annex=LOCAL_ANNEX)
-    remote_dir = tmp_path / "remote-store"
-    remote_dir.mkdir()
-    rc = DirectoryRemoteConfig(name="newdir", directory=str(remote_dir))
-
-    Annex.from_repo_path(repo_path).enableremote(rc)
-
-    remote_log = Annex.from_repo_path(repo_path).remote_log
-    assert remote_log
-    assert next(iter(remote_log.values()))["name"] == "newdir"
-
-
-@requires_annex
-def test_enableremote_raises_when_name_missing_from_nonempty_remote_log(
-    tmp_path: Path,
-) -> None:
-    """enableremote refuses to silently create a second remote next to an existing one."""
-    remote_dir = tmp_path / "remote-store"
-    remote_dir.mkdir()
-    existing = DirectoryRemoteConfig(name="existing", directory=str(remote_dir))
-    repo_path = tmp_path / "repo"
-    Catalog.from_repo_path(repo_path, init=True, annex=existing)
-
-    other_dir = tmp_path / "other-store"
-    other_dir.mkdir()
-    other = DirectoryRemoteConfig(name="other", directory=str(other_dir))
-
-    with pytest.raises(AnnexError, match="not registered"):
-        Annex.from_repo_path(repo_path).enableremote(other)
-
-
-def test_from_repo_path_no_annex(tmpdir):
-    """from_repo_path with annex=None on a plain-git repo returns GitBackend."""
-    repo_path = Path(tmpdir).joinpath("plain-repo")
+def test_from_repo_path_plain_git(tmp_path):
+    """from_repo_path on a repo with no content_store.yaml returns GitBackend."""
+    repo_path = tmp_path / "plain-repo"
     Catalog.from_repo_path(repo_path, init=True)
 
     reopened = Catalog.from_repo_path(repo_path)
-    assert isinstance(reopened.backend, GitBackend)
-
-
-@requires_annex
-def test_from_repo_path_false_forces_plain_git(tmp_path: Path) -> None:
-    """annex=False forces GitBackend even when .git/annex exists."""
-    repo_path = tmp_path / "annex-repo"
-    Catalog.from_repo_path(repo_path, init=True, annex=LOCAL_ANNEX)
-
-    reopened = Catalog.from_repo_path(repo_path, annex=False)
     assert isinstance(reopened.backend, GitBackend)
 
 
@@ -1286,27 +1125,6 @@ def test_clone_from_conflicting_content_store_raises(tmp_path: Path) -> None:
     assert not clone_path.exists(), "failed clone_from should clean up repo_path"
 
 
-def test_annex_false_on_pointer_repo_raises(tmp_path: Path) -> None:
-    """annex=False on a repo with content_store.yaml raises ValueError."""
-    repo_path = tmp_path / "origin"
-    store_dir = tmp_path / "store"
-    store_dir.mkdir()
-    config = directory_store_config(store_dir)
-    Catalog.init_repo_path(repo_path, content_store_config=config)
-
-    clone_path = tmp_path / "cloned"
-    with pytest.raises(ValueError, match="pointer backend"):
-        Catalog.clone_from(
-            url=str(repo_path),
-            repo_path=clone_path,
-            annex=False,
-        )
-    assert not clone_path.exists(), "failed clone_from should clean up repo_path"
-
-    with pytest.raises(ValueError, match="pointer backend"):
-        Catalog.from_repo_path(repo_path, init=False, annex=False)
-
-
 def test_pointer_entry_expr_roundtrip(tmp_path: Path) -> None:
     """entry.expr on the pointer backend round-trips through fetch_content."""
     repo_path = tmp_path / "repo"
@@ -1622,43 +1440,11 @@ def test_has_references_no_entries_dir(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_validate_content_store_config_annex_on_pointer_repo(tmp_path: Path) -> None:
-    """Passing an AnnexConfig to a pointer-backend repo raises ValueError."""
-    repo_path = tmp_path / "repo"
-    store_dir = tmp_path / "store"
-    store_dir.mkdir()
-    config = DirectoryContentStoreConfig(catalog_id="testcat", directory=str(store_dir))
-    Catalog.init_repo_path(repo_path, content_store_config=config)
-
-    with pytest.raises(ValueError, match="cannot use git-annex"):
-        Catalog._validate_content_store_config(
-            repo_path, content_store_config=None, annex=LOCAL_ANNEX
-        )
-
-
-def test_validate_content_store_config_annex_false_on_pointer_repo(
-    tmp_path: Path,
-) -> None:
-    """Passing annex=False to a pointer-backend repo raises ValueError."""
-    repo_path = tmp_path / "repo"
-    store_dir = tmp_path / "store"
-    store_dir.mkdir()
-    config = DirectoryContentStoreConfig(catalog_id="testcat", directory=str(store_dir))
-    Catalog.init_repo_path(repo_path, content_store_config=config)
-
-    with pytest.raises(ValueError, match="cannot force plain git"):
-        Catalog._validate_content_store_config(
-            repo_path, content_store_config=None, annex=False
-        )
-
-
 def test_validate_content_store_config_no_yaml_is_noop(tmp_path: Path) -> None:
     """When content_store.yaml doesn't exist, validation is a no-op."""
     repo_path = tmp_path / "repo"
     Catalog.init_repo_path(repo_path)
-    Catalog._validate_content_store_config(
-        repo_path, content_store_config=None, annex=None
-    )
+    Catalog._validate_content_store_config(repo_path, content_store_config=None)
 
 
 _VALID_ARCHIVE_NAMES = (*REQUIRED_ARCHIVE_NAMES, TEST_WHEEL_NAME)
@@ -1786,7 +1572,7 @@ def _commit_count(catalog: Catalog) -> int:
 def test_add_alias_noop_leaves_no_commit(catalog_populated: Catalog) -> None:
     # Re-adding an alias that already resolves to its target stages nothing
     # (CatalogAlias._add returns early), so commit_context must NOT leave an
-    # empty commit behind. Runs across git/annex/pointer backends via the
+    # empty commit behind. Runs across git/pointer backends via the
     # catalog_populated fixture.
     name = catalog_populated.list()[0]
     catalog_populated.add_alias(name, "my-alias")
@@ -1837,7 +1623,7 @@ def test_add_entry_noop_leaves_no_commit(
     # Re-adding an identical entry with exist_ok=True stages nothing
     # (CatalogAddition._add returns early once the entry is present), so the
     # empty-commit guard must not leave a commit behind. Runs the entry-level
-    # no-op path across git/annex/pointer, distinct from the alias no-op above.
+    # no-op path across git/pointer, distinct from the alias no-op above.
     path = next(iter(data_dict.values()))
     catalog.add(path)
 
@@ -2064,157 +1850,6 @@ def test_get_entry_unknown_raises(catalog):
         catalog.get_catalog_entry("no-such")
 
 
-@requires_annex
-def test_directory_remote(tmp_path: Path) -> None:
-    """Add entries, copy to a directory remote, drop local, get back."""
-    remote_dir = tmp_path / "remote-store"
-    remote_dir.mkdir()
-    remote_config = DirectoryRemoteConfig(name="mydir", directory=str(remote_dir))
-    repo_path = tmp_path / "repo"
-    Catalog.init_repo_path(repo_path, annex=remote_config)
-    annex = Annex(repo_path=repo_path)
-    backend = GitAnnexBackend(repo=GitRepo(repo_path), annex=annex)
-    catalog = Catalog(backend=backend)
-
-    # add two entries
-    with build_expr_context_zip(xo.memtable({"x": [1]})) as zp:
-        entry = catalog.add(zp, sync=False)
-    catalog.assert_consistency()
-    assert entry.catalog_path.is_symlink()
-
-    # copy content to directory remote
-    annex.copy(to="mydir")
-    # content is in the remote directory
-    assert any(remote_dir.rglob("*"))
-
-    # drop local content — symlink stays, but target is gone
-    annex.drop()
-    assert entry.catalog_path.is_symlink()
-    assert not entry.catalog_path.exists()
-
-    # get content back from directory remote
-    annex.get()
-    assert entry.catalog_path.exists()
-
-
-@requires_annex
-def test_annex_is_content_local_after_drop(tmp_path: Path) -> None:
-    """is_content_local is False when annex content has been dropped."""
-    remote_dir = tmp_path / "remote-store"
-    remote_dir.mkdir()
-    remote_config = DirectoryRemoteConfig(name="mydir", directory=str(remote_dir))
-    repo_path = tmp_path / "repo"
-    Catalog.init_repo_path(repo_path, annex=remote_config)
-    annex = Annex(repo_path=repo_path)
-    backend = GitAnnexBackend(repo=GitRepo(repo_path), annex=annex)
-    catalog = Catalog(backend=backend)
-
-    with build_expr_context_zip(xo.memtable({"x": [1]})) as zp:
-        entry = catalog.add(zp, sync=False)
-
-    assert entry.is_content_local
-    assert entry.is_available
-
-    annex.copy(to="mydir")
-    annex.drop()
-
-    assert entry.exists(), "entry should still be registered"
-    assert not entry.is_content_local
-    assert not entry.is_available
-
-
-@requires_annex
-def test_annex_auto_fetch_after_drop(tmp_path: Path) -> None:
-    """Sidecar metadata works after drop; expr and get auto-fetch from remote."""
-    remote_dir = tmp_path / "remote-store"
-    remote_dir.mkdir()
-    remote_config = DirectoryRemoteConfig(name="mydir", directory=str(remote_dir))
-    repo_path = tmp_path / "repo"
-    Catalog.init_repo_path(repo_path, annex=remote_config)
-    annex = Annex(repo_path=repo_path)
-    backend = GitAnnexBackend(repo=GitRepo(repo_path), annex=annex)
-    catalog = Catalog(backend=backend)
-
-    with build_expr_context_zip(xo.memtable({"x": [1]})) as zp:
-        entry = catalog.add(zp, sync=False)
-
-    annex.copy(to="mydir")
-    annex.drop()
-
-    # metadata reads from sidecar — works without content
-    assert entry.metadata is not None
-    assert entry.kind is not None
-
-    # expr auto-fetches from the remote
-    assert entry.expr is not None
-
-    # drop again and verify get also auto-fetches
-    annex.drop()
-    out_dir = tmp_path / "out"
-    out_dir.mkdir()
-    result = entry.get(dir_path=str(out_dir))
-    assert result.exists()
-
-
-@requires_annex
-def test_annex_fetch_restores_content(tmp_path: Path) -> None:
-    """entry.fetch() retrieves annex content for a single entry."""
-    remote_dir = tmp_path / "remote-store"
-    remote_dir.mkdir()
-    remote_config = DirectoryRemoteConfig(name="mydir", directory=str(remote_dir))
-    repo_path = tmp_path / "repo"
-    Catalog.init_repo_path(repo_path, annex=remote_config)
-    annex = Annex(repo_path=repo_path)
-    backend = GitAnnexBackend(repo=GitRepo(repo_path), annex=annex)
-    catalog = Catalog(backend=backend)
-
-    with build_expr_context_zip(xo.memtable({"x": [1]})) as zp:
-        entry = catalog.add(zp, sync=False)
-
-    annex.copy(to="mydir")
-    annex.drop()
-    assert not entry.is_content_local
-
-    entry.fetch()
-    assert entry.is_content_local
-    assert entry.is_available
-    # content is actually readable after fetch
-    assert entry.metadata is not None
-
-
-@requires_annex
-def test_fetch_entries_bulk(tmp_path: Path) -> None:
-    """catalog.fetch_entries() batch-fetches multiple entries in one operation."""
-    remote_dir = tmp_path / "remote-store"
-    remote_dir.mkdir()
-    remote_config = DirectoryRemoteConfig(name="mydir", directory=str(remote_dir))
-    repo_path = tmp_path / "repo"
-    Catalog.init_repo_path(repo_path, annex=remote_config)
-    annex = Annex(repo_path=repo_path)
-    backend = GitAnnexBackend(repo=GitRepo(repo_path), annex=annex)
-    catalog = Catalog(backend=backend)
-
-    with build_expr_context_zip(xo.memtable({"a": [1]})) as zp:
-        entry_a = catalog.add(zp, sync=False)
-    with build_expr_context_zip(xo.memtable({"b": [2]})) as zp:
-        entry_b = catalog.add(zp, sync=False)
-
-    annex.copy(to="mydir")
-    annex.drop()
-    assert not entry_a.is_content_local
-    assert not entry_b.is_content_local
-
-    catalog.fetch_entries(entry_a, entry_b)
-    assert entry_a.is_content_local
-    assert entry_b.is_content_local
-
-    # also test string-based lookup
-    annex.drop()
-    catalog.fetch_entries(entry_a.name, entry_b.name)
-    assert entry_a.is_content_local
-    assert entry_b.is_content_local
-
-
 def test_plain_git_is_content_local(catalog):
     """Plain-git entries always have content local."""
     expr = xo.memtable({"x": [1]})
@@ -2236,204 +1871,6 @@ def test_sidecar_contains_promoted_fields(catalog):
     assert set(em["schema_out"]) == {"x", "y"}
     assert "backends" in sidecar
     assert isinstance(sidecar["backends"], list)
-
-
-@requires_annex
-def test_metadata_from_sidecar_after_drop(tmp_path: Path) -> None:
-    """All metadata properties work from sidecar after annex content is dropped."""
-    remote_dir = tmp_path / "remote-store"
-    remote_dir.mkdir()
-    remote_config = DirectoryRemoteConfig(name="mydir", directory=str(remote_dir))
-    repo_path = tmp_path / "repo"
-    Catalog.init_repo_path(repo_path, annex=remote_config)
-    annex = Annex(repo_path=repo_path)
-    backend = GitAnnexBackend(repo=GitRepo(repo_path), annex=annex)
-    catalog = Catalog(backend=backend)
-
-    with build_expr_context_zip(xo.memtable({"x": [1]})) as zp:
-        entry = catalog.add(zp, sync=False)
-
-    annex.copy(to="mydir")
-    annex.drop()
-    assert not entry.is_content_local
-
-    # all sidecar-backed properties work without content
-    assert entry.kind == ExprKind.Source
-    assert entry.columns == ("x",)
-    assert entry.root_tag is not None or entry.root_tag == ""
-    assert isinstance(entry.backends, tuple)
-    assert entry.metadata.to_dict() is not None
-
-    # expr auto-fetches content from the remote
-    assert entry.expr is not None
-
-
-@pytest.mark.s3
-def test_s3_remote_minio(tmpdir):
-    """Add entries, copy to S3 (minio), drop local, get back."""
-    remote_config = S3RemoteConfig.from_env(
-        name="mys3",
-        bucket=f"test-annex-{uuid.uuid4().hex[:12]}",
-        host="minio",
-        port="9000",
-        aws_access_key_id="accesskey",
-        aws_secret_access_key="secretkey",
-        protocol="http",
-        requeststyle="path",
-        signature="v2",
-    )
-    # check minio is reachable
-    result = subprocess.run(
-        [
-            "curl",
-            "-sf",
-            f"http://{remote_config.host}:{remote_config.port}/minio/health/live",
-        ],
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        pytest.skip("minio not reachable")
-    repo_path = Path(tmpdir).joinpath("repo")
-    repo_path.mkdir(parents=True)
-    repo = GitRepo.init(repo_path, initial_branch=MAIN_BRANCH)
-    repo.index.commit("initial commit")
-    # allow private IPs for minio
-    subprocess.run(
-        ["git", "config", "annex.security.allowed-ip-addresses", "all"],
-        cwd=repo_path,
-        check=True,
-    )
-    Annex.init_repo_path(repo_path, remote_config=remote_config)
-
-    annex = Annex(repo_path=repo_path, env=remote_config.env)
-    backend = GitAnnexBackend(repo=repo, annex=annex)
-    catalog = Catalog(backend=backend)
-
-    # add an entry
-    with build_expr_context_zip(xo.memtable({"s3col": [42]})) as zp:
-        entry = catalog.add(zp, sync=False)
-    catalog.assert_consistency()
-    assert entry.catalog_path.is_symlink()
-
-    # copy to S3
-    annex.copy(to="mys3")
-
-    # drop local content
-    annex.drop()
-    assert entry.catalog_path.is_symlink()
-    assert not entry.catalog_path.exists()
-
-    # get content back from S3
-    annex.get()
-    assert entry.catalog_path.exists()
-
-
-@pytest.mark.s3
-def test_s3_fileprefix_namespaced_in_remote_log(tmpdir):
-    """initremote bakes ``{base}{name}/{remote_uuid}/`` into remote.log,
-    enableremote of the same config is a no-op, and a re-config with a
-    mismatched base raises AnnexError (ADR-0011)."""
-    base_prefix = "annex-only/"
-    remote_config = S3RemoteConfig.from_env(
-        name="mys3",
-        bucket=f"test-annex-{uuid.uuid4().hex[:12]}",
-        host="minio",
-        port="9000",
-        aws_access_key_id="accesskey",
-        aws_secret_access_key="secretkey",
-        protocol="http",
-        requeststyle="path",
-        signature="v2",
-        fileprefix=base_prefix,
-    )
-    result = subprocess.run(
-        [
-            "curl",
-            "-sf",
-            f"http://{remote_config.host}:{remote_config.port}/minio/health/live",
-        ],
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        pytest.skip("minio not reachable")
-    repo_path = Path(tmpdir).joinpath("repo")
-    repo_path.mkdir(parents=True)
-    repo = GitRepo.init(repo_path, initial_branch=MAIN_BRANCH)
-    repo.index.commit("initial commit")
-    subprocess.run(
-        ["git", "config", "annex.security.allowed-ip-addresses", "all"],
-        cwd=repo_path,
-        check=True,
-    )
-    Annex.init_repo_path(repo_path, remote_config=remote_config)
-
-    annex = Annex(repo_path=repo_path, env=remote_config.env)
-    [(remote_uuid, cfg)] = annex.remote_log.items()
-    expected = f"{base_prefix}{remote_config.name}/{remote_uuid}/"
-    assert cfg["fileprefix"] == expected
-
-    # re-enabling with the same config is a no-op (verify passes)
-    annex.enableremote(remote_config)
-    assert annex.remote_log[remote_uuid]["fileprefix"] == expected
-
-    # changing the base prefix must fail rather than silently rewriting
-    mismatched = evolve(remote_config, fileprefix="other-base/")
-    with pytest.raises(AnnexError, match="different base prefix"):
-        annex.enableremote(mismatched)
-
-
-@requires_annex
-def test_from_repo_path_enables_special_remote_on_clone(tmp_path: Path) -> None:
-    """from_repo_path enables the special remote on a fresh clone.
-
-    Simulates the scenario where a catalog is cloned via git submodule add
-    from a host like GitHub (annex-ignore on origin). Without enableremote,
-    git-annex cannot locate the special remote and content fetch fails.
-    """
-    # create origin catalog with a directory remote
-    remote_dir = tmp_path / "remote-store"
-    remote_dir.mkdir()
-    remote_config = DirectoryRemoteConfig(name="mydir", directory=str(remote_dir))
-    origin_path = tmp_path / "origin"
-    Catalog.init_repo_path(origin_path, annex=remote_config)
-    annex = Annex(repo_path=origin_path)
-    backend = GitAnnexBackend(repo=GitRepo(origin_path), annex=annex)
-    origin_catalog = Catalog(backend=backend)
-
-    with build_expr_context_zip(xo.memtable({"x": [1]})) as zp:
-        entry = origin_catalog.add(zp, sync=False)
-    entry_name = entry.name
-
-    # copy content to directory remote
-    annex.copy(to="mydir")
-
-    # create a bare clone (intermediary, like GitHub)
-    bare_path = tmp_path / "bare"
-    GitRepo.clone_from(origin_path, bare_path, bare=True)
-    _do_inside(bare_path, "init")
-    _do_inside(bare_path, "sync", "--content")
-
-    # clone from bare (simulates git submodule add)
-    clone_path = tmp_path / "cloned"
-    GitRepo.clone_from(bare_path, clone_path)
-    _do_inside(clone_path, "init")
-
-    # simulate GitHub: origin has annex-ignore set
-    subprocess.run(
-        ["git", "config", "remote.origin.annex-ignore", "true"],
-        cwd=clone_path,
-        check=True,
-    )
-
-    # open with from_repo_path — this should enableremote automatically
-    cloned_catalog = Catalog.from_repo_path(clone_path, init=False, annex=remote_config)
-    assert isinstance(cloned_catalog.backend, GitAnnexBackend)
-
-    # verify content is fetchable from the directory remote
-    cloned_entry = cloned_catalog.get_catalog_entry(entry_name)
-    assert not cloned_entry.is_content_local
-    cloned_entry.fetch()
-    assert cloned_entry.is_content_local
 
 
 def test_cache_keys_stores_key_and_relative_path(catalog, tmp_path):
@@ -2485,27 +1922,6 @@ def test_base_path_is_silently_dropped_through_catalog_round_trip(catalog, tmp_p
     ck = entry.projected_cache_key
     assert ck.relative_path == "my_cache"
     assert ck.key
-
-
-@requires_annex
-def test_annex_fetch_content_no_remote_raises(tmp_path: Path) -> None:
-    """fetch_content raises instead of hanging when no remote is configured."""
-    repo_path = tmp_path / "no-remote"
-    repo = Catalog.init_repo_path(repo_path, annex=LOCAL_ANNEX)
-    backend = GitAnnexBackend(repo=repo, annex=Annex(repo_path=repo_path))
-    catalog = Catalog(backend=backend)
-
-    expr = xo.memtable({"x": [1, 2, 3]})
-    entry = catalog.add(expr, sync=False)
-
-    # Drop the annex content so is_content_local returns False
-    backend.annex.drop(backend.get_relpath(entry.catalog_path))
-
-    assert not backend.is_content_local(entry.catalog_path)
-    assert not backend._has_any_remote()
-
-    with pytest.raises(AnnexError, match="no remote configured"):
-        backend.fetch_content(entry.catalog_path)
 
 
 def test_catalog_entry_roundtrip_execute(catalog):

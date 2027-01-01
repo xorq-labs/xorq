@@ -24,8 +24,7 @@ from git import (
 import xorq.api as xo
 import xorq.catalog.catalog as catalog_mod
 from xorq.backends.sqlite import Backend as SqliteBackend
-from xorq.catalog.annex import LOCAL_ANNEX, Annex
-from xorq.catalog.backend import GitAnnexBackend, GitBackend, GitPointerBackend
+from xorq.catalog.backend import GitBackend, GitPointerBackend
 from xorq.catalog.catalog import (
     CATALOG_YAML_NAME,
     METADATA_APPEND,
@@ -258,25 +257,9 @@ def compare_repo_and_catalog(repo, catalog):
     assert tuple(sorted(alias_names)) == tuple(sorted(catalog.list_aliases()))
 
 
-_annex_available = shutil.which("git-annex") is not None
-
-# CI routes tests to its annex shard by this marker; collection below skips
-# them where the binary is missing.
-requires_annex = pytest.mark.annex
-
-
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    if _annex_available:
-        return
-    skip = pytest.mark.skip(reason="git-annex not installed")
-    for item in items:
-        if item.get_closest_marker("annex"):
-            item.add_marker(skip)
-
-
 # Every storage backend, once: the session fixture below and the marks that
 # re-parametrize `backend_type` all read it.
-STORAGE_BACKENDS = ("git", pytest.param("annex", marks=requires_annex), "pointer")
+STORAGE_BACKENDS = ("git", "pointer")
 
 # Eight modules pin `backend_type` to git (test_tui, test_cli_inspect_git,
 # test_cli_lineage, test_cli_params, test_drift_connections, test_drift_json,
@@ -323,9 +306,7 @@ def _make_catalog_from_repo(
     repo: Repo, backend_type: str, store_dir: str | Path | None = None
 ) -> Catalog:
     repo_path = Path(repo.working_dir)
-    if backend_type == "annex":
-        backend = GitAnnexBackend(repo=repo, annex=Annex(repo_path=repo_path))
-    elif backend_type == "pointer":
+    if backend_type == "pointer":
         backend = _make_pointer_backend(repo, store_dir or repo_path / ".store")
     else:
         backend = GitBackend(repo=repo)
@@ -349,8 +330,7 @@ def _init_catalog_repo(
         store_dir.mkdir(parents=True, exist_ok=True)
         config = directory_store_config(store_dir)
         return Catalog.init_repo_path(repo_path, content_store_config=config)
-    annex = LOCAL_ANNEX if backend_type == "annex" else None
-    return Catalog.init_repo_path(repo_path, annex=annex)
+    return Catalog.init_repo_path(repo_path)
 
 
 def make_build_zip(tmpdir, name):
@@ -584,9 +564,6 @@ def catalog_with_source_and_transform(
     repo records its store's absolute path (a copy would share the template's
     store), and for an ``installs_entry_wheel`` test, whose entries must carry
     the installable wheel rather than the template's metadata-only one.
-
-    Annex copies share the template's annex UUID; a test moving content
-    between two of them must ``git annex reinit`` one first.
     """
     installs = request.node.get_closest_marker("installs_entry_wheel") is not None
     if installs or backend_type == "pointer":
@@ -690,10 +667,10 @@ def two_clones(tmpdir):
 
     Repo.init(origin_path, bare=True, initial_branch=MAIN_BRANCH)
 
-    cat_a = Catalog.from_repo_path(user_a_path, init=True, annex=False)
+    cat_a = Catalog.from_repo_path(user_a_path, init=True)
     add_expr_entry(cat_a, "boot", value=0, aliases=("boot-alias",))
     cat_a.repo.create_remote(name="origin", url=str(origin_path))
     cat_a.repo.git.push("-u", "origin", MAIN_BRANCH)
 
-    cat_b = Catalog.clone_from(url=str(origin_path), repo_path=user_b_path, annex=False)
+    cat_b = Catalog.clone_from(url=str(origin_path), repo_path=user_b_path)
     return cat_a, cat_b
