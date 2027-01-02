@@ -1118,6 +1118,128 @@ def test_reads_go_anonymous_and_writes_fail_without_a_token(
     assert len(hosted_blob_service.state.control_requests) == 1
 
 
+_NOT_SIGNED_IN = {
+    "exit": 3,
+    "stdout": json.dumps({"version": 1, "error": {"code": "not_signed_in"}}),
+}
+
+
+def _public_objects(
+    service: _ServiceFixture, tmp_path: Path, count: int
+) -> list[tuple[ContentSpec, Path]]:
+    return [
+        (
+            _public_object(service, f"archive-{index}".encode()),
+            tmp_path / f"{index}.zip",
+        )
+        for index in range(count)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("answer", "calls"),
+    (
+        pytest.param({"exit": 1, "stderr": "offline"}, 1, id="unavailable-once"),
+        pytest.param(_NOT_SIGNED_IN, 2, id="not-signed-in-every-batch"),
+    ),
+)
+def test_an_unavailable_tool_is_run_once_per_store(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+    answer: dict[str, Any],
+    calls: int,
+) -> None:
+    # with the index unreachable each failed uv run costs seconds; a sign-in
+    # may happen while the store lives, so that answer is asked again
+    stub_credential_tool.answer(answer)
+    objects = _public_objects(hosted_blob_service, tmp_path, 11)  # two batches
+
+    _store(hosted_blob_service).get_many(objects)
+
+    assert _authorizations(hosted_blob_service) == [None, None]
+    assert len(stub_credential_tool.calls()) == calls
+
+
+@pytest.mark.parametrize(
+    "answer",
+    (
+        pytest.param(_NOT_SIGNED_IN, id="not-signed-in"),
+        pytest.param({"exit": 1, "stderr": "offline"}, id="unavailable"),
+    ),
+)
+def test_a_read_goes_anonymous_when_the_fresh_mint_has_no_token(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+    answer: dict[str, Any],
+) -> None:
+    # as a user who never signed in would read a public catalog
+    stub_credential_tool.answer(
+        {
+            "stdout": json.dumps(
+                {"version": 1, "token": "revoked", "expires_at": 4102444800}
+            )
+        },
+        answer,
+    )
+    hosted_blob_service.state.rejected_authorizations["Bearer revoked"] = (
+        401,
+        "unauthorized",
+    )
+    spec = _public_object(hosted_blob_service)
+    destination = tmp_path / "download.zip"
+
+    _download(hosted_blob_service, spec, destination)
+
+    assert destination.read_bytes() == b"hosted content"
+    assert _authorizations(hosted_blob_service) == ["Bearer revoked", None]
+    assert [call[-1] for call in stub_credential_tool.calls()] == ["read", "--fresh"]
+
+
+def test_a_write_fails_when_the_fresh_mint_has_no_token(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    stub_credential_tool.answer(
+        {
+            "stdout": json.dumps(
+                {"version": 1, "token": "revoked", "expires_at": 4102444800}
+            )
+        },
+        _NOT_SIGNED_IN,
+    )
+    hosted_blob_service.state.rejected_authorizations["Bearer revoked"] = (
+        401,
+        "unauthorized",
+    )
+    content = b"never uploaded"
+    sha256 = _digest(content)
+    source = tmp_path / "source.zip"
+    source.write_bytes(content)
+
+    with pytest.raises(CatalogServiceHTTPError, match="401.*not signed in"):
+        _store(hosted_blob_service).ensure_present(
+            compute_content_key(CATALOG_ID, sha256), source, sha256=sha256
+        )
+    assert _authorizations(hosted_blob_service) == ["Bearer revoked"]
+
+
+def test_an_empty_credential_command_leaves_the_explicit_token_in_charge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted_blob_service: _ServiceFixture,
+) -> None:
+    monkeypatch.setenv(credential_tool.CREDENTIAL_COMMAND_ENV, "")
+    _set_token(monkeypatch, hosted_blob_service, "explicit-token")
+    spec = _public_object(hosted_blob_service)
+
+    _download(hosted_blob_service, spec, tmp_path / "download.zip")
+
+    assert _authorizations(hosted_blob_service) == ["Bearer explicit-token"]
+
+
 def test_a_refused_anonymous_read_names_why_no_token_was_sent(
     tmp_path: Path,
     hosted_blob_service: _ServiceFixture,

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,7 +21,11 @@ from xorq.catalog.credential_tool import (
     configured_command,
     resolve_command,
 )
-from xorq.catalog.exceptions import CredentialCommandError, CredentialUnavailableError
+from xorq.catalog.exceptions import (
+    CredentialCommandError,
+    CredentialToolUnavailableError,
+    CredentialUnavailableError,
+)
 from xorq.catalog.tests.conftest import StubCredentialTool
 
 
@@ -85,20 +93,28 @@ def test_a_configured_command_beats_the_default(
     assert resolve_command() == tuple(shlex.split(stub_credential_tool.command))
 
 
+def test_an_unparsable_configured_command_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(credential_tool.CREDENTIAL_COMMAND_ENV, "'unclosed")
+
+    with pytest.raises(CredentialCommandError, match="could not be parsed"):
+        configured_command()
+
+
 @pytest.mark.parametrize(
-    ("value", "message"),
-    (
-        pytest.param("", "set but empty", id="empty"),
-        pytest.param("'unclosed", "could not be parsed", id="unparsable"),
-    ),
+    "value", (pytest.param("", id="empty"), pytest.param("  ", id="blank"))
 )
-def test_an_unusable_configured_command_is_refused(
-    monkeypatch: pytest.MonkeyPatch, value: str, message: str
+def test_an_empty_configured_command_is_unset(
+    monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
     monkeypatch.setenv(credential_tool.CREDENTIAL_COMMAND_ENV, value)
 
-    with pytest.raises(CredentialCommandError, match=message):
-        configured_command()
+    assert not credential_tool.command_configured()
+    assert configured_command() is None
+    # the default command applies (stubbed out by the autouse fixture)
+    with pytest.raises(CredentialToolUnavailableError, match="uv was not found"):
+        resolve_command()
 
 
 def test_token_passes_the_contract_arguments_and_caches_until_expiry(
@@ -127,6 +143,50 @@ def test_each_scope_is_cached_apart(stub_credential_tool: StubCredentialTool) ->
     assert _token(stub_credential_tool, "read") == "read-token"
     assert _token(stub_credential_tool, "write") == "write-token"
     assert [call[-1] for call in stub_credential_tool.calls()] == ["read", "write"]
+
+
+@pytest.mark.parametrize(
+    "differs",
+    (
+        pytest.param("command", id="command"),
+        pytest.param("service", id="service"),
+        pytest.param("catalog", id="catalog"),
+    ),
+)
+def test_each_cache_key_component_is_cached_apart(
+    stub_credential_tool: StubCredentialTool, differs: str
+) -> None:
+    # sending one service's or catalog's token to another would be a leak
+    stub_credential_tool.answer_token("first", "second")
+    command = tuple(shlex.split(stub_credential_tool.command))
+    base = {"service_url": SERVICE_URL, "catalog_id": CATALOG_ID}
+    other = (
+        base
+        | {
+            "service": {"service_url": "https://other.example/"},
+            "catalog": {"catalog_id": "22222222-2222-4222-8222-222222222222"},
+            "command": {},
+        }[differs]
+    )
+    # the same stub, run with a python flag that changes nothing
+    other_command = (
+        (command[0], "-B", *command[1:]) if differs == "command" else command
+    )
+
+    assert catalog_token(command, scope="read", **base) == "first"
+    assert catalog_token(other_command, scope="read", **other) == "second"
+    assert len(stub_credential_tool.calls()) == 2
+
+
+def test_a_token_at_its_expiry_is_asked_for_again(
+    stub_credential_tool: StubCredentialTool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_credential_tool.answer_token("expiring", "renewed", expires_at=1000)
+    monkeypatch.setattr(credential_tool, "time", SimpleNamespace(time=lambda: 1000))
+
+    assert _token(stub_credential_tool) == "expiring"
+    assert _token(stub_credential_tool) == "renewed"
 
 
 def test_an_expired_token_is_asked_for_again(
@@ -158,13 +218,13 @@ def test_fresh_bypasses_the_cache_and_replaces_it(
         # failures with no error object came from uv, whatever the exit
         pytest.param(
             {"exit": 1, "stderr": "network disabled"},
-            CredentialUnavailableError,
+            CredentialToolUnavailableError,
             "network disabled",
             id="uv-exit-1",
         ),
         pytest.param(
             {"exit": 2, "stderr": "index unreachable"},
-            CredentialUnavailableError,
+            CredentialToolUnavailableError,
             "unavailable",
             id="uv-exit-2",
         ),
@@ -279,6 +339,63 @@ def test_fresh_bypasses_the_cache_and_replaces_it(
             "malformed",
             id="expires-at-string",
         ),
+        pytest.param(
+            {
+                "exit": 0,
+                "stdout": json.dumps({"version": 1, "token": "", "expires_at": 1}),
+            },
+            CredentialCommandError,
+            "malformed",
+            id="token-empty",
+        ),
+        pytest.param(
+            {
+                "exit": 0,
+                "stdout": json.dumps(
+                    {"version": 1, "token": "t" * (16 * 1024 + 1), "expires_at": 1}
+                ),
+            },
+            CredentialCommandError,
+            "malformed",
+            id="token-too-long",
+        ),
+        pytest.param(
+            {
+                "exit": 0,
+                "stdout": json.dumps({"version": 1, "token": "t\x7f", "expires_at": 1}),
+            },
+            CredentialCommandError,
+            "malformed",
+            id="token-del-character",
+        ),
+        pytest.param(
+            {
+                "exit": 0,
+                "stdout": json.dumps(
+                    {"version": 1, "token": "t\u00e9", "expires_at": 1}
+                ),
+            },
+            CredentialCommandError,
+            "malformed",
+            id="token-non-ascii",
+        ),
+        pytest.param(
+            {"exit": 0, "stdout": "[" * 100_000 + "]" * 100_000},
+            CredentialCommandError,
+            "malformed",
+            id="nested-past-the-recursion-limit",
+        ),
+        pytest.param(
+            {
+                "exit": 3,
+                "stdout": json.dumps(
+                    {"version": True, "error": {"code": "not_signed_in"}}
+                ),
+            },
+            CredentialCommandError,
+            "unknown version",
+            id="error-object-version-true",
+        ),
     ),
 )
 def test_outcomes_are_read_per_the_contract(
@@ -293,9 +410,34 @@ def test_outcomes_are_read_per_the_contract(
         _token(stub_credential_tool)
 
     # a hard failure is never mistaken for the soft one reads may go past
-    assert (type(raised.value) is CredentialUnavailableError) == (
-        error is CredentialUnavailableError
+    assert type(raised.value) is error
+
+
+def test_a_token_at_the_length_limit_is_accepted(
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    stub_credential_tool.answer_token("t" * (16 * 1024))
+
+    assert _token(stub_credential_tool) == "t" * (16 * 1024)
+
+
+def test_a_long_stderr_keeps_its_end(stub_credential_tool: StubCredentialTool) -> None:
+    stub_credential_tool.answer(
+        {"exit": 0, "stdout": "", "stderr": "HEAD" + "x" * 3996 + "TAIL"}
     )
+
+    with pytest.raises(CredentialCommandError) as raised:
+        _token(stub_credential_tool)
+
+    assert str(raised.value).endswith("\n..." + "x" * 3996 + "TAIL")
+
+
+def test_reprs_do_not_carry_the_token() -> None:
+    cached = credential_tool._CachedToken("secret-token", 1)
+    completed = credential_tool._Completed(0, b'{"token": "secret-token"}', b"")
+
+    assert "secret-token" not in repr(cached)
+    assert "secret-token" not in repr(completed)
 
 
 def test_unknown_fields_are_ignored(stub_credential_tool: StubCredentialTool) -> None:
@@ -341,6 +483,57 @@ def test_the_outer_bound_kills_the_command_and_its_children(
     assert not isinstance(raised.value, CredentialUnavailableError)
     # the grandchild holds the pipes too: the stderr is read back only once
     # the whole group is killed, so the match above fails without that kill
+
+
+def test_the_drain_timeout_keeps_the_stderr_already_read(
+    stub_credential_tool: StubCredentialTool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(credential_tool, "OUTER_BOUND_SECONDS", 1)
+    monkeypatch.setattr(credential_tool, "_DRAIN_SECONDS", 1)
+    # the grandchild leaves the group: the kill spares it, and it holds the
+    # pipes past the drain
+    stub_credential_tool.answer(
+        {"sleep": 60, "grandchild": "own-session", "stderr": "waiting on the lock"}
+    )
+    try:
+        with pytest.raises(
+            CredentialCommandError, match="within 1 s; its stderr:\nwaiting on the lock"
+        ):
+            _token(stub_credential_tool)
+    finally:
+        pid_file = stub_credential_tool.directory / "grandchild.pid"
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_killing_a_group_already_gone_is_quiet() -> None:
+    process = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    process.wait()
+
+    credential_tool._kill_group(process)
+
+
+def test_the_command_gets_no_stdin(
+    stub_credential_tool: StubCredentialTool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the tool must never wait on, or read, the terminal xorq runs in
+    seen = []
+    popen = subprocess.Popen
+
+    def spy(*args: object, **kwargs: object) -> subprocess.Popen:
+        seen.append(kwargs.get("stdin"))
+        return popen(*args, **kwargs)
+
+    monkeypatch.setattr(credential_tool.subprocess, "Popen", spy)
+    stub_credential_tool.answer_token("t")
+
+    assert _token(stub_credential_tool) == "t"
+    assert seen == [subprocess.DEVNULL]
 
 
 def _gone(pid: int) -> bool:
@@ -395,4 +588,33 @@ def test_a_late_ordinary_answer_does_not_replace_a_fresh_token(
     monkeypatch.setattr(credential_tool, "_run", run_with_a_fresh_mint_meanwhile)
 
     assert _token(stub_credential_tool) == "late"
+    assert _token(stub_credential_tool) == "fresh"
+
+
+def test_a_fresh_token_replaces_one_cached_while_it_was_minted(
+    stub_credential_tool: StubCredentialTool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # after a 401 the fresh mint wins, whatever another call cached meanwhile
+    stub_credential_tool.answer_token("old", "fresh")
+    assert _token(stub_credential_tool) == "old"
+    run = credential_tool._run
+    key = (
+        tuple(shlex.split(stub_credential_tool.command)),
+        SERVICE_URL,
+        CATALOG_ID,
+        "read",
+    )
+
+    def run_with_another_token_cached_meanwhile(argv: tuple[str, ...]) -> object:
+        credential_tool._token_cache[key] = credential_tool._CachedToken(
+            "meanwhile", 4102444800
+        )
+        return run(argv)
+
+    monkeypatch.setattr(
+        credential_tool, "_run", run_with_another_token_cached_meanwhile
+    )
+
+    assert _token(stub_credential_tool, fresh=True) == "fresh"
     assert _token(stub_credential_tool) == "fresh"

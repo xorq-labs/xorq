@@ -40,6 +40,7 @@ from xorq.catalog.exceptions import (
     ContentIntegrityError,
     ContentStoreCapabilityError,
     ContentStoreError,
+    CredentialToolUnavailableError,
     CredentialUnavailableError,
 )
 from xorq.catalog.s3_utils import (
@@ -697,12 +698,11 @@ def _token_scope(required: bool) -> str:
 def _mints_tokens() -> bool:
     """Whether tokens come from the credential command (precedence, contract v1).
 
-    An explicitly set command beats XORQ_CATALOG_TOKEN; with it unset,
-    XORQ_CATALOG_TOKEN beats the default command, so CI is unchanged.
+    An explicitly set command beats XORQ_CATALOG_TOKEN; with it unset (or
+    empty), XORQ_CATALOG_TOKEN beats the default command, so CI is unchanged.
     """
     environ = os.environ  # xorq-style: disable=os-environ
-    command_set = credential_tool.CREDENTIAL_COMMAND_ENV in environ
-    return command_set or _CATALOG_TOKEN_ENV not in environ
+    return credential_tool.command_configured() or _CATALOG_TOKEN_ENV not in environ
 
 
 @frozen
@@ -726,6 +726,13 @@ class PresignedContentStore(ContentStore):
     def _direct_opener(self) -> Any:
         return build_opener(ProxyHandler({}), _RejectRedirects())
 
+    @cached_property
+    def _tool_unavailable(self) -> dict[tuple[tuple[str, ...], str], str]:
+        """Why the tool could not run, per (command, scope), for this store's
+        life: with the package index unreachable each failed uv run costs
+        seconds to most of a minute, and a fetch asks once per batch."""
+        return {}
+
     def _endpoint(self, suffix: str) -> str:
         return (
             f"{self.service_url.rstrip('/')}/v1/catalogs/"
@@ -748,14 +755,25 @@ class PresignedContentStore(ContentStore):
         if not _mints_tokens():
             return explicit_token(self.service_url)
         try:
+            command = credential_tool.resolve_command()
+        except CredentialToolUnavailableError as exc:
+            return None, str(exc)
+        unavailable = self._tool_unavailable.get((command, scope))
+        if unavailable is not None:
+            return None, unavailable
+        try:
             token = credential_tool.catalog_token(
-                credential_tool.resolve_command(),
+                command,
                 service_url=self.service_url,
                 catalog_id=self.catalog_id,
                 scope=scope,
                 fresh=fresh,
             )
+        except CredentialToolUnavailableError as exc:
+            self._tool_unavailable[(command, scope)] = str(exc)
+            return None, str(exc)
         except CredentialUnavailableError as exc:
+            # not signed in: a sign-in may happen while this store lives
             return None, str(exc)
         return token, None
 
@@ -791,9 +809,22 @@ class PresignedContentStore(ContentStore):
             refused = exc
         fresh, withheld = self._resolve_token(scope, fresh=True)
         if fresh is None:
+            reason = withheld or "no catalog token could be minted"
+            if scope == _token_scope(required=False):
+                # Not signed in (or no tool) any more: read as a user who never
+                # signed in would, since the catalog may be public.
+                try:
+                    return self._control_post(suffix, payload, token=None)
+                except CatalogServiceHTTPError as anonymous:
+                    raise CatalogServiceHTTPError(
+                        f"{anonymous}; {reason}, after {refused}",
+                        status=anonymous.status,
+                        error_code=anonymous.error_code,
+                        retry_after=anonymous.retry_after,
+                    ) from refused
             # the re-mint failed: report why, not a refusal of a token never sent
             raise CatalogServiceHTTPError(
-                f"{refused}; {withheld or 'no catalog token could be minted'}",
+                f"{refused}; {reason}",
                 status=refused.status,
                 error_code=refused.error_code,
                 retry_after=refused.retry_after,

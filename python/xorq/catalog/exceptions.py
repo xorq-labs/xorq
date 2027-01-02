@@ -34,6 +34,11 @@ class CredentialUnavailableError(CredentialCommandError):
     that cannot be started raises the parent class instead."""
 
 
+class CredentialToolUnavailableError(CredentialUnavailableError):
+    """Raised when the credential tool could not be run at all: uv was not
+    found, or it failed with no error object from the tool."""
+
+
 class CatalogServiceHTTPError(ContentStoreError):
     """Raised when the hosted catalog service returns an HTTP error status.
 

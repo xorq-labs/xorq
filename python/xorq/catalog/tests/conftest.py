@@ -178,8 +178,12 @@ answer = plan[min(len(calls.read_text().splitlines()), len(plan)) - 1]
 sys.stderr.write(answer.get("stderr", ""))
 sys.stderr.flush()
 if answer.get("grandchild"):
-    # holds the pipes open, as the tool does under uv
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    # holds the pipes open, as the tool does under uv; "own-session" leaves
+    # the group, so killing the group leaves it holding them
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=answer["grandchild"] == "own-session",
+    )
     (here / "grandchild.pid").write_text(str(child.pid))
 time.sleep(answer.get("sleep", 0))
 sys.stdout.write(answer.get("stdout", ""))

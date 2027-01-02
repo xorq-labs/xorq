@@ -18,9 +18,13 @@ import threading
 import time
 
 import uv
-from attr import frozen
+from attr import field, frozen
 
-from xorq.catalog.exceptions import CredentialCommandError, CredentialUnavailableError
+from xorq.catalog.exceptions import (
+    CredentialCommandError,
+    CredentialToolUnavailableError,
+    CredentialUnavailableError,
+)
 
 
 TOOL_NAME = "xorq-catalog-auth"
@@ -46,14 +50,15 @@ _token_cache: dict[tuple[tuple[str, ...], str, str, str], _CachedToken] = {}
 
 @frozen
 class _CachedToken:
-    token: str
+    token: str = field(repr=False)
     expires_at: int
 
 
 @frozen
 class _Completed:
     returncode: int
-    stdout: bytes
+    # a successful answer's stdout carries the token
+    stdout: bytes = field(repr=False)
     stderr: bytes
 
 
@@ -62,20 +67,27 @@ def default_command() -> tuple[str, ...]:
     return (uv.find_uv_bin(), *TOOL_RUN_ARGS)
 
 
+def command_configured() -> bool:
+    """Whether XORQ_CATALOG_CREDENTIAL_COMMAND is set to something.
+
+    Empty or only whitespace counts as unset, as CI templating that exports
+    an empty value would otherwise outrank a valid XORQ_CATALOG_TOKEN.
+    """
+    raw = os.environ.get(CREDENTIAL_COMMAND_ENV, "")  # xorq-style: disable=os-environ
+    return bool(raw.strip())
+
+
 def configured_command() -> tuple[str, ...] | None:
     """The command in XORQ_CATALOG_CREDENTIAL_COMMAND, or None when it is unset."""
-    raw = os.environ.get(CREDENTIAL_COMMAND_ENV)  # xorq-style: disable=os-environ
-    if raw is None:
+    if not command_configured():
         return None
+    raw = os.environ[CREDENTIAL_COMMAND_ENV]  # xorq-style: disable=os-environ
     try:
-        argv = tuple(shlex.split(raw))
+        return tuple(shlex.split(raw))
     except ValueError as exc:
         raise CredentialCommandError(
             f"{CREDENTIAL_COMMAND_ENV} could not be parsed: {exc}"
         ) from None
-    if not argv:
-        raise CredentialCommandError(f"{CREDENTIAL_COMMAND_ENV} is set but empty")
-    return argv
 
 
 def resolve_command() -> tuple[str, ...]:
@@ -86,7 +98,7 @@ def resolve_command() -> tuple[str, ...]:
     try:
         return default_command()
     except FileNotFoundError as exc:
-        raise CredentialUnavailableError(
+        raise CredentialToolUnavailableError(
             f"the credential tool is unavailable: xorq's uv was not found ({exc})"
         ) from None
 
@@ -145,7 +157,11 @@ def _run(argv: tuple[str, ...]) -> _Completed:
             stderr=subprocess.PIPE,
             # Its own process group, so the outer bound kills uv and the tool
             # it started together; killing uv alone would leave the tool
-            # holding the pipes open.
+            # holding the pipes open. The cost: a signal that terminates xorq
+            # (SIGTERM from timeout, a CI cancel, a supervisor) never reaches
+            # the command, which runs on until the tool's own bound. A library
+            # installs no signal handler to close that; only Ctrl-C and other
+            # exceptions raised in this frame kill the group (below).
             start_new_session=True,
         )
     except OSError as exc:
@@ -160,8 +176,10 @@ def _run(argv: tuple[str, ...]) -> _Completed:
         _kill_group(process)
         try:
             _stdout, stderr = process.communicate(timeout=_DRAIN_SECONDS)
-        except subprocess.TimeoutExpired:
-            stderr = b""
+        except subprocess.TimeoutExpired as drain:
+            # a descendant that left the group still holds the pipes: keep
+            # what was read before it (the partial output accumulates)
+            stderr = drain.stderr or b""
         raise CredentialCommandError(
             f"the credential command did not finish within {OUTER_BOUND_SECONDS} s"
             + _stderr_suffix(stderr)
@@ -193,7 +211,8 @@ def _stderr_suffix(stderr: bytes) -> str:
 def _parse(stdout: bytes) -> object:
     try:
         return json.loads(stdout)
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # RecursionError: nesting deeper than the interpreter's limit
         return None
 
 
@@ -235,7 +254,7 @@ def _read_token(
     if not isinstance(error, dict):
         # Only the tool prints the error object; a failure without one came
         # from uv (or whatever the configured command runs), not the tool.
-        raise CredentialUnavailableError(
+        raise CredentialToolUnavailableError(
             f"the credential tool is unavailable (exit {completed.returncode})" + stderr
         )
     if not (
