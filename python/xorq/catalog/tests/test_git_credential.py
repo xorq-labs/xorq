@@ -223,6 +223,13 @@ def test_helper_is_registered_when_nobody_is_signed_in_and_warns(
             "malformed output",
             id="unknown-version",
         ),
+        pytest.param("[" * 100_000, 0, "malformed output", id="nested-too-deep"),
+        pytest.param(
+            "[" * 100_000,
+            1,
+            "xorq-catalog-auth is unavailable",
+            id="nested-too-deep-on-failure",
+        ),
         pytest.param(
             json.dumps({"version": 1, "error": {"code": 5}}),
             1,

@@ -131,7 +131,8 @@ def _error_code(stdout: str) -> str | None:
     """The code of the tool's error object on *stdout*, if that is what it is."""
     try:
         payload = json.loads(stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # RecursionError: nesting deeper than the interpreter's limit
         return None
     if not isinstance(payload, dict) or payload.get("version") != 1:
         return None
@@ -221,7 +222,7 @@ def check_sign_in(git_url: str) -> SignInCheck:
         return SignInCheck(git_url, failure=failure)
     try:
         payload = json.loads(result.stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         payload = None
     if (
         not isinstance(payload, dict)
