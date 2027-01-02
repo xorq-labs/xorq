@@ -181,8 +181,11 @@ def check_sign_in(git_url: str) -> SignInCheck:
     Runs the tool as a token read does (credential_tool's runner: no stdin,
     its own process group, killed whole at the outer bound). Never raises for
     the tool's failures, uv's, or the outer bound: each becomes the check's
-    ``failure``. Userinfo in *git_url* is neither sent to the tool nor named
-    in the check.
+    ``failure``. A *git_url* that cannot be an argument raises before the
+    tool runs: ``ValueError`` for a NUL, ``UnicodeEncodeError`` for a
+    surrogate outside U+DC80..U+DCFF (the range ``os.fsencode`` maps back to
+    bytes). Userinfo in *git_url* is neither sent to the tool nor named in
+    the check.
     """
     git_url = _without_userinfo(git_url)
     try:
@@ -269,10 +272,14 @@ def clone_environment(url: str) -> tuple[dict[str, str], SignInCheck | None]:
 
 
 def _config_count(raw: str) -> int:
-    """*raw* as git reads a GIT_CONFIG_COUNT, or 0 where git would refuse it.
+    """*raw* as ``int()`` reads it, or 0 where ``int()`` refuses it or it is negative.
 
-    Git reads an empty value as 0 and refuses a negative or non-numeric one
-    ("bogus count"), so such a value holds no entry git would have used.
+    This is not git's reading. Git reads an empty value as 0 and accepts a
+    sign and leading blanks as ``int()`` does, but refuses a trailing blank,
+    an underscore or a non-ASCII digit, which ``int()`` accepts ("bogus count
+    in GIT_CONFIG_COUNT"), and refuses a negative value ("too many entries in
+    GIT_CONFIG_COUNT"). Where git refuses the count it refuses to run at all,
+    so the entries added after it are never read either way.
     """
     try:
         count = int(raw)
