@@ -566,7 +566,7 @@ def test_the_command_gets_no_stdin(
     assert seen == [subprocess.DEVNULL]
 
 
-def test_a_process_that_exits_mid_read_isprocess_gone(
+def test_a_process_that_exits_mid_read_is_gone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def vanished(self: Path, *args: object, **kwargs: object) -> str:
@@ -577,10 +577,10 @@ def test_a_process_that_exits_mid_read_isprocess_gone(
     assert process_gone(os.getpid())
 
 
-# the kill tests assert _gone: a helper that read every pid as gone would let
+# the kill tests assert process_gone: a helper that read every pid as gone would let
 # them pass without the kill
 @pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
-def test_a_live_process_is_notprocess_gone() -> None:
+def test_a_live_process_is_not_gone() -> None:
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
         assert not process_gone(child.pid)
