@@ -231,6 +231,16 @@ def test_helper_is_registered_when_nobody_is_signed_in_and_warns(
             id="unknown-version",
         ),
         pytest.param("[" * 100_000, 0, "malformed output", id="nested-too-deep"),
+        # uv's or the tool's stdout need not be UTF-8
+        pytest.param(
+            os.fsdecode(b"\xff not json"), 0, "malformed output", id="stdout-not-utf8"
+        ),
+        pytest.param(
+            os.fsdecode(b"\xff failed"),
+            1,
+            "xorq-catalog-auth is unavailable",
+            id="stdout-not-utf8-on-failure",
+        ),
         pytest.param(
             "[" * 100_000,
             1,
@@ -382,6 +392,17 @@ def test_no_tool_at_all_warns_and_still_registers(
         catalog.set_remote("origin", REMOTE_URL)
 
     assert _local_config(catalog.repo, HELPER_KEY) == ["", helper_command()]
+
+
+def test_uv_not_found_only_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_uv() -> str:
+        raise FileNotFoundError("no uv")
+
+    monkeypatch.setattr(git_credential, "_uv_bin", no_uv)
+
+    check = git_credential.check_sign_in(REMOTE_URL)
+
+    assert check.failure == "xorq-catalog-auth is unavailable (no uv)"
 
 
 def test_a_failed_check_names_uvs_last_stderr_line(
