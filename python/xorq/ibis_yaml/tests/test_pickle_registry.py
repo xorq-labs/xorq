@@ -188,6 +188,11 @@ def test_a_callable_in_many_nodes_is_stored_once(
     make_expr: Callable[[], xo.Expr], inline_build, tmp_path: Path
 ) -> None:
     expr = make_expr()
+    # A build loads itself to record its cache key, and unpickling a class
+    # pickled by value updates that class in this process, so a callable's
+    # pickle can differ between the first build and later ones (the build id
+    # does not). Build once first, so the two compared builds pickle alike.
+    build_expr(expr, builds_dir=tmp_path / "first")
     inline = _node_pickles(inline_build(expr, tmp_path / "inline"))
     build_path = build_expr(expr, builds_dir=tmp_path / "registry")
     refs = _node_pickles(build_path)

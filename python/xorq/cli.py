@@ -610,7 +610,7 @@ def run_cached_command(
         if limit is not None:
             expr = expr.limit(limit)
 
-        with timed() as get_elapsed:
+        with timed() as get_elapsed, rl.record_cache_events():
             arbitrate_output_format(expr, output_path, output_format)
 
         rl.log_span_event(

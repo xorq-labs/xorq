@@ -12,7 +12,14 @@ from xorq.common.utils.graph_utils import (
     replace_unbound,
     walk_nodes,
 )
-from xorq.expr.relations import HashingTag, Read, RemoteTable, gen_name
+from xorq.expr.relations import (
+    CachedNode,
+    CacheTag,
+    HashingTag,
+    Read,
+    RemoteTable,
+    gen_name,
+)
 from xorq.ibis_yaml.enums import ExprKind
 from xorq.vendor.ibis.expr.schema import Schema
 
@@ -383,10 +390,28 @@ def fuse_catalog_source(expr):
 
         catalog_tags_set = frozenset(CatalogTag)
 
+        fused_caches = set()
+
+        def fuse(expr):
+            return replace_nodes(replacer, expr, stop=fused_caches.__contains__)
+
         def replacer(node, kwargs):
             if kwargs:
                 node = node.__recreate__(kwargs)
             match node:
+                case CachedNode():
+                    # fusing changes how the rows are computed, not which rows:
+                    # every cache in a fused expression stays keyed as unfused
+                    node = node.copy(
+                        parent=fuse(node.parent).to_expr(), keyed_on=node.key_parent
+                    )
+                    fused_caches.add(node)
+                    return node
+                case CacheTag():
+                    # a pinned cache reads its file; the expression it keeps is
+                    # what its key was computed on, so fusing leaves it alone
+                    fused_caches.add(node)
+                    return node
                 case HashingTag() if node.metadata.get("tag") in catalog_tags_set:
                     match node.parent:
                         case RemoteTable():
@@ -403,15 +428,22 @@ def fuse_catalog_source(expr):
                         case HashingTag() if (
                             inner.metadata.get("tag") in catalog_tags_set
                         ):
-                            return replace_nodes(replacer, inner.to_expr())
+                            return fuse(inner.to_expr())
                         case _:
                             return node
                 case _:
                     return node
 
-        result = replace_nodes(replacer, expr).to_expr()
+        result = fuse(expr).to_expr()
         retained = walk_nodes(RemoteTable, result) or ()
-        payloads = (result, *(rt.remote_expr for rt in retained))
+        # a cache's parent runs as its own query, which backend discovery on
+        # the expression above the cache does not see
+        cached = walk_nodes(CachedNode, result) or ()
+        payloads = (
+            result,
+            *(cn.parent for cn in cached),
+            *(rt.remote_expr for rt in retained),
+        )
         if any(map(_reads_span_backends, payloads)):
             # A deferred read registers on its own connection, so reads spread
             # over several connections need the stripped RemoteTables to move

@@ -240,12 +240,14 @@ def _make_cache_replacer(expr: ir.Expr) -> Replacer:
         is_root = root_is_cached and node is op
         if kwargs:
             node = node.__recreate__(kwargs)
-        # a same-cache stack is materialized once, as its innermost node
+        # a same-cache stack is materialized once, as its innermost node; a
+        # fused node is a stack only where its unfused form is one, since that
+        # is what its key and the unfused run see
         while isinstance(node, CachedNode) and (
-            isinstance(inner := node.parent.op(), CachedNode)
+            isinstance(inner := node.key_parent.op(), CachedNode)
             and inner.cache == node.cache
         ):
-            node = inner
+            node = node.parent.op()
         if isinstance(node, CachedNode):
             uncached, cache = node.parent, node.cache
             parquet_metadata = None
@@ -255,7 +257,8 @@ def _make_cache_replacer(expr: ir.Expr) -> Replacer:
             # ``expr`` is the root this pass was handed: bound, and with any
             # tag above the CachedNode already stripped at this boundary. The
             # footer therefore carries the build hash of the cached expression
-            # as written, not of an outer tag the caller wrapped around it.
+            # as keyed (its key form, when fused), not of an outer tag the
+            # caller wrapped around it.
             if is_root and hasattr(cache.storage, "get_path"):
                 from xorq.common.utils.provenance_utils import (  # noqa: PLC0415
                     build_provenance_metadata,
@@ -264,8 +267,10 @@ def _make_cache_replacer(expr: ir.Expr) -> Replacer:
                 parquet_metadata = build_provenance_metadata(
                     expr, cache.strategy, cache.storage
                 )
+            # keyed on the unfused expression when fusing rewrote the parent,
+            # computed from the parent either way
             node = cache.set_default(
-                uncached, uncached.op(), parquet_metadata=parquet_metadata
+                node.key_parent, uncached.op(), parquet_metadata=parquet_metadata
             )
         return node
 

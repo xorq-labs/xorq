@@ -62,6 +62,16 @@ class LazyBackend:
         return object.__getattribute__(self, "_connected")
 
     @property
+    def connected_backend(self):
+        """The backend this wraps once connected, else None; never connects.
+
+        Tables a caller creates through the wrapper belong to this backend,
+        not the wrapper, so code that compares sources by identity maps the
+        wrapper to it.
+        """
+        return object.__getattribute__(self, "_backend")
+
+    @property
     def _profile(self):
         backend = object.__getattribute__(self, "_backend")
         if backend is None and (
