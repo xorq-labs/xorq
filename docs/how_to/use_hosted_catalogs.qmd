@@ -55,20 +55,20 @@ Git gets its credentials from `xorq-catalog-auth`. When Xorq clones a hosted cat
 
 While `XORQ_CATALOG_TOKEN` is set, Xorq registers no helper, gives no sign-in warning, and the token is not passed to Git. Configure Git separately to use the catalog token as the HTTP Basic password, for example with `x-access-token` as the username, through a credential helper or prompt. Never embed it in the remote URL.
 
-A catalog cloned with plain `git clone`, or whose remote was set by a Xorq that didn't register the helper, has none. To register it, set its remote again in a shell where `XORQ_CATALOG_TOKEN` is unset:
+A catalog cloned with plain `git clone`, or whose remote was set by a Xorq that didn't register the helper, has none. To register it, set its remote again with `XORQ_CATALOG_TOKEN` unset for that command:
 
 ```bash
-xorq catalog --path ./analytics set-remote https://catalog.example/acme/analytics.git --force
+env -u XORQ_CATALOG_TOKEN xorq catalog --path ./analytics set-remote https://catalog.example/acme/analytics.git --force
 ```
 
 `--force` deletes the remote and adds it again (as `origin` unless `--name` says otherwise), so Git drops the remote's tracking branches, the upstream of each local branch that tracked it, and any other settings of that remote. The next fetch restores the tracking branches, and `xorq catalog push` sets the pushed branch's upstream again.
 
 ## Clone and use the catalog
 
-Clone the hosted URL with Xorq, with `XORQ_CATALOG_TOKEN` unset, so that Git's credential helper is registered:
+Clone the hosted URL with Xorq, with `XORQ_CATALOG_TOKEN` unset for that command, so that Git's credential helper is registered:
 
 ```bash
-xorq catalog clone https://catalog.example/acme/analytics.git --path ./analytics
+env -u XORQ_CATALOG_TOKEN xorq catalog clone https://catalog.example/acme/analytics.git --path ./analytics
 xorq catalog --path ./analytics list
 ```
 
