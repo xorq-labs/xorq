@@ -45,7 +45,7 @@ def make_zip_context(build_dir):
     # Determinism: fixed mtime, sorted iteration, fixed permissions. Two
     # builds of the same expression with identical member bytes must produce
     # byte-identical zip archives, so downstream content-addressed storage
-    # (git-annex, etc.) dedups them.
+    # (git, a content store) dedups them.
     path_prefix = (build_dir := Path(build_dir)).parent
     fixed_date_time = (1980, 1, 1, 0, 0, 0)
     fixed_external_attr = 0o644 << 16

@@ -212,11 +212,7 @@ def test_entry_report_is_reusable(world: SimpleNamespace) -> None:
 
 
 def corrupt_archive(world: SimpleNamespace, name: str) -> None:
-    """Overwrite ``name``'s archive with bytes that are not a zip.
-
-    Unlinked first: under the annex backend the path is a symlink to a
-    read-only object, so writing through it is denied.
-    """
+    """Overwrite ``name``'s archive with bytes that are not a zip."""
     archive = world.catalog.get_catalog_entry(name).catalog_path
     archive.unlink()
     archive.write_bytes(b"not a zip")
@@ -553,8 +549,6 @@ def test_an_unreadable_archive_is_unreadable_beside_a_healthy_entry(
     """A record that will not parse ranks as unreadable for its own entry and
     leaves the rest of the sweep to report normally."""
     other = add_entry()
-    # Unlinked first: under the annex backend the path is a symlink to a
-    # read-only object, so writing through it is denied.
     archive = world.catalog.get_catalog_entry(other.name).catalog_path
     archive.unlink()
     archive.write_bytes(b"not a zip")

@@ -58,11 +58,11 @@ def test_pull_remote_without_branch_surfaces_cause(tmpdir):
 
     Repo.init(origin_path, bare=True, initial_branch=MAIN_BRANCH)
     other_path = workdir / "other"
-    other = Catalog.from_repo_path(other_path, init=True, annex=False)
+    other = Catalog.from_repo_path(other_path, init=True)
     other.repo.create_remote(name="origin", url=str(origin_path))
     # The remote has a branch, just not the one being pulled.
     other.repo.git.push("origin", f"{MAIN_BRANCH}:elsewhere")
-    cat = Catalog.from_repo_path(user_path, init=True, annex=False)
+    cat = Catalog.from_repo_path(user_path, init=True)
     add_expr_entry(cat, "boot", value=0)
     cat.repo.create_remote(name="origin", url=str(origin_path))
 
@@ -229,7 +229,7 @@ def test_pull_multiple_remotes_raises_configuration_error(two_clones):
 def test_pull_no_remote_is_noop(tmpdir):
     """A catalog with no git remote should return an empty tuple (no-op)
     rather than raising."""
-    cat = Catalog.from_repo_path(Path(tmpdir) / "local-only", init=True, annex=False)
+    cat = Catalog.from_repo_path(Path(tmpdir) / "local-only", init=True)
     add_expr_entry(cat, "boot", value=0)
 
     result = cat.pull()
@@ -244,7 +244,7 @@ def test_first_add_and_push_publish_to_an_empty_remote(tmp_path: Path):
     workdir = tmp_path
     origin_path = workdir / "origin.git"
     Repo.init(origin_path, bare=True, initial_branch=MAIN_BRANCH)
-    cat = Catalog.from_repo_path(workdir / "user", init=True, annex=False)
+    cat = Catalog.from_repo_path(workdir / "user", init=True)
     cat.repo.create_remote(name="origin", url=str(origin_path))
 
     with build_expr_context_zip(xo.memtable({"x": [0]}, name="boot")) as zip_path:

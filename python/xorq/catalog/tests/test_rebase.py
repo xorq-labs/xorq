@@ -1965,9 +1965,7 @@ def push_to_origin(world: SimpleNamespace) -> Path:
 
 def origin_moved_on(world: SimpleNamespace, origin: Path) -> None:
     """Another clone pushes after our pull: our push is rejected."""
-    other = Catalog.clone_from(
-        url=str(origin), repo_path=world.tmp_path / "other", annex=False
-    )
+    other = Catalog.clone_from(url=str(origin), repo_path=world.tmp_path / "other")
     add_expr_entry(other, "elsewhere", value=1)
     other.push()
 
@@ -2363,9 +2361,7 @@ def origin_moved_live(world: SimpleNamespace, ahead: bool) -> str:
     origin = push_to_origin(world)
     other = other_entry(world)
     world.catalog.push()
-    clone = Catalog.clone_from(
-        url=str(origin), repo_path=world.tmp_path / "clone", annex=False
-    )
+    clone = Catalog.clone_from(url=str(origin), repo_path=world.tmp_path / "clone")
     clone.add_alias(other, "live")
     if ahead:
         add_expr_entry(world.catalog, "mine", value=2)

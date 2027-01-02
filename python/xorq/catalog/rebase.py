@@ -92,7 +92,6 @@ from attr.validators import deep_iterable, in_, instance_of, optional
 from git.exc import GitCommandError
 
 from xorq.catalog.aliases import AliasOutcome, AliasPlan, add_with_aliases, str_tuple
-from xorq.catalog.annex import AnnexError
 from xorq.catalog.catalog import (
     Catalog,
     CatalogEntry,
@@ -749,7 +748,7 @@ def fetch_archive(catalog_entry: CatalogEntry) -> None:
             f"{catalog_entry.name} archive is corrupt: {format_error(e)}",
             RebaseFailure.REFUSED,
         ) from e
-    except (ContentStoreError, AnnexError, OSError) as e:
+    except (ContentStoreError, OSError) as e:
         raise RebaseError(
             f"{catalog_entry.name} archive could not be fetched: {format_error(e)}",
             RebaseFailure.UNREACHABLE,
@@ -1661,7 +1660,7 @@ def rebase_entry(
     only_aliases, builds_dir = options.only_aliases, options.build_target_dir
     # `ExprDumper` validates `cache_dir` as a `Path`.
     cache_dir = Path(cache_dir) if cache_dir is not None else None
-    # Every check below opens the archive, which a pointer or annex catalog
+    # Every check below opens the archive, which a pointer catalog
     # may not have locally yet (a fresh clone has only the pointer).
     fetch_archive(catalog_entry)
     # Then: reading the record opens a `BuildZip`, which refuses a

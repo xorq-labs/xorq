@@ -56,7 +56,6 @@ from xorq.cli_options import (
     code_option,
     content_store_option,
     ensure_materialized_option,
-    env_options,
     fuse_option,
     gcs_option,
     ignore_venv_mismatch_option,
@@ -296,21 +295,6 @@ def tui(ctx, refresh):
     app.run()
 
 
-def _resolve_annex_option(env_file, env_prefix, gcs):
-    """Return a RemoteConfig from CLI options, or None for plain git."""
-    if env_file and env_prefix:
-        raise click.UsageError("--env-file and --env-prefix are mutually exclusive.")
-    if env_file:
-        from xorq.catalog.annex import remote_config_from_env_file  # noqa: PLC0415
-
-        return remote_config_from_env_file(env_file, gcs=gcs)
-    elif env_prefix:
-        from xorq.catalog.annex import remote_config_from_prefix  # noqa: PLC0415
-
-        return remote_config_from_prefix(env_prefix, gcs=gcs)
-    return None
-
-
 def _resolve_content_store_option(
     content_store_type: str | None, gcs: bool
 ) -> ContentStoreConfig | None:
@@ -399,18 +383,7 @@ def _set_catalog_remote(
     return remote
 
 
-def _check_backend_exclusive_cli(
-    content_store_config: object | None, annex: object | None
-) -> None:
-    if content_store_config is not None and annex is not None:
-        raise click.UsageError(
-            "--content-store and annex options (--env-file/--env-prefix) "
-            "are mutually exclusive."
-        )
-
-
 @cli.command()
-@env_options
 @gcs_option
 @content_store_option
 @click.option(
@@ -421,8 +394,6 @@ def _check_backend_exclusive_cli(
 @click.pass_context
 def init(
     ctx: click.Context,
-    env_file: str | None,
-    env_prefix: str | None,
     gcs: bool,
     content_store_type: str | None,
     remote_url: str | None,
@@ -439,20 +410,16 @@ def init(
       xorq catalog --name analytics init
       # Create at an explicit path with a git remote
       xorq catalog --path ./catalogs/analytics init --remote-url git@github.com:acme/analytics-catalog.git
-      # Create with an S3-backed annex remote sourced from an env file
-      xorq catalog --name analytics init --env-file .env.catalog.s3
       # Create a hosted pointer catalog using its service-provided ID and URL
       xorq catalog --name analytics init --content-store presigned --remote-url https://catalog.example/acme/analytics.git
     """
     with click_context_catalog(ctx):
         _require_hosted_remote_url(content_store_type, remote_url)
-        annex = _resolve_annex_option(env_file, env_prefix, gcs)
         content_store_config = _resolve_content_store_option(content_store_type, gcs)
-        _check_backend_exclusive_cli(content_store_config, annex)
         hosted = _checked_hosted_config(content_store_config, remote_url)
         try:
             catalog = ctx.obj.make_catalog(
-                init=True, annex=annex, content_store_config=content_store_config
+                init=True, content_store_config=content_store_config
             )
         except FileExistsError as err:
             probe = ctx.obj.make_catalog(init=False)
@@ -1152,7 +1119,7 @@ def get(ctx, name, output):
 @cli.command()
 @click.pass_context
 def push(ctx):
-    """Push the catalog's commits and annex content to its remotes.
+    """Push the catalog's commits to its remote.
 
     Pair with `--no-sync` on mutating commands (`add`, `remove`,
     `add-alias`, `remove-alias`) when batching changes for a single
@@ -1173,7 +1140,7 @@ def push(ctx):
 @cli.command()
 @click.pass_context
 def pull(ctx):
-    """Pull the catalog's commits and annex content from its remotes."""
+    """Pull the catalog's commits from its remote."""
     with click_context_catalog(ctx):
         catalog = ctx.obj.make_catalog(init=False)
         catalog.pull()
@@ -2352,7 +2319,6 @@ def log(ctx: click.Context, as_json: bool) -> None:
 
 @cli.command()
 @click.argument("target_path", type=click.Path(file_okay=False))
-@env_options
 @gcs_option
 @content_store_option
 @click.option(
@@ -2379,8 +2345,6 @@ def log(ctx: click.Context, as_json: bool) -> None:
 def replay(
     ctx,
     target_path,
-    env_file,
-    env_prefix,
     gcs,
     content_store_type,
     remote_url,
@@ -2411,7 +2375,7 @@ def replay(
       # Preview the operations that would be replayed
       xorq catalog replay ./mirrored-catalog --dry-run
       # Replay into a new catalog and push to a fresh remote
-      xorq catalog replay ./mirrored-catalog --env-file .env.target.s3 --remote-url git@github.com:acme/mirror-catalog.git
+      xorq catalog replay ./mirrored-catalog --remote-url git@github.com:acme/mirror-catalog.git
       # Replay into a hosted catalog (the remote is required before uploads)
       xorq catalog replay ./hosted-catalog --content-store presigned --remote-url https://catalog.example/acme/mirror.git
     """
@@ -2426,12 +2390,10 @@ def replay(
             replayer.print_plan()
             return
         _require_hosted_remote_url(content_store_type, remote_url)
-        annex = _resolve_annex_option(env_file, env_prefix, gcs)
         content_store_config = _resolve_content_store_option(content_store_type, gcs)
-        _check_backend_exclusive_cli(content_store_config, annex)
         hosted = _checked_hosted_config(content_store_config, remote_url)
         target = Catalog.from_repo_path(
-            target_path, annex=annex, content_store_config=content_store_config
+            target_path, content_store_config=content_store_config
         )
         # A hosted binding is validated before replay uploads anything.
         origin = (
@@ -2445,64 +2407,16 @@ def replay(
             origin = target.set_remote(catalog_constants.DEFAULT_REMOTE, remote_url)
         if origin is not None:
             main_branch = catalog_constants.MAIN_BRANCH
-            annex_branch = catalog_constants.ANNEX_BRANCH
             refspec_prefix = "+" if force else ""
-            push_failures = list(
-                _format_push_failures(
-                    origin.push(f"{refspec_prefix}{main_branch}:{main_branch}"),
-                    origin.name,
-                )
+            push_failures = _format_push_failures(
+                origin.push(f"{refspec_prefix}{main_branch}:{main_branch}"),
+                origin.name,
             )
-            if annex_branch in target.repo.heads:
-                push_failures.extend(
-                    _format_push_failures(
-                        origin.push(f"{refspec_prefix}{annex_branch}:{annex_branch}"),
-                        origin.name,
-                    )
-                )
             if push_failures:
                 raise CatalogPushError(f"push failed: {'; '.join(push_failures)}")
             origin.fetch()
             target.repo.heads[main_branch].set_tracking_branch(origin.refs[main_branch])
-            if annex_branch in target.repo.heads:
-                target.repo.heads[annex_branch].set_tracking_branch(
-                    origin.refs[annex_branch]
-                )
             click.echo(f"Pushed to {remote_url}")
-
-
-@cli.command("embed-readonly")
-@env_options
-@gcs_option
-@click.pass_context
-def embed_readonly(ctx, env_file, env_prefix, gcs):
-    """Embed read-only S3 credentials into the catalog's git-annex branch.
-
-    Lets consumers cloning the catalog fetch annexed content without
-    supplying credentials of their own. One of `--env-file` or
-    `--env-prefix` is required.
-
-    Before embedding, the command probes the bucket by initiating (and
-    canceling) a multipart upload with the supplied credentials. If that
-    write succeeds, the credentials aren't read-only and the command
-    raises an error instead of embedding them. Embedding sets
-    `embedcreds=yes` on the S3 remote config and writes the result to
-    `remote.log` on the git-annex branch.
-
-    \b
-    Examples:
-      xorq catalog embed-readonly --env-file .env.catalog.readonly
-      xorq catalog embed-readonly --env-prefix XORQ_CATALOG_RO_
-    """
-    with click_context_catalog(ctx):
-        ro_config = _resolve_annex_option(env_file, env_prefix, gcs)
-        if ro_config is None:
-            raise click.UsageError(
-                "Provide --env-file or --env-prefix for the read-only credentials."
-            )
-        catalog = ctx.obj.make_catalog(init=False)
-        catalog.embed_readonly(ro_config)
-        click.echo(f"Embedded read-only credentials into {catalog.repo_path}")
 
 
 def _get_catalog_entry(catalog, name):

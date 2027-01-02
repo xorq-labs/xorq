@@ -85,7 +85,7 @@ def make_world(root: Path) -> SimpleNamespace:
 
 
 def make_catalog(repo_path: Path) -> Catalog:
-    return Catalog.from_repo_path(repo_path, init=True, annex=False)
+    return Catalog.from_repo_path(repo_path, init=True)
 
 
 def pandas_udf_expr(world: SimpleNamespace) -> xo.Expr:
