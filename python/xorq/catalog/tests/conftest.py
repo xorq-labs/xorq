@@ -165,7 +165,7 @@ with open(os.environ["XORQ_TEST_UV_LOG"], "a") as log:
 if command == "status":
     time.sleep(float(os.environ.get("XORQ_TEST_STATUS_SLEEP", "0")))
     sys.stdout.write(os.environ["XORQ_TEST_STATUS_STDOUT"])
-    sys.stderr.write(os.environ.get("XORQ_TEST_STATUS_STDERR", ""))
+    sys.stderr.buffer.write(os.environb.get(b"XORQ_TEST_STATUS_STDERR", b""))
     sys.exit(int(os.environ.get("XORQ_TEST_STATUS_EXIT", "0")))
 if command == "git-credential" and args[6:] == ["get"]:
     sys.stdout.write("username=x-access-token\\npassword=stub-token\\n")

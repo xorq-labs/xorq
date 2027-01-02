@@ -10,6 +10,7 @@ import warnings
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from git import Repo
@@ -192,7 +193,10 @@ def test_helper_is_registered_when_nobody_is_signed_in_and_warns(
         catalog.set_remote("origin", REMOTE_URL)
 
     assert _local_config(catalog.repo, HELPER_KEY) == ["", helper_command()]
-    assert f"login --service-url {SERVICE_URL}" in str(record[0].message)
+    assert (
+        f"`uv tool run --from 'xorq-catalog-auth>={TOOL_FLOOR}' xorq-catalog-auth "
+        f"login --service-url {SERVICE_URL}`"
+    ) in str(record[0].message)
 
 
 @pytest.mark.parametrize(
@@ -218,6 +222,24 @@ def test_helper_is_registered_when_nobody_is_signed_in_and_warns(
             0,
             "malformed output",
             id="unknown-version",
+        ),
+        pytest.param(
+            json.dumps({"version": 1, "error": {"code": 5}}),
+            1,
+            "xorq-catalog-auth is unavailable",
+            id="error-code-not-a-string",
+        ),
+        pytest.param(
+            json.dumps({"version": 1, "service_url": None, "signed_in": "yes"}),
+            0,
+            "malformed output",
+            id="signed-in-not-a-bool",
+        ),
+        pytest.param(
+            json.dumps({"version": 1, "service_url": 5, "signed_in": True}),
+            0,
+            "malformed output",
+            id="service-url-not-a-string",
         ),
     ],
 )
@@ -265,6 +287,75 @@ def test_no_tool_at_all_warns_and_still_registers(
         catalog.set_remote("origin", REMOTE_URL)
 
     assert _local_config(catalog.repo, HELPER_KEY) == ["", helper_command()]
+
+
+def test_a_failed_check_names_uvs_last_stderr_line(
+    tmp_path: Path, isolated_git: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("XORQ_TEST_STATUS_STDOUT", "")
+    monkeypatch.setenv("XORQ_TEST_STATUS_EXIT", "1")
+    monkeypatch.setenv("XORQ_TEST_STATUS_STDERR", "resolving\nno such package\n")
+    catalog = _hosted_catalog(tmp_path / "hosted")
+
+    with pytest.warns(
+        CatalogSignInWarning, match=r"unavailable \(no such package\); the git"
+    ):
+        catalog.set_remote("origin", REMOTE_URL)
+
+
+def test_output_that_is_not_utf8_only_warns(
+    tmp_path: Path, isolated_git: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("XORQ_TEST_STATUS_STDOUT", "")
+    monkeypatch.setenv("XORQ_TEST_STATUS_EXIT", "1")
+    monkeypatch.setenv("XORQ_TEST_STATUS_STDERR", os.fsdecode(b"error: \xe9t\xe9 \xff"))
+    catalog = _hosted_catalog(tmp_path / "hosted")
+
+    with pytest.warns(CatalogSignInWarning, match="xorq-catalog-auth is unavailable"):
+        catalog.set_remote("origin", REMOTE_URL)
+
+    assert _local_config(catalog.repo, HELPER_KEY) == ["", helper_command()]
+
+
+def test_userinfo_in_the_url_is_neither_sent_nor_named(
+    monkeypatch: pytest.MonkeyPatch, catalog_auth_stub: CatalogAuthStub
+):
+    monkeypatch.setenv("XORQ_TEST_STATUS_STDOUT", "")
+    monkeypatch.setenv("XORQ_TEST_STATUS_EXIT", "1")
+
+    check = git_credential.check_sign_in(
+        REMOTE_URL.replace("https://", "https://bob:s3cret@")
+    )
+
+    (status,) = catalog_auth_stub.calls()
+    assert status["argv"] == [*TOOL_PREFIX, "status", "--json", "--url", REMOTE_URL]
+    assert "s3cret" not in check.warning(SERVICE_URL)
+
+
+def test_git_environment_without_uv_adds_nothing(monkeypatch: pytest.MonkeyPatch):
+    def no_uv() -> str:
+        raise FileNotFoundError("no uv")
+
+    monkeypatch.setattr(git_credential, "_uv_bin", no_uv)
+
+    assert git_environment() == {}
+
+
+def test_a_config_failure_other_than_unset_stops_registration():
+    added = []
+
+    class FailingGit:
+        def config(self, *args: str) -> None:
+            if "--unset-all" in args:
+                # 3: an invalid config file, unlike 5 (the key was not set)
+                raise GitCommandError(["git", "config", *args], 3)
+            added.append(args)
+
+    repo = SimpleNamespace(git=FailingGit())
+
+    with pytest.raises(GitCommandError):
+        git_credential.register_helper(repo, SERVICE_URL)
+    assert added == []
 
 
 def test_no_helper_while_the_catalog_token_is_set(
@@ -375,6 +466,18 @@ def test_the_clone_only_helper_is_not_written_into_the_clone(
         if line.startswith("credential.")
     }
     assert helper_keys == {HELPER_KEY.lower(), f"credential.{SERVICE_URL}.usehttppath"}
+
+
+def test_the_clone_only_helper_does_not_outlive_the_clone(
+    tmp_path: Path, hosted_origin: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _status_answer(monkeypatch, SERVICE_URL, True)
+
+    catalog = Catalog.clone_from(REMOTE_URL, tmp_path / "clone")
+
+    assert not any(
+        key.startswith("GIT_CONFIG_") for key in catalog.repo.git.environment()
+    )
 
 
 def test_a_clone_from_a_path_asks_nothing(

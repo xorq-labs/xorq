@@ -902,7 +902,10 @@ class Catalog:
             name = Path(urlparse(url).path).stem
             repo_path = cls.name_to_repo_path(name)
         environment, sign_in_check = clone_environment(url)
-        repo = Repo.clone_from(url, repo_path, env=environment)
+        Repo.clone_from(url, repo_path, env=environment)
+        # GitPython keeps env= on the Repo clone_from returns; a fresh one
+        # leaves the clone-only helper with the clone
+        repo = Repo(repo_path)
 
         # pointer backend detection: content_store.yaml in cloned repo
         content_store_path = Path(repo_path) / CONTENT_STORE_YAML

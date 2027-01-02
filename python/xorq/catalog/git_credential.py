@@ -16,7 +16,7 @@ import shlex
 import subprocess
 import warnings
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from attr import frozen
 from git import Repo
@@ -99,6 +99,20 @@ def _is_http(url: str) -> bool:
     return urlsplit(url).scheme in ("http", "https")
 
 
+def _without_userinfo(url: str) -> str:
+    """*url* with any ``user:password@`` removed.
+
+    The tool matches a URL on scheme, host, port and path only
+    (docs/contract-v1.md, "Matching a URL to a service"), so this changes no
+    answer; it keeps a password out of the tool's argv and xorq's warnings.
+    """
+    parts = urlsplit(url)
+    if "@" not in parts.netloc:
+        return url
+    host = parts.netloc.rpartition("@")[2]
+    return urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
+
+
 def _helper_entries(service_url: str) -> tuple[tuple[str, str], ...]:
     section = f"credential.{service_url}"
     return (
@@ -164,12 +178,19 @@ def check_sign_in(git_url: str) -> SignInCheck:
     """Ask the tool whether anyone is signed in for *git_url*.
 
     Never raises for the tool's failures, uv's, or the outer bound: each
-    becomes the check's ``failure``.
+    becomes the check's ``failure``. Userinfo in *git_url* is neither sent to
+    the tool nor named in the check.
     """
+    git_url = _without_userinfo(git_url)
     try:
         args = (_uv_bin(), *TOOL_RUN_ARGS, "status", "--json", "--url", git_url)
         result = subprocess.run(
-            args, capture_output=True, text=True, timeout=STATUS_TIMEOUT_SECONDS
+            args,
+            capture_output=True,
+            text=True,
+            # uv's or the tool's bytes need not be UTF-8
+            errors="replace",
+            timeout=STATUS_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
         return SignInCheck(
