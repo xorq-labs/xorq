@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798852233888,
+  "lastUpdate": 1798890355817,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -120798,6 +120798,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.14662671720828382",
             "extra": "mean: 1.378509884399989 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c8f7b407d891afebfced4692315051e808cbcf4c",
+          "message": "feat(catalog): get catalog tokens from the credential command (#2858)\n\n## What\n\nThe hosted blob client (`PresignedContentStore`) gets catalog tokens by\nrunning a credential command instead of reading only\n`XORQ_CATALOG_TOKEN`. xorq never mints a token itself.\n\n- **Command.** `$XORQ_CATALOG_CREDENTIAL_COMMAND` (split with `shlex`),\nor by default xorq's own uv: `[uv.find_uv_bin(), \"tool\", \"run\",\n\"--from\", \"xorq-catalog-auth>=0.1.0\", \"xorq-catalog-auth\"]`, with `token\n--service-url U --catalog-id ID --scope read|write [--fresh]` appended.\nThe default needs nothing on `PATH`.\n- **Precedence.** An explicitly set `XORQ_CATALOG_CREDENTIAL_COMMAND`\nbeats `XORQ_CATALOG_TOKEN`; with it unset, `XORQ_CATALOG_TOKEN` beats\nthe default command. The variable exported as an empty or\nwhitespace-only string counts as unset. While it is unset, the\n`XORQ_CATALOG_TOKEN` path (CI) is unchanged, anonymous retry included.\n- **Reading the answer**, per the xorq-catalog-auth contract v1\n(`docs/contract-v1.md` in xorq-labs/xorq-catalog-auth): exit 0 with\n`{\"version\": 1, \"token\", \"expires_at\"}`; a non-zero exit with the tool's\nerror object is the tool's (2 = tool too old, naming the floor; 3 = not\nsigned in / registration / sign-in changed; 4 forbidden; 5 unreachable;\n6 catalog not found; 7 lock timed out; anything else, a malformed answer\nor a `version` other than 1 is a hard failure carrying the tool's\nstderr); a failure **without** the object came from uv and means \"tool\nunavailable\". Stdout nested past the interpreter's recursion limit reads\nas malformed.\n- **Soft vs hard.** Tool unavailable and exit 3 let a read go on\nanonymously (and a refused anonymous read names why no token was sent);\nwrites fail naming the cause. Every other outcome is a hard failure,\nwith no anonymous retry.\n- **Cache and retry.** Tokens are cached in memory per (command,\nservice, catalog, scope) until the tool's `expires_at`. \"Tool\nunavailable\" is remembered per content store and (command, scope), so a\nfetch runs a failing uv once, not once per 10-blob batch; \"not signed\nin\" is asked again each time, since a sign-in may happen meanwhile. A\nminted token the service refuses with 401 is asked for once more with\n`--fresh`; a second 401 fails. If that `--fresh` call answers not signed\nin or unavailable, a read retries anonymously, as a user who never\nsigned in would, and a write fails. A minted read token refused\notherwise (a second 401, or 403) gets no anonymous retry. The token and\nthe tool's raw stdout are left out of the attrs reprs.\n- **Outer bound.** The command runs in its own process group and is\nkilled after 360 s (above the tool's 260 s), so a tool hanging under uv\ncannot hold the pipes open; the error includes the stderr read back\nafter the kill. A descendant that left the group and still holds the\npipes makes that read time out after 5 s; the error then carries the\nstderr read before the timeout. Any other exception while waiting\n(Ctrl-C included, which no longer reaches the group from the terminal)\nkills the group too. A signal that terminates xorq (SIGTERM from\n`timeout`, a CI cancel, a supervisor) does not reach the command, which\nruns on until the tool's own 260 s bound; xorq, as a library, installs\nno handler for that (named in a comment beside `start_new_session`).\n- **A command that cannot start** (a mistyped\n`XORQ_CATALOG_CREDENTIAL_COMMAND`) is a hard failure, not \"unavailable\":\na read does not go anonymous past a misconfiguration. \"Tool unavailable\"\nis xorq's own uv missing, or a command that ran and failed without the\ntool's error object (uv unable to fetch the tool).\n\n`python/xorq/catalog/credential_tool.py` holds the floor (`TOOL_FLOOR`),\n`TOOL_REQUIREMENT`, the `uv tool run` arguments (`TOOL_RUN_ARGS`) and\n`default_command()`, so git's helper line can be built from the same\narguments: `\"!uv \" + shlex.join(TOOL_RUN_ARGS) + \" git-credential\"`.\n\n## Behaviour change to note\n\nWith neither variable set, hosted reads and writes now run `uv tool run\n--from 'xorq-catalog-auth>=0.1.0' ...`, which fetches the tool from PyPI\non first use. No release of xorq-catalog-auth exists yet, so until one\ndoes, that call fails as \"tool unavailable\": reads go anonymous as\nbefore, and a write fails naming that cause instead of\n\"XORQ_CATALOG_TOKEN is required\". **The floor `0.1.0` must not exceed\nthe tool's first release version, and the name must be taken on PyPI\nbefore an xorq release ships this.**\n\nNot in this PR: `access-token`, `status --json` at clone time, git\nhelper registration, `xorq catalog login`/`logout`, the how-to.\n\n## Tests\n\nAll against a stub credential command set through\n`XORQ_CATALOG_CREDENTIAL_COMMAND` (a Python script answering from a plan\nfile); no network. An autouse fixture in\n`python/xorq/catalog/tests/conftest.py` makes the default command\nunavailable to every in-process catalog test. It patches the running\ninterpreter only: a test that started xorq in a subprocess would run the\nreal default. No hosted-store test does that today.\n\n- `test_credential_tool.py`: the default argv and the helper-line\nrendering, an empty or blank command variable read as unset, every\noutcome row of the contract (the token's empty, length, DEL and\nnon-ASCII bounds, an error object whose `version` is `true`, stdout\nnested past the recursion limit), caching apart by each key component\n(command, service, catalog, scope), expiry at exactly `expires_at`,\n`--fresh` (including one replacing a token cached while it ran), a\ncommand that cannot start, stdin closed, stderr truncated to its end,\nreprs without the token, the test helper `_gone` reading a live process\nas not gone (so the kill tests can fail), the outer bound raising the\nhard error and killing the stub's grandchild (asserted gone, since the\nstderr match alone passes without the kill), the drain timeout keeping\nthe stderr already read when a grandchild left the group (and, with none\nread, raising the hard error with no stderr suffix), and killing a group\nalready gone. The outer-bound and interrupt tests skip where `/proc` is\nabsent.\n- `test_presigned_content_store.py`: precedence both ways, the default\ncommand, the `--fresh` retry (on a read, and on an upload whose write\ntoken is refused at completion, re-minted for write scope), no anonymous\nretry after a refused minted token, reads anonymous / writes failing\nwhen unavailable or signed out, a hard failure stopping a read before\nany request, \"unavailable\" run once per store across two batches while\n\"not signed in\" is asked per batch, that memo asking again for a\ndifferent command or scope, a read going anonymous and a write failing\nwhen the `--fresh` re-mint has no token, a private read whose anonymous\nretry is then refused too (reporting the anonymous refusal's status, why\nno token was sent, and the first 401), and an empty command variable\nleaving `XORQ_CATALOG_TOKEN` in charge. One existing test's expected\nmessage changed (`XORQ_CATALOG_TOKEN is required` -> `credential tool is\nunavailable`).\n\nEach of 16 clauses (process-group kill, killpg, kill on interrupt, both\nprecedence directions, no anonymous retry for minted tokens, the 401\n`--fresh` retry, the cache, its expiry, a late answer not replacing a\nfresh token, start failure = hard, no-object = unavailable, exit 3 soft,\nthe version check, the HTTP-token check, exit 2 = too old) was broken\nalone and the test meant to pin it was seen failing (run by the author,\nnot independently re-run). Three more probes, at this PR's head, each on\n`pytest python/xorq/catalog/tests/test_credential_tool.py\npython/xorq/catalog/tests/test_presigned_content_store.py -k <test>`:\n- outer bound hard: `raise CredentialCommandError(` -> `raise\nCredentialUnavailableError(` on the timeout arm (matched once): caught,\n`assert not isinstance(... CredentialUnavailableError)`.\n- completion retry:\n`self._authorized_post(f\"uploads/{upload_id}/complete\", ...)` ->\n`self._control_post(...)` (matched once): caught,\n`CatalogServiceHTTPError: ... HTTP status 401 (unauthorized)`.\n- re-mint scope: `self._resolve_token(scope, fresh=True)` ->\n`self._resolve_token(\"read\", fresh=True)` (matched once): caught,\n`['--scope', 'read', '--fresh'] != ['--scope', 'write', '--fresh']`.\n\nA structural review hand-picked 76 mutants over `credential_tool.py` and\nthe content-store changes (no mechanical generator ran); 59 were killed\nand 17 survived. Three of the survivors are killed by the probes above.\nThe rest are handled by the round's decisions. The probes below were run\nat the commit that acts on those decisions, each breaking one change\nalone, with `pytest -x python/xorq/catalog/tests/test_credential_tool.py\npython/xorq/catalog/tests/test_presigned_content_store.py`; every one\nwas caught, by the test named (run by the author, not independently\nre-run):\n- \"unavailable\" memo deleted: `[unavailable-once]` of\n`test_an_unavailable_tool_is_run_once_per_store`; memo also catching\n\"not signed in\": its `[not-signed-in-every-batch]`.\n- anonymous retry after a soft `--fresh` answer disabled:\n`test_a_read_goes_anonymous_when_the_fresh_mint_has_no_token[not-signed-in]`;\nenabled for writes too:\n`test_a_write_fails_when_the_fresh_mint_has_no_token`.\n- command, service or catalog dropped from the cache key:\n`test_each_cache_key_component_is_cached_apart[command|service|catalog]`.\n- a blank command counted as set:\n`test_an_empty_configured_command_is_unset[blank]`; the old precedence\ntest (`CREDENTIAL_COMMAND_ENV in environ`):\n`test_an_empty_credential_command_leaves_the_explicit_token_in_charge`.\n- drain timeout dropping stderr:\n`test_the_drain_timeout_keeps_the_stderr_already_read`.\n- token empty allowed: `[token-empty]`; no upper length:\n`[token-too-long]`; `<=` to `<` on the length:\n`test_a_token_at_the_length_limit_is_accepted`; no upper character\nbound: `[token-del-character]`; error-object version int check dropped:\n`[error-object-version-true]` (all of\n`test_outcomes_are_read_per_the_contract`).\n- stderr not truncated: `test_a_long_stderr_keeps_its_end`; cache `<` to\n`<=`: `test_a_token_at_its_expiry_is_asked_for_again`;\n`ProcessLookupError` handler removed:\n`test_killing_a_group_already_gone_is_quiet`; `stdin=DEVNULL` removed:\n`test_the_command_gets_no_stdin`; `fresh or` dropped from the cache\nstore: `test_a_fresh_token_replaces_one_cached_while_it_was_minted`.\n- `RecursionError` not caught: `[nested-past-the-recursion-limit]`;\n`repr=False` removed on the token or on stdout:\n`test_reprs_do_not_carry_the_token`.\n\nA second structural review round hand-picked 56 more mutants over the\ncommits acting on those decisions (no generator ran); 48 were killed and\n8 survived. Five probes at the commit acting on that round, each\nbreaking one clause alone (the replaced text seen matching once), run\nwith `pytest <file>::<test>`; every one was caught (run by the author; a\nlater review re-ran them and each reproduced with the quoted failure):\n- timeout arm `_kill_group(process)` -> `pass`:\n`test_the_outer_bound_kills_the_command_and_its_children` fails, `assert\nFalse` where `False = _gone(<pid>)`.\n- timeout arm `_kill_group(process)` -> `process.kill()` (leader only):\nthe same test fails the same way.\n- anonymous-retry failure re-raised bare instead of wrapped:\n`test_a_refused_anonymous_read_after_the_fresh_mint_reports_all_three`\nfails, `assert '; not signed in to ' in 'catalog service request failed\nwith HTTP status 403 (forbidden)'`.\n- that wrapper carrying the first refusal's `status`/`error_code`: the\nsame test fails, `assert 401 == 403`.\n- the test helper `_gone` not treating `ProcessLookupError` (a process\nexiting mid-read) as gone: `test_a_process_that_exits_mid_read_is_gone`\nfails with `ProcessLookupError`. The full suite hit this race once\nbefore the fix.\n\nThree more survivors are now pinned, each probed the same way:\n- the \"unavailable\" memo key without the command (`((), scope)`):\n`test_the_unavailable_memo_is_keyed_by_command_and_scope[command]`\nfails.\n  - that key without the scope (`(command, '')`): its `[scope]` fails.\n- the drain fallback reduced to `stderr = drain.stderr`:\n`test_the_drain_timeout_keeps_the_stderr_already_read[no-stderr]` fails\nwith `AttributeError: 'NoneType' object has no attribute 'decode'` in\n`_stderr_suffix`.\n\nOne survivor of that list remains (`>` to `>=` on the stderr\ntruncation); it is cosmetic.\n\nA later review hand-picked 31 mutants over the timeout and drain arms,\nthe anonymous-retry wrapper, the \"unavailable\" memo and the test helper\n`_gone` (30 run against both credential test files, 1 reasoned): 27\ncaught, 3 survived. Two are accepted as unpinned and named at the\nwrapper where it applies: its `retry_after=anonymous.retry_after` set to\n`None` (nothing reads it once `_control_post`'s retries are done) and\nits `from refused` changed to `from None` (the first 401 stays in the\nmessage). The third, `_gone` always answering True, is now caught:\n`return state == \"Z\"` -> `return True` fails\n`test_a_live_process_is_not_gone` with `assert not True`, while the\nouter-bound kill test alone still passed under it (run by the author).\nNo mechanical mutant generator was run for Python.\n\nAt this PR's head, `pytest --import-mode=importlib\npython/xorq/catalog/tests -m \"not slow\" -q -n 8` (CI's catalog job\nfilter): 2331 passed.\n\n## Known limits\n\n- \"Not signed in\" is not cached: each blob batch (10 blobs) runs the\ncommand again. \"Unavailable\" is cached per store, because it is not\nalways fast: the reviewer ran uv 0.11.14 with a scratch cache against a\nstand-in package index and measured 0.1 s when the index answers 404\n(today's state, no release), 4.77 s when it refuses connections, and\n49.2 s when packets are dropped. An unreachable index now costs that\nonce per store rather than per batch. Real PyPI was not measured. The\nmemo is kept per (command, scope), covers write scope as well as reads,\nand never expires: after a failed write-scope run, every later write\nthrough that store (one `Catalog` object) with the same command fails\nwith the stored reason, and after a failed read-scope run reads of a\nprivate catalog stay anonymous, even once the tool works again; only a\nnew store or a different command asks again.\n- A signal that terminates xorq leaves the credential command running\nuntil the tool's own bound (see Outer bound).\n- In `rebase`, a hard credential failure (forbidden, tool too old, a bad\ncommand) is a `ContentStoreError` and maps to the retryable\n`UNREACHABLE` outcome in `fetch_archive`'s `except (ContentStoreError,\nOSError)`, as a 403 already did before this PR; left unchanged here.\n- The cache is keyed by command, service, catalog and scope, not by\nsigned-in identity: after a logout and a sign-in as someone else in one\nprocess, the old token is used until it expires or is refused (a 401\nthen mints with `--fresh`).\n- After a refused token's `--fresh` call answers not signed in, the\nrefused token stays cached: each later batch sends it, is refused with\n401, runs `--fresh` and then reads anonymously, until the token's\n`expires_at`.\n- The not-signed-in hint names the raw `uv tool run ... login` command;\n`xorq catalog login` does not exist yet.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T06:40:34-05:00",
+          "tree_id": "1c5ce9d891ac3116ff4f4c0efc9f18c7c3eb60a3",
+          "url": "https://github.com/xorq-labs/xorq/commit/c8f7b407d891afebfced4692315051e808cbcf4c"
+        },
+        "date": 1798890349234,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 10.836392364803654,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004970090781248904",
+            "extra": "mean: 92.28163454545779 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.686421739474161,
+            "unit": "iter/sec",
+            "range": "stddev: 0.031537811923479354",
+            "extra": "mean: 271.26576140000793 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.1067142139926556,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09367687972755004",
+            "extra": "mean: 903.5756362000029 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.607477301029438,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03573669342001171",
+            "extra": "mean: 277.2020214000065 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.948792990729476,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008432994594218875",
+            "extra": "mean: 253.24194059999738 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.1565453841311433,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03818335468338039",
+            "extra": "mean: 316.80203460000484 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 277.75263931383824,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004306242842083587",
+            "extra": "mean: 3.6003258239792277 msec\nrounds: 392"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 6.279766851301689,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0742174522112253",
+            "extra": "mean: 159.24158072727127 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 34.54724131961941,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008928266816864311",
+            "extra": "mean: 28.945871270829926 msec\nrounds: 48"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 18.821719125533043,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005602446147589087",
+            "extra": "mean: 53.13010960000071 msec\nrounds: 20"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 33.94888892925101,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005756849060632461",
+            "extra": "mean: 29.45604499999942 msec\nrounds: 39"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 13.828132471910642,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01078278969884446",
+            "extra": "mean: 72.31634510526419 msec\nrounds: 19"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 10.791910088930104,
+            "unit": "iter/sec",
+            "range": "stddev: 0.014082333019253677",
+            "extra": "mean: 92.66200253333825 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 8.009203972169068,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02317699799320601",
+            "extra": "mean: 124.85635320000199 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 5.917872003971251,
+            "unit": "iter/sec",
+            "range": "stddev: 0.031743643326712125",
+            "extra": "mean: 168.97966014285868 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 6.2349393203635275,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0070569376676759945",
+            "extra": "mean: 160.38648471428831 msec\nrounds: 7"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.4187560284164453,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03812813674900813",
+            "extra": "mean: 292.5040545999991 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.644610406330869,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04690907742675877",
+            "extra": "mean: 274.3777492000106 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.2095763522562053,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06055282161828105",
+            "extra": "mean: 452.57544460000076 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.5227821710818907,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02406792345227754",
+            "extra": "mean: 396.38777039999127 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 2.003725267508489,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06408154158049507",
+            "extra": "mean: 499.0704146000212 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.9695272017639138,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06998047221326835",
+            "extra": "mean: 507.7360694000049 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.6647419314443428,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07358799031774015",
+            "extra": "mean: 600.693705800029 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.486325489356497,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10419411675178654",
+            "extra": "mean: 672.8001417999963 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.3009972990726495,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0893260686739172",
+            "extra": "mean: 768.6411037999846 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.8066217348913293,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1535369558074236",
+            "extra": "mean: 1.2397384755999952 sec\nrounds: 5"
           }
         ]
       }
