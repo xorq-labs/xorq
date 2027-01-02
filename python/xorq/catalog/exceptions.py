@@ -24,6 +24,21 @@ class ContentStoreCapabilityError(ContentStoreError):
     """Raised when a content-store operation is unsupported."""
 
 
+class CredentialCommandError(ContentStoreError):
+    """Raised when the credential command gave no catalog token: a hard failure."""
+
+
+class CredentialUnavailableError(CredentialCommandError):
+    """Raised when there is no token to be had: uv could not fetch the tool,
+    or nobody is signed in. A read may go on anonymously. A configured command
+    that cannot be started raises the parent class instead."""
+
+
+class CredentialToolUnavailableError(CredentialUnavailableError):
+    """Raised when the credential tool could not be run at all: uv was not
+    found, or it failed with no error object from the tool."""
+
+
 class CatalogServiceHTTPError(ContentStoreError):
     """Raised when the hosted catalog service returns an HTTP error status.
 

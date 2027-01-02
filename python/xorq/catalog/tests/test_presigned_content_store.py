@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import pickle
+import shlex
 import threading
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,7 @@ from git import Repo
 from git.cmd import Git
 
 import xorq.api as xo
+import xorq.catalog.credential_tool as credential_tool
 from xorq.catalog.backend import _FETCH_BATCH_SIZE, GitPointerBackend
 from xorq.catalog.catalog import Catalog, CatalogAlias, CatalogEntry
 from xorq.catalog.constants import CONTENT_STORE_YAML
@@ -42,7 +44,9 @@ from xorq.catalog.exceptions import (
     ContentIntegrityError,
     ContentStoreCapabilityError,
     ContentStoreError,
+    CredentialCommandError,
 )
+from xorq.catalog.tests.conftest import StubCredentialTool
 
 
 CATALOG_ID = "11111111-1111-4111-8111-111111111111"
@@ -83,6 +87,7 @@ class _ServiceState:
     control_error_repeats: int = 1
     control_error_retry_after: str | None = None
     rejected_authorizations: dict[str, tuple[int, str]] = field(factory=dict)
+    rejected_completion_authorizations: dict[str, tuple[int, str]] = field(factory=dict)
     redirect_download: bool = False
     redirect_was_followed: bool = False
     max_batch_size: int | None = None
@@ -158,9 +163,12 @@ class _HostedBlobHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         body = self._json_body()
         self._record_control(body)
-        rejection = self.state.rejected_authorizations.get(
-            self.headers.get("authorization", "")
-        )
+        rejections = (
+            self.state.rejected_completion_authorizations
+            if self.path.endswith("/complete")
+            else {}
+        ) | self.state.rejected_authorizations
+        rejection = rejections.get(self.headers.get("authorization", ""))
         if rejection is not None:
             status, error = rejection
             self._send_json(status, {"error": error})
@@ -888,6 +896,462 @@ def test_public_download_does_not_retry_other_auth_failures_anonymously(
         for _, authorization, _ in hosted_blob_service.state.control_requests
     ] == [f"Bearer {token}"] * attempts
     assert hosted_blob_service.state.object_requests == []
+
+
+def _public_object(
+    service: _ServiceFixture, content: bytes = b"hosted content"
+) -> ContentSpec:
+    sha256 = _digest(content)
+    service.state.objects[sha256] = content
+    return ContentSpec(compute_content_key(CATALOG_ID, sha256), sha256, len(content))
+
+
+def _download(service: _ServiceFixture, spec: ContentSpec, destination: Path) -> None:
+    _store(service).get(spec.key, destination, sha256=spec.sha256, size=spec.size)
+
+
+def _authorizations(service: _ServiceFixture) -> list[str | None]:
+    return [authorization for _, authorization, _ in service.state.control_requests]
+
+
+def test_upload_takes_a_write_token_from_the_credential_command_over_the_explicit_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    _set_token(monkeypatch, hosted_blob_service, "explicit-token")
+    stub_credential_tool.answer_token("minted-write-token")
+    content = b"uploaded with a minted token"
+    sha256 = _digest(content)
+    source = tmp_path / "source.zip"
+    source.write_bytes(content)
+
+    assert _store(hosted_blob_service).ensure_present(
+        compute_content_key(CATALOG_ID, sha256), source, sha256=sha256
+    )
+
+    assert _authorizations(hosted_blob_service) == ["Bearer minted-write-token"] * 2
+    # one call: the token is cached in memory for the completion
+    assert stub_credential_tool.calls() == [
+        [
+            "token",
+            "--service-url",
+            hosted_blob_service.url,
+            "--catalog-id",
+            CATALOG_ID,
+            "--scope",
+            "write",
+        ]
+    ]
+
+
+def test_a_write_token_refused_at_completion_is_minted_once_more_for_write(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    # accepted at the announce, refused once the PUT is done, as when the
+    # token expires or is revoked during a long transfer
+    stub_credential_tool.answer_token("first-write-token", "fresh-write-token")
+    hosted_blob_service.state.rejected_completion_authorizations[
+        "Bearer first-write-token"
+    ] = (401, "unauthorized")
+    content = b"completed with a fresh token"
+    sha256 = _digest(content)
+    source = tmp_path / "source.zip"
+    source.write_bytes(content)
+
+    assert _store(hosted_blob_service).ensure_present(
+        compute_content_key(CATALOG_ID, sha256), source, sha256=sha256
+    )
+
+    assert _authorizations(hosted_blob_service) == [
+        "Bearer first-write-token",
+        "Bearer first-write-token",
+        "Bearer fresh-write-token",
+    ]
+    assert [call[-3:] for call in stub_credential_tool.calls()] == [
+        [CATALOG_ID, "--scope", "write"],
+        ["--scope", "write", "--fresh"],
+    ]
+
+
+def test_explicit_token_beats_the_default_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted_blob_service: _ServiceFixture,
+) -> None:
+    def default_command() -> tuple[str, ...]:
+        raise AssertionError("the default command must not run")
+
+    monkeypatch.setattr(credential_tool, "default_command", default_command)
+    _set_token(monkeypatch, hosted_blob_service, "explicit-token")
+    spec = _public_object(hosted_blob_service)
+
+    _download(hosted_blob_service, spec, tmp_path / "download.zip")
+
+    assert _authorizations(hosted_blob_service) == ["Bearer explicit-token"]
+
+
+def test_download_runs_the_default_command_when_nothing_is_configured(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    monkeypatch.delenv(credential_tool.CREDENTIAL_COMMAND_ENV)
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
+    monkeypatch.setattr(
+        credential_tool,
+        "default_command",
+        lambda: tuple(shlex.split(stub_credential_tool.command)),
+    )
+    stub_credential_tool.answer_token("default-read-token")
+    spec = _public_object(hosted_blob_service)
+
+    _download(hosted_blob_service, spec, tmp_path / "download.zip")
+
+    assert _authorizations(hosted_blob_service) == ["Bearer default-read-token"]
+    assert stub_credential_tool.calls()[0][-1] == "read"
+
+
+def test_a_minted_token_refused_with_401_is_minted_once_more_with_fresh(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    stub_credential_tool.answer_token("revoked-token", "fresh-token")
+    hosted_blob_service.state.rejected_authorizations["Bearer revoked-token"] = (
+        401,
+        "unauthorized",
+    )
+    spec = _public_object(hosted_blob_service)
+    destination = tmp_path / "download.zip"
+
+    _download(hosted_blob_service, spec, destination)
+
+    assert destination.read_bytes() == b"hosted content"
+    assert _authorizations(hosted_blob_service) == [
+        "Bearer revoked-token",
+        "Bearer fresh-token",
+    ]
+    assert [call[-1] for call in stub_credential_tool.calls()] == ["read", "--fresh"]
+
+
+def test_a_fresh_token_refused_too_fails_without_an_anonymous_retry(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    stub_credential_tool.answer_token("first-token", "second-token")
+    for token in ("first-token", "second-token"):
+        hosted_blob_service.state.rejected_authorizations[f"Bearer {token}"] = (
+            401,
+            "unauthorized",
+        )
+    spec = _public_object(hosted_blob_service)
+
+    with pytest.raises(CatalogServiceHTTPError, match="freshly minted"):
+        _download(hosted_blob_service, spec, tmp_path / "download.zip")
+
+    assert _authorizations(hosted_blob_service) == [
+        "Bearer first-token",
+        "Bearer second-token",
+    ]
+
+
+def test_a_forbidden_minted_read_token_gets_no_anonymous_retry(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    stub_credential_tool.answer_token("read-token")
+    hosted_blob_service.state.rejected_authorizations["Bearer read-token"] = (
+        403,
+        "forbidden",
+    )
+    spec = _public_object(hosted_blob_service)
+
+    with pytest.raises(CatalogServiceHTTPError, match="403"):
+        _download(hosted_blob_service, spec, tmp_path / "download.zip")
+
+    assert _authorizations(hosted_blob_service) == ["Bearer read-token"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "cause"),
+    (
+        pytest.param(
+            {"exit": 1, "stderr": "offline"}, "unavailable", id="tool-unavailable"
+        ),
+        pytest.param(
+            {
+                "exit": 3,
+                "stdout": json.dumps(
+                    {"version": 1, "error": {"code": "not_signed_in"}}
+                ),
+            },
+            "not signed in",
+            id="not-signed-in",
+        ),
+    ),
+)
+def test_reads_go_anonymous_and_writes_fail_without_a_token(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+    answer: dict[str, Any],
+    cause: str,
+) -> None:
+    stub_credential_tool.answer(answer)
+    spec = _public_object(hosted_blob_service)
+    destination = tmp_path / "download.zip"
+
+    _download(hosted_blob_service, spec, destination)
+
+    assert destination.read_bytes() == b"hosted content"
+    assert _authorizations(hosted_blob_service) == [None]
+
+    with pytest.raises(ContentStoreError, match=cause):
+        _store(hosted_blob_service).preflight_write()
+    assert len(hosted_blob_service.state.control_requests) == 1
+
+
+_NOT_SIGNED_IN = {
+    "exit": 3,
+    "stdout": json.dumps({"version": 1, "error": {"code": "not_signed_in"}}),
+}
+
+
+def _public_objects(
+    service: _ServiceFixture, tmp_path: Path, count: int
+) -> list[tuple[ContentSpec, Path]]:
+    return [
+        (
+            _public_object(service, f"archive-{index}".encode()),
+            tmp_path / f"{index}.zip",
+        )
+        for index in range(count)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("answer", "calls"),
+    (
+        pytest.param({"exit": 1, "stderr": "offline"}, 1, id="unavailable-once"),
+        pytest.param(_NOT_SIGNED_IN, 2, id="not-signed-in-every-batch"),
+    ),
+)
+def test_an_unavailable_tool_is_run_once_per_store(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+    answer: dict[str, Any],
+    calls: int,
+) -> None:
+    # with the index unreachable each failed uv run costs seconds; a sign-in
+    # may happen while the store lives, so that answer is asked again
+    stub_credential_tool.answer(answer)
+    objects = _public_objects(hosted_blob_service, tmp_path, 11)  # two batches
+
+    _store(hosted_blob_service).get_many(objects)
+
+    assert _authorizations(hosted_blob_service) == [None, None]
+    assert len(stub_credential_tool.calls()) == calls
+
+
+@pytest.mark.parametrize(
+    "changed",
+    (pytest.param("command", id="command"), pytest.param("scope", id="scope")),
+)
+def test_the_unavailable_memo_is_keyed_by_command_and_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+    changed: str,
+) -> None:
+    # a different command after one failed, or a write after a read failed,
+    # asks the tool again rather than reading the stored reason
+    stub_credential_tool.answer(
+        {"exit": 1, "stderr": "offline"},
+        {
+            "stdout": json.dumps(
+                {"version": 1, "token": "minted", "expires_at": 4102444800}
+            )
+        },
+    )
+    store = _store(hosted_blob_service)
+    if changed == "command":
+        with pytest.raises(ContentStoreError, match="credential tool is unavailable"):
+            store.preflight_write()
+        monkeypatch.setenv(
+            credential_tool.CREDENTIAL_COMMAND_ENV,
+            f"{stub_credential_tool.command} --another-command",
+        )
+    else:
+        spec = _public_object(hosted_blob_service)
+        store.get(spec.key, tmp_path / "read.zip", sha256=spec.sha256, size=spec.size)
+        assert _authorizations(hosted_blob_service) == [None]
+
+    store.preflight_write()
+
+    assert len(stub_credential_tool.calls()) == 2
+
+
+@pytest.mark.parametrize(
+    "answer",
+    (
+        pytest.param(_NOT_SIGNED_IN, id="not-signed-in"),
+        pytest.param({"exit": 1, "stderr": "offline"}, id="unavailable"),
+    ),
+)
+def test_a_read_goes_anonymous_when_the_fresh_mint_has_no_token(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+    answer: dict[str, Any],
+) -> None:
+    # as a user who never signed in would read a public catalog
+    stub_credential_tool.answer(
+        {
+            "stdout": json.dumps(
+                {"version": 1, "token": "revoked", "expires_at": 4102444800}
+            )
+        },
+        answer,
+    )
+    hosted_blob_service.state.rejected_authorizations["Bearer revoked"] = (
+        401,
+        "unauthorized",
+    )
+    spec = _public_object(hosted_blob_service)
+    destination = tmp_path / "download.zip"
+
+    _download(hosted_blob_service, spec, destination)
+
+    assert destination.read_bytes() == b"hosted content"
+    assert _authorizations(hosted_blob_service) == ["Bearer revoked", None]
+    assert [call[-1] for call in stub_credential_tool.calls()] == ["read", "--fresh"]
+
+
+def test_a_refused_anonymous_read_after_the_fresh_mint_reports_all_three(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    # a private catalog: the anonymous retry is refused as well
+    stub_credential_tool.answer(
+        {
+            "stdout": json.dumps(
+                {"version": 1, "token": "revoked", "expires_at": 4102444800}
+            )
+        },
+        _NOT_SIGNED_IN,
+    )
+    rejections = hosted_blob_service.state.rejected_authorizations
+    rejections["Bearer revoked"] = (401, "unauthorized")
+    rejections[""] = (403, "forbidden")
+    sha256 = _digest(b"private")
+
+    with pytest.raises(CatalogServiceHTTPError) as raised:
+        _store(hosted_blob_service).get(
+            compute_content_key(CATALOG_ID, sha256),
+            tmp_path / "private.zip",
+            sha256=sha256,
+            size=7,
+        )
+
+    # the anonymous refusal is the one reported, with why no token was sent
+    # and the refusal of the token that was
+    assert raised.value.status == 403
+    assert raised.value.error_code == "forbidden"
+    message = str(raised.value)
+    assert message.startswith("catalog service request failed with HTTP status 403")
+    assert "; not signed in to " in message
+    assert message.endswith(
+        "after catalog service request failed with HTTP status 401 (unauthorized)"
+    )
+    assert "revoked" not in message
+    assert _authorizations(hosted_blob_service) == ["Bearer revoked", None]
+
+
+def test_a_write_fails_when_the_fresh_mint_has_no_token(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    stub_credential_tool.answer(
+        {
+            "stdout": json.dumps(
+                {"version": 1, "token": "revoked", "expires_at": 4102444800}
+            )
+        },
+        _NOT_SIGNED_IN,
+    )
+    hosted_blob_service.state.rejected_authorizations["Bearer revoked"] = (
+        401,
+        "unauthorized",
+    )
+    content = b"never uploaded"
+    sha256 = _digest(content)
+    source = tmp_path / "source.zip"
+    source.write_bytes(content)
+
+    with pytest.raises(CatalogServiceHTTPError, match="401.*not signed in"):
+        _store(hosted_blob_service).ensure_present(
+            compute_content_key(CATALOG_ID, sha256), source, sha256=sha256
+        )
+    assert _authorizations(hosted_blob_service) == ["Bearer revoked"]
+
+
+def test_an_empty_credential_command_leaves_the_explicit_token_in_charge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted_blob_service: _ServiceFixture,
+) -> None:
+    monkeypatch.setenv(credential_tool.CREDENTIAL_COMMAND_ENV, "")
+    _set_token(monkeypatch, hosted_blob_service, "explicit-token")
+    spec = _public_object(hosted_blob_service)
+
+    _download(hosted_blob_service, spec, tmp_path / "download.zip")
+
+    assert _authorizations(hosted_blob_service) == ["Bearer explicit-token"]
+
+
+def test_a_refused_anonymous_read_names_why_no_token_was_sent(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    stub_credential_tool.answer(
+        {"exit": 3, "stdout": json.dumps({"version": 1, "error": {"code": "x"}})}
+    )
+    hosted_blob_service.state.rejected_authorizations[""] = (401, "unauthorized")
+    spec = _public_object(hosted_blob_service)
+
+    with pytest.raises(CatalogServiceHTTPError, match="401.*not signed in"):
+        _download(hosted_blob_service, spec, tmp_path / "download.zip")
+    assert len(stub_credential_tool.calls()) == 1
+
+
+def test_a_hard_credential_failure_stops_a_read_before_any_request(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    stub_credential_tool.answer(
+        {
+            "exit": 4,
+            "stdout": json.dumps({"version": 1, "error": {"code": "forbidden"}}),
+        }
+    )
+    spec = _public_object(hosted_blob_service)
+
+    with pytest.raises(CredentialCommandError, match="forbidden"):
+        _download(hosted_blob_service, spec, tmp_path / "download.zip")
+    assert hosted_blob_service.state.control_requests == []
 
 
 def test_upload_requires_an_explicit_token_service_scope(
@@ -2013,14 +2477,14 @@ def test_hosted_add_without_a_token_fails_before_reading_the_archive(
     backend.repo.index.commit("initial hosted config")
     catalog = Catalog(backend=backend)
 
-    with pytest.raises(ContentStoreError, match=f"{TOKEN_ENV} is required"):
+    with pytest.raises(ContentStoreError, match="credential tool is unavailable"):
         catalog.add(xo.memtable({"value": [1, 2, 3]}), sync=False)
     assert not backend.repo.is_dirty(untracked_files=True)
 
     source = tmp_path / "source.zip"
     source.write_bytes(b"content")
     target = Path(backend.repo.working_dir) / "entries" / "entry.zip"
-    with pytest.raises(ContentStoreError, match=f"{TOKEN_ENV} is required"):
+    with pytest.raises(ContentStoreError, match="credential tool is unavailable"):
         backend.stage_content(source, target)
     assert not target.exists()
     assert hosted_blob_service.state.control_requests == []
