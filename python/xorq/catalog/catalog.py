@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 import tempfile
 from configparser import NoOptionError, NoSectionError
 from contextlib import (
@@ -14,7 +13,7 @@ from contextlib import (
 from functools import cached_property, partial
 from pathlib import Path
 from subprocess import Popen
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 import attr
@@ -38,21 +37,12 @@ from git import (
 from git.exc import GitCommandError
 
 from xorq.catalog import constants as catalog_constants
-from xorq.catalog.annex import (
-    LOCAL_ANNEX,
-    Annex,
-    AnnexConfig,
-    AnnexError,
-    RemoteConfig,
-)
 from xorq.catalog.backend import (
     CatalogBackend,
-    GitAnnexBackend,
     GitBackend,
     GitPointerBackend,
 )
 from xorq.catalog.constants import (
-    ANNEX_BRANCH,
     CATALOG_YAML_NAME,
     CONTENT_STORE_YAML,
     MAIN_BRANCH,
@@ -89,17 +79,6 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
-
-
-def _check_backend_exclusive(
-    content_store_config: ContentStoreConfig | None,
-    annex: AnnexConfig | None | Literal[False],
-) -> None:
-    if content_store_config is not None and annex is not None:
-        raise ValueError(
-            "content_store_config and annex are mutually exclusive; "
-            "use one backend or the other"
-        )
 
 
 abspath = toolz.compose(Path.absolute, Path)
@@ -159,36 +138,6 @@ def _ensure_wheel_artifacts(build_dir, project_path=None):
 
 
 popen_shell = partial(Popen, shell=True)
-
-
-def _has_annex_branch(repo):
-    """Check whether a Repo has a git-annex branch (local or remote-tracking)."""
-    return any(ref.name.endswith(ANNEX_BRANCH) for ref in repo.refs)
-
-
-def _has_local_annex_branch(repo):
-    """Check whether a Repo has a local git-annex branch (i.e. a checked-out head)."""
-    return ANNEX_BRANCH in repo.heads
-
-
-def _try_resolve_annex_remote(repo_path, **remote_kwargs):
-    """Try to resolve and enable an annex remote, with graceful degradation.
-
-    Reads remote.log from the git-annex branch and resolves credentials
-    from embedded creds, env vars, and *remote_kwargs*.  Returns the
-    resolved ``RemoteConfig`` on success, or ``None`` if credentials are
-    unavailable or the remote cannot be enabled.
-    """
-    try:
-        tmp_annex = Annex.from_repo_path(repo_path)
-        rc = tmp_annex.resolve_remote_config(**remote_kwargs)
-        if rc is not None:
-            tmp_annex.enableremote(rc)
-            return rc
-    except (ValueError, AnnexError):
-        if remote_kwargs:
-            raise
-    return None
 
 
 def _parse_catalog_yaml_blob(blob):
@@ -294,9 +243,9 @@ class Catalog:
     """A git-backed registry for versioned build artifacts.
 
     A catalog is a git repository containing serialized xorq expressions
-    as content-addressed zip archives.  When backed by git-annex, cloning
-    downloads only metadata and artifact content is fetched on demand.
-    A plain-git backend stores archives as regular blobs.
+    as content-addressed zip archives.  A plain-git backend stores
+    archives as regular blobs; a pointer backend commits a pointer per
+    archive and keeps the bytes in a content store, fetched on demand.
 
     Construct via the classmethods ``from_name``, ``from_repo_path``,
     ``from_default``, ``clone_from``, or the dispatch helper ``from_kwargs``.
@@ -337,39 +286,6 @@ class Catalog:
     @property
     def catalog_yaml(self):
         return CatalogYAML(self.repo_path)
-
-    @property
-    def remote_config(self):
-        """The resolved remote config, or None.
-
-        On GitAnnexBackend catalogs, resolves from remote.log using the
-        credentials the Annex was constructed with (embedded, env vars,
-        or explicit kwargs passed at construction time).
-        """
-        annex = getattr(self.backend, "annex", None)
-        if annex is None:
-            return None
-        return annex.resolve_remote_config()
-
-    def set_remote_config(self, remote_config):
-        """Update the git-annex special remote configuration.
-
-        Calls ``enableremote`` to write the config to remote.log on the
-        git-annex branch.  Use ``catalog.remote_config`` to read it back.
-        """
-        Annex.from_repo_path(self.repo_path).enableremote(remote_config)
-
-    def embed_readonly(self, readonly_config):
-        """Embed read-only credentials into the git-annex branch.
-
-        Verifies that *readonly_config* cannot write to the bucket, then
-        sets ``embedcreds=yes`` and writes the config to remote.log.
-
-        Raises ``ValueError`` if the credentials have write access.
-        """
-        readonly_config.assert_readonly()
-        embed_config = attr.evolve(readonly_config, embedcreds="yes")
-        self.set_remote_config(embed_config)
 
     def _add_zip(self, path, sync=True, aliases=(), exist_ok=False):
         # should we enable not syncing?
@@ -481,7 +397,7 @@ class Catalog:
 
     @property
     def _git_remotes(self):
-        """Remotes that are real git remotes (have a fetch refspec), excluding annex special remotes."""
+        """Remotes that are real git remotes (have a fetch refspec)."""
         return tuple(r for r in self.repo.remotes if self._has_fetch_refspec(r))
 
     def _validated_git_remotes(self):
@@ -544,7 +460,7 @@ class Catalog:
         return tuple(map(Remote.fetch, self._validated_git_remotes()))
 
     def fetch_entries(self, *entries):
-        """Fetch annex content for the given entries in a single operation.
+        """Fetch archive content for the given entries in a single operation.
 
         Each element can be a ``CatalogEntry`` or a string (entry name).
         No-op for plain-git backends.
@@ -561,13 +477,12 @@ class Catalog:
     def push(self):
         """Push to the configured git remote after verifying consistency.
 
-        Pushes ``main``, then ``git-annex`` (if present). A branch with no
-        upstream yet is pushed with ``--set-upstream``. Both pushes are
-        always attempted — raises a single ``CatalogPushError`` listing
-        every rejection or transport failure across both. No-op when no
-        git remote is configured.
+        Pushes the active branch. A branch with no upstream yet is pushed
+        with ``--set-upstream``. Raises ``CatalogPushError`` listing every
+        rejection or transport failure. No-op when no git remote is
+        configured.
 
-        Returns ``()``, ``(main_result,)``, or ``(main_result, annex_result)``.
+        Returns ``()`` or ``(main_result,)``.
         """
         remotes = self._validated_git_remotes()
         if not remotes:
@@ -584,20 +499,9 @@ class Catalog:
         else:
             main_result = remote.push()
         failure_messages = _format_push_failures(main_result, remote.name)
-        if _has_local_annex_branch(self.repo):
-            annex_result = remote.push(ANNEX_BRANCH)
-            failure_messages += _format_push_failures(annex_result, remote.name)
-            results = (main_result, annex_result)
-        else:
-            logger.debug(
-                "skipping annex branch push: no local branch",
-                annex_branch=ANNEX_BRANCH,
-                repo_path=str(self.repo_path),
-            )
-            results = (main_result,)
         if failure_messages:
             raise CatalogPushError(f"push failed: {'; '.join(failure_messages)}")
-        return results
+        return (main_result,)
 
     def pull(self):
         """Fetch and merge from the catalog's git remote; raise on unmerged paths.
@@ -951,21 +855,10 @@ class Catalog:
     def _validate_content_store_config(
         repo_path: Path,
         content_store_config: ContentStoreConfig | None,
-        annex: AnnexConfig | None | Literal[False],
     ) -> None:
         content_store_path = repo_path / CONTENT_STORE_YAML
         if not content_store_path.exists():
             return
-        if isinstance(annex, AnnexConfig):
-            raise ValueError(
-                f"repo at {repo_path} uses the pointer backend "
-                f"({CONTENT_STORE_YAML} present); cannot use git-annex"
-            )
-        if annex is False:
-            raise ValueError(
-                f"repo at {repo_path} uses the pointer backend "
-                f"({CONTENT_STORE_YAML} present); cannot force plain git"
-            )
         if content_store_config is not None:
             config = ContentStoreConfig.from_yaml(content_store_path)
             passed = {
@@ -991,34 +884,20 @@ class Catalog:
         url,
         repo_path=None,
         check_consistency=True,
-        annex=None,
         content_store_config: ContentStoreConfig | None = None,
-        git_config=None,
-        **remote_kwargs,
     ):
         """Clone a catalog repo and detect the backend automatically.
 
-        *content_store_config* and *annex* are mutually exclusive.
         If the cloned repo contains a ``content_store.yaml``, the pointer
-        backend is used.  Otherwise *annex* controls the backend:
+        backend is used; otherwise plain git.
 
-        - ``None`` (default) — auto-detect.  If the cloned repo has a
-          ``git-annex`` branch, git-annex is initialised and the remote
-          is enabled when credentials are available (embedded, env vars,
-          or *remote_kwargs*).  Otherwise falls back to plain git.
-        - ``False`` — force plain git, even if the repo has a
-          ``git-annex`` branch.
-        - Any ``AnnexConfig`` instance — git-annex is initialised and
-          the remote is enabled if remote.log has a special remote
-          configured.
-
-        Content is **not** fetched eagerly; it is retrieved on demand
-        when ``entry.expr`` is accessed (via ``fetch_content``).
-        For S3 remotes without embedded credentials, the caller can
-        supply credentials via *remote_kwargs* or environment variables
-        (``XORQ_CATALOG_S3_*`` / ``XORQ_CONTENT_STORE_S3_*``).
+        On a pointer catalog, content is **not** fetched eagerly; it is
+        retrieved on demand when ``entry.expr`` is accessed (via
+        ``fetch_content``). Content-store credentials come from the
+        ``XORQ_CONTENT_STORE_S3_*`` environment variables: the backend is
+        built from the committed ``content_store.yaml``, and
+        *content_store_config* is only checked against it, secrets excluded.
         """
-        _check_backend_exclusive(content_store_config, annex)
         if repo_path is None:
             name = Path(urlparse(url).path).stem
             repo_path = cls.name_to_repo_path(name)
@@ -1030,7 +909,7 @@ class Catalog:
         if content_store_path.exists():
             try:
                 cls._validate_content_store_config(
-                    Path(repo_path), content_store_config, annex
+                    Path(repo_path), content_store_config
                 )
                 backend = GitPointerBackend.from_repo(repo)
                 catalog = cls(backend=backend)
@@ -1043,55 +922,7 @@ class Catalog:
                 raise
             return catalog
 
-        # annex=False → force plain git
-        if annex is False:
-            backend = GitBackend(repo=repo)
-            catalog = cls(backend=backend)
-            if check_consistency:
-                catalog.assert_consistency()
-            return catalog
-
-        # annex=None → auto-detect from git-annex branch
-        if annex is None:
-            if _has_annex_branch(repo):
-                annex = LOCAL_ANNEX
-            else:
-                backend = GitBackend(repo=repo)
-                catalog = cls(backend=backend)
-                if check_consistency:
-                    catalog.assert_consistency()
-                return catalog
-
-        if not isinstance(annex, AnnexConfig):
-            raise TypeError(
-                f"annex must be None, False, or an AnnexConfig; got {type(annex)}"
-            )
-
-        # apply local git config before annex init (e.g. allowed-ip-addresses)
-        if git_config:
-            for key, value in git_config.items():
-                result = subprocess.run(
-                    ["git", "config", key, value],
-                    cwd=repo_path,
-                    capture_output=True,
-                    text=True,
-                )
-                if result.returncode != 0:
-                    raise ValueError(
-                        f"git config {key}={value} failed: {result.stderr}"
-                    )
-        Annex.init_repo_path(repo_path)
-
-        # resolve remote config with graceful degradation
-        remote_config = annex if isinstance(annex, RemoteConfig) else None
-        if remote_config is not None:
-            Annex.from_repo_path(repo_path).enableremote(remote_config)
-        else:
-            remote_config = _try_resolve_annex_remote(repo_path, **remote_kwargs)
-
-        env = getattr(remote_config, "env", None)
-        annex_obj = Annex.from_repo_path(repo.working_dir, env=env)
-        backend = GitAnnexBackend(repo=repo, annex=annex_obj)
+        backend = GitBackend(repo=repo)
         catalog = cls(backend=backend)
         if check_consistency:
             catalog.assert_consistency()
@@ -1103,17 +934,13 @@ class Catalog:
         repo_path,
         init=None,
         check_consistency=True,
-        annex=None,
         content_store_config: ContentStoreConfig | None = None,
-        **remote_kwargs,
     ):
-        """Open or initialise a catalog; *content_store_config* and *annex* are mutually exclusive."""
-        _check_backend_exclusive(content_store_config, annex)
-        remote_config = annex if isinstance(annex, RemoteConfig) else None
+        """Open or initialise a catalog: pointer backend with a content store, else plain git."""
         init = not Path(repo_path).exists() if init is None else init
         if init:
             repo = cls.init_repo_path(
-                repo_path, annex=annex, content_store_config=content_store_config
+                repo_path, content_store_config=content_store_config
             )
         else:
             repo = Repo(repo_path)
@@ -1125,7 +952,6 @@ class Catalog:
                 cls._validate_content_store_config(
                     Path(repo_path),
                     None if init else content_store_config,
-                    annex,
                 )
             else:
                 # content_store_config provided but no committed content_store.yaml:
@@ -1148,47 +974,7 @@ class Catalog:
                 raise
             return catalog
 
-        # annex=False → force plain git
-        if annex is False:
-            backend = GitBackend(repo=repo)
-            catalog = cls(backend=backend)
-            if check_consistency:
-                catalog.assert_consistency()
-            return catalog
-
-        # annex=None → auto-detect from git-annex branch (existing repos only)
-        if annex is None:
-            if not init and _has_annex_branch(repo):
-                annex = LOCAL_ANNEX
-            else:
-                backend = GitBackend(repo=repo)
-                catalog = cls(backend=backend)
-                if check_consistency:
-                    catalog.assert_consistency()
-                return catalog
-
-        if not isinstance(annex, AnnexConfig):
-            raise TypeError(
-                f"annex must be None, False, or an AnnexConfig; got {type(annex)}"
-            )
-
-        if not init:
-            # ensure annex is initialized locally (e.g. after
-            # git submodule update --init, which clones but doesn't annex init)
-            Annex.init_repo_path(repo_path)
-            if remote_config is None:
-                # try to resolve remote config from remote.log + env vars;
-                # gracefully degrade to None when credentials/fields are
-                # unavailable (e.g. directory remote without env vars set)
-                remote_config = _try_resolve_annex_remote(repo_path, **remote_kwargs)
-            else:
-                # ensure the special remote is enabled locally (e.g. after
-                # git submodule add, which clones but doesn't enableremote)
-                Annex.from_repo_path(repo_path).enableremote(remote_config)
-
-        env = getattr(remote_config, "env", None)
-        annex_obj = Annex.from_repo_path(repo.working_dir, env=env)
-        backend = GitAnnexBackend(repo=repo, annex=annex_obj)
+        backend = GitBackend(repo=repo)
         catalog = cls(backend=backend)
         if check_consistency:
             catalog.assert_consistency()
@@ -1200,18 +986,14 @@ class Catalog:
         name,
         init=None,
         check_consistency=True,
-        annex=None,
         content_store_config: ContentStoreConfig | None = None,
-        **remote_kwargs,
     ):
         repo_path = cls.name_to_repo_path(name)
         return cls.from_repo_path(
             repo_path,
             init=init,
             check_consistency=check_consistency,
-            annex=annex,
             content_store_config=content_store_config,
-            **remote_kwargs,
         )
 
     @classmethod
@@ -1231,18 +1013,14 @@ class Catalog:
         cls,
         init=None,
         check_consistency=True,
-        annex=None,
         content_store_config: ContentStoreConfig | None = None,
-        **remote_kwargs,
     ):
         name = cls._resolve_default_name()
         return cls.from_name(
             name=name,
             init=init,
             check_consistency=check_consistency,
-            annex=annex,
             content_store_config=content_store_config,
-            **remote_kwargs,
         )
 
     @classmethod
@@ -1251,7 +1029,6 @@ class Catalog:
         root_repo,
         url,
         check_consistency=True,
-        annex=None,
         content_store_config: ContentStoreConfig | None = None,
     ):
         name = Path(urlparse(url).path).stem
@@ -1260,7 +1037,6 @@ class Catalog:
             url,
             repo_path,
             check_consistency=check_consistency,
-            annex=annex,
             content_store_config=content_store_config,
         )
         self.add_as_submodule(root_repo)
@@ -1273,7 +1049,6 @@ class Catalog:
         name,
         init=None,
         check_consistency=True,
-        annex=None,
         content_store_config: ContentStoreConfig | None = None,
     ):
         repo_path = Path(root_repo.working_dir).joinpath(cls.submodule_rel_path, name)
@@ -1281,7 +1056,6 @@ class Catalog:
             repo_path,
             init=init,
             check_consistency=check_consistency,
-            annex=annex,
             content_store_config=content_store_config,
         )
         self.add_as_submodule(root_repo)
@@ -1296,7 +1070,6 @@ class Catalog:
         root_repo=None,
         init=None,
         check_consistency=True,
-        annex=None,
         content_store_config: ContentStoreConfig | None = None,
     ):
         if isinstance(root_repo, (str, Path)):
@@ -1308,7 +1081,6 @@ class Catalog:
                         root_repo=root_repo,
                         url=url,
                         check_consistency=check_consistency,
-                        annex=annex,
                         content_store_config=content_store_config,
                     )
                 case (str(), None, None):
@@ -1316,7 +1088,6 @@ class Catalog:
                         root_repo=root_repo,
                         name=name,
                         check_consistency=check_consistency,
-                        annex=annex,
                         content_store_config=content_store_config,
                     )
                 case _:
@@ -1335,7 +1106,6 @@ class Catalog:
                     url=url,
                     repo_path=path,
                     check_consistency=check_consistency,
-                    annex=annex,
                     content_store_config=content_store_config,
                 )
         else:
@@ -1344,7 +1114,6 @@ class Catalog:
                     return cls.from_default(
                         init=init,
                         check_consistency=check_consistency,
-                        annex=annex,
                         content_store_config=content_store_config,
                     )
                 case (str(), None):
@@ -1352,7 +1121,6 @@ class Catalog:
                         name=name,
                         init=init,
                         check_consistency=check_consistency,
-                        annex=annex,
                         content_store_config=content_store_config,
                     )
                 case (None, str() | Path()):
@@ -1360,7 +1128,6 @@ class Catalog:
                         Path(path),
                         init=init,
                         check_consistency=check_consistency,
-                        annex=annex,
                         content_store_config=content_store_config,
                     )
                 case _:
@@ -1376,10 +1143,8 @@ class Catalog:
     def init_repo_path(
         repo_path: str | Path,
         bare: bool = False,
-        annex: AnnexConfig | None = None,
         content_store_config: ContentStoreConfig | None = None,
     ) -> Repo:
-        _check_backend_exclusive(content_store_config, annex)
         if content_store_config is not None and bare:
             raise ValueError("content_store_config is not supported with bare repos")
         repo_path = Path(repo_path)
@@ -1399,9 +1164,6 @@ class Catalog:
                     tmp.write_text("entries/*.zip\n")
                 repo.index.add([CONTENT_STORE_YAML, ".gitignore"])
             repo.index.commit("initial commit")
-            if isinstance(annex, AnnexConfig):
-                remote_config = annex if isinstance(annex, RemoteConfig) else None
-                Annex.init_repo_path(repo_path, remote_config=remote_config)
         except BaseException:
             shutil.rmtree(repo_path, ignore_errors=True)
             raise
@@ -1633,7 +1395,7 @@ class CatalogEntry:
     Prefer sidecar-backed properties (``metadata``, ``kind``, ``columns``,
     ``backends``, ``composed_from``, ``root_tag``) over ``expr`` /
     ``lazy_expr``.  The sidecar is always available; ``expr`` auto-fetches
-    annex content from the remote if not local.  See ADR-0003 for extension
+    archive content from the content store if not local.  See ADR-0003 for extension
     guidelines.
     """
 
@@ -1778,7 +1540,7 @@ class CatalogEntry:
         return self.exists() and self.is_content_local
 
     def fetch(self):
-        """Fetch this entry's annex content from the remote.
+        """Fetch this entry's archive content from the content store.
 
         No-op for plain-git backends.
         """
@@ -1786,9 +1548,11 @@ class CatalogEntry:
 
     @property
     def _exists_components(self):
-        # catalog_path may be an annex symlink pointing to content not yet
-        # available locally; exists / is_symlink handles that case.
-        # For the pointer backend, the tracked path is a .pointer file.
+        # For the pointer backend, the tracked path is a .pointer file and
+        # catalog_path may be absent until its content is fetched.
+        # is_symlink() counts a dangling symlink as present, so a catalog made
+        # by the symlink-based backend that ADR-2872 removed still opens as
+        # plain git (ADR-2872, Consequences: Negative).
         tracked = self.catalog.backend.entry_tracked_path(self.catalog_path)
         return {
             "has_metadata": self.metadata_path.exists(),
@@ -1809,7 +1573,7 @@ class CatalogEntry:
             .with_suffix(PREFERRED_SUFFIX)
         )
         if target.exists() and target.samefile(self.catalog_path):
-            # already there; replacing it would swap an annex symlink for a copy
+            # already there: the target is the tracked archive itself
             return target
         with atomic_write(target) as tmp:
             shutil.copy2(self.catalog_path, tmp)

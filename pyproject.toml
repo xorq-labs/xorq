@@ -25,7 +25,7 @@ only-include = ["python"]
 
 [project]
 name = "xorq"
-version = "0.5.4"
+version = "0.6.0"
 dependencies = [
     "attrs>=24.1.0; python_version >= '3.10' and python_version < '4.0'",
     "pyarrow>=18.0.0,<22; python_version >= '3.10' and python_version < '4.0'",
@@ -191,9 +191,6 @@ databricks = [
     "databricks-sql-connector>=3.0.0",
     "adbc-driver-manager>=1.0.0",
 ]
-annex = [
-    "git-annex>=10.20250220",
-]
 
 [dependency-groups]
 dev = [
@@ -352,7 +349,6 @@ markers = [
     "snapshot_check",
     "slow",
     "examples_remote: calls connect_examples(); ci-test-examples-remote runs these against the public server",
-    "annex: catalog tests that need the git-annex binary; CI runs them in the catalog annex shard",
     "datafusion: Apache Datafusion tests",
     "duckdb: DuckDB tests",
 
@@ -375,9 +371,7 @@ markers = [
 consider_namespace_packages = true
 addopts = "--pdbcls=IPython.terminal.debugger:TerminalPdb"
 # keep tmp_path dirs only for failed tests: a full run writes tens of thousands
-# of files (catalog repos, builds); pytest's per-test removal skips git-annex's
-# read-only object dirs, and removes them with the run's basetemp once
-# tmp_path_retention_count (3) newer runs exist
+# of files (catalog repos, builds)
 tmp_path_retention_policy = "failed"
 
 [tool.coverage.run]

@@ -7,13 +7,11 @@ from git import (
     Repo,
 )
 
-from xorq.catalog.annex import LOCAL_ANNEX, Annex
-from xorq.catalog.backend import GitAnnexBackend, GitBackend
+from xorq.catalog.backend import GitBackend
 from xorq.catalog.catalog import (
     Catalog,
 )
-from xorq.catalog.constants import MAIN_BRANCH
-from xorq.catalog.tests.conftest import compare_repo_and_catalog, requires_annex
+from xorq.catalog.tests.conftest import compare_repo_and_catalog
 
 
 # ---------------------------------------------------------------------------
@@ -30,25 +28,8 @@ def _make_bare_clone(source_catalog, tmpdir_path):
     )
 
 
-@requires_annex
-def test_catalog_ctor_fails(tmp_path: Path) -> None:
-    uninited_repo = Repo.init(str(tmp_path), mkdir=True, initial_branch=MAIN_BRANCH)
-    with pytest.raises(
-        (ValueError, AssertionError),
-    ):
-        repo_path = Path(uninited_repo.working_dir)
-        Annex.init_repo_path(repo_path)
-        backend = GitAnnexBackend(repo=uninited_repo, annex=Annex(repo_path=repo_path))
-        Catalog(backend=backend)
-
-
-def test_catalog_ctor(repo, backend_type):
-    repo_path = Path(repo.working_dir)
-    if backend_type == "annex":
-        backend = GitAnnexBackend(repo=repo, annex=Annex(repo_path=repo_path))
-    else:
-        backend = GitBackend(repo=repo)
-    Catalog(backend=backend)
+def test_catalog_ctor(repo):
+    Catalog(backend=GitBackend(repo=repo))
 
 
 def test_catalog_ctor_from_repo_path_init(tmpdir):
@@ -69,7 +50,7 @@ def test_catalog_ctor_from_repo_path(tmpdir):
 
 def test_catalog_clone_from(repo_cloned_bare, tmpdir):
     cloned = Catalog.clone_from(
-        repo_cloned_bare.working_dir, Path(tmpdir).joinpath("cloned"), annex=LOCAL_ANNEX
+        repo_cloned_bare.working_dir, Path(tmpdir).joinpath("cloned")
     )
     compare_repo_and_catalog(repo_cloned_bare, cloned)
 

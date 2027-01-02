@@ -1629,18 +1629,6 @@ wheels = [
 ]
 
 [[package]]
-name = "git-annex"
-version = "10.20260421"
-source = { registry = "https://pypi.org/simple" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/8e/93/84e463ad5df29840c6fc376e568a11c8d01939d587d01277d048941e769c/git_annex-10.20260421-py3-none-macosx_14_0_arm64.whl", hash = "sha256:37e91dbff1c4d4e3bbd18429597a4a75a94a1f65dd6b12e40bc479024f4f353c", size = 36323145, upload-time = "2026-05-04T17:58:45.394Z" },
-    { url = "https://files.pythonhosted.org/packages/3e/10/94a3073ad3b0c357d2847208236276eeff8545163e45546b04371bd7f4d8/git_annex-10.20260421-py3-none-macosx_15_0_x86_64.whl", hash = "sha256:936f92e04c6e42b596fa500d1f9e445e2013ea71ba0e838313977c052780b8bc", size = 14270541, upload-time = "2026-05-04T18:30:56.262Z" },
-    { url = "https://files.pythonhosted.org/packages/39/3e/c0573c561a6ae1f58803d906a1ac8f30224004bfe6f4e8293a57333a24a6/git_annex-10.20260421-py3-none-manylinux_2_34_aarch64.whl", hash = "sha256:6fff107188b609518af66e1bb12f07be65e97052f5897ce690cec29ee7babba9", size = 26296345, upload-time = "2026-05-04T17:54:03.171Z" },
-    { url = "https://files.pythonhosted.org/packages/b4/b6/0aba3a6d6e3fc16df5187ebe00267565ec432d2de8c4e5807a7b9badebc3/git_annex-10.20260421-py3-none-manylinux_2_34_x86_64.whl", hash = "sha256:a826d7ffe4588807a0105b451611475056ce11c67fb39ff0a97fb012ec3c6e22", size = 21923076, upload-time = "2026-05-04T17:56:40.797Z" },
-    { url = "https://files.pythonhosted.org/packages/da/62/1455e5ef0b67693401197b26d971220d803d0622c3c626c5b7f57ef50f34/git_annex-10.20260421-py3-none-win_amd64.whl", hash = "sha256:760cbf1debc46a3ce13c0b19803275b72042dcb12ffdda51c82693c06e627228", size = 27087239, upload-time = "2026-05-04T18:04:33.28Z" },
-]
-
-[[package]]
 name = "git-cliff"
 version = "2.13.1"
 source = { registry = "https://pypi.org/simple" }
@@ -6486,7 +6474,7 @@ wheels = [
 
 [[package]]
 name = "xorq"
-version = "0.5.4"
+version = "0.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "atpublic" },
@@ -6527,9 +6515,6 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-annex = [
-    { name = "git-annex" },
-]
 bigquery = [
     { name = "adbc-driver-manager" },
     { name = "db-dtypes" },
@@ -6677,7 +6662,6 @@ requires-dist = [
     { name = "duckdb", marker = "extra == 'gizmosql'", specifier = ">=1.5" },
     { name = "filelock", specifier = ">=3.13" },
     { name = "geoarrow-types", marker = "extra == 'geospatial'", specifier = ">=0.2,<1" },
-    { name = "git-annex", marker = "extra == 'annex'", specifier = ">=10.20250220" },
     { name = "gitpython", specifier = ">=3.1.46" },
     { name = "gizmosql", marker = "extra == 'gizmosql'", specifier = ">=1.26.0,<2" },
     { name = "google-cloud-bigquery", marker = "extra == 'bigquery'", specifier = ">=3,<4" },
@@ -6736,7 +6720,7 @@ requires-dist = [
     { name = "xxhash", marker = "python_full_version == '3.12.*'", specifier = ">=3.4" },
     { name = "xxhash", marker = "python_full_version >= '3.13'", specifier = ">=3.5" },
 ]
-provides-extras = ["pyiceberg", "duckdb", "datafusion", "snowflake", "examples", "postgres", "redshift", "sqlite", "gizmosql", "ibis", "geospatial", "trino", "bigquery", "bsl", "databricks", "annex"]
+provides-extras = ["pyiceberg", "duckdb", "datafusion", "snowflake", "examples", "postgres", "redshift", "sqlite", "gizmosql", "ibis", "geospatial", "trino", "bigquery", "bsl", "databricks"]
 
 [package.metadata.requires-dev]
 dev = [

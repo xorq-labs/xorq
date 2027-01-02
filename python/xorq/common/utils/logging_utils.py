@@ -163,6 +163,21 @@ if _log_level_str != "OFF":
 #           meta.json          # summary written on completion
 #
 # The run ID is a UUID4, unique across all runs.
+#
+# ``meta.json`` holds the run's parameters and what the run found out while it
+# ran (`RunLogger.record`). A cached run records the cache node its result
+# came from: ``cache_key``, ``cache_hit`` and ``cache_path``, unless the
+# execution it observes raises (`RunLogger.record_cache_events`). A run that
+# re-invokes itself in another environment hands its run ID down
+# (`RunLogger.child_env`), and the child records it as ``parent_run_id``. The
+# parent records none of what the child found: that, the cache fields
+# included, is in the child's record, in the same ``<expr_hash>/``
+# directory. A run that starts another xorq command without re-invoking
+# itself (``xorq catalog run``'s archive path runs ``xorq run`` on the build
+# directory) does not hand its run ID down, and that child records under the
+# build directory's name, unlinked to it.
+
+PARENT_RUN_ID_ENV = "XORQ_PARENT_RUN_ID"
 
 
 def get_xorq_runs_dir() -> Path:
@@ -172,6 +187,21 @@ def get_xorq_runs_dir() -> Path:
     if path := env_config.XORQ_RUNS_LOGS_DIR:
         return Path(path).expanduser()
     return Path("~/.local/share/xorq/runs").expanduser()
+
+
+def get_parent_run_id() -> str | None:
+    """The run ID a re-invoking parent handed this process
+    (`RunLogger.child_env`), read from ``XORQ_PARENT_RUN_ID`` at first import.
+
+    It is a property of the process, not of one run: every run the process
+    makes records it as ``parent_run_id``, and a process this one starts
+    inherits the variable and records it too. A re-invoked ``xorq catalog``
+    command makes one run and re-invokes nothing, so on that path it names
+    the one parent of the one run.
+    """
+    from xorq.config import env_config  # noqa: PLC0415
+
+    return env_config.XORQ_PARENT_RUN_ID or None
 
 
 @functools.cache
@@ -190,6 +220,9 @@ class RunLogger:
     params_tuple = field(validator=instance_of(tuple), default=())
     _started_at = field(init=False)
     _fh = field(init=False)
+    # what the run finds out while it runs; the one mutable member, written
+    # only through `record` and read once, by `finalize`
+    _recorded = field(init=False, factory=dict)
 
     def __attrs_post_init__(self):
         object.__setattr__(
@@ -233,6 +266,48 @@ class RunLogger:
                 {k: v for k, v in (fields or {}).items() if v is not None},
             )
 
+    def record(self, **fields):
+        """Add *fields* to ``meta.json``; a later value replaces an earlier one."""
+        self._recorded.update(fields)
+
+    @contextmanager
+    def record_cache_events(self):
+        """Log every cache node materialized in this context, and record the
+        outermost one as the run's, the node holding the run's result: the
+        last event at depth 0 (`xorq.caching.observe_cache_events`).
+
+        Recorded only when the context exits without raising: a depth-0
+        event can come before the run's own node (one materialized while the
+        expression loads, say), and a run that fails before its own node
+        reports would leave that one standing. Every event is logged either way.
+        """
+        from xorq.caching import observe_cache_events  # noqa: PLC0415
+
+        depth_0 = []
+
+        def sink(event):
+            self.log_event(
+                "cache.hit" if event.hit else "cache.miss",
+                {"key": event.key, "path": event.path, "depth": event.depth},
+            )
+            if event.depth == 0:
+                depth_0.append(event)
+
+        with observe_cache_events(sink):
+            yield
+        if depth_0:
+            event = depth_0[-1]
+            self.record(
+                cache_key=event.key,
+                cache_hit=event.hit,
+                cache_path=event.path,
+            )
+
+    def child_env(self) -> tuple[tuple[str, str], ...]:
+        """Environment overrides for a process this run re-invokes: this run's
+        ID as its parent's (`get_parent_run_id`)."""
+        return ((PARENT_RUN_ID_ENV, self.run_id),)
+
     def finalize(
         self,
         status: str,
@@ -250,6 +325,7 @@ class RunLogger:
             "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "status": status,
             **dict(self.params_tuple),
+            **self._recorded,
             **(
                 {"otel_trace_id": otel_trace_id}
                 if (otel_trace_id := RunLogger._get_otel_trace_id(span_context))
@@ -317,14 +393,18 @@ class RunLogger:
                 run_dir=run_dir,
                 params_tuple=params_tuple or (("expr_hash", expr_hash),),
             )
+            if parent_run_id := get_parent_run_id():
+                rl.record(parent_run_id=parent_run_id)
         except IOError:
             rl = _NullRunLogger()
 
         error_msg = None
         try:
             yield rl
-        except Exception as exc:
-            error_msg = str(exc)
+        except BaseException as exc:
+            # any raise fails the run, as it does for `record_cache_events`:
+            # Ctrl-C and an exception with no message included
+            error_msg = str(exc) or type(exc).__name__
             if span is not None:
                 from xorq.common.utils.otel_utils import set_span_error  # noqa: PLC0415
 
@@ -355,6 +435,16 @@ class _NullRunLogger:
 
     def log_span_event(self, span, event: str, fields: dict = None):
         pass
+
+    def record(self, **fields):
+        pass
+
+    @contextmanager
+    def record_cache_events(self):
+        yield
+
+    def child_env(self) -> tuple[tuple[str, str], ...]:
+        return ()
 
     def finalize(self, **kwargs):
         pass

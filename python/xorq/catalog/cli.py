@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     )
     from xorq.catalog.enums import Verdict
     from xorq.common.utils.lineage_utils import LineageDAG
+    from xorq.common.utils.logging_utils import RunLogger, _NullRunLogger
+    from xorq.ibis_yaml.compiler import SessionPool
     from xorq.ibis_yaml.packager import JointBundle
 
 from xorq.cli import (
@@ -54,7 +56,6 @@ from xorq.cli_options import (
     code_option,
     content_store_option,
     ensure_materialized_option,
-    env_options,
     fuse_option,
     gcs_option,
     ignore_venv_mismatch_option,
@@ -294,21 +295,6 @@ def tui(ctx, refresh):
     app.run()
 
 
-def _resolve_annex_option(env_file, env_prefix, gcs):
-    """Return a RemoteConfig from CLI options, or None for plain git."""
-    if env_file and env_prefix:
-        raise click.UsageError("--env-file and --env-prefix are mutually exclusive.")
-    if env_file:
-        from xorq.catalog.annex import remote_config_from_env_file  # noqa: PLC0415
-
-        return remote_config_from_env_file(env_file, gcs=gcs)
-    elif env_prefix:
-        from xorq.catalog.annex import remote_config_from_prefix  # noqa: PLC0415
-
-        return remote_config_from_prefix(env_prefix, gcs=gcs)
-    return None
-
-
 def _resolve_content_store_option(
     content_store_type: str | None, gcs: bool
 ) -> ContentStoreConfig | None:
@@ -397,18 +383,7 @@ def _set_catalog_remote(
     return remote
 
 
-def _check_backend_exclusive_cli(
-    content_store_config: object | None, annex: object | None
-) -> None:
-    if content_store_config is not None and annex is not None:
-        raise click.UsageError(
-            "--content-store and annex options (--env-file/--env-prefix) "
-            "are mutually exclusive."
-        )
-
-
 @cli.command()
-@env_options
 @gcs_option
 @content_store_option
 @click.option(
@@ -419,8 +394,6 @@ def _check_backend_exclusive_cli(
 @click.pass_context
 def init(
     ctx: click.Context,
-    env_file: str | None,
-    env_prefix: str | None,
     gcs: bool,
     content_store_type: str | None,
     remote_url: str | None,
@@ -437,20 +410,16 @@ def init(
       xorq catalog --name analytics init
       # Create at an explicit path with a git remote
       xorq catalog --path ./catalogs/analytics init --remote-url git@github.com:acme/analytics-catalog.git
-      # Create with an S3-backed annex remote sourced from an env file
-      xorq catalog --name analytics init --env-file .env.catalog.s3
       # Create a hosted pointer catalog using its service-provided ID and URL
       xorq catalog --name analytics init --content-store presigned --remote-url https://catalog.example/acme/analytics.git
     """
     with click_context_catalog(ctx):
         _require_hosted_remote_url(content_store_type, remote_url)
-        annex = _resolve_annex_option(env_file, env_prefix, gcs)
         content_store_config = _resolve_content_store_option(content_store_type, gcs)
-        _check_backend_exclusive_cli(content_store_config, annex)
         hosted = _checked_hosted_config(content_store_config, remote_url)
         try:
             catalog = ctx.obj.make_catalog(
-                init=True, annex=annex, content_store_config=content_store_config
+                init=True, content_store_config=content_store_config
             )
         except FileExistsError as err:
             probe = ctx.obj.make_catalog(init=False)
@@ -1150,7 +1119,7 @@ def get(ctx, name, output):
 @cli.command()
 @click.pass_context
 def push(ctx):
-    """Push the catalog's commits and annex content to its remotes.
+    """Push the catalog's commits to its remote.
 
     Pair with `--no-sync` on mutating commands (`add`, `remove`,
     `add-alias`, `remove-alias`) when batching changes for a single
@@ -1171,7 +1140,7 @@ def push(ctx):
 @cli.command()
 @click.pass_context
 def pull(ctx):
-    """Pull the catalog's commits and annex content from its remotes."""
+    """Pull the catalog's commits from its remote."""
     with click_context_catalog(ctx):
         catalog = ctx.obj.make_catalog(init=False)
         catalog.pull()
@@ -2350,7 +2319,6 @@ def log(ctx: click.Context, as_json: bool) -> None:
 
 @cli.command()
 @click.argument("target_path", type=click.Path(file_okay=False))
-@env_options
 @gcs_option
 @content_store_option
 @click.option(
@@ -2377,8 +2345,6 @@ def log(ctx: click.Context, as_json: bool) -> None:
 def replay(
     ctx,
     target_path,
-    env_file,
-    env_prefix,
     gcs,
     content_store_type,
     remote_url,
@@ -2409,7 +2375,7 @@ def replay(
       # Preview the operations that would be replayed
       xorq catalog replay ./mirrored-catalog --dry-run
       # Replay into a new catalog and push to a fresh remote
-      xorq catalog replay ./mirrored-catalog --env-file .env.target.s3 --remote-url git@github.com:acme/mirror-catalog.git
+      xorq catalog replay ./mirrored-catalog --remote-url git@github.com:acme/mirror-catalog.git
       # Replay into a hosted catalog (the remote is required before uploads)
       xorq catalog replay ./hosted-catalog --content-store presigned --remote-url https://catalog.example/acme/mirror.git
     """
@@ -2424,12 +2390,10 @@ def replay(
             replayer.print_plan()
             return
         _require_hosted_remote_url(content_store_type, remote_url)
-        annex = _resolve_annex_option(env_file, env_prefix, gcs)
         content_store_config = _resolve_content_store_option(content_store_type, gcs)
-        _check_backend_exclusive_cli(content_store_config, annex)
         hosted = _checked_hosted_config(content_store_config, remote_url)
         target = Catalog.from_repo_path(
-            target_path, annex=annex, content_store_config=content_store_config
+            target_path, content_store_config=content_store_config
         )
         # A hosted binding is validated before replay uploads anything.
         origin = (
@@ -2443,64 +2407,16 @@ def replay(
             origin = target.set_remote(catalog_constants.DEFAULT_REMOTE, remote_url)
         if origin is not None:
             main_branch = catalog_constants.MAIN_BRANCH
-            annex_branch = catalog_constants.ANNEX_BRANCH
             refspec_prefix = "+" if force else ""
-            push_failures = list(
-                _format_push_failures(
-                    origin.push(f"{refspec_prefix}{main_branch}:{main_branch}"),
-                    origin.name,
-                )
+            push_failures = _format_push_failures(
+                origin.push(f"{refspec_prefix}{main_branch}:{main_branch}"),
+                origin.name,
             )
-            if annex_branch in target.repo.heads:
-                push_failures.extend(
-                    _format_push_failures(
-                        origin.push(f"{refspec_prefix}{annex_branch}:{annex_branch}"),
-                        origin.name,
-                    )
-                )
             if push_failures:
                 raise CatalogPushError(f"push failed: {'; '.join(push_failures)}")
             origin.fetch()
             target.repo.heads[main_branch].set_tracking_branch(origin.refs[main_branch])
-            if annex_branch in target.repo.heads:
-                target.repo.heads[annex_branch].set_tracking_branch(
-                    origin.refs[annex_branch]
-                )
             click.echo(f"Pushed to {remote_url}")
-
-
-@cli.command("embed-readonly")
-@env_options
-@gcs_option
-@click.pass_context
-def embed_readonly(ctx, env_file, env_prefix, gcs):
-    """Embed read-only S3 credentials into the catalog's git-annex branch.
-
-    Lets consumers cloning the catalog fetch annexed content without
-    supplying credentials of their own. One of `--env-file` or
-    `--env-prefix` is required.
-
-    Before embedding, the command probes the bucket by initiating (and
-    canceling) a multipart upload with the supplied credentials. If that
-    write succeeds, the credentials aren't read-only and the command
-    raises an error instead of embedding them. Embedding sets
-    `embedcreds=yes` on the S3 remote config and writes the result to
-    `remote.log` on the git-annex branch.
-
-    \b
-    Examples:
-      xorq catalog embed-readonly --env-file .env.catalog.readonly
-      xorq catalog embed-readonly --env-prefix XORQ_CATALOG_RO_
-    """
-    with click_context_catalog(ctx):
-        ro_config = _resolve_annex_option(env_file, env_prefix, gcs)
-        if ro_config is None:
-            raise click.UsageError(
-                "Provide --env-file or --env-prefix for the read-only credentials."
-            )
-        catalog = ctx.obj.make_catalog(init=False)
-        catalog.embed_readonly(ro_config)
-        click.echo(f"Embedded read-only credentials into {catalog.repo_path}")
 
 
 def _get_catalog_entry(catalog, name):
@@ -3320,6 +3236,34 @@ def _resolve_single_entry(
     return expr
 
 
+def _load_bare_entry(
+    catalog: Catalog,
+    entry: str,
+    rename_map: dict | None,
+    span: Span,
+    cache_dir: Path | None = None,
+    con_cache: dict | SessionPool | None = None,
+) -> Expr | None:
+    """The entry as ``CatalogEntry.load_expr`` returns it, or None for an
+    unbound entry.
+
+    Unlike :func:`_resolve_single_entry` this adds no ``RemoteTable`` and
+    source tag around the load, so it keys as the entry's recorded
+    ``cache_keys`` does. Nor does it warn, as that path does under
+    --share-sessions, that an in-memory duckdb entry's session is not shared.
+    """
+    catalog_entry = _get_catalog_entry(catalog, entry)
+    if catalog_entry.kind is ExprKind.UnboundExpr:
+        return None
+    span.set_attribute("kind", str(catalog_entry.kind))
+    expr = catalog_entry.load_expr(cache_dir=cache_dir, con_cache=con_cache)
+    if rename_map and entry in rename_map:
+        from xorq.common.utils.graph_utils import rename_params  # noqa: PLC0415
+
+        expr = rename_params(expr, rename_map[entry])
+    return expr
+
+
 _EXPR_MODIFYING_PARAMS = frozenset({"code", "limit", "raw_params", "raw_rename_params"})
 
 
@@ -3368,6 +3312,22 @@ def _share_sessions_env(ctx) -> tuple[tuple[str, str], ...]:
             return ()
 
 
+def _record_catalog(rl, catalog, entries):
+    """Record which catalog the run read and the build hash each entry named
+    resolved to, in the order given. Bookkeeping only, so it never fails the
+    run: an entry that does not resolve, for whatever reason, is left to the
+    run itself to report, and the hashes are then not recorded.
+    """
+    rl.record(catalog_path=str(catalog.repo_path))
+    try:
+        hashes = tuple(
+            catalog.get_catalog_entry(entry, maybe_alias=True).name for entry in entries
+        )
+    except Exception:
+        return
+    rl.record(entry_hashes=list(hashes))
+
+
 def _reinvoke_and_log(ctx, catalog, entries, span, rl):
     """Reinvoke the current Click command in the entries' pinned env and log metrics."""
     from xorq.common.utils.profile_utils import timed  # noqa: PLC0415
@@ -3386,10 +3346,15 @@ def _reinvoke_and_log(ctx, catalog, entries, span, rl):
         *forwarded,
         "--use-this-venv",
     )
+    # the child records this run as its parent; what it finds (the cache
+    # fields included) stays in its own record
     with (
         timed() as get_elapsed,
         _uv_reinvoke_xorq_cli(
-            catalog, entries, *inner_cmd, env_overrides=_share_sessions_env(ctx)
+            catalog,
+            entries,
+            *inner_cmd,
+            env_overrides=(*_share_sessions_env(ctx), *rl.child_env()),
         ),
     ):
         pass
@@ -3406,8 +3371,23 @@ def _reinvoke_and_log(ctx, catalog, entries, span, rl):
 
 
 def _resolve_and_execute(
-    ctx, catalog, span, rl, span_prefix, *, expr_transform=None, cache_dir=None
-):
+    ctx: click.Context,
+    catalog: Catalog,
+    span: Span,
+    rl: RunLogger | _NullRunLogger,
+    span_prefix: str,
+    *,
+    expr_transform: Callable[[Expr], Expr] | None = None,
+    cache_dir: Path | None = None,
+    load_bare: bool = False,
+) -> None:
+    """Load the entries, apply the run's options, and write the result.
+
+    With *load_bare*, a single bound entry without ``-c`` is loaded as
+    ``CatalogEntry.load_expr`` returns it (:func:`_load_bare_entry`), not
+    wrapped for composition, so a cache *expr_transform* places over it keys
+    as the entry's recorded ``cache_keys`` does.
+    """
     from xorq.cli import _apply_cli_params, arbitrate_output_format  # noqa: PLC0415
     from xorq.common.utils.profile_utils import timed  # noqa: PLC0415
     from xorq.ibis_yaml.compiler import SessionPool  # noqa: PLC0415
@@ -3443,16 +3423,29 @@ def _resolve_and_execute(
                 )
             else:
                 (entry,) = entries
-                expr = _resolve_single_entry(
-                    catalog,
-                    entry,
-                    code,
-                    instream,
-                    rename_map,
-                    span,
-                    cache_dir=cache_dir,
-                    con_cache=pool,
+                expr = (
+                    _load_bare_entry(
+                        catalog,
+                        entry,
+                        rename_map,
+                        span,
+                        cache_dir=cache_dir,
+                        con_cache=pool,
+                    )
+                    if load_bare and code is None
+                    else None
                 )
+                if expr is None:
+                    expr = _resolve_single_entry(
+                        catalog,
+                        entry,
+                        code,
+                        instream,
+                        rename_map,
+                        span,
+                        cache_dir=cache_dir,
+                        con_cache=pool,
+                    )
             rl.log_span_event(
                 span,
                 f"{span_prefix}.expr_loaded",
@@ -3461,10 +3454,12 @@ def _resolve_and_execute(
 
         expr = _apply_cli_params(expr, raw_params)
 
-        if fuse:
-            expr = expr.ls.fused
+        # transform before fusing: a cache the transform places keys on the
+        # unfused expression, as it does under --no-fuse
         if expr_transform is not None:
             expr = expr_transform(expr)
+        if fuse:
+            expr = expr.ls.fused
         if limit is not None:
             expr = expr.limit(limit)
 
@@ -3576,6 +3571,7 @@ def run(
                 rl.log_span_event(span, "catalog_run.start", dict(run_params))
 
                 catalog = ctx.obj.make_catalog(init=False)
+                _record_catalog(rl, catalog, entries)
 
                 # Fast path: single unmodified entry run from archive. Not
                 # when the pool is chosen and the pinned xorq has it:
@@ -3644,6 +3640,53 @@ def run(
                 )
 
 
+def _snapshot_cached(
+    expr: Expr, cache_dir: Path, ttl: datetime.timedelta | None
+) -> Expr:
+    """*expr* under the snapshot cache a snapshot ``run-cached`` writes.
+
+    An entry that ends in its own parquet snapshot cache keeps it: the load
+    relocated it to *cache_dir*, and running under it writes the one parquet
+    its recorded key names instead of stacking a second cache on top. Found
+    by type, since the loaded cache does not equal a new one (its storage
+    holds the entry's own backend). A ``--ttl`` gives that cache the run's
+    time-to-live under the same key, so an expired parquet is rewritten in
+    place and other runs on *cache_dir* then read the refreshed rows. Only
+    one level is kept: an entry stacking its own cache twice keeps the inner
+    one under ``--ttl`` and writes a second parquet. Any other expression
+    gets a new snapshot cache, or a TTL one, at *cache_dir*.
+    """
+    from xorq.caching import (  # noqa: PLC0415
+        ParquetSnapshotCache,
+        ParquetTTLSnapshotCache,
+    )
+    from xorq.caching.storage import ParquetTTLStorage  # noqa: PLC0415
+
+    match (expr.ls.cache, ttl):
+        case (ParquetSnapshotCache() | ParquetTTLSnapshotCache(), None):
+            return expr
+        case (ParquetSnapshotCache() | ParquetTTLSnapshotCache() as own, ttl):
+            storage = own.storage
+            cache = ParquetTTLSnapshotCache(
+                strategy=own.strategy,
+                storage=ParquetTTLStorage(
+                    source=storage.source,
+                    relative_path=storage.relative_path,
+                    base_path=storage.base_path,
+                    ttl=ttl,
+                ),
+            )
+            return expr.ls.uncached_one.cache(cache=cache)
+        case (_, None):
+            return expr.cache(
+                cache=ParquetSnapshotCache.from_kwargs(base_path=cache_dir)
+            )
+        case (_, ttl):
+            return expr.cache(
+                cache=ParquetTTLSnapshotCache.from_kwargs(base_path=cache_dir, ttl=ttl)
+            )
+
+
 @cli.command("run-cached")
 @click.argument("entries", nargs=-1, shell_complete=_complete_entry_or_alias_names)
 @code_option
@@ -3701,6 +3744,17 @@ def run_cached(
     variants via `--cache-type` and `--ttl`—see `xorq run-cached` for the
     strategies).
 
+    A snapshot run keys the entry as it loads, before fusing it and with
+    default params bound, so a single entry run without -c or
+    --rename-params, and with -p only at default values, writes the parquet
+    named by the cache key the entry recorded (`xorq catalog show`), fused
+    or not. An entry that ends in one own snapshot cache is keyed under that
+    cache, so the run writes one parquet. --ttl gives that cache a
+    time-to-live: once it expires, the run rewrites the entry's parquet in
+    place, and other runs on that --cache-dir then read the refreshed rows.
+    A snapshot run that succeeds prints `Cache key: <key>` and
+    `Cache path: <parquet>` of the cache holding its result to stderr.
+
     \b
     Arguments:
       ENTRIES  One or more entry names or aliases.
@@ -3712,11 +3766,7 @@ def run_cached(
       # Snapshot cache with a 1-hour TTL
       xorq catalog run-cached pipeline --cache-type snapshot --ttl 3600 -o results.parquet
     """
-    from xorq.caching import (  # noqa: PLC0415
-        ParquetCache,
-        ParquetSnapshotCache,
-        ParquetTTLSnapshotCache,
-    )
+    from xorq.caching import ParquetCache, observe_cache_events  # noqa: PLC0415
     from xorq.cli import _get_cache_dir  # noqa: PLC0415
     from xorq.common.utils.logging_utils import RunLogger  # noqa: PLC0415
     from xorq.common.utils.otel_utils import tracer  # noqa: PLC0415
@@ -3749,6 +3799,7 @@ def run_cached(
                 rl.log_span_event(span, "catalog_run_cached.start", dict(run_params))
 
                 catalog = ctx.obj.make_catalog(init=False)
+                _record_catalog(rl, catalog, entries)
 
                 if not use_this_venv:
                     _reinvoke_and_log(ctx, catalog, entries, span, rl)
@@ -3757,34 +3808,48 @@ def run_cached(
                 def _wrap_cache(expr):
                     match (cache_type, ttl):
                         case ("modification-time", None):
-                            cache = ParquetCache.from_kwargs(
-                                base_path=resolved_cache_dir
-                            )
-                        case (_, int(seconds)):
-                            ttl_delta = datetime.timedelta(seconds=seconds)
-                            cache = ParquetTTLSnapshotCache.from_kwargs(
-                                base_path=resolved_cache_dir, ttl=ttl_delta
+                            return expr.cache(
+                                cache=ParquetCache.from_kwargs(
+                                    base_path=resolved_cache_dir
+                                )
                             )
                         case ("snapshot", None):
-                            cache = ParquetSnapshotCache.from_kwargs(
-                                base_path=resolved_cache_dir
+                            return _snapshot_cached(expr, resolved_cache_dir, None)
+                        case (_, int(seconds)):
+                            return _snapshot_cached(
+                                expr,
+                                resolved_cache_dir,
+                                datetime.timedelta(seconds=seconds),
                             )
                         case _:
                             raise click.BadParameter(
                                 f"Unknown cache type: {cache_type!r}. "
                                 "Must be 'modification-time' or 'snapshot'."
                             )
-                    return expr.cache(cache=cache)
 
-                _resolve_and_execute(
-                    ctx,
-                    catalog,
-                    span,
-                    rl,
-                    "catalog_run_cached",
-                    expr_transform=_wrap_cache,
-                    cache_dir=resolved_cache_dir,
-                )
+                # a snapshot key is recorded for the entry as it loads
+                snapshot = cache_type == "snapshot" or ttl is not None
+                outermost = []
+
+                def _note_outermost(event):
+                    if event.depth == 0:
+                        outermost.append(event)
+
+                with rl.record_cache_events(), observe_cache_events(_note_outermost):
+                    _resolve_and_execute(
+                        ctx,
+                        catalog,
+                        span,
+                        rl,
+                        "catalog_run_cached",
+                        expr_transform=_wrap_cache,
+                        cache_dir=resolved_cache_dir,
+                        load_bare=snapshot,
+                    )
+                if snapshot and outermost:
+                    (*_, event) = outermost
+                    click.echo(f"Cache key: {event.key}", err=True)
+                    click.echo(f"Cache path: {event.path}", err=True)
 
 
 @cli.command("serve-unbound")

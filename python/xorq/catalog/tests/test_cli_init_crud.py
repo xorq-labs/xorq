@@ -462,63 +462,6 @@ def test_init_content_store_none_returns_none(
     assert not isinstance(catalog.backend, GitPointerBackend)
 
 
-def test_init_content_store_conflicts_with_env_prefix(
-    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store_dir = tmp_path.joinpath("store")
-    store_dir.mkdir()
-    monkeypatch.setenv("XORQ_CONTENT_STORE_DIRECTORY_DIRECTORY", str(store_dir))
-    monkeypatch.setenv("XORQ_CATALOG_S3_BUCKET", "test-bucket")
-    monkeypatch.setenv("XORQ_CATALOG_S3_NAME", "myremote")
-    monkeypatch.setenv("XORQ_CATALOG_S3_AWS_ACCESS_KEY_ID", "key")
-    monkeypatch.setenv("XORQ_CATALOG_S3_AWS_SECRET_ACCESS_KEY", "secret")
-    repo_path = str(tmp_path.joinpath("catalog"))
-    result = runner.invoke(
-        cli,
-        [
-            "--path",
-            repo_path,
-            "init",
-            "--content-store",
-            "directory",
-            "--env-prefix",
-            "XORQ_CATALOG_S3_",
-        ],
-    )
-    assert result.exit_code != 0
-    assert "mutually exclusive" in result.output
-
-
-def test_init_content_store_conflicts_with_env_file(
-    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store_dir = tmp_path.joinpath("store")
-    store_dir.mkdir()
-    monkeypatch.setenv("XORQ_CONTENT_STORE_DIRECTORY_DIRECTORY", str(store_dir))
-    env_file = tmp_path / ".env"
-    env_file.write_text(
-        "XORQ_CATALOG_S3_BUCKET=test\n"
-        "XORQ_CATALOG_S3_NAME=myremote\n"
-        "XORQ_CATALOG_S3_AWS_ACCESS_KEY_ID=key\n"
-        "XORQ_CATALOG_S3_AWS_SECRET_ACCESS_KEY=secret\n"
-    )
-    repo_path = str(tmp_path.joinpath("catalog"))
-    result = runner.invoke(
-        cli,
-        [
-            "--path",
-            repo_path,
-            "init",
-            "--content-store",
-            "directory",
-            "--env-file",
-            str(env_file),
-        ],
-    )
-    assert result.exit_code != 0
-    assert "mutually exclusive" in result.output
-
-
 # --- gc command ---
 
 

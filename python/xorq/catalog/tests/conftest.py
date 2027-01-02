@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import errno
+import functools
 import json
+import shlex
 import shutil
 import sys
 import uuid
@@ -24,10 +26,10 @@ from git import (
 
 import xorq.api as xo
 import xorq.catalog.catalog as catalog_mod
+import xorq.catalog.credential_tool as credential_tool
 import xorq.catalog.git_credential as git_credential
 from xorq.backends.sqlite import Backend as SqliteBackend
-from xorq.catalog.annex import LOCAL_ANNEX, Annex, _do_inside
-from xorq.catalog.backend import GitAnnexBackend, GitBackend, GitPointerBackend
+from xorq.catalog.backend import GitBackend, GitPointerBackend
 from xorq.catalog.catalog import (
     CATALOG_YAML_NAME,
     METADATA_APPEND,
@@ -170,6 +172,50 @@ if command == "git-credential" and args[6:] == ["get"]:
 """
 
 
+def _no_real_credential_tool() -> tuple[str, ...]:
+    raise FileNotFoundError("tests never run the real credential tool")
+
+
+@pytest.fixture(autouse=True)
+def _credential_tool(monkeypatch):
+    # The default command would run `uv tool run` against PyPI: a test that
+    # sets neither XORQ_CATALOG_TOKEN nor the command reads the tool as
+    # unavailable instead, and one that needs it sets a stub command.
+    monkeypatch.delenv(credential_tool.CREDENTIAL_COMMAND_ENV, raising=False)
+    monkeypatch.setattr(credential_tool, "default_command", _no_real_credential_tool)
+    credential_tool.clear_token_cache()
+    yield
+    credential_tool.clear_token_cache()
+
+
+# A stand-in for xorq-catalog-auth: answer i of its plan answers call i (the
+# last answer repeats), and each call's argv is appended to calls.jsonl.
+_STUB_CREDENTIAL_TOOL = """\
+import json, subprocess, sys, time
+from pathlib import Path
+
+here = Path(__file__).parent
+calls = here / "calls.jsonl"
+with calls.open("a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+plan = json.loads((here / "plan.json").read_text())
+answer = plan[min(len(calls.read_text().splitlines()), len(plan)) - 1]
+sys.stderr.write(answer.get("stderr", ""))
+sys.stderr.flush()
+if answer.get("grandchild"):
+    # holds the pipes open, as the tool does under uv; "own-session" leaves
+    # the group, so killing the group leaves it holding them
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=answer["grandchild"] == "own-session",
+    )
+    (here / "grandchild.pid").write_text(str(child.pid))
+time.sleep(answer.get("sleep", 0))
+sys.stdout.write(answer.get("stdout", ""))
+sys.exit(answer.get("exit", 0))
+"""
+
+
 @frozen
 class CatalogAuthStub:
     """The stub uv every catalog test runs in place of the real one."""
@@ -204,6 +250,48 @@ def catalog_auth_stub(tmp_path_factory, monkeypatch) -> CatalogAuthStub:
         json.dumps({"version": 1, "url": "", "service_url": None, "signed_in": True}),
     )
     monkeypatch.delenv("XORQ_CATALOG_TOKEN", raising=False)
+    return stub
+
+
+@frozen
+class StubCredentialTool:
+    directory: Path = field(validator=instance_of(Path))
+
+    @property
+    def command(self) -> str:
+        return shlex.join((sys.executable, str(self.directory / "stub.py")))
+
+    def answer(self, *answers: dict) -> None:
+        (self.directory / "plan.json").write_text(json.dumps(answers))
+
+    def answer_token(self, *tokens: str, expires_at: int = 4102444800) -> None:
+        self.answer(
+            *(
+                {
+                    "stdout": json.dumps(
+                        {"version": 1, "token": token, "expires_at": expires_at}
+                    )
+                }
+                for token in tokens
+            )
+        )
+
+    def calls(self) -> list[list[str]]:
+        log = self.directory / "calls.jsonl"
+        if not log.exists():
+            return []
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+@pytest.fixture
+def stub_credential_tool(tmp_path, monkeypatch) -> StubCredentialTool:
+    """A stub credential command, set through XORQ_CATALOG_CREDENTIAL_COMMAND."""
+    directory = tmp_path / "stub-credential-tool"
+    directory.mkdir()
+    (directory / "stub.py").write_text(_STUB_CREDENTIAL_TOOL)
+    stub = StubCredentialTool(directory)
+    stub.answer({"exit": 1, "stderr": "no answer planned"})
+    monkeypatch.setenv(credential_tool.CREDENTIAL_COMMAND_ENV, stub.command)
     return stub
 
 
@@ -321,25 +409,9 @@ def compare_repo_and_catalog(repo, catalog):
     assert tuple(sorted(alias_names)) == tuple(sorted(catalog.list_aliases()))
 
 
-_annex_available = shutil.which("git-annex") is not None
-
-# CI routes tests to its annex shard by this marker; collection below skips
-# them where the binary is missing.
-requires_annex = pytest.mark.annex
-
-
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    if _annex_available:
-        return
-    skip = pytest.mark.skip(reason="git-annex not installed")
-    for item in items:
-        if item.get_closest_marker("annex"):
-            item.add_marker(skip)
-
-
 # Every storage backend, once: the session fixture below and the marks that
 # re-parametrize `backend_type` all read it.
-STORAGE_BACKENDS = ("git", pytest.param("annex", marks=requires_annex), "pointer")
+STORAGE_BACKENDS = ("git", "pointer")
 
 # Eight modules pin `backend_type` to git (test_tui, test_cli_inspect_git,
 # test_cli_lineage, test_cli_params, test_drift_connections, test_drift_json,
@@ -353,7 +425,7 @@ every_storage_backend = pytest.mark.parametrize(
 )
 
 # For tests whose outcome cannot depend on the storage backend. Session scope,
-# like every_storage_backend, so session templates can request backend_type.
+# like every_storage_backend, so pytest groups tests by backend.
 git_storage_only = pytest.mark.parametrize(
     "backend_type", (pytest.param("git", id="git"),), scope="session"
 )
@@ -386,9 +458,7 @@ def _make_catalog_from_repo(
     repo: Repo, backend_type: str, store_dir: str | Path | None = None
 ) -> Catalog:
     repo_path = Path(repo.working_dir)
-    if backend_type == "annex":
-        backend = GitAnnexBackend(repo=repo, annex=Annex(repo_path=repo_path))
-    elif backend_type == "pointer":
+    if backend_type == "pointer":
         backend = _make_pointer_backend(repo, store_dir or repo_path / ".store")
     else:
         backend = GitBackend(repo=repo)
@@ -412,8 +482,7 @@ def _init_catalog_repo(
         store_dir.mkdir(parents=True, exist_ok=True)
         config = directory_store_config(store_dir)
         return Catalog.init_repo_path(repo_path, content_store_config=config)
-    annex = LOCAL_ANNEX if backend_type == "annex" else None
-    return Catalog.init_repo_path(repo_path, annex=annex)
+    return Catalog.init_repo_path(repo_path)
 
 
 def make_build_zip(tmpdir, name):
@@ -454,19 +523,27 @@ def data_dict(tmpdir, _data_dict_template):
     }
 
 
+# Session templates are memoized factories keyed by backend_type, never
+# session fixtures that request it: a session fixture's cache ignores the
+# value of a fixture it depends on, so a template built under one module's
+# backend_type would be handed to a later test of another backend.
 @pytest.fixture(scope="session")
-def _catalog_populated_template(
-    tmp_path_factory, backend_type, _data_dict_template, _metadata_only_wheel
-):
-    root = tmp_path_factory.mktemp(f"catalog-populated-template-{backend_type}")
-    repo_path = root / "repo"
-    store_dir = root / "content-store"
-    repo = _init_catalog_repo(repo_path, backend_type, store_dir=store_dir)
-    catalog = _make_catalog_from_repo(repo, backend_type, store_dir=store_dir)
-    with entry_wheel_artifacts(_metadata_only_wheel):
-        for path in _data_dict_template.values():
-            catalog.add(path)
-    return repo_path, store_dir
+def _catalog_populated_templates(
+    tmp_path_factory, _data_dict_template, _metadata_only_wheel
+) -> Callable[[str], tuple[Path, Path]]:
+    @functools.cache
+    def build(backend_type: str) -> tuple[Path, Path]:
+        root = tmp_path_factory.mktemp(f"catalog-populated-template-{backend_type}")
+        repo_path = root / "repo"
+        store_dir = root / "content-store"
+        repo = _init_catalog_repo(repo_path, backend_type, store_dir=store_dir)
+        catalog = _make_catalog_from_repo(repo, backend_type, store_dir=store_dir)
+        with entry_wheel_artifacts(_metadata_only_wheel):
+            for path in _data_dict_template.values():
+                catalog.add(path)
+        return repo_path, store_dir
+
+    return build
 
 
 @pytest.fixture
@@ -514,11 +591,11 @@ def world(
 
 
 @pytest.fixture
-def catalog_populated(tmpdir, backend_type, _catalog_populated_template):
-    template_repo_path, template_store_dir = _catalog_populated_template
-    dst = Path(tmpdir).joinpath("repo")
+def catalog_populated(tmp_path, backend_type, _catalog_populated_templates):
+    template_repo_path, template_store_dir = _catalog_populated_templates(backend_type)
+    dst = tmp_path / "repo"
     shutil.copytree(template_repo_path, dst, symlinks=True)
-    store_dir = Path(tmpdir).joinpath("content-store")
+    store_dir = tmp_path / "content-store"
     if template_store_dir.exists():
         shutil.copytree(template_store_dir, store_dir)
     repo = Repo(dst)
@@ -602,26 +679,30 @@ def _add_source_and_transform(catalog_path: str) -> tuple[str, str]:
 
 
 @pytest.fixture(scope="session")
-def _source_and_transform_template(
+def _source_and_transform_templates(
     tmp_path_factory: pytest.TempPathFactory,
-    backend_type: str,
     _metadata_only_wheel: EntryWheel,
-) -> tuple[Path, str, str]:
-    # a pointer repo records its store's absolute path: every copy would share it
-    if backend_type == "pointer":
-        raise ValueError("a pointer catalog cannot be copied from a template")
-    root = tmp_path_factory.mktemp(f"source-and-transform-template-{backend_type}")
-    repo_path = root / "repo"
-    _init_catalog_repo(repo_path, backend_type)
-    # built inside whichever test asks first: pin env and cwd to the template's
-    # own root so that test's tmp_path state never ends up in the template
-    with (
-        entry_wheel_artifacts(_metadata_only_wheel),
-        pytest.MonkeyPatch.context() as mp,
-    ):
-        mp.setenv("XORQ_CONTENT_CACHE_DIR", str(root / "content-cache"))
-        mp.chdir(root)
-        return repo_path, *_add_source_and_transform(str(repo_path))
+) -> Callable[[str], tuple[Path, str, str]]:
+    @functools.cache
+    def build(backend_type: str) -> tuple[Path, str, str]:
+        # a pointer repo records its store's absolute path: every copy would
+        # share it
+        if backend_type == "pointer":
+            raise ValueError("a pointer catalog cannot be copied from a template")
+        root = tmp_path_factory.mktemp(f"source-and-transform-template-{backend_type}")
+        repo_path = root / "repo"
+        _init_catalog_repo(repo_path, backend_type)
+        # built inside whichever test asks first: pin env and cwd to the
+        # template's own root so that test's tmp_path state never ends up in it
+        with (
+            entry_wheel_artifacts(_metadata_only_wheel),
+            pytest.MonkeyPatch.context() as mp,
+        ):
+            mp.setenv("XORQ_CONTENT_CACHE_DIR", str(root / "content-cache"))
+            mp.chdir(root)
+            return repo_path, *_add_source_and_transform(str(repo_path))
+
+    return build
 
 
 @pytest.fixture
@@ -630,25 +711,19 @@ def catalog_with_source_and_transform(
 ) -> tuple[str, str, str]:
     """Populate a catalog with a source entry and an unbound transform entry.
 
-    Copied from a per-session template: adding the two entries costs most of
-    an annex test's time. Built in place instead for a pointer catalog, whose
+    Copied from a per-session template, one per backend: adding the two
+    entries costs most of a test's time. Built in place instead for a pointer catalog, whose
     repo records its store's absolute path (a copy would share the template's
     store), and for an ``installs_entry_wheel`` test, whose entries must carry
     the installable wheel rather than the template's metadata-only one.
-
-    The template is session-scoped, so a module that overrides ``backend_type``
-    with a function-scoped fixture gets ScopeMismatch here: mark its tests
-    ``git_storage_only`` instead. Annex copies share the template's annex
-    UUID; a test moving content between two of them must ``git annex reinit``
-    one first.
     """
     installs = request.node.get_closest_marker("installs_entry_wheel") is not None
     if installs or backend_type == "pointer":
         catalog_path = request.getfixturevalue("catalog_path")
         return catalog_path, *_add_source_and_transform(catalog_path)
     template_path, source_name, transform_name = request.getfixturevalue(
-        "_source_and_transform_template"
-    )
+        "_source_and_transform_templates"
+    )(backend_type)
     dst = tmp_path / "source-and-transform"
     shutil.copytree(template_path, dst, symlinks=True)
     return str(dst), source_name, transform_name
@@ -673,20 +748,13 @@ def catalog_with_two_sources(catalog_path: str) -> tuple[str, str, str]:
 
 
 @pytest.fixture
-def repo_cloned_bare(catalog_populated, backend_type, tmpdir):
-    if backend_type != "annex":
-        pytest.skip("repo_cloned_bare requires annex backend")
-    bare_path = Path(tmpdir).joinpath("catalog-populated-bare")
-    repo_cloned_bare = Repo.clone_from(
+def repo_cloned_bare(catalog_populated, tmp_path):
+    bare_path = tmp_path / "catalog-populated-bare"
+    yield Repo.clone_from(
         catalog_populated.repo_path,
         bare_path,
         bare=True,
     )
-    # init annex in bare repo so it can serve content to clones
-    _do_inside(bare_path, "init")
-    # sync content from origin (the populated catalog)
-    _do_inside(bare_path, "sync", "--content")
-    yield repo_cloned_bare
 
 
 # ---------------------------------------------------------------------------
@@ -751,10 +819,10 @@ def two_clones(tmpdir):
 
     Repo.init(origin_path, bare=True, initial_branch=MAIN_BRANCH)
 
-    cat_a = Catalog.from_repo_path(user_a_path, init=True, annex=False)
+    cat_a = Catalog.from_repo_path(user_a_path, init=True)
     add_expr_entry(cat_a, "boot", value=0, aliases=("boot-alias",))
     cat_a.repo.create_remote(name="origin", url=str(origin_path))
     cat_a.repo.git.push("-u", "origin", MAIN_BRANCH)
 
-    cat_b = Catalog.clone_from(url=str(origin_path), repo_path=user_b_path, annex=False)
+    cat_b = Catalog.clone_from(url=str(origin_path), repo_path=user_b_path)
     return cat_a, cat_b

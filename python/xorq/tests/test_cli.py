@@ -26,6 +26,7 @@ import xorq
 import xorq.api as xo
 import xorq.expr.relations as rel
 import xorq.vendor.ibis.expr.operations as ops
+from xorq.caching import ParquetSnapshotCache
 from xorq.caching.strategy import SnapshotStrategy
 from xorq.catalog.cli import cli as catalog_cli
 from xorq.cli import (
@@ -33,6 +34,7 @@ from xorq.cli import (
     build_command,
     cli,
     maybe_unzip,
+    run_cached_command,
     run_command,
 )
 from xorq.cli_constants import OutputFormats
@@ -900,6 +902,109 @@ def test_run_command_error_logging(tmp_path):
     meta = run.read_meta()
     assert meta["status"] == "error"
     assert "error" in meta
+
+
+def _run_cached_meta(expr_path, runs_dir, **kwargs):
+    """Run `run_cached_command` and return the meta.json and events it wrote."""
+    with patch(
+        "xorq.common.utils.logging_utils.get_xorq_runs_dir", return_value=runs_dir
+    ):
+        run_cached_command(str(expr_path), **kwargs)
+    run: Run = Runs(expr_dir=runs_dir / Path(expr_path).name).runs[0]
+    return run.read_meta(), run.read_events()
+
+
+def test_run_cached_records_the_cache_key_cold_then_warm(tmp_path):
+    expr = xo.memtable({"a": [1, 2, 3], "b": [4, 5, 6]}, name="test_table")
+    expr_path = build_expr(
+        expr, builds_dir=tmp_path / "builds", cache_dir=tmp_path / "cache"
+    )
+    cache_dir = tmp_path / "run-cache"
+    kwargs = {"cache_dir": cache_dir, "cache_type": "snapshot"}
+
+    cold, _ = _run_cached_meta(expr_path, tmp_path / "runs", **kwargs)
+    (written,) = (cache_dir / "parquet").glob("*.parquet")
+    assert cold["cache_hit"] is False
+    assert cold["cache_key"] == written.stem
+    assert Path(cold["cache_path"]) == written
+
+    warm, _ = _run_cached_meta(expr_path, tmp_path / "runs", **kwargs)
+    assert warm["cache_hit"] is True
+    assert (warm["cache_key"], warm["cache_path"]) == (
+        cold["cache_key"],
+        cold["cache_path"],
+    )
+    # the warm run wrote nothing new
+    assert tuple((cache_dir / "parquet").glob("*.parquet")) == (written,)
+
+
+def test_run_cached_records_the_wrapper_key_not_an_inner_cache_nodes(tmp_path):
+    cache_dir = tmp_path / "run-cache"
+    inner = (
+        xo.memtable({"a": [1, 2, 3, 4], "g": ["x", "x", "y", "y"]}, name="t")
+        .filter(xo._.a > 1)
+        .cache(ParquetSnapshotCache.from_kwargs(base_path=cache_dir))
+    )
+    expr = inner.group_by("g").agg(s=xo._.a.sum())
+    expr_path = build_expr(
+        expr, builds_dir=tmp_path / "builds", cache_dir=tmp_path / "cache"
+    )
+
+    meta, events = _run_cached_meta(
+        expr_path, tmp_path / "runs", cache_dir=cache_dir, cache_type="snapshot"
+    )
+
+    cache_events = tuple(e for e in events if e["event"].startswith("cache."))
+    (wrapper,) = (e for e in cache_events if e["depth"] == 0)
+    (inner_event,) = (e for e in cache_events if e["depth"] > 0)
+    assert meta["cache_key"] == wrapper["key"] != inner_event["key"]
+    # the recorded parquet holds the run's result (2 groups), the inner one
+    # the filtered rows (3)
+    assert pq.read_metadata(meta["cache_path"]).num_rows == 2
+    assert pq.read_metadata(inner_event["path"]).num_rows == 3
+
+    # warm: the wrapper is served whole, so the inner node is never reached
+    warm, warm_events = _run_cached_meta(
+        expr_path, tmp_path / "runs", cache_dir=cache_dir, cache_type="snapshot"
+    )
+    assert (warm["cache_key"], warm["cache_hit"]) == (meta["cache_key"], True)
+    assert [e["key"] for e in warm_events if e["event"].startswith("cache.")] == [
+        wrapper["key"]
+    ]
+
+
+def test_run_cached_with_a_limit_still_records_the_cache_key(tmp_path):
+    expr = xo.memtable({"a": [1, 2, 3]}, name="test_table")
+    expr_path = build_expr(
+        expr, builds_dir=tmp_path / "builds", cache_dir=tmp_path / "cache"
+    )
+    cache_dir = tmp_path / "run-cache"
+
+    meta, _ = _run_cached_meta(
+        expr_path,
+        tmp_path / "runs",
+        cache_dir=cache_dir,
+        cache_type="snapshot",
+        limit=1,
+    )
+
+    # the limit sits above the cache node: the parquet holds every row
+    assert pq.read_metadata(meta["cache_path"]).num_rows == 3
+
+
+def test_run_command_records_no_cache_key(tmp_path):
+    expr = xo.memtable({"a": [1, 2, 3]}, name="test_table")
+    expr_path = build_expr(
+        expr, builds_dir=tmp_path / "builds", cache_dir=tmp_path / "cache"
+    )
+    runs_dir = tmp_path / "runs"
+    with patch(
+        "xorq.common.utils.logging_utils.get_xorq_runs_dir", return_value=runs_dir
+    ):
+        run_command(str(expr_path), str(tmp_path / "out.parquet"), "parquet")
+
+    meta = Runs(expr_dir=runs_dir / expr_path.name).runs[0].read_meta()
+    assert "cache_key" not in meta
 
 
 def test_run_command_writes_run_logger(tmp_path):
