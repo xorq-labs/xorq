@@ -163,6 +163,12 @@ if command == "git-credential":
 with open(os.environ["XORQ_TEST_UV_LOG"], "a") as log:
     log.write(json.dumps(record) + "\\n")
 if command == "status":
+    if "XORQ_TEST_STATUS_GRANDCHILD_PID" in os.environ:
+        # holds the pipes open, as the tool does under uv
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        with open(os.environ["XORQ_TEST_STATUS_GRANDCHILD_PID"], "w") as pid_file:
+            pid_file.write(str(child.pid))
     time.sleep(float(os.environ.get("XORQ_TEST_STATUS_SLEEP", "0")))
     sys.stdout.write(os.environ["XORQ_TEST_STATUS_STDOUT"])
     sys.stderr.buffer.write(os.environb.get(b"XORQ_TEST_STATUS_STDERR", b""))
@@ -214,6 +220,16 @@ time.sleep(answer.get("sleep", 0))
 sys.stdout.write(answer.get("stdout", ""))
 sys.exit(answer.get("exit", 0))
 """
+
+
+def process_gone(pid: int) -> bool:
+    """Whether *pid* has exited (a zombie counts); needs /proc."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        # ProcessLookupError: the process exited between the open and the read
+        return True
+    return state == "Z"
 
 
 @frozen

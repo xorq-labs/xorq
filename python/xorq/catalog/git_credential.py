@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import subprocess
 import warnings
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -23,14 +22,15 @@ from git import Repo
 from git.exc import GitCommandError
 from uv import find_uv_bin
 
+from xorq.catalog import credential_tool
 from xorq.catalog.credential_tool import TOOL_FLOOR, TOOL_RUN_ARGS
+from xorq.catalog.exceptions import (
+    CredentialCommandError,
+    CredentialCommandTimeoutError,
+)
 
 
 CATALOG_TOKEN_ENV = "XORQ_CATALOG_TOKEN"
-
-# docs/contract-v1.md, "Time bounds": xorq kills a tool call it makes without
-# a person at the terminal after 360 s; for ``status --json`` that only warns.
-STATUS_TIMEOUT_SECONDS = 360
 
 
 class CatalogSignInWarning(UserWarning):
@@ -178,37 +178,38 @@ class SignInCheck:
 def check_sign_in(git_url: str) -> SignInCheck:
     """Ask the tool whether anyone is signed in for *git_url*.
 
-    Never raises for the tool's failures, uv's, or the outer bound: each
-    becomes the check's ``failure``. Userinfo in *git_url* is neither sent to
-    the tool nor named in the check.
+    Runs the tool as a token read does (credential_tool's runner: no stdin,
+    its own process group, killed whole at the outer bound). Never raises for
+    the tool's failures, uv's, or the outer bound: each becomes the check's
+    ``failure``. Userinfo in *git_url* is neither sent to the tool nor named
+    in the check.
     """
     git_url = _without_userinfo(git_url)
     try:
         args = (_uv_bin(), *TOOL_RUN_ARGS, "status", "--json", "--url", git_url)
-        result = subprocess.run(
-            args,
-            capture_output=True,
-            text=True,
-            # uv's or the tool's bytes need not be UTF-8
-            errors="replace",
-            timeout=STATUS_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
+        completed = credential_tool.run_tool(args)
+    except CredentialCommandTimeoutError:
         return SignInCheck(
             git_url,
             failure=(
-                f"xorq-catalog-auth did not answer within {STATUS_TIMEOUT_SECONDS} s"
+                "xorq-catalog-auth did not answer within "
+                f"{credential_tool.OUTER_BOUND_SECONDS} s"
             ),
         )
     except OSError as exc:
+        # uv was not found
         return SignInCheck(git_url, failure=f"xorq-catalog-auth is unavailable ({exc})")
-    if result.returncode != 0:
-        match _error_code(result.stdout):
+    except CredentialCommandError as exc:
+        # uv could not be started
+        return SignInCheck(git_url, failure=f"xorq-catalog-auth is unavailable ({exc})")
+    # uv's or the tool's bytes need not be UTF-8
+    stdout = completed.stdout.decode("utf-8", errors="replace")
+    stderr = completed.stderr.decode("utf-8", errors="replace")
+    if completed.returncode != 0:
+        match _error_code(stdout):
             case None:
                 # No error object: uv failed, not the tool.
-                failure = "xorq-catalog-auth is unavailable" + _stderr_tail(
-                    result.stderr
-                )
+                failure = "xorq-catalog-auth is unavailable" + _stderr_tail(stderr)
             case "usage":
                 failure = (
                     "xorq-catalog-auth is too old; this xorq needs "
@@ -217,11 +218,11 @@ def check_sign_in(git_url: str) -> SignInCheck:
             case code:
                 failure = (
                     f"xorq-catalog-auth status failed with exit "
-                    f"{result.returncode} ({code})" + _stderr_tail(result.stderr)
+                    f"{completed.returncode} ({code})" + _stderr_tail(stderr)
                 )
         return SignInCheck(git_url, failure=failure)
     try:
-        payload = json.loads(result.stdout)
+        payload = json.loads(stdout)
     except (ValueError, RecursionError):
         payload = None
     if (
@@ -233,7 +234,7 @@ def check_sign_in(git_url: str) -> SignInCheck:
         return SignInCheck(
             git_url,
             failure="xorq-catalog-auth status printed malformed output"
-            + _stderr_tail(result.stderr),
+            + _stderr_tail(stderr),
         )
     return SignInCheck(
         git_url, service_url=payload["service_url"], signed_in=payload["signed_in"]

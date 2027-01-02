@@ -22,6 +22,7 @@ from attr import field, frozen
 
 from xorq.catalog.exceptions import (
     CredentialCommandError,
+    CredentialCommandTimeoutError,
     CredentialToolUnavailableError,
     CredentialUnavailableError,
 )
@@ -138,7 +139,7 @@ def catalog_token(
         scope,
         *(("--fresh",) if fresh else ()),
     )
-    completed = _run(argv)
+    completed = run_tool(argv)
     minted = _read_token(completed, service_url=service_url, catalog_id=catalog_id)
     with _cache_lock:
         # A --fresh mint that finished while this call ran replaced the token
@@ -148,7 +149,12 @@ def catalog_token(
     return minted.token
 
 
-def _run(argv: tuple[str, ...]) -> _Completed:
+def run_tool(argv: tuple[str, ...]) -> _Completed:
+    """Run *argv* with no stdin, in its own process group, under the outer bound.
+
+    Raises CredentialCommandError when it cannot be started, and
+    CredentialCommandTimeoutError, its group killed, when it outlives the bound.
+    """
     try:
         process = subprocess.Popen(
             argv,
@@ -180,7 +186,7 @@ def _run(argv: tuple[str, ...]) -> _Completed:
             # a descendant that left the group still holds the pipes: keep
             # what was read before it (the partial output accumulates)
             stderr = drain.stderr or b""
-        raise CredentialCommandError(
+        raise CredentialCommandTimeoutError(
             f"the credential command did not finish within {OUTER_BOUND_SECONDS} s"
             + _stderr_suffix(stderr)
         ) from None

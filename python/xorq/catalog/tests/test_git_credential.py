@@ -4,8 +4,10 @@ import base64
 import json
 import os
 import shutil
+import signal
 import subprocess
 import threading
+import time
 import warnings
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +19,7 @@ from git import Repo
 from git.exc import GitCommandError
 from uv import find_uv_bin
 
+import xorq.catalog.credential_tool as credential_tool
 import xorq.catalog.git_credential as git_credential
 from xorq.catalog.catalog import Catalog
 from xorq.catalog.content_store import PresignedContentStoreConfig
@@ -26,7 +29,11 @@ from xorq.catalog.git_credential import (
     git_environment,
     helper_command,
 )
-from xorq.catalog.tests.conftest import CatalogAuthStub, StubCredentialTool
+from xorq.catalog.tests.conftest import (
+    CatalogAuthStub,
+    StubCredentialTool,
+    process_gone,
+)
 
 
 CATALOG_ID = "11111111-1111-4111-8111-111111111111"
@@ -274,7 +281,7 @@ def test_a_failed_check_warns_and_still_registers(
 def test_the_outer_bound_on_status_only_warns(
     tmp_path: Path, isolated_git: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setattr(git_credential, "STATUS_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(credential_tool, "OUTER_BOUND_SECONDS", 0.5)
     monkeypatch.setenv("XORQ_TEST_STATUS_SLEEP", "30")
     catalog = _hosted_catalog(tmp_path / "hosted")
 
@@ -282,6 +289,51 @@ def test_the_outer_bound_on_status_only_warns(
         catalog.set_remote("origin", REMOTE_URL)
 
     assert _local_config(catalog.repo, HELPER_KEY) == ["", helper_command()]
+
+
+# without /proc every pid would read as gone and the test could not fail
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_the_outer_bound_on_status_kills_the_tool_under_uv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # killing uv alone would leave the tool it started running, holding the pipes
+    monkeypatch.setattr(credential_tool, "OUTER_BOUND_SECONDS", 1)
+    monkeypatch.setattr(credential_tool, "_DRAIN_SECONDS", 1)
+    pid_file = tmp_path / "grandchild.pid"
+    monkeypatch.setenv("XORQ_TEST_STATUS_GRANDCHILD_PID", str(pid_file))
+    monkeypatch.setenv("XORQ_TEST_STATUS_SLEEP", "30")
+    try:
+        check = git_credential.check_sign_in(REMOTE_URL)
+
+        assert check.failure == "xorq-catalog-auth did not answer within 1 s"
+        grandchild = int(pid_file.read_text())
+        deadline = time.monotonic() + 10
+        while not process_gone(grandchild) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert process_gone(grandchild)
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_the_status_check_gets_no_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the tool must never wait on, or read, the terminal xorq runs in
+    seen = []
+    popen = subprocess.Popen
+
+    def spy(*args: object, **kwargs: object) -> subprocess.Popen:
+        seen.append(kwargs.get("stdin"))
+        return popen(*args, **kwargs)
+
+    monkeypatch.setattr(credential_tool.subprocess, "Popen", spy)
+
+    check = git_credential.check_sign_in(REMOTE_URL)
+
+    assert check.failure is None
+    assert seen == [subprocess.DEVNULL]
 
 
 def test_no_tool_at_all_warns_and_still_registers(
