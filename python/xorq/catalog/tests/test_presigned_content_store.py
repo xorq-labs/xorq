@@ -1197,6 +1197,47 @@ def test_a_read_goes_anonymous_when_the_fresh_mint_has_no_token(
     assert [call[-1] for call in stub_credential_tool.calls()] == ["read", "--fresh"]
 
 
+def test_a_refused_anonymous_read_after_the_fresh_mint_reports_all_three(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    # a private catalog: the anonymous retry is refused as well
+    stub_credential_tool.answer(
+        {
+            "stdout": json.dumps(
+                {"version": 1, "token": "revoked", "expires_at": 4102444800}
+            )
+        },
+        _NOT_SIGNED_IN,
+    )
+    rejections = hosted_blob_service.state.rejected_authorizations
+    rejections["Bearer revoked"] = (401, "unauthorized")
+    rejections[""] = (403, "forbidden")
+    sha256 = _digest(b"private")
+
+    with pytest.raises(CatalogServiceHTTPError) as raised:
+        _store(hosted_blob_service).get(
+            compute_content_key(CATALOG_ID, sha256),
+            tmp_path / "private.zip",
+            sha256=sha256,
+            size=7,
+        )
+
+    # the anonymous refusal is the one reported, with why no token was sent
+    # and the refusal of the token that was
+    assert raised.value.status == 403
+    assert raised.value.error_code == "forbidden"
+    message = str(raised.value)
+    assert message.startswith("catalog service request failed with HTTP status 403")
+    assert "; not signed in to " in message
+    assert message.endswith(
+        "after catalog service request failed with HTTP status 401 (unauthorized)"
+    )
+    assert "revoked" not in message
+    assert _authorizations(hosted_blob_service) == ["Bearer revoked", None]
+
+
 def test_a_write_fails_when_the_fresh_mint_has_no_token(
     tmp_path: Path,
     hosted_blob_service: _ServiceFixture,

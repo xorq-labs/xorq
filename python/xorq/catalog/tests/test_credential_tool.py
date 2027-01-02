@@ -466,6 +466,8 @@ def test_a_command_that_cannot_start_is_a_hard_failure(
     assert not isinstance(raised.value, CredentialUnavailableError)
 
 
+# without /proc every pid would read as gone and the test could not fail
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
 def test_the_outer_bound_kills_the_command_and_its_children(
     stub_credential_tool: StubCredentialTool,
     monkeypatch: pytest.MonkeyPatch,
@@ -474,15 +476,28 @@ def test_the_outer_bound_kills_the_command_and_its_children(
     stub_credential_tool.answer(
         {"sleep": 60, "grandchild": True, "stderr": "waiting on the lock"}
     )
-    with pytest.raises(
-        CredentialCommandError, match="within 1 s; its stderr:\nwaiting on the lock"
-    ) as raised:
-        _token(stub_credential_tool)
+    pid_file = stub_credential_tool.directory / "grandchild.pid"
+    try:
+        with pytest.raises(
+            CredentialCommandError, match="within 1 s; its stderr:\nwaiting on the lock"
+        ) as raised:
+            _token(stub_credential_tool)
 
-    # a hang is a hard failure: a read must not go anonymous after it
-    assert not isinstance(raised.value, CredentialUnavailableError)
-    # the grandchild holds the pipes too: the stderr is read back only once
-    # the whole group is killed, so the match above fails without that kill
+        # a hang is a hard failure: a read must not go anonymous after it
+        assert not isinstance(raised.value, CredentialUnavailableError)
+        # the stderr match passes without the kill too (the drain timeout keeps
+        # what was read), so the kill is pinned on the grandchild alone
+        grandchild = int(pid_file.read_text())
+        deadline = time.monotonic() + 10
+        while not _gone(grandchild) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _gone(grandchild)
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def test_the_drain_timeout_keeps_the_stderr_already_read(
@@ -539,9 +554,21 @@ def test_the_command_gets_no_stdin(
 def _gone(pid: int) -> bool:
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # ProcessLookupError: the process exited between the open and the read
         return True
     return state == "Z"
+
+
+def test_a_process_that_exits_mid_read_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def vanished(self: Path, *args: object, **kwargs: object) -> str:
+        raise ProcessLookupError(3, "No such process")
+
+    monkeypatch.setattr(Path, "read_text", vanished)
+
+    assert _gone(os.getpid())
 
 
 # without /proc every pid would read as gone and the test could not fail
