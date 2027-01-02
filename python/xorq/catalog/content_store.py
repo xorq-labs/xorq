@@ -732,9 +732,11 @@ class PresignedContentStore(ContentStore):
         seconds to most of a minute, and a fetch asks once per batch.
 
         Known limit, accepted: it covers write scope too and never expires,
-        so once the tool fails every later upload through this store fails
-        with the stored reason, even after the tool recovers; a new Catalog
-        object (a new store) asks again."""
+        so once the tool fails for a write every later upload through this
+        store with the same command fails with the stored reason, even after
+        the tool recovers (likewise reads stay anonymous after a failed read);
+        a new Catalog object (a new store) or a different command asks
+        again."""
         return {}
 
     def _endpoint(self, suffix: str) -> str:

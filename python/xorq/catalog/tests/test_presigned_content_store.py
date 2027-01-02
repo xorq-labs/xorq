@@ -1172,7 +1172,7 @@ def test_the_unavailable_memo_is_keyed_by_command_and_scope(
     stub_credential_tool: StubCredentialTool,
     changed: str,
 ) -> None:
-    # a command set after the default failed, or a write after a read failed,
+    # a different command after one failed, or a write after a read failed,
     # asks the tool again rather than reading the stored reason
     stub_credential_tool.answer(
         {"exit": 1, "stderr": "offline"},
