@@ -500,21 +500,33 @@ def test_the_outer_bound_kills_the_command_and_its_children(
                 pass
 
 
+@pytest.mark.parametrize(
+    ("stderr", "message"),
+    (
+        pytest.param(
+            "waiting on the lock",
+            "within 1 s; its stderr:\nwaiting on the lock",
+            id="stderr-read",
+        ),
+        # nothing read: the drain's timeout carries None, not b""
+        pytest.param("", "within 1 s$", id="no-stderr"),
+    ),
+)
 def test_the_drain_timeout_keeps_the_stderr_already_read(
     stub_credential_tool: StubCredentialTool,
     monkeypatch: pytest.MonkeyPatch,
+    stderr: str,
+    message: str,
 ) -> None:
     monkeypatch.setattr(credential_tool, "OUTER_BOUND_SECONDS", 1)
     monkeypatch.setattr(credential_tool, "_DRAIN_SECONDS", 1)
     # the grandchild leaves the group: the kill spares it, and it holds the
     # pipes past the drain
     stub_credential_tool.answer(
-        {"sleep": 60, "grandchild": "own-session", "stderr": "waiting on the lock"}
+        {"sleep": 60, "grandchild": "own-session", "stderr": stderr}
     )
     try:
-        with pytest.raises(
-            CredentialCommandError, match="within 1 s; its stderr:\nwaiting on the lock"
-        ):
+        with pytest.raises(CredentialCommandError, match=message):
             _token(stub_credential_tool)
     finally:
         pid_file = stub_credential_tool.directory / "grandchild.pid"

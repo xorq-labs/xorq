@@ -729,7 +729,12 @@ class PresignedContentStore(ContentStore):
     def _tool_unavailable(self) -> dict[tuple[tuple[str, ...], str], str]:
         """Why the tool could not run, per (command, scope), for this store's
         life: with the package index unreachable each failed uv run costs
-        seconds to most of a minute, and a fetch asks once per batch."""
+        seconds to most of a minute, and a fetch asks once per batch.
+
+        Known limit, accepted: it covers write scope too and never expires,
+        so once the tool fails every later upload through this store fails
+        with the stored reason, even after the tool recovers; a new Catalog
+        object (a new store) asks again."""
         return {}
 
     def _endpoint(self, suffix: str) -> str:
@@ -812,6 +817,10 @@ class PresignedContentStore(ContentStore):
             if scope == _token_scope(required=False):
                 # Not signed in (or no tool) any more: read as a user who never
                 # signed in would, since the catalog may be public.
+                # Known limit, accepted: the refused token stays cached, so
+                # until its expires_at each later batch resends it, is
+                # refused, and runs --fresh again: one wasted request and
+                # command run per batch, no leak.
                 try:
                     return self._control_post(suffix, payload, token=None)
                 except CatalogServiceHTTPError as anonymous:

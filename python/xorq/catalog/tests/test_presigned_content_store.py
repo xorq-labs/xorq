@@ -1162,6 +1162,45 @@ def test_an_unavailable_tool_is_run_once_per_store(
 
 
 @pytest.mark.parametrize(
+    "changed",
+    (pytest.param("command", id="command"), pytest.param("scope", id="scope")),
+)
+def test_the_unavailable_memo_is_keyed_by_command_and_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+    changed: str,
+) -> None:
+    # a command set after the default failed, or a write after a read failed,
+    # asks the tool again rather than reading the stored reason
+    stub_credential_tool.answer(
+        {"exit": 1, "stderr": "offline"},
+        {
+            "stdout": json.dumps(
+                {"version": 1, "token": "minted", "expires_at": 4102444800}
+            )
+        },
+    )
+    store = _store(hosted_blob_service)
+    if changed == "command":
+        with pytest.raises(ContentStoreError, match="credential tool is unavailable"):
+            store.preflight_write()
+        monkeypatch.setenv(
+            credential_tool.CREDENTIAL_COMMAND_ENV,
+            f"{stub_credential_tool.command} --another-command",
+        )
+    else:
+        spec = _public_object(hosted_blob_service)
+        store.get(spec.key, tmp_path / "read.zip", sha256=spec.sha256, size=spec.size)
+        assert _authorizations(hosted_blob_service) == [None]
+
+    store.preflight_write()
+
+    assert len(stub_credential_tool.calls()) == 2
+
+
+@pytest.mark.parametrize(
     "answer",
     (
         pytest.param(_NOT_SIGNED_IN, id="not-signed-in"),
