@@ -87,6 +87,7 @@ class _ServiceState:
     control_error_repeats: int = 1
     control_error_retry_after: str | None = None
     rejected_authorizations: dict[str, tuple[int, str]] = field(factory=dict)
+    rejected_completion_authorizations: dict[str, tuple[int, str]] = field(factory=dict)
     redirect_download: bool = False
     redirect_was_followed: bool = False
     max_batch_size: int | None = None
@@ -162,9 +163,12 @@ class _HostedBlobHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         body = self._json_body()
         self._record_control(body)
-        rejection = self.state.rejected_authorizations.get(
-            self.headers.get("authorization", "")
-        )
+        rejections = (
+            self.state.rejected_completion_authorizations
+            if self.path.endswith("/complete")
+            else {}
+        ) | self.state.rejected_authorizations
+        rejection = rejections.get(self.headers.get("authorization", ""))
         if rejection is not None:
             status, error = rejection
             self._send_json(status, {"error": error})
@@ -939,6 +943,37 @@ def test_upload_takes_a_write_token_from_the_credential_command_over_the_explici
             "--scope",
             "write",
         ]
+    ]
+
+
+def test_a_write_token_refused_at_completion_is_minted_once_more_for_write(
+    tmp_path: Path,
+    hosted_blob_service: _ServiceFixture,
+    stub_credential_tool: StubCredentialTool,
+) -> None:
+    # accepted at the announce, refused once the PUT is done, as when the
+    # token expires or is revoked during a long transfer
+    stub_credential_tool.answer_token("first-write-token", "fresh-write-token")
+    hosted_blob_service.state.rejected_completion_authorizations[
+        "Bearer first-write-token"
+    ] = (401, "unauthorized")
+    content = b"completed with a fresh token"
+    sha256 = _digest(content)
+    source = tmp_path / "source.zip"
+    source.write_bytes(content)
+
+    assert _store(hosted_blob_service).ensure_present(
+        compute_content_key(CATALOG_ID, sha256), source, sha256=sha256
+    )
+
+    assert _authorizations(hosted_blob_service) == [
+        "Bearer first-write-token",
+        "Bearer first-write-token",
+        "Bearer fresh-write-token",
+    ]
+    assert [call[-3:] for call in stub_credential_tool.calls()] == [
+        [CATALOG_ID, "--scope", "write"],
+        ["--scope", "write", "--fresh"],
     ]
 
 

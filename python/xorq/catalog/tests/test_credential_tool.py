@@ -332,15 +332,15 @@ def test_the_outer_bound_kills_the_command_and_its_children(
     stub_credential_tool.answer(
         {"sleep": 60, "grandchild": True, "stderr": "waiting on the lock"}
     )
-    started = time.monotonic()
-
     with pytest.raises(
         CredentialCommandError, match="within 1 s; its stderr:\nwaiting on the lock"
-    ):
+    ) as raised:
         _token(stub_credential_tool)
 
-    # the grandchild holds the pipes too: only killing the group returns early
-    assert time.monotonic() - started < 30
+    # a hang is a hard failure: a read must not go anonymous after it
+    assert not isinstance(raised.value, CredentialUnavailableError)
+    # the grandchild holds the pipes too: the stderr is read back only once
+    # the whole group is killed, so the match above fails without that kill
 
 
 def _gone(pid: int) -> bool:
@@ -351,6 +351,8 @@ def _gone(pid: int) -> bool:
     return state == "Z"
 
 
+# without /proc every pid would read as gone and the test could not fail
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
 def test_an_interrupt_kills_the_command_and_its_children(
     stub_credential_tool: StubCredentialTool,
     monkeypatch: pytest.MonkeyPatch,

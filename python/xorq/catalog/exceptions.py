@@ -29,8 +29,9 @@ class CredentialCommandError(ContentStoreError):
 
 
 class CredentialUnavailableError(CredentialCommandError):
-    """Raised when there is no token to be had: the tool could not be started
-    or fetched, or nobody is signed in. A read may go on anonymously."""
+    """Raised when there is no token to be had: uv could not fetch the tool,
+    or nobody is signed in. A read may go on anonymously. A configured command
+    that cannot be started raises the parent class instead."""
 
 
 class CatalogServiceHTTPError(ContentStoreError):
