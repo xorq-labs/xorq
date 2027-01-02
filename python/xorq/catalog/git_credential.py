@@ -181,10 +181,10 @@ def check_sign_in(git_url: str) -> SignInCheck:
     Runs the tool as a token read does (credential_tool's runner: no stdin,
     its own process group, killed whole at the outer bound). Never raises for
     the tool's failures, uv's, or the outer bound: each becomes the check's
-    ``failure``. A *git_url* that cannot be an argument raises before the
-    tool runs: ``ValueError`` for a NUL, ``UnicodeEncodeError`` for a
-    surrogate outside U+DC80..U+DCFF (the range ``os.fsencode`` maps back to
-    bytes). Userinfo in *git_url* is neither sent to the tool nor named in
+    ``failure``. Some *git_url* values raise before the tool runs:
+    ``ValueError`` for one ``urlsplit`` refuses (``https://[bad/x.git``), or
+    with a NUL; ``UnicodeEncodeError`` for a surrogate outside U+DC80..U+DCFF
+    (the range ``os.fsencode`` maps back to bytes). Userinfo in *git_url* is neither sent to the tool nor named in
     the check.
     """
     git_url = _without_userinfo(git_url)
@@ -277,9 +277,13 @@ def _config_count(raw: str) -> int:
     This is not git's reading. Git reads an empty value as 0 and accepts a
     sign and leading blanks as ``int()`` does, but refuses a trailing blank,
     an underscore or a non-ASCII digit, which ``int()`` accepts ("bogus count
-    in GIT_CONFIG_COUNT"), and refuses a negative value ("too many entries in
-    GIT_CONFIG_COUNT"). Where git refuses the count it refuses to run at all,
-    so the entries added after it are never read either way.
+    in GIT_CONFIG_COUNT"). It reads ``-N`` as 2**64 - N (git 2.55.0, 64-bit)
+    and refuses the result above 2**31 - 1 ("too many entries in
+    GIT_CONFIG_COUNT"), which covers -1. A negative value that wraps to a
+    count git accepts, such as -18446744073709551615 (read as 1), is read
+    here as 0, so the entries added then replace git's first ones. Where git
+    refuses the count it refuses to run at all, so the entries added after it
+    are never read either way.
     """
     try:
         count = int(raw)

@@ -61,7 +61,7 @@ A catalog cloned with plain `git clone`, or whose remote was set by a Xorq that 
 env -u XORQ_CATALOG_TOKEN xorq catalog --path ./analytics set-remote https://catalog.example/acme/analytics.git --force
 ```
 
-`--force` deletes the remote and adds it again (as `origin` unless `--name` says otherwise), so Git drops the remote's tracking branches, the upstream of each local branch that tracked it, and any other settings of that remote. The next fetch restores the tracking branches, and `xorq catalog push` sets the pushed branch's upstream again.
+`--force` deletes the catalog's Git remotes (a catalog has one) and adds it again (as `origin` unless `--name` says otherwise), so Git drops the remote's tracking branches, the upstream of each local branch that tracked it, and any other settings of that remote. The next fetch restores the tracking branches, and `xorq catalog push` sets the pushed branch's upstream again.
 
 ## Clone and use the catalog
 

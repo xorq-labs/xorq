@@ -394,7 +394,7 @@ def test_no_tool_at_all_warns_and_still_registers(
     assert _local_config(catalog.repo, HELPER_KEY) == ["", helper_command()]
 
 
-def test_uv_not_found_only_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_uv_not_found_is_a_check_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     def no_uv() -> str:
         raise FileNotFoundError("no uv")
 
@@ -403,6 +403,11 @@ def test_uv_not_found_only_warns(monkeypatch: pytest.MonkeyPatch) -> None:
     check = git_credential.check_sign_in(REMOTE_URL)
 
     assert check.failure == "xorq-catalog-auth is unavailable (no uv)"
+
+
+def test_a_url_with_a_nul_raises_out_of_the_check() -> None:
+    with pytest.raises(ValueError, match="embedded null byte"):
+        git_credential.check_sign_in(f"{REMOTE_URL}\x00")
 
 
 def test_a_failed_check_names_uvs_last_stderr_line(

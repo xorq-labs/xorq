@@ -30,10 +30,11 @@ from xorq.catalog.exceptions import (
 
 TOOL_NAME = "xorq-catalog-auth"
 # The oldest tool release that speaks contract version 1. A placeholder until
-# xorq-catalog-auth's first release. Every `uv tool run` xorq makes carries
-# this requirement: a blob token read with no credential command configured
-# (default_command), the sign-in check before an HTTP(S) clone and at a hosted
-# remote's set_remote (both skipped while XORQ_CATALOG_TOKEN is set), and
+# xorq-catalog-auth's first release. Every `uv tool run` of xorq-catalog-auth
+# carries this requirement: a blob token read with no credential command
+# configured (default_command), the sign-in check before an HTTP(S) clone and
+# at a hosted remote's set_remote (both skipped while XORQ_CATALOG_TOKEN is
+# set), the helper git gets through its environment for that clone, and
 # every git helper xorq stores. The blob token read is on main already, so
 # main carries the requirement too: no xorq release may carry it before that
 # package is released (and its name held) on the index.
