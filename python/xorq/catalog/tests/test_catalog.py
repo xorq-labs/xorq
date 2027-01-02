@@ -90,6 +90,8 @@ from xorq.catalog.zip_utils import (
     write_zip,
 )
 from xorq.common.utils.caching_utils import CacheKey
+from xorq.common.utils.defer_utils import deferred_read_parquet
+from xorq.ibis_yaml.combine import _rebind_same_profile_sources
 from xorq.ibis_yaml.enums import REQUIRED_ARCHIVE_NAMES, DumpFiles, ExprKind
 
 
@@ -2544,6 +2546,32 @@ def test_extract_dir_cleaned_up_on_expr_gc(catalog):
 
     assert td not in _live_extract_dirs
     assert not Path(td).exists()
+
+
+def test_rebinding_two_entries_keeps_both_extract_dirs(catalog, tmp_path):
+    """Rebinding drops one entry's backend; its reads still need its extract dir."""
+    pq_path = tmp_path / "shared.parquet"
+    pd.DataFrame({"id": [1, 2], "a": ["x", "y"]}).to_parquet(pq_path)
+    left_entry = catalog.add(
+        deferred_read_parquet(pq_path, xo.duckdb.connect(), table_name="t")
+    )
+    right_entry = catalog.add(
+        deferred_read_parquet(pq_path, xo.duckdb.connect(), table_name="t").rename(
+            b="a"
+        )
+    )
+
+    before = frozenset(_live_extract_dirs)
+    left, right = left_entry.expr, right_entry.expr
+    created = frozenset(_live_extract_dirs) - before
+    assert len(created) == 2, created
+    rebound = _rebind_same_profile_sources(left, right)
+    del left, right, left_entry, right_entry
+    for _ in range(3):
+        gc.collect()
+
+    assert all(Path(td).is_dir() for td in created)
+    assert len(rebound[1].execute()) == 2
 
 
 def test_content_cache_reaps_staging_debris_but_spares_live_fetches(
