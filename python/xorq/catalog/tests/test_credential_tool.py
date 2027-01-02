@@ -26,7 +26,7 @@ from xorq.catalog.exceptions import (
     CredentialToolUnavailableError,
     CredentialUnavailableError,
 )
-from xorq.catalog.tests.conftest import StubCredentialTool
+from xorq.catalog.tests.conftest import StubCredentialTool, process_gone
 
 
 SERVICE_URL = "https://catalog.example/"
@@ -492,9 +492,9 @@ def test_the_outer_bound_kills_the_command_and_its_children(
         # worker) fails here with FileNotFoundError, not a kill assertion.
         grandchild = int(pid_file.read_text())
         deadline = time.monotonic() + 10
-        while not _gone(grandchild) and time.monotonic() < deadline:
+        while not process_gone(grandchild) and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert _gone(grandchild)
+        assert process_gone(grandchild)
     finally:
         if pid_file.exists():
             try:
@@ -566,15 +566,6 @@ def test_the_command_gets_no_stdin(
     assert seen == [subprocess.DEVNULL]
 
 
-def _gone(pid: int) -> bool:
-    try:
-        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except (FileNotFoundError, ProcessLookupError):
-        # ProcessLookupError: the process exited between the open and the read
-        return True
-    return state == "Z"
-
-
 def test_a_process_that_exits_mid_read_is_gone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -583,16 +574,16 @@ def test_a_process_that_exits_mid_read_is_gone(
 
     monkeypatch.setattr(Path, "read_text", vanished)
 
-    assert _gone(os.getpid())
+    assert process_gone(os.getpid())
 
 
-# the kill tests assert _gone: a helper that read every pid as gone would let
+# the kill tests assert process_gone: a helper that read every pid as gone would let
 # them pass without the kill
 @pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
 def test_a_live_process_is_not_gone() -> None:
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
-        assert not _gone(child.pid)
+        assert not process_gone(child.pid)
     finally:
         child.kill()
         child.wait()
@@ -620,9 +611,9 @@ def test_an_interrupt_kills_the_command_and_its_children(
 
     grandchild = int(pid_file.read_text())
     deadline = time.monotonic() + 10
-    while not _gone(grandchild) and time.monotonic() < deadline:
+    while not process_gone(grandchild) and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert _gone(grandchild)
+    assert process_gone(grandchild)
 
 
 def test_a_late_ordinary_answer_does_not_replace_a_fresh_token(
@@ -632,14 +623,14 @@ def test_a_late_ordinary_answer_does_not_replace_a_fresh_token(
     # Call A (not fresh) runs the tool; while it runs, call B mints with
     # --fresh, as after a 401, and caches that. A's answer must not replace it.
     stub_credential_tool.answer_token("fresh", "late")
-    run = credential_tool._run
+    run = credential_tool.run_tool
 
     def run_with_a_fresh_mint_meanwhile(argv: tuple[str, ...]) -> object:
-        monkeypatch.setattr(credential_tool, "_run", run)
+        monkeypatch.setattr(credential_tool, "run_tool", run)
         assert _token(stub_credential_tool, fresh=True) == "fresh"
         return run(argv)
 
-    monkeypatch.setattr(credential_tool, "_run", run_with_a_fresh_mint_meanwhile)
+    monkeypatch.setattr(credential_tool, "run_tool", run_with_a_fresh_mint_meanwhile)
 
     assert _token(stub_credential_tool) == "late"
     assert _token(stub_credential_tool) == "fresh"
@@ -652,7 +643,7 @@ def test_a_fresh_token_replaces_one_cached_while_it_was_minted(
     # after a 401 the fresh mint wins, whatever another call cached meanwhile
     stub_credential_tool.answer_token("old", "fresh")
     assert _token(stub_credential_tool) == "old"
-    run = credential_tool._run
+    run = credential_tool.run_tool
     key = (
         tuple(shlex.split(stub_credential_tool.command)),
         SERVICE_URL,
@@ -667,7 +658,7 @@ def test_a_fresh_token_replaces_one_cached_while_it_was_minted(
         return run(argv)
 
     monkeypatch.setattr(
-        credential_tool, "_run", run_with_another_token_cached_meanwhile
+        credential_tool, "run_tool", run_with_another_token_cached_meanwhile
     )
 
     assert _token(stub_credential_tool, fresh=True) == "fresh"

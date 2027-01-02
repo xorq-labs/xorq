@@ -107,6 +107,11 @@ class CatalogBackend(abc.ABC):
     def validate_remote(self, remote: Remote) -> None:  # noqa: B027
         """Validate the effective URLs used by an existing Git remote."""
 
+    @property
+    def credential_service_url(self) -> str | None:
+        """The hosted service git authenticates to through the tool, if any."""
+        return None
+
     def preflight_content_write(self) -> None:  # noqa: B027
         """Validate backend dependencies before mutating catalog metadata."""
 
@@ -216,6 +221,12 @@ class GitPointerBackend(CatalogBackend):
     def validate_remote_url(self, remote_url: str) -> None:
         if isinstance(self._config, PresignedContentStoreConfig):
             self._config.validate_remote_url(remote_url)
+
+    @property
+    def credential_service_url(self) -> str | None:
+        if isinstance(self._config, PresignedContentStoreConfig):
+            return self._config.service_url
+        return None
 
     @staticmethod
     def _remote_urls(remote: Remote, *, push: bool) -> tuple[str, ...]:

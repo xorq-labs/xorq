@@ -22,13 +22,22 @@ from attr import field, frozen
 
 from xorq.catalog.exceptions import (
     CredentialCommandError,
+    CredentialCommandTimeoutError,
     CredentialToolUnavailableError,
     CredentialUnavailableError,
 )
 
 
 TOOL_NAME = "xorq-catalog-auth"
-# The oldest tool release that speaks contract version 1.
+# The oldest tool release that speaks contract version 1. A placeholder until
+# xorq-catalog-auth's first release. Every `uv tool run` of xorq-catalog-auth
+# carries this requirement: a blob token read with no credential command
+# configured (default_command), the sign-in check before an HTTP(S) clone and
+# at a hosted remote's set_remote (both skipped while XORQ_CATALOG_TOKEN is
+# set), the helper git gets through its environment for that clone, and
+# every git helper xorq stores. The blob token read is on main already, so
+# main carries the requirement too: no xorq release may carry it before that
+# package is released (and its name held) on the index.
 TOOL_FLOOR = "0.1.0"
 TOOL_REQUIREMENT = f"{TOOL_NAME}>={TOOL_FLOOR}"
 # The argv after the uv binary; git's helper line runs the same arguments.
@@ -138,7 +147,7 @@ def catalog_token(
         scope,
         *(("--fresh",) if fresh else ()),
     )
-    completed = _run(argv)
+    completed = run_tool(argv)
     minted = _read_token(completed, service_url=service_url, catalog_id=catalog_id)
     with _cache_lock:
         # A --fresh mint that finished while this call ran replaced the token
@@ -148,7 +157,12 @@ def catalog_token(
     return minted.token
 
 
-def _run(argv: tuple[str, ...]) -> _Completed:
+def run_tool(argv: tuple[str, ...]) -> _Completed:
+    """Run *argv* with no stdin, in its own process group, under the outer bound.
+
+    Raises CredentialCommandError when it cannot be started, and
+    CredentialCommandTimeoutError, its group killed, when it outlives the bound.
+    """
     try:
         process = subprocess.Popen(
             argv,
@@ -180,7 +194,7 @@ def _run(argv: tuple[str, ...]) -> _Completed:
             # a descendant that left the group still holds the pipes: keep
             # what was read before it (the partial output accumulates)
             stderr = drain.stderr or b""
-        raise CredentialCommandError(
+        raise CredentialCommandTimeoutError(
             f"the credential command did not finish within {OUTER_BOUND_SECONDS} s"
             + _stderr_suffix(stderr)
         ) from None

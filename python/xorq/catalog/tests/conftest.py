@@ -27,6 +27,7 @@ from git import (
 import xorq.api as xo
 import xorq.catalog.catalog as catalog_mod
 import xorq.catalog.credential_tool as credential_tool
+import xorq.catalog.git_credential as git_credential
 from xorq.backends.sqlite import Backend as SqliteBackend
 from xorq.catalog.backend import GitBackend, GitPointerBackend
 from xorq.catalog.catalog import (
@@ -147,6 +148,36 @@ def entry_wheel_artifacts(entry_wheel: EntryWheel):
         yield
 
 
+# A stand-in for `uv` as the credential tool's callers run it:
+# `uv tool run --from <spec> xorq-catalog-auth <command> ...`. It appends each
+# argv (and a git-credential call's stdin) to $XORQ_TEST_UV_LOG as one JSON
+# line, and answers `status` and `git-credential get` as the test configures.
+_STUB_UV_SOURCE = """\
+import json, os, sys, time
+
+args = sys.argv[1:]
+record = {"argv": args}
+command = args[5] if len(args) > 5 else None
+if command == "git-credential":
+    record["stdin"] = sys.stdin.read()
+with open(os.environ["XORQ_TEST_UV_LOG"], "a") as log:
+    log.write(json.dumps(record) + "\\n")
+if command == "status":
+    if "XORQ_TEST_STATUS_GRANDCHILD_PID" in os.environ:
+        # holds the pipes open, as the tool does under uv
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        with open(os.environ["XORQ_TEST_STATUS_GRANDCHILD_PID"], "w") as pid_file:
+            pid_file.write(str(child.pid))
+    time.sleep(float(os.environ.get("XORQ_TEST_STATUS_SLEEP", "0")))
+    sys.stdout.buffer.write(os.environb[b"XORQ_TEST_STATUS_STDOUT"])
+    sys.stderr.buffer.write(os.environb.get(b"XORQ_TEST_STATUS_STDERR", b""))
+    sys.exit(int(os.environ.get("XORQ_TEST_STATUS_EXIT", "0")))
+if command == "git-credential" and args[6:] == ["get"]:
+    sys.stdout.write("username=x-access-token\\npassword=stub-token\\n")
+"""
+
+
 def _no_real_credential_tool() -> tuple[str, ...]:
     raise FileNotFoundError("tests never run the real credential tool")
 
@@ -189,6 +220,53 @@ time.sleep(answer.get("sleep", 0))
 sys.stdout.write(answer.get("stdout", ""))
 sys.exit(answer.get("exit", 0))
 """
+
+
+def process_gone(pid: int) -> bool:
+    """Whether *pid* has exited (a zombie counts); needs /proc."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        # ProcessLookupError: the process exited between the open and the read
+        return True
+    return state == "Z"
+
+
+@frozen
+class CatalogAuthStub:
+    """The stub uv every catalog test runs in place of the real one."""
+
+    uv_bin: Path
+    log_path: Path
+
+    def calls(self) -> tuple[dict, ...]:
+        if not self.log_path.exists():
+            return ()
+        return tuple(
+            json.loads(line) for line in self.log_path.read_text().splitlines()
+        )
+
+    def commands(self) -> tuple[str, ...]:
+        return tuple(call["argv"][5] for call in self.calls())
+
+
+@pytest.fixture(autouse=True)
+def catalog_auth_stub(tmp_path_factory, monkeypatch) -> CatalogAuthStub:
+    # autouse: registering git's helper for a hosted catalog asks the tool
+    # whether anyone is signed in, which must never reach PyPI from a test
+    stub_dir = tmp_path_factory.mktemp("stub-uv-bin")
+    uv_bin = stub_dir / "uv"
+    uv_bin.write_text(f"#!{sys.executable}\n{_STUB_UV_SOURCE}")
+    uv_bin.chmod(0o755)
+    stub = CatalogAuthStub(uv_bin=uv_bin, log_path=stub_dir / "calls.jsonl")
+    monkeypatch.setattr(git_credential, "_uv_bin", lambda: str(uv_bin))
+    monkeypatch.setenv("XORQ_TEST_UV_LOG", str(stub.log_path))
+    monkeypatch.setenv(
+        "XORQ_TEST_STATUS_STDOUT",
+        json.dumps({"version": 1, "url": "", "service_url": None, "signed_in": True}),
+    )
+    monkeypatch.delenv("XORQ_CATALOG_TOKEN", raising=False)
+    return stub
 
 
 @frozen

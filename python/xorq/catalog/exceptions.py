@@ -28,6 +28,11 @@ class CredentialCommandError(ContentStoreError):
     """Raised when the credential command gave no catalog token: a hard failure."""
 
 
+class CredentialCommandTimeoutError(CredentialCommandError):
+    """Raised when the credential command outlived xorq's outer bound; its
+    process group has been killed."""
+
+
 class CredentialUnavailableError(CredentialCommandError):
     """Raised when there is no token to be had: uv could not fetch the tool,
     or nobody is signed in. A read may go on anonymously. A configured command

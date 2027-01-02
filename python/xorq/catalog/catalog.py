@@ -59,6 +59,11 @@ from xorq.catalog.expr_utils import (
     build_expr_context_zip,
     load_build_from_zip,
 )
+from xorq.catalog.git_credential import (
+    clone_environment,
+    git_environment,
+    register_and_check,
+)
 from xorq.catalog.git_utils import (
     add_as_submodule,
     commit_context,
@@ -256,7 +261,14 @@ class Catalog:
         return self.backend.repo
 
     def __attrs_post_init__(self):
+        # Every git process this catalog starts (push, fetch, pull) can then
+        # run the credential helper's `uv`, however xorq was started.
+        self.repo.git.update_environment(**git_environment())
         self._ensure_catalog_yaml()
+
+    def _register_credential_helper(self, url):
+        if (service_url := self.backend.credential_service_url) is not None:
+            register_and_check(self.repo, url, service_url)
 
     def _ensure_catalog_yaml(self):
         assert not self.repo.bare
@@ -439,7 +451,9 @@ class Catalog:
         self.backend.validate_remote_url(url)
         for remote in existing_remotes:
             self.repo.delete_remote(remote)
-        return self.repo.create_remote(name, url)
+        remote = self.repo.create_remote(name, url)
+        self._register_credential_helper(url)
+        return remote
 
     def fetch(self):
         """Fetch from the configured git remote (no-op if no remote is configured)."""
@@ -887,7 +901,11 @@ class Catalog:
         if repo_path is None:
             name = Path(urlparse(url).path).stem
             repo_path = cls.name_to_repo_path(name)
-        repo = Repo.clone_from(url, repo_path)
+        environment, sign_in_check = clone_environment(url)
+        Repo.clone_from(url, repo_path, env=environment)
+        # GitPython keeps env= on the Repo clone_from returns; a fresh one
+        # leaves the clone-only helper with the clone
+        repo = Repo(repo_path)
 
         # pointer backend detection: content_store.yaml in cloned repo
         content_store_path = Path(repo_path) / CONTENT_STORE_YAML
@@ -900,6 +918,8 @@ class Catalog:
                 catalog = cls(backend=backend)
                 if check_consistency:
                     catalog.assert_consistency()
+                if (service_url := backend.credential_service_url) is not None:
+                    register_and_check(repo, url, service_url, sign_in_check)
             except BaseException:
                 shutil.rmtree(repo_path, ignore_errors=True)
                 raise
