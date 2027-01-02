@@ -116,6 +116,20 @@ def _pin_extract_dir_lifetime(expr: "Expr", td: str) -> None:
     weakref.finalize(expr, _cleanup_one, td)
 
 
+def carry_extract_dir_anchors(source, target) -> None:
+    """Move the extract dirs *source* keeps alive onto *target*.
+
+    For a rewrite that swaps backend *source* out for *target*: the rewritten
+    reads still point into *source*'s extract dirs, and once nothing holds
+    *source* those dirs are swept while the reads need them.
+    """
+    if source is target:
+        return
+    anchors = vars(source).get(_EXTRACT_DIR_ANCHOR_ATTR)
+    if anchors:
+        vars(target).setdefault(_EXTRACT_DIR_ANCHOR_ATTR, []).extend(anchors)
+
+
 def load_expr_from_zip(
     zip_path: Path | str,
     lazy: bool = False,

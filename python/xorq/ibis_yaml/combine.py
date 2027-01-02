@@ -169,6 +169,7 @@ def _rebind_same_profile_sources(*exprs: "Expr") -> tuple["Expr", ...]:
     ValueError.
     """
     import xorq.expr.relations as rel  # noqa: PLC0415
+    from xorq.catalog.expr_utils import carry_extract_dir_anchors  # noqa: PLC0415
     from xorq.common.utils.graph_utils import (  # noqa: PLC0415
         BACKEND_LEAF_NODE_TYPES,
         find_all_sources,
@@ -214,6 +215,11 @@ def _rebind_same_profile_sources(*exprs: "Expr") -> tuple["Expr", ...]:
     }
     if not source_mapping:
         return exprs
+    # a loaded entry's extract dir lives as long as its backend; the rebound
+    # reads still point there once the duplicate backend is dropped
+    for duplicates in groups.values():
+        for duplicate in duplicates[1:]:
+            carry_extract_dir_anchors(duplicate, duplicates[0])
 
     def rebind_one(expr):
         try:

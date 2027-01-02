@@ -576,7 +576,8 @@ def _reached_handlers() -> set[type]:
 
         return wrapper
 
-    translate_to_yaml.cache_clear()
+    # each case translates in a fresh context, so no memo holds a result
+    # from before the recording handlers
     try:
         for cls, handler in handlers.items():
             dispatcher.register(cls, recording(cls, handler))
@@ -587,7 +588,6 @@ def _reached_handlers() -> set[type]:
     finally:
         for cls, handler in handlers.items():
             dispatcher.register(cls, handler)
-        translate_to_yaml.cache_clear()
     return reached
 
 

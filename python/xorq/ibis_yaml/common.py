@@ -460,6 +460,9 @@ class TranslationContext:
     remote_tables_by_token: dict[str, list[RemoteTable]] = field(
         validator=instance_of(dict), factory=dict, eq=False
     )
+    # what translate_to_yaml and translate_from_yaml returned in this context,
+    # by direction and typed argument; freed with the context
+    memo: dict[tuple, Any] = field(factory=dict, init=False, eq=False, repr=False)
 
     @property
     def definitions(self):
@@ -501,6 +504,22 @@ class TranslationContext:
     @property
     def current_remote_table(self) -> str | None:
         return self.remote_table_stack[-1] if self.remote_table_stack else None
+
+    def memoized(self, direction: str, value: Any, compute: Callable[[], Any]) -> Any:
+        """*compute*'s result for *value*, computed once in this context.
+
+        The key is typed, as ``lru_cache(typed=True)`` was, so ``1`` and
+        ``True`` stay apart. An unhashable *value* is computed every time.
+        """
+        key = (direction, type(value), value)
+        try:
+            return self.memo[key]
+        except KeyError:
+            pass
+        except TypeError:
+            return compute()
+        result = self.memo[key] = compute()
+        return result
 
     def translate_from_yaml(self, yaml_dict: dict) -> Any:
         return translate_from_yaml(yaml_dict, self)
@@ -556,9 +575,8 @@ def default_handler(yaml_dict: dict, context: TranslationContext):
     ).to_expr()
 
 
-@functools.lru_cache(maxsize=None, typed=True)
 @functools.singledispatch
-def translate_from_yaml(yaml_dict: dict, context: TranslationContext) -> Any:
+def _translate_from_yaml(yaml_dict: dict, context: TranslationContext) -> Any:
     match yaml_dict:
         case None:
             return None
@@ -594,10 +612,38 @@ def translate_from_yaml(yaml_dict: dict, context: TranslationContext) -> Any:
             raise ValueError(f"don't know how to handle keys ({tuple(yaml_dict)})")
 
 
-@functools.lru_cache(maxsize=None, typed=True)
+@wraps(_translate_from_yaml)
+def translate_from_yaml(yaml_dict: dict, context: TranslationContext) -> Any:
+    """*yaml_dict* loaded once per *context*: a node read twice is one node.
+
+    The memo lives on the context, not in a module cache, so a load's nodes
+    and registry are freed with it. With no context (a dtype translated on
+    its own) nothing is memoized.
+    """
+    if context is None:
+        return _translate_from_yaml(yaml_dict, context)
+    return context.memoized(
+        "from_yaml", yaml_dict, lambda: _translate_from_yaml(yaml_dict, context)
+    )
+
+
 @functools.singledispatch
-def translate_to_yaml(op: Any, context: TranslationContext) -> dict:
+def _translate_to_yaml(op: Any, context: TranslationContext) -> dict:
     raise NotImplementedError(f"No translation rule for {type(op)}")
+
+
+@wraps(_translate_to_yaml)
+def translate_to_yaml(op: Any, context: TranslationContext) -> dict:
+    """*op* translated once per *context*; handlers register on this.
+
+    ``register``, ``registry`` and ``__wrapped__`` are the dispatcher's. The
+    memo lives on the context, not in a module cache, so a build's registry
+    is freed with it. With no context (a dtype translated on its own, as
+    ``Registry.register_schema`` does) nothing is memoized.
+    """
+    if context is None:
+        return _translate_to_yaml(op, context)
+    return context.memoized("to_yaml", op, lambda: _translate_to_yaml(op, context))
 
 
 @wraps(translate_to_yaml)
