@@ -609,6 +609,20 @@ def test_clone_warns_when_nobody_is_signed_in(
     assert _local_config(catalog.repo, HELPER_KEY) == ["", helper_command()]
 
 
+def test_set_remote_force_gives_a_plain_git_clone_the_helper(
+    tmp_path: Path, hosted_origin: Path
+) -> None:
+    # the how-to's remedy for a catalog cloned with plain `git clone`
+    Repo.clone_from(REMOTE_URL, tmp_path / "plain")
+    catalog = Catalog.from_repo_path(tmp_path / "plain")
+    assert _local_config(catalog.repo, HELPER_KEY) == []
+
+    catalog.set_remote("origin", REMOTE_URL, force=True)
+
+    assert _local_config(catalog.repo, HELPER_KEY) == ["", helper_command()]
+    assert _credential_fill(catalog.repo, REMOTE_URL)["password"] == "stub-token"
+
+
 def test_git_environment_puts_xorqs_own_uv_first(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.undo()  # the real find_uv_bin, not the autouse stub
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
