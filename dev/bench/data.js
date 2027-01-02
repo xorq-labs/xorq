@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798847452591,
+  "lastUpdate": 1798852233888,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -120592,6 +120592,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.16084109285781722",
             "extra": "mean: 1.441144888199983 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fc738a124aac22f0d0597a8448fe21c82ae6d175",
+          "message": "refactor(catalog): remove the git-annex backend (#2872)\n\nRemoves the git-annex catalog backend. No annex catalog exists to carry\nover, so there is no migration command, no refusal guard and no\ndeprecation window.\n[ADR-2872](docs/adr/2872-remove-git-annex-backend.md) records the\ndecision. It supersedes ADR-0009 and amends ADR-0003: the\n`CatalogBackend` abstraction stays, and annex as one of its\nimplementations goes.\n\n## What goes\n\n- **Library:**\n  - `python/xorq/catalog/annex.py` and `GitAnnexBackend`.\n- The `annex=` keyword on every `Catalog` constructor and on\n`init_repo_path`.\n- `git_config=` and `**remote_kwargs` on the constructors, whose only\nuse was annex setup. An unknown keyword is now a `TypeError`.\n  - `remote_config`, `set_remote_config` and `embed_readonly`.\n  - The pointer backend's refusal of annex repos.\n- The `s3_utils` helpers only annex reached: `assert_readonly` and\n`serialize_fields`' `include_secrets` parameter.\n  - `push()` now returns `()` or `(main_result,)`.\n- **Public API:** the `LOCAL_ANNEX`, `DirectoryRemoteConfig`,\n`RsyncRemoteConfig` and `S3RemoteConfig` re-exports.\n- **CLI:** `xorq catalog embed-readonly`; `--env-file` / `--env-prefix`\non `init` and `replay`; replay's git-annex branch push.\n- **Templates:** `.env.catalog.s3`, `.env.catalog.directory` and\n`.env.catalog.rsync`, which only the annex module read.\n- **Build and CI:**\n  - The `annex` extra and pytest marker.\n  - The git-annex package in `nix/xorq.nix` and the dev shell.\n- The annex shard of `ci-test-catalog.yml`. The remaining shard keeps\nthe name `git` (and its codecov flag) and runs every storage backend.\n\n## Tests\n\n- `repo_cloned_bare` is now a plain bare git clone. It used to skip on\nevery backend but annex, so the push, pull and clone tests built on it\nran only on annex. They now run on git and pointer.\n- Running those tests on pointer exposed a test-isolation bug. The\nsession-scoped catalog templates were cached without regard to\n`backend_type`, so a module that pins `backend_type` to git could hand\nits template to a later pointer test on the same xdist worker. Both\ntemplates are now factories cached per backend. Reproduced\ndeterministically by replaying one worker's test order serially: 1\nfailed before the fix, 24 passed after.\n- Tests whose subject was annex itself are deleted, and the rest drop\n`annex=`. `fetch_entries` had only an annex test, so its test is ported\nto the pointer backend instead. Breaking `fetch_entries` three ways, one\nat a time, fails it each time: the fetch call, the name lookup and the\nis-local filter.\n\n## Overlap with open PRs\n\nAfter this merges, four open PRs need their annex references dropped:\n- #2860 uses `GitAnnexBackend` and an annex fixture.\n- #2862 adds a test that passes `annex=False`. The merge is textually\nclean, but the call becomes a `TypeError`.\n- #2008 adds `annex=` to `clone_from_as_submodule`.\n- #2264's AGENTS.md describes the annex CI job.\n\n#2858, #2859 and #2063 conflict textually with this branch's catalog\ntests. The lockfiles of #1939, #2835, #2215 and #2216 need regenerating.\n\n## Verification\n\n- `pytest python/xorq/catalog\npython/xorq/backends/bigquery/tests/test_catalog.py docs -n 8`, at this\nbranch's head after merging current main: 2399 passed, 8 skipped. All 8\nskips are BigQuery tests, skipped for want of a project id; none is for\nwant of annex.\n- At the same head, this grep prints nothing: `git grep -il annex -- .\n':!CHANGELOG.md' ':!docs/adr' ':!scripts/adr_check.py'\n':!scripts/tests/test_adr_check.py'`.\n- `scripts/adr_check.py --base origin/main --pr 2872` exits 0 with 14\nwarnings. Two are new: ADR-0003's and ADR-0009's header lines cite the\ndeleted module. Those lines stay, as the README prescribes for landed\nADRs.\n\nTwo separate review agents re-ran the test count, the grep and\n`adr_check` and got the same results: one before the merge of current\nmain, one after it. Neither re-ran them after the last, comment-only\ncommit; the results above come from a run at the branch head that\nincludes it. The ADR's two cold-read audit rounds are done.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-01T20:05:11-05:00",
+          "tree_id": "b74af136395c6cafe09c107191a701b13972046f",
+          "url": "https://github.com/xorq-labs/xorq/commit/fc738a124aac22f0d0597a8448fe21c82ae6d175"
+        },
+        "date": 1798852228280,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 9.93887257253307,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005661674393008625",
+            "extra": "mean: 100.61503381818036 msec\nrounds: 11"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 3.4318015248832103,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01990794829110357",
+            "extra": "mean: 291.39214279999237 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 1.0674751428490776,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13675645587152144",
+            "extra": "mean: 936.7899634000025 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.1142170798063846,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02320032629306647",
+            "extra": "mean: 321.10799419999694 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.7957703929409523,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015182999068171265",
+            "extra": "mean: 263.4511302000021 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 3.5138867853493307,
+            "unit": "iter/sec",
+            "range": "stddev: 0.027490399507011366",
+            "extra": "mean: 284.5851506000031 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 248.39854610478127,
+            "unit": "iter/sec",
+            "range": "stddev: 0.015398330309367434",
+            "extra": "mean: 4.025788458432332 msec\nrounds: 421"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 6.463994137684696,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09733974090198448",
+            "extra": "mean: 154.703110600002 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 38.480613869174775,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007045916816366385",
+            "extra": "mean: 25.987111416667357 msec\nrounds: 48"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 13.021468842051608,
+            "unit": "iter/sec",
+            "range": "stddev: 0.021601629251525076",
+            "extra": "mean: 76.79625179999618 msec\nrounds: 20"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 28.158200344090474,
+            "unit": "iter/sec",
+            "range": "stddev: 0.011954755340111926",
+            "extra": "mean: 35.51363324999812 msec\nrounds: 40"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 15.75410129808928,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003604433757286961",
+            "extra": "mean: 63.47553447058792 msec\nrounds: 17"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 12.988969766873515,
+            "unit": "iter/sec",
+            "range": "stddev: 0.003233703277967587",
+            "extra": "mean: 76.9884000000027 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 8.834980203534691,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0054929972247151695",
+            "extra": "mean: 113.18644490000338 msec\nrounds: 10"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 5.98041321974106,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013189062191621257",
+            "extra": "mean: 167.21252583333998 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 5.8063584620563935,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009305277566704882",
+            "extra": "mean: 172.22498516666462 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.0057033322923288,
+            "unit": "iter/sec",
+            "range": "stddev: 0.025062769948320105",
+            "extra": "mean: 332.7008322000097 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 4.25165929890101,
+            "unit": "iter/sec",
+            "range": "stddev: 0.013179464353659342",
+            "extra": "mean: 235.20228920000363 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 2.107679236306649,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07908851859189596",
+            "extra": "mean: 474.455497200006 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 2.2099245040773123,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0715482016824809",
+            "extra": "mean: 452.50414580000324 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.9107203942327657,
+            "unit": "iter/sec",
+            "range": "stddev: 0.07697029206345678",
+            "extra": "mean: 523.3628128000078 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.9492316671044438,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0711695255003436",
+            "extra": "mean: 513.0226524000022 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.6538317361227541,
+            "unit": "iter/sec",
+            "range": "stddev: 0.061716169627580954",
+            "extra": "mean: 604.6564339999918 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.496884862700246,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10575134900901166",
+            "extra": "mean: 668.0540533999988 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.2227332493729315,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1065620758496777",
+            "extra": "mean: 817.8398685999923 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.7254209863248536,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14662671720828382",
+            "extra": "mean: 1.378509884399989 sec\nrounds: 5"
           }
         ]
       }
