@@ -448,9 +448,7 @@ def test_catalog_pin_refused_after_the_pull_says_if_a_commit_is_left_to_push(
     catalog.repo.create_remote(name="origin", url=str(origin))
     catalog.repo.git.push("-u", "origin", MAIN_BRANCH)
     # Another clone moves `prod` and pushes; the pin's pull brings it in.
-    clone = Catalog.clone_from(
-        url=str(origin), repo_path=tmp_path / "clone", annex=False
-    )
+    clone = Catalog.clone_from(url=str(origin), repo_path=tmp_path / "clone")
     clone.add_alias(other, "prod")
     if ahead:
         add_expr_entry(catalog, "mine", value=2)

@@ -9,7 +9,6 @@ import attr
 import pytest
 
 from xorq.catalog.s3_utils import (
-    assert_readonly,
     check_bucket,
     make_boto3_client,
     make_endpoint_url,
@@ -139,7 +138,7 @@ def test_make_boto3_client_empty_credentials_excluded() -> None:
 
 
 # ---------------------------------------------------------------------------
-# check_bucket / probe_write / assert_readonly
+# check_bucket / probe_write
 # ---------------------------------------------------------------------------
 
 
@@ -213,24 +212,6 @@ def test_probe_write_with_prefix() -> None:
     assert key.startswith("my/prefix/")
 
 
-def test_assert_readonly_raises_when_writable() -> None:
-    client = MagicMock()
-    client.list_objects_v2.return_value = {"KeyCount": 0}
-    client.create_multipart_upload.return_value = {"UploadId": "uid"}
-    with pytest.raises(ValueError, match="write access"):
-        assert_readonly(client, "b")
-
-
-def test_assert_readonly_passes_when_readonly() -> None:
-    client = MagicMock()
-    client.list_objects_v2.return_value = {"KeyCount": 0}
-    client.create_multipart_upload.side_effect = ClientError(
-        {"Error": {"Code": "AccessDenied", "Message": "denied"}},
-        "CreateMultipartUpload",
-    )
-    assert_readonly(client, "b")
-
-
 # ---------------------------------------------------------------------------
 # serialize_fields
 # ---------------------------------------------------------------------------
@@ -248,16 +229,6 @@ def test_serialize_fields_filters_none_and_secrets() -> None:
     assert result == {"bucket": "b"}
     assert "aws_access_key_id" not in result
     assert "region" not in result
-
-
-def test_serialize_fields_include_secrets() -> None:
-    @attr.s(auto_attribs=True)
-    class _Cfg:
-        bucket: str = "b"
-        aws_access_key_id: str = "AKID"
-
-    result = serialize_fields(_Cfg(), include_secrets=True)
-    assert result["aws_access_key_id"] == "AKID"
 
 
 def test_serialize_fields_path_converted_to_str() -> None:

@@ -15,7 +15,6 @@ REBASED_FROM = "rebased_from"
 SWAPPED_SOURCES = "swapped_sources"
 
 MAIN_BRANCH = "main"
-ANNEX_BRANCH = "git-annex"
 DEFAULT_REMOTE = "origin"
 
 DEFAULT_CATALOG_NAME = "default"

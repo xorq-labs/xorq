@@ -281,8 +281,7 @@ def atomic_write(dest: Path) -> Iterator[Path]:
     """Yield a tmp path in the same directory; on success replace *dest*, on error clean up.
 
     An existing *dest*'s mode carries over once the body is done, so a
-    read-only *dest* (an annexed archive copied out by ``get``) can still be
-    replaced.
+    read-only *dest* can still be replaced.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=dest.parent, suffix=".tmp")
@@ -1873,7 +1872,7 @@ class S3ContentStoreConfig(S3ClientMixin, ContentStoreConfig):
     def make_store(self, *, repo: Any = None) -> S3ContentStore:
         kwargs = (
             toolz.dissoc(
-                serialize_fields(self, include_secrets=False),
+                serialize_fields(self),
                 "catalog_id",
             )
             | self._resolve_secrets()

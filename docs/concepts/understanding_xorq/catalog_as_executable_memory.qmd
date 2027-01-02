@@ -63,8 +63,8 @@ deliberate:
   workflow teams already run. A teammate clones the catalog, adds an entry on a
   branch, opens a PR; the merge is ordinary. A catalog supports at most
   one git remote, which keeps "where's the source of truth" unambiguous. Large
-  files are handled by an opt-in [git-annex](https://git-annex.branchable.com/)
-  remote rather than bloating the repo.
+  files can go to an opt-in external content store, with only a pointer file
+  committed, rather than bloating the repo.
 
 - **No vendor lock-in.** A vector-database memory store keeps your data inside a
   proprietary schema; getting it out means an export job and a migration plan.

@@ -333,31 +333,10 @@ sync_option = click.option(
 )
 
 
-def env_options(fn):
-    fn = click.option(
-        "--env-prefix",
-        default=None,
-        help=(
-            "Env-var prefix for the annex remote"
-            " (for example XORQ_CATALOG_S3_; mutually exclusive with --env-file)."
-        ),
-    )(fn)
-    fn = click.option(
-        "--env-file",
-        type=click.Path(exists=True, dir_okay=False),
-        default=None,
-        help=(
-            "Env file for the annex remote"
-            " (for example .env.catalog.s3; mutually exclusive with --env-prefix)."
-        ),
-    )(fn)
-    return fn
-
-
 gcs_option = click.option(
     "--gcs",
     is_flag=True,
-    help="Apply GCS defaults to S3 config (annex remote or content store).",
+    help="Apply GCS defaults to the S3 content store config.",
 )
 
 
