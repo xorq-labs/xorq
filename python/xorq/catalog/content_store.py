@@ -819,13 +819,17 @@ class PresignedContentStore(ContentStore):
             if scope == _token_scope(required=False):
                 # Not signed in (or no tool) any more: read as a user who never
                 # signed in would, since the catalog may be public.
-                # Known limit, accepted: the refused token stays cached, so
-                # until its expires_at each later batch resends it, is
-                # refused, and runs --fresh again: one wasted request and
-                # command run per batch, no leak.
+                # Known limit, accepted: after a "not signed in" answer the
+                # refused token stays cached, so until its expires_at each
+                # later batch resends it, is refused, and runs --fresh again:
+                # one wasted request and command run per batch, no leak. An
+                # "unavailable" answer is memoised instead, so later batches
+                # send no token and run no command.
                 try:
                     return self._control_post(suffix, payload, token=None)
                 except CatalogServiceHTTPError as anonymous:
+                    # Known limit, accepted: no test pins retry_after here;
+                    # nothing reads it once _control_post's retries are done.
                     raise CatalogServiceHTTPError(
                         f"{anonymous}; {reason}, after {refused}",
                         status=anonymous.status,

@@ -486,7 +486,10 @@ def test_the_outer_bound_kills_the_command_and_its_children(
         # a hang is a hard failure: a read must not go anonymous after it
         assert not isinstance(raised.value, CredentialUnavailableError)
         # the stderr match passes without the kill too (the drain timeout keeps
-        # what was read), so the kill is pinned on the grandchild alone
+        # what was read), so the kill is pinned on the grandchild alone.
+        # Known limit, accepted: the 1 s bound is under test, so it cannot wait
+        # for the pid file; a stub that has not written it by then (a starved
+        # worker) fails here with FileNotFoundError, not a kill assertion.
         grandchild = int(pid_file.read_text())
         deadline = time.monotonic() + 10
         while not _gone(grandchild) and time.monotonic() < deadline:
@@ -581,6 +584,18 @@ def test_a_process_that_exits_mid_read_is_gone(
     monkeypatch.setattr(Path, "read_text", vanished)
 
     assert _gone(os.getpid())
+
+
+# the kill tests assert _gone: a helper that read every pid as gone would let
+# them pass without the kill
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_a_live_process_is_not_gone() -> None:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert not _gone(child.pid)
+    finally:
+        child.kill()
+        child.wait()
 
 
 # without /proc every pid would read as gone and the test could not fail
