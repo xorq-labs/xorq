@@ -336,6 +336,42 @@ def test_the_status_check_gets_no_stdin(monkeypatch: pytest.MonkeyPatch) -> None
     assert seen == [subprocess.DEVNULL]
 
 
+@pytest.mark.parametrize(
+    ("count", "start"),
+    [
+        pytest.param(None, 0, id="unset"),
+        pytest.param("", 0, id="empty"),
+        pytest.param("abc", 0, id="not-a-number"),
+        pytest.param("-1", 0, id="negative"),
+        pytest.param("2", 2, id="two-already-set"),
+        pytest.param("+2", 2, id="signed"),
+    ],
+)
+def test_the_clone_only_helper_follows_entries_already_set(
+    monkeypatch: pytest.MonkeyPatch, count: str | None, start: int
+) -> None:
+    _status_answer(monkeypatch, SERVICE_URL, True)
+    if count is None:
+        monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    else:
+        monkeypatch.setenv("GIT_CONFIG_COUNT", count)
+
+    environment, _check = git_credential.clone_environment(REMOTE_URL)
+
+    added = {
+        key: value for key, value in environment.items() if key.startswith("GIT_CONFIG")
+    }
+    assert added == {
+        f"GIT_CONFIG_KEY_{start}": HELPER_KEY,
+        f"GIT_CONFIG_VALUE_{start}": "",
+        f"GIT_CONFIG_KEY_{start + 1}": HELPER_KEY,
+        f"GIT_CONFIG_VALUE_{start + 1}": helper_command(),
+        f"GIT_CONFIG_KEY_{start + 2}": f"credential.{SERVICE_URL}.useHttpPath",
+        f"GIT_CONFIG_VALUE_{start + 2}": "true",
+        "GIT_CONFIG_COUNT": str(start + 3),
+    }
+
+
 def test_no_tool_at_all_warns_and_still_registers(
     tmp_path: Path, isolated_git: Path, monkeypatch: pytest.MonkeyPatch
 ):

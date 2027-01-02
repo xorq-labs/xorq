@@ -259,13 +259,26 @@ def clone_environment(url: str) -> tuple[dict[str, str], SignInCheck | None]:
         return environment, check
     # GIT_CONFIG_COUNT entries act like `git -c`; add after any already set.
     environ = os.environ  # xorq-style: disable=os-environ
-    count = int(environ.get("GIT_CONFIG_COUNT", "0"))
+    count = _config_count(environ.get("GIT_CONFIG_COUNT", ""))
     entries = _helper_entries(check.service_url)
     for index, (key, value) in enumerate(entries, start=count):
         environment[f"GIT_CONFIG_KEY_{index}"] = key
         environment[f"GIT_CONFIG_VALUE_{index}"] = value
     environment["GIT_CONFIG_COUNT"] = str(count + len(entries))
     return environment, check
+
+
+def _config_count(raw: str) -> int:
+    """*raw* as git reads a GIT_CONFIG_COUNT, or 0 where git would refuse it.
+
+    Git reads an empty value as 0 and refuses a negative or non-numeric one
+    ("bogus count"), so such a value holds no entry git would have used.
+    """
+    try:
+        count = int(raw)
+    except ValueError:
+        return 0
+    return max(count, 0)
 
 
 def register_and_check(
