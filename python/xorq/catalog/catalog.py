@@ -1533,6 +1533,9 @@ class CatalogEntry:
     def _exists_components(self):
         # For the pointer backend, the tracked path is a .pointer file and
         # catalog_path may be absent until its content is fetched.
+        # is_symlink() counts a dangling symlink as present, so a catalog made
+        # by the symlink-based backend that ADR-2872 removed still opens as
+        # plain git (ADR-2872, Consequences: Negative).
         tracked = self.catalog.backend.entry_tracked_path(self.catalog_path)
         return {
             "has_metadata": self.metadata_path.exists(),
