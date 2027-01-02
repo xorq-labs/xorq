@@ -19,8 +19,8 @@ from uv import find_uv_bin
 import xorq.catalog.git_credential as git_credential
 from xorq.catalog.catalog import Catalog
 from xorq.catalog.content_store import PresignedContentStoreConfig
+from xorq.catalog.credential_tool import TOOL_FLOOR
 from xorq.catalog.git_credential import (
-    TOOL_FLOOR,
     CatalogSignInWarning,
     git_environment,
     helper_command,

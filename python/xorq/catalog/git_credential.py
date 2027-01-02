@@ -23,19 +23,8 @@ from git import Repo
 from git.exc import GitCommandError
 from uv import find_uv_bin
 
+from xorq.catalog.credential_tool import TOOL_FLOOR, TOOL_RUN_ARGS
 
-# The oldest xorq-catalog-auth release that speaks the parts of contract v1
-# this module uses (``git-credential`` and ``status --json --url``). The tool
-# has no release yet; this placeholder is replaced by the floor kept beside
-# xorq's credential-command call once that lands, and this copy goes.
-TOOL_FLOOR = "0.1.0"
-TOOL_RUN_ARGS = (
-    "tool",
-    "run",
-    "--from",
-    f"xorq-catalog-auth>={TOOL_FLOOR}",
-    "xorq-catalog-auth",
-)
 
 CATALOG_TOKEN_ENV = "XORQ_CATALOG_TOKEN"
 
