@@ -25,7 +25,7 @@ from xorq.catalog.git_credential import (
     git_environment,
     helper_command,
 )
-from xorq.catalog.tests.conftest import CatalogAuthStub
+from xorq.catalog.tests.conftest import CatalogAuthStub, StubCredentialTool
 
 
 CATALOG_ID = "11111111-1111-4111-8111-111111111111"
@@ -282,6 +282,46 @@ def test_no_helper_while_the_catalog_token_is_set(
     assert catalog_auth_stub.calls() == ()
     # the user's own helpers, which may be what gives the token to git, stay
     assert _credential_fill(catalog.repo, REMOTE_URL)["password"] == "decoy"
+
+
+def test_a_configured_credential_command_leaves_the_helper_line_alone(
+    tmp_path: Path,
+    isolated_git: Path,
+    catalog_auth_stub: CatalogAuthStub,
+    stub_credential_tool: StubCredentialTool,
+):
+    # contract v1 fixes git's helper line; XORQ_CATALOG_CREDENTIAL_COMMAND
+    # chooses only where xorq's own blob tokens come from
+    catalog = _hosted_catalog(tmp_path / "hosted")
+
+    catalog.set_remote("origin", REMOTE_URL)
+
+    assert _local_config(catalog.repo, HELPER_KEY) == [
+        "",
+        f"!uv tool run --from 'xorq-catalog-auth>={TOOL_FLOOR}' "
+        "xorq-catalog-auth git-credential",
+    ]
+    assert catalog_auth_stub.commands() == ("status",)
+    assert stub_credential_tool.calls() == []
+
+
+def test_no_helper_under_the_catalog_token_even_with_a_credential_command(
+    tmp_path: Path,
+    isolated_git: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    catalog_auth_stub: CatalogAuthStub,
+    stub_credential_tool: StubCredentialTool,
+):
+    # the command outranks the token for blob tokens (content_store), but
+    # contract v1 registers no helper while the token is set, command or not
+    monkeypatch.setenv("XORQ_CATALOG_TOKEN", "ci-token")
+    catalog = _hosted_catalog(tmp_path / "hosted")
+
+    catalog.set_remote("origin", REMOTE_URL)
+
+    assert _local_config(catalog.repo, HELPER_KEY) == []
+    assert catalog_auth_stub.calls() == ()
+    assert stub_credential_tool.calls() == []
 
 
 def test_no_helper_for_a_catalog_that_is_not_hosted(
