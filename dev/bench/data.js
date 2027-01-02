@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798890355817,
+  "lastUpdate": 1798903044525,
   "repoUrl": "https://github.com/xorq-labs/xorq",
   "entries": {
     "Benchmark": [
@@ -121004,6 +121004,212 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.1535369558074236",
             "extra": "mean: 1.2397384755999952 sec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dlovell@gmail.com",
+            "name": "Dan Lovell",
+            "username": "dlovell"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9c194f0e70271e059e224c0122df0ba4b3ad2e40",
+          "message": "feat(catalog): register xorq-catalog-auth as git's credential helper (#2859)\n\n## What\n\nGit now authenticates to a hosted catalog through xorq-catalog-auth, run\nby uv, as `docs/contract-v1.md` in xorq-labs/xorq-catalog-auth describes\n(\"How the tool is run\", \"git-credential\", \"status\", \"Time bounds\").\n\n- **Helper registration.** At remote-set time (`Catalog.set_remote`,\nwhich `xorq catalog init --remote-url`, `set-remote` and `replay` all\nreach) and after a clone, a hosted catalog's own `.git/config` gets, for\nthe `service_url` in its committed `content_store.yaml`:\n\n  ```\n  [credential \"<service_url>\"]\n      helper =\nhelper = !uv tool run --from 'xorq-catalog-auth>=<floor>'\nxorq-catalog-auth git-credential\n      useHttpPath = true\n  ```\n\nNo interpreter path, and no version but the floor. The helper is\nregistered whether or not anyone is signed in. Registering again\nreplaces the entries instead of adding to them. Catalogs that are not\nhosted, and remotes that are not HTTP(S), get nothing.\n- **Sign-in check.** After registering, xorq runs `status --json --url\n<git url>` through its own uv and warns (`CatalogSignInWarning`) when\nnobody is signed in for the service, naming the login command. If the\ncall fails in any way, xorq warns that it could not check and names the\ncause: uv could not start the tool, a usage error (the tool is older\nthan the floor), another exit, malformed output or an unknown `version`,\nor the 360 s outer bound. The call runs through `credential_tool`'s\nrunner, as a token read does: no stdin, its own process group, and the\nwhole group (uv and the tool it started) killed at the bound. It never\nfails the clone or the remote-set, including when uv's or the tool's\noutput is not UTF-8 or is JSON nested deeper than the interpreter's\nlimit. The exceptions, through the Python API: some URLs raise before\nthe tool runs (`ValueError` for one `urlsplit` refuses, such as\n`https://[bad/x.git`, or with a NUL; `UnicodeEncodeError` for a\nsurrogate outside U+DC80..U+DCFF; the old `subprocess.run` raised the\nsame way for these two); `check_sign_in`'s docstring names them. A URL's\n`user:password@` is neither sent to the tool nor named in a warning: the\ntool matches on scheme, host, port and path only (contract, \"Matching a\nURL to a service\").\n- **`XORQ_CATALOG_TOKEN`.** While the variable is set, xorq registers no\nhelper and asks the tool nothing, so the user's own helpers, which may\nbe what gives git the token, stay in effect. This PR covers only that\nxorq half. The tool answering `get` from the variable belongs to\nxorq-catalog-auth.\n- **`XORQ_CATALOG_CREDENTIAL_COMMAND`.** Not read here. The helper line\nis the contract's, always the default `uv tool run ...` command, and the\ntoken still skips registration when a command is configured. The command\nchooses only where xorq's own blob tokens come from, where it outranks\n`XORQ_CATALOG_TOKEN` (`content_store.py`). So with a custom command\nconfigured, blob requests and git get their credentials from different\nplaces, as contract v1 is written.\n- **uv on git's PATH.** Every `Catalog` sets its repository's GitPython\nenvironment so that git's `PATH` starts with the directory of xorq's own\nuv (`uv.find_uv_bin()`). The clone gets the same environment. The\nhelper's `uv` then resolves when xorq was started as `<venv>/bin/xorq`,\nfrom an IDE or in a notebook kernel. `os.environ` is not modified. If uv\ncannot be found, `PATH` is left as it is.\n- **How-to.** `docs/how_to/use_hosted_catalogs.qmd` clones with `xorq\ncatalog clone` instead of plain `git clone`, which registers no helper,\nsays when xorq registers the helper and when it does not, and says that\na catalog cloned with plain git, or whose remote an older xorq set, gets\nit from `xorq catalog --path <catalog> set-remote <url> --force`. It\nprints both commands under `env -u XORQ_CATALOG_TOKEN`, since they\nregister nothing while the token is set and the page exports it earlier,\nand what `--force` drops (the remote's tracking branches and the\nupstreams on it, restored by the next fetch and `xorq catalog push`).\n- **Cloning a private hosted catalog.** `content_store.yaml` can only be\nread once the clone is done, so before an HTTP(S) clone xorq asks the\ntool once which signed-in service the URL is under. If the tool names\none, the clone alone gets the clearing helper for that service through\ngit's environment (`GIT_CONFIG_COUNT`, added after any entries already\nset; the count is read as `int()` reads it, and a value `int()` refuses\nor a negative one as 0; where git refuses the count, git itself refuses\nto run, but a negative value git wraps to a count it accepts, such as\n`-18446744073709551615` (read by git as 1), leaves xorq's entries\nreplacing git's first ones). The returned `Catalog` is opened afresh, so\nits later fetches and pushes do not carry those entries, and nothing\nfrom that answer is written into the clone. The warning after the clone\nreuses the same answer. Cost: one `uv tool run` before every HTTP(S)\nclone made without `XORQ_CATALOG_TOKEN`, hosted or not, which may fetch\nthe tool the first time.\n\n## Not yet final\n\n- `TOOL_FLOOR` is a placeholder (`0.1.0`), because xorq-catalog-auth has\nno release yet. Its comment says no xorq release may carry it before\nthat package is released and its name held on the index, and names every\n`uv tool run` of xorq-catalog-auth, each of which carries it: a blob\ntoken read with no credential command configured, the sign-in check\nbefore an HTTP(S) clone and at a hosted remote's `set_remote`, the\nhelper git gets through its environment for that clone, and every stored\nhelper. The blob token read is on main already, so main carries the\nrequirement too. It and the `uv tool run --from ...` argument prefix\n(`TOOL_RUN_ARGS`) are imported from `xorq/catalog/credential_tool.py`,\nbeside xorq's credential-command call, so git's helper line and xorq's\ntoken call name one version.\n\n## Tests\n\n`python/xorq/catalog/tests/test_git_credential.py`, with no network:\n\n- A stub `uv` (in `catalog/tests/conftest.py`, autouse for every catalog\ntest, so no test can reach PyPI) records each call's argv and answers\n`status` and `git-credential get` as the test configures.\n- Real `git credential fill` against the registered config checks three\nthings: a global decoy helper is cleared for the service and still\nanswers elsewhere, `path` reaches the helper, and a service URL with a\npath prefix matches its catalogs only.\n- A loopback HTTP server answers every request with `401`.\n`Catalog.fetch()` and `Catalog.clone_from()`, run with nothing but `git`\non `PATH`, reach the stub helper and send its token.\n\nEvery clause above was broken on its own and seen to fail its test: the\nempty helper, `useHttpPath`, the `PATH` prepend (both per catalog and at\nthe clone), the token skip, the token skip still holding with a\ncredential command configured, the helper line not following that\ncommand, the clone-only helper, not writing that helper into the clone,\nregistration at remote-set and at clone, registration without a sign-in,\ncatching the outer bound, reading `usage` as too old, checking\n`version`, nothing for catalogs that are not hosted, and keeping the\nuser's helpers for a clone under no signed-in service. A separate review\nagent re-ran these clauses as hand-made mutants of `git_credential.py`\nand `catalog.py`, and the tests killed each one it made. It made none\nfor the two credential-command clauses, and the last clause's mutant\nsurvived as near-equivalent (it writes a `credential.None` section that\nmatches no URL).\n\nAdded after that review, each seen failing its own test with only that\nchange reverted or mutated, not independently re-run: the returned\n`Catalog` not keeping the clone-only helper, stderr that is not UTF-8,\nJSON nested too deep (each of two parse sites), userinfo kept from the\ntool and the warning, a `git config --unset-all` failure other than \"not\nset\" stopping registration, `PATH` left alone when uv cannot be found,\nthe error code's and the answer fields' types, uv's last stderr line in\nthe warning, and the floor in the login hint. Added in the second pass,\neach seen failing its own test with only that change reverted or\nmutated, not independently re-run:\n\n- `check_sign_in` back on its own `subprocess.run` (uv killed alone,\nstdin inherited):\n`test_the_outer_bound_on_status_kills_the_tool_under_uv` failed on\n`assert process_gone(grandchild)`, and\n`test_the_status_check_gets_no_stdin` on `assert [None] == [-3]`.\n- `_config_count(...)` replaced by the old\n`int(environ.get(\"GIT_CONFIG_COUNT\", \"0\"))`:\n`test_the_clone_only_helper_follows_entries_already_set` failed its\n`empty`, `not-a-number` and `negative` cases.\n- `enumerate(entries, start=count)` mutated to `start=0` (existing\nentries ignored): the same test failed its `two-already-set` and\n`signed` cases.\n- `max(count, 0)` mutated to `count`: its `negative` case failed.\n- `self._register_credential_helper(url)` deleted from\n`Catalog.set_remote`:\n`test_set_remote_force_gives_a_plain_git_clone_the_helper` failed on the\nhelper assertion.\n\nAdded in the third pass, each seen failing its own test with only that\nchange mutated, not independently re-run:\n\n- `check_sign_in`'s `except OSError` arm (uv not found) deleted:\n`test_uv_not_found_is_a_check_failure` failed with `FileNotFoundError:\nno uv`.\n- stdout decoded without `errors=\"replace\"`:\n`test_a_failed_check_warns_and_still_registers` failed its\n`stdout-not-utf8` and `stdout-not-utf8-on-failure` cases with\n`UnicodeDecodeError`. The stub uv now writes stdout as bytes.\n\nAdded in the fourth pass, seen failing with only that change mutated,\nnot independently re-run:\n\n- `except OSError` (uv not found) widened to `except Exception`:\n`test_a_url_with_a_nul_raises_out_of_the_check` failed with `DID NOT\nRAISE <class 'ValueError'>`.\n\nGit's own reading of `GIT_CONFIG_COUNT` was checked against git 2.55.0:\nan empty value reads as 0, ` 1` and `+1` as 1, and `abc`, `1 ` (trailing\nblank), `1_0` and `١` (a non-ASCII digit) are refused with \"bogus count\nin GIT_CONFIG_COUNT\" and `-1` with \"too many entries in\nGIT_CONFIG_COUNT\"; git reads `-N` as 2^64 - N, so\n`-18446744073709551615` reads as 1, `-18446744071562067969` as 2^31 - 1,\nand `-18446744071562067968` and `-18446744073709551616` are refused with\n\"too many entries\"; `int()` accepts each of these git refusals but\n`abc`. The `set-remote --force` remedy is pinned through\n`Catalog.set_remote(..., force=True)`, which the CLI command calls; the\nCLI command itself was not run as printed. The how-to's clone command\nwas run as printed against a local hosted repository; that run checked\nthe command line only, and registration at clone is the test above. Its\n`env -u XORQ_CATALOG_TOKEN` prefix was checked with the page's token\nexported: `helper_registration_skipped()` is True without it and False\nwith it, and the printed clone and list ran (exit 0) against a local\ncatalog.\n\nTest commands: `pytest python/xorq/catalog/tests/test_git_credential.py`\n(51 passed), and the whole `python/xorq/catalog` suite (2386 passed, `-n\n8`), both at the PR's head.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T10:11:38-05:00",
+          "tree_id": "cd801c0e67e2671fa9bdd40a5d8baceff35a545f",
+          "url": "https://github.com/xorq-labs/xorq/commit/9c194f0e70271e059e224c0122df0ba4b3ad2e40"
+        },
+        "date": 1798903037107,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_help",
+            "value": 8.80697104559321,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004989520872477232",
+            "extra": "mean: 113.54641622222378 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_init",
+            "value": 2.99137661981817,
+            "unit": "iter/sec",
+            "range": "stddev: 0.03975334451712931",
+            "extra": "mean: 334.29424880000056 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_add",
+            "value": 0.9659355974661413,
+            "unit": "iter/sec",
+            "range": "stddev: 0.13473105806374722",
+            "extra": "mean: 1.0352657077999994 sec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_list",
+            "value": 3.207737129704251,
+            "unit": "iter/sec",
+            "range": "stddev: 0.017147395125238524",
+            "extra": "mean: 311.74624340000037 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_info",
+            "value": 3.094841744014029,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04153423694344351",
+            "extra": "mean: 323.11829899999793 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/catalog/tests/test_benchmark_cli.py::test_benchmark_catalog_check",
+            "value": 2.6945747582713495,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0476436595871821",
+            "extra": "mean: 371.11607199999526 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[simple_filter_agg]",
+            "value": 234.56602148965817,
+            "unit": "iter/sec",
+            "range": "stddev: 0.004668888196895473",
+            "extra": "mean: 4.263192058463119 msec\nrounds: 325"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[pipeline_50_steps]",
+            "value": 5.287635121483193,
+            "unit": "iter/sec",
+            "range": "stddev: 0.12825549232743347",
+            "extra": "mean: 189.12046255557394 msec\nrounds: 9"
+          },
+          {
+            "name": "python/xorq/common/utils/tests/test_benchmark_dasher.py::test_benchmark_tokenize[nested_into_backend]",
+            "value": 32.07541738928647,
+            "unit": "iter/sec",
+            "range": "stddev: 0.008998708711952843",
+            "extra": "mean: 31.176523375000897 msec\nrounds: 40"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_long_chain",
+            "value": 15.583216509390633,
+            "unit": "iter/sec",
+            "range": "stddev: 0.005855988380520962",
+            "extra": "mean: 64.17160407143082 msec\nrounds: 14"
+          },
+          {
+            "name": "python/xorq/ibis_yaml/tests/test_benchmark.py::test_to_yaml_shared_remote_tables",
+            "value": 27.231812279352795,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009022861384150241",
+            "extra": "mean: 36.721757250001374 msec\nrounds: 32"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq]",
+            "value": 12.386972243406902,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01249528057555371",
+            "extra": "mean: 80.72997826666324 msec\nrounds: 15"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.cli]",
+            "value": 9.852468067594957,
+            "unit": "iter/sec",
+            "range": "stddev: 0.01378297137853437",
+            "extra": "mean: 101.49741091666442 msec\nrounds: 12"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.ibis_yaml.packager]",
+            "value": 6.739608863683262,
+            "unit": "iter/sec",
+            "range": "stddev: 0.02663954017348858",
+            "extra": "mean: 148.37656312498382 msec\nrounds: 8"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.internal]",
+            "value": 4.202729621195688,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0471591552465401",
+            "extra": "mean: 237.9405981666499 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.logging_utils]",
+            "value": 3.934385082290139,
+            "unit": "iter/sec",
+            "range": "stddev: 0.025298453433272677",
+            "extra": "mean: 254.16932483332744 msec\nrounds: 6"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.config]",
+            "value": 3.1049434759539665,
+            "unit": "iter/sec",
+            "range": "stddev: 0.007964016588668773",
+            "extra": "mean: 322.0670546000065 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.catalog.catalog]",
+            "value": 3.1842555609739462,
+            "unit": "iter/sec",
+            "range": "stddev: 0.04798193136799504",
+            "extra": "mean: 314.0451452000093 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.xorq_datafusion]",
+            "value": 1.9530323812538055,
+            "unit": "iter/sec",
+            "range": "stddev: 0.06865697868270544",
+            "extra": "mean: 512.0242806000078 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.datatypes]",
+            "value": 1.9741023381293632,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08112735207558006",
+            "extra": "mean: 506.55935139998286 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.common.utils.defer_utils]",
+            "value": 1.5475095511121177,
+            "unit": "iter/sec",
+            "range": "stddev: 0.104258482917494",
+            "extra": "mean: 646.1995657999978 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.relations]",
+            "value": 1.6475864480091724,
+            "unit": "iter/sec",
+            "range": "stddev: 0.08740926898645711",
+            "extra": "mean: 606.9484251999825 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.expr.api]",
+            "value": 1.364187146755827,
+            "unit": "iter/sec",
+            "range": "stddev: 0.09332669992487198",
+            "extra": "mean: 733.0372540000099 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.flight]",
+            "value": 1.2627184043999318,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10263208220258906",
+            "extra": "mean: 791.9422069999996 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.api]",
+            "value": 1.099719078169125,
+            "unit": "iter/sec",
+            "range": "stddev: 0.1155179710495245",
+            "extra": "mean: 909.3231351999975 msec\nrounds: 5"
+          },
+          {
+            "name": "python/xorq/tests/test_benchmark_imports.py::test_benchmark_import[xorq.backends.pyiceberg]",
+            "value": 0.652182043229895,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14533448388238765",
+            "extra": "mean: 1.5333142186000033 sec\nrounds: 5"
           }
         ]
       }
