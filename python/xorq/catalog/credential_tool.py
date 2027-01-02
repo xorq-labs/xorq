@@ -30,9 +30,10 @@ from xorq.catalog.exceptions import (
 
 TOOL_NAME = "xorq-catalog-auth"
 # The oldest tool release that speaks contract version 1. A placeholder until
-# xorq-catalog-auth's first release: every HTTP(S) clone and every stored git
-# helper runs `uv tool run` with this requirement, so no xorq release may carry
-# it before that package is released (and its name held) on the index.
+# xorq-catalog-auth's first release: an HTTP(S) clone made without
+# XORQ_CATALOG_TOKEN, and every git helper xorq stores, runs `uv tool run` with
+# this requirement, so no xorq release may carry it before that package is
+# released (and its name held) on the index.
 TOOL_FLOOR = "0.1.0"
 TOOL_REQUIREMENT = f"{TOOL_NAME}>={TOOL_FLOOR}"
 # The argv after the uv binary; git's helper line runs the same arguments.
